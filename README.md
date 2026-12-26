@@ -41,7 +41,7 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 | `Ctrl+R` | search past queries, including those run in the web UI |
 | `Tab` in normal mode | hop between the values in a query, then `ciw` or `ci'` |
 | `Ctrl+O` / `Ctrl+P` | jump to a table / switch project |
-| `/` in the explorer | filter projects, datasets and tables by name |
+| `Ctrl+E` | explore projects, datasets and tables over the page; `/` filters, `Esc` closes, `Ctrl+B` pins it as a sidebar |
 | `Space b` | all tables as a sheet: size, age, how often you use them |
 | `K` / `gd` | peek at / open the table under the cursor |
 | `gx` | open the job, query or table in the Google Cloud console |
@@ -65,8 +65,9 @@ edit the step as a query. Hidden columns are not read.
 
 ## Cost
 
-Every edit triggers a free dry run. Queries estimated above $0.50 ask first; change
-that with `confirm_above_usd`, or set a hard limit with `max_gb_billed`. Table
+Every edit triggers a free dry run. Queries estimated above $0.50 ask first, and so
+does work BigQuery cannot price ahead, such as `execute immediate` (shown as `$ ?`).
+Change the amount with `confirm_above_usd`, or set a hard limit with `max_gb_billed`. Table
 previews, schemas, table sizes and job history use free APIs. Estimates use the on-demand price
 in `usd_per_tib`.
 

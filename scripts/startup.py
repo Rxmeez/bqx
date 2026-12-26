@@ -7,7 +7,7 @@ for _ in range(15):
     if pid == 0: os.execv(sys.argv[1], [sys.argv[1]])
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
     buf = b""
-    while b"EXPLORER" not in buf and time.perf_counter() - t < 3:
+    while b"Explore" not in buf and time.perf_counter() - t < 3:
         if select.select([fd], [], [], .05)[0]: buf += os.read(fd, 65536)
     ts.append((time.perf_counter() - t) * 1000)
     rss = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()

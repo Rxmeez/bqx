@@ -207,6 +207,11 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
                 runs(b, x, r.y, right, &[(" $ ? ", t.bold(t.bg).bg(t.warn)), (" cost is known once you set ", t.s(t.dim)), (&v.join(", "), t.s(t.warn))]);
                 return;
             }
+            if d.unknown {
+                let least = if d.bytes > 0 { format!("at least {}, ", util::bytes(d.bytes)) } else { String::new() };
+                runs(b, x, r.y, right, &[(" $ ? ", t.bold(t.bg).bg(t.warn)), (" ", Style::new()), (&least, t.s(t.text)), ("BigQuery cannot price this ahead · asks before it runs", t.s(t.dim))]);
+                return;
+            }
             let approx = if d.precise { "" } else { "~" };
             let cost = format!(" {approx}{} ", util::usd(c));
             let size = format!(" {approx}{}", util::bytes(d.bytes));

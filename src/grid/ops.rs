@@ -32,7 +32,7 @@ fn groups(s: &Sheet, cols: &[usize]) -> Vec<(u32, Vec<u32>)> {
             }
         }
     }
-    out.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    out.sort_by_key(|g| std::cmp::Reverse(g.1.len()));
     out
 }
 

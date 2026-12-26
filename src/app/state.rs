@@ -274,6 +274,12 @@ pub enum Hit {
     Project,
     Explorer(usize),
     ExplorerPane,
+    /// Around the floating explorer: a click closes it.
+    Outside,
+    /// A table on the start screen.
+    Used(TableRef),
+    /// The filters that did not fit.
+    Filters,
     EditorPane,
     ResultsPane,
     GridCell(usize, usize),

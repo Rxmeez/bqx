@@ -98,7 +98,7 @@ impl Store {
 
     pub fn history(&self) -> Result<Vec<HistoryItem>> {
         let mut st = self.db.prepare_cached(
-            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name FROM history ORDER BY at DESC LIMIT 20000",
+            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name FROM history ORDER BY at DESC LIMIT 100000",
         )?;
         let rows = st.query_map([], |r| {
             Ok(HistoryItem {

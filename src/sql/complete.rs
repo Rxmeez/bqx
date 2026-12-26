@@ -88,7 +88,7 @@ pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat
     if let Some(t) = inside {
         let closed = t.end - t.start > 1 && matches!(sql.as_bytes()[t.end - 1], b'\'' | b'"' | b'`');
         match t.kind {
-            Tk::Comment | Tk::Param | Tk::Number | Tk::Template => return None,
+            Tk::Comment | Tk::Param | Tk::Template => return None,
             Tk::Str if pos < t.end || !closed => return None,
             Tk::Quoted if pos < t.end || !closed => quoted = Some((t.start, closed)),
             _ => {}
@@ -105,23 +105,36 @@ pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat
             }
         }
     }
-    let at = ctx.toks.partition_point(|t| t.start < start.min(pos) && t.end <= start);
-    let block = ctx.block(at);
-    let cl = clause(&ctx, at, block.start);
-    let prev = if at > 0 { ctx.t(at - 1) } else { "" };
-    let cl_word = cl.map_or(String::new(), |i| ctx.t(i).to_ascii_uppercase());
-    let table_ctx = match cl_word.as_str() {
-        "FROM" => prev.eq_ignore_ascii_case("FROM") || prev == ",",
-        "JOIN" | "INTO" | "UPDATE" | "TABLE" | "VIEW" | "MERGE" => cl == at.checked_sub(1),
-        "USING" => cl == at.checked_sub(1) && !ctx.is(at, "("),
-        _ => false,
+    let place = |start: usize| {
+        let at = ctx.toks.partition_point(|t| t.start < start.min(pos) && t.end <= start);
+        let block = ctx.block(at);
+        let cl = clause(&ctx, at, block.start);
+        let prev = if at > 0 { ctx.t(at - 1) } else { "" };
+        let word = cl.map_or(String::new(), |i| ctx.t(i).to_ascii_uppercase());
+        let table = match word.as_str() {
+            "FROM" => prev.eq_ignore_ascii_case("FROM") || prev == ",",
+            "JOIN" | "INTO" | "UPDATE" | "TABLE" | "VIEW" | "MERGE" => cl == at.checked_sub(1),
+            "USING" => cl == at.checked_sub(1) && !ctx.is(at, "("),
+            _ => false,
+        };
+        (at, block, cl, prev, word, table)
     };
-    // Unquoted `my-project.dataset` in a table position.
-    if table_ctx && quoted.is_none() {
-        while start > stmt.0 && (is_ident(b[start - 1]) || matches!(b[start - 1], b'.' | b'-' | b'`')) {
-            start -= 1;
+    let mut found = place(start);
+    if quoted.is_none() {
+        // Unquoted `my-project.dataset`: a name in a table position, a
+        // subtraction anywhere else.
+        let mut far = start;
+        while far > stmt.0 && (is_ident(b[far - 1]) || matches!(b[far - 1], b'.' | b'-' | b'`')) {
+            far -= 1;
+        }
+        let dashed = place(far);
+        if far < start && dashed.5 {
+            (start, found) = (far, dashed);
+        } else if inside.is_some_and(|t| t.kind == Tk::Number) {
+            return None;
         }
     }
+    let (at, block, cl, prev, cl_word, table_ctx) = found;
     let typed = sql[start..pos].replace('`', "");
     let mut out = Completion { range: (start, pos), ..Default::default() };
     if let Some((s, closed)) = quoted {
@@ -356,6 +369,10 @@ fn joins(cols: &[(&Rel, Vec<Field>)], typed: &str, out: &mut Completion) {
                 if a.ty != b.ty || a.repeated || b.repeated || a.ty == Ty::Record {
                     continue;
                 }
+                // When a row was written says nothing about how tables relate.
+                if x.starts_with('_') || ["created_at", "updated_at", "loaded_at", "inserted_at", "modified_at", "deleted_at"].contains(&x.as_str()) {
+                    continue;
+                }
                 let score = if x == y {
                     if x == "id" { 100 } else if keyish(&x) { 900 } else { 300 }
                 } else if (y == "id" && names_key(new, &x)) || (x == "id" && names_key(o, &y)) {
@@ -510,6 +527,24 @@ mod tests {
     #[test]
     fn asks_for_missing_schemas() {
         assert_eq!(run("select q| from shop.order_items").needs, [TableRef::new("p", "shop", "order_items")]);
+    }
+
+    #[test]
+    fn unquoted_dashed_projects_complete() {
+        let labels = |s: &str| run(s).items.into_iter().map(|i| i.insert).collect::<Vec<_>>();
+        assert!(labels("select * from other-pr|").contains(&"other-proj.".to_string()));
+        assert_eq!(run("select * from other-proj.|").needs_tables, [("other-proj".to_string(), String::new())]);
+        assert_eq!(run("select * from shop.orders o join other-proj.x.|").needs_tables, [("other-proj".to_string(), "x".to_string())]);
+        // Ids that end in digits lex as numbers.
+        let mut c = cat();
+        c.projects.push("my-app-42".into());
+        c.datasets.insert("my-app-42".into(), vec![Dataset { id: "web".into(), location: "EU".into() }]);
+        let at = |s: &str| complete(s, &lex(s), s.len(), (0, s.len()), &c, "p", false).map(|c| c.items.into_iter().map(|i| i.insert).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(at("select * from my-app-42."), ["my-app-42.web."]);
+        assert_eq!(at("select * from my-app-42.w"), ["my-app-42.web."]);
+        assert_eq!(at("select * from my-app-4"), ["my-app-42."]);
+        // Elsewhere it is a subtraction, and a number is a number.
+        assert!(at("select x-4").is_empty() && at("select 4").is_empty());
     }
 
     #[test]

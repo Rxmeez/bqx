@@ -154,14 +154,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         put(b, area.x, area.y, area.width, "bqx needs at least 40×10", app.theme.s(app.theme.warn));
         return;
     }
-    top_bar(b, Rect { height: 1, ..area }, app);
     let body = Rect { y: area.y + 1, height: area.height - 2, ..area };
     let mut main = body;
-    // A narrow terminal shows the explorer only while it is in use.
-    let room = area.width >= 100 || app.focus == Focus::Explorer;
-    if app.show_explorer && room && !(app.zoom && app.focus != Focus::Explorer) {
-        let w = if app.zoom { body.width } else { app.explorer_w.unwrap_or((area.width / 5).clamp(28, 44)).min(area.width / 2) };
-        explorer::draw(b, Rect { width: w, ..body }, app);
+    // Pinned and with room for it the explorer is a sidebar; otherwise it
+    // floats over the page for as long as it has the focus.
+    let docked = app.show_explorer && area.width >= 100 && !app.zoom;
+    if docked {
+        let w = app.explorer_w.unwrap_or((area.width / 5).clamp(28, 44)).min(area.width / 2);
+        explorer::draw(b, Rect { width: w, ..body }, app, true);
         app.hits.push((Rect { x: body.x + w, width: 1, ..body }, Hit::ExplorerEdge));
         main = Rect { x: body.x + w + 1, width: body.width.saturating_sub(w + 1), ..body };
     }
@@ -179,6 +179,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
     }
+    if app.focus == Focus::Explorer && !docked {
+        overlay::shade(b, &app.theme.clone());
+        caret = None;
+        explorer::float(b, body, app);
+    }
+    top_bar(b, Rect { height: 1, ..area }, app);
     status_bar(b, Rect { y: area.bottom() - 1, height: 1, ..area }, app);
     if let Some(p) = app.prefix.clone().filter(|p| p.starts_with(' ')) {
         key_guide(b, Rect { height: area.height - 1, ..area }, app, &p[1..]);
@@ -372,7 +378,13 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
 
 fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme.clone();
-    let mut x = runs(b, r.x + 1, r.y, r.right(), &[("▰", t.s(t.accent2)), ("▰ ", t.s(t.accent)), ("bqx", t.bold(t.text)), ("  ", Style::new())]);
+    let mut x = runs(b, r.x + 1, r.y, r.right(), &[("▰", t.s(t.accent2)), ("▰ ", t.s(t.accent)), ("bqx", t.bold(t.text)), (" ", Style::new())]);
+    let on = app.focus == Focus::Explorer;
+    let browse = if r.width >= 90 { " ≡ Explore " } else { " ≡ " };
+    let bx = x;
+    x = put(b, x, r.y, r.width, browse, if on { t.bold(t.bg).bg(t.accent) } else { t.s(t.accent) });
+    app.hits.push((Rect { x: bx, width: x - bx, ..r }, Hit::Do(crate::app::action::Action::FocusExplorer)));
+    x += 1;
     let proj = format!(" ◆ {} ", if app.project.is_empty() { "choose a project" } else { &app.project });
     let pw = width(&proj) as u16;
     let px = r.right().saturating_sub(pw + 1);
@@ -509,9 +521,9 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Space", "menu"), ("?", "keys")],
         (Focus::Editor, TabKind::Query(q)) if !q.ed.vim.typing() => {
-            vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Tab", "next value"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Esc", "results")]
+            vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Ctrl+E", "explore"), ("Tab", "next value"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Ctrl+W j", "results")]
         }
-        (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "find anything"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
+        (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+E", "explore"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "find anything"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("b", "bqx's own"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
         (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],

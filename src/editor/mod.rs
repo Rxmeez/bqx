@@ -258,6 +258,21 @@ impl Editor {
         self.group += 1;
     }
 
+    /// Where a change that takes several edits begins; see `join_undo`.
+    fn undo_mark(&mut self) -> usize {
+        // A new even group, so typing does not join the edit before it.
+        self.group += 2;
+        self.undo.len()
+    }
+
+    /// Makes every edit since `undo_mark` a single step.
+    fn join_undo(&mut self, from: usize) {
+        self.group += 1;
+        let g = self.group;
+        self.undo.iter_mut().skip(from).for_each(|e| e.group = g);
+        self.group += 1;
+    }
+
     fn revert(&mut self, back: bool) {
         let mut group = None;
         while let Some(e) = if back { self.undo.last() } else { self.redo.last() } {
@@ -340,7 +355,9 @@ impl Editor {
             };
         }
         if let Some(n) = toks.iter().find(|t| t.start >= at) {
-            let begins = (word(n) && n.kind != K::Keyword) || is(n, "(");
+            // After `select` or a comma a star is an item, not a product.
+            let all = is(n, "*") && before.last().is_some_and(|p| !operand(p));
+            let begins = all || (word(n) && n.kind != K::Keyword) || is(n, "(");
             post = match (list && begins, n.start == at) {
                 (true, _) if n.start == at => ", ",
                 (true, _) => ",",
@@ -804,6 +821,8 @@ mod tests {
         assert_eq!(put("select a from t group| by 1"), "select a from t group city| by 1");
         assert_eq!(put("select | from t"), "select city| from t");
         assert_eq!(put("select |from t"), "select city| from t");
+        assert_eq!(put("select| * from t"), "select city|, * from t");
+        assert_eq!(put("select a, |* from t"), "select a, city|, * from t");
         assert_eq!(put("select a| from t"), "select a, city| from t");
         assert_eq!(put("select a | from t"), "select a, city| from t");
         assert_eq!(put("select ci| from t"), "select city| from t");

@@ -77,6 +77,8 @@ pub enum PickKind {
     Next,
     #[default]
     Commands,
+    /// A key of the pane in use, from `PANE_KEYS`.
+    Keys,
     Projects,
     Tables,
     History,
@@ -92,6 +94,8 @@ pub enum PickKind {
 pub struct PickItem {
     /// Text that is searched and shown.
     pub label: String,
+    /// Other words people search it by.
+    pub also: &'static str,
     pub detail: String,
     pub right: String,
     pub icon: &'static str,
@@ -136,8 +140,20 @@ impl Picker {
                 Some('#') => (Some(PickKind::History), text[1..].trim()),
                 _ => (None, text),
             };
-            let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k || (k == PickKind::Tables && self.items[i].kind == PickKind::Datasets))).collect();
+            let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k || (k == PickKind::Tables && self.items[i].kind == PickKind::Datasets) || (k == PickKind::Commands && self.items[i].kind == PickKind::Keys))).collect();
             self.view = self.fuzzy.rank(rest, pool.iter().map(|&i| self.items[i].label.as_str())).into_iter().map(|n| pool[n]).collect();
+            if rest.is_empty() {
+                // Without a search, the general commands lead.
+                self.view.sort_by_key(|&i| self.items[i].kind == PickKind::Keys);
+            }
+            if rest.len() > 2 {
+                // Commands by another name, as in "download" for export.
+                let words: Vec<String> = rest.to_lowercase().split_whitespace().map(Into::into).collect();
+                let known = |i: &PickItem| !i.also.is_empty() && words.iter().all(|w| i.also.split(' ').any(|a| a.starts_with(w.as_str())) || crate::util::contains_ci(&i.label, w));
+                let more: Vec<usize> = pool.iter().copied().filter(|&i| known(&self.items[i])).collect();
+                self.view.retain(|i| !more.contains(i));
+                self.view.splice(0..0, more);
+            }
             if only.is_none_or(|k| k == PickKind::History) && (only.is_some() || rest.len() > 1) {
                 self.view.extend(hits(&self.items, rest));
             }
@@ -210,7 +226,7 @@ pub enum Overlay {
 }
 
 pub struct MenuItem {
-    pub label: &'static str,
+    pub label: String,
     pub key: char,
     pub what: MenuDo,
 }
@@ -220,6 +236,8 @@ pub enum MenuDo {
     Act(Action),
     /// Pressed in the focused pane.
     Key(char),
+    /// Removes a filter of the grid.
+    Drop(usize),
 }
 
 pub const PARAM_TYPES: &[Ty] = &[Ty::String, Ty::Int, Ty::Float, Ty::Bool, Ty::Date, Ty::Datetime, Ty::Timestamp, Ty::Time, Ty::Numeric, Ty::Bytes];

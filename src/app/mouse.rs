@@ -183,6 +183,8 @@ impl App {
             Hit::Do(a) => return self.act(a),
             Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),
+            Hit::Used(r) => return self.open_table(r, TablePage::Schema),
+            Hit::Outside => return self.focus_main(),
             Hit::Press(k, mods) => return self.key(KeyEvent::new(k, mods)),
             Hit::Explorer(i) => {
                 self.focus = Focus::Explorer;
@@ -258,6 +260,7 @@ impl App {
                 }
             }
             Hit::Filter(i) => return self.drop_filter(i),
+            Hit::Filters => return self.filter_menu(Some((m.column, m.row + 1))),
             Hit::Job(i) => {
                 self.focus = Focus::Results;
                 if let TabKind::Jobs(j) = &mut self.tab().kind {
@@ -402,13 +405,26 @@ impl App {
             let near = self.hits.iter().find(|h| Some(&h.1) == want.as_ref()).map(|h| (h.0.x + h.0.width.min(12), h.0.y + 1));
             near.unwrap_or((self.area.width / 3, self.area.height / 3))
         });
-        let items = v.into_iter().map(|(label, key, what)| MenuItem { label, key, what }).collect();
+        let items = v.into_iter().map(|(label, key, what)| MenuItem { label: label.into(), key, what }).collect();
+        self.overlay = Some(Overlay::Menu { x, y, items, sel: 0 });
+    }
+
+    /// Every filter of the grid in full; choosing one removes it.
+    pub(super) fn filter_menu(&mut self, at: Option<(u16, u16)>) {
+        let (x, y) = at.unwrap_or((self.area.width / 3, self.area.height / 3));
+        let Some(g) = self.grid() else { return };
+        let s = g.top();
+        let items: Vec<MenuItem> = s.filters.iter().enumerate().take(35).map(|(i, f)| MenuItem { label: format!("× {}", f.label(&s.frame)), key: char::from_digit(i as u32 + 1, 36).unwrap_or(' '), what: MenuDo::Drop(i) }).collect();
+        if items.is_empty() {
+            return self.toast(Tone::Info, "No filters to remove");
+        }
         self.overlay = Some(Overlay::Menu { x, y, items, sel: 0 });
     }
 
     pub(super) fn menu_do(&mut self, d: MenuDo) {
         match d {
             MenuDo::Act(a) => self.act(a),
+            MenuDo::Drop(i) => self.drop_filter(i),
             MenuDo::Key('\n') => self.pane_key(KeyEvent::from(K::Enter)),
             MenuDo::Key(c) => self.pane_key(KeyEvent::from(K::Char(c))),
         }

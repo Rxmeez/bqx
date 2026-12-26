@@ -64,7 +64,7 @@ impl Filter {
     pub fn short_label(&self, f: &Frame, w: usize) -> String {
         let (n, all) = (&f.fields[self.col].name, self.label(f));
         let rest = &all[n.len()..];
-        let room = w.saturating_sub(crate::util::width(rest)).max(6);
+        let room = w.saturating_sub(crate::util::width(rest)).max(3);
         crate::util::fit(&format!("{}{rest}", crate::util::fit_mid(n, room)), w)
     }
 
@@ -279,7 +279,7 @@ impl Sheet {
         let f = self.frame.clone();
         if !self.sorts.is_empty() {
             let keys: Vec<_> = self.sorts.iter().map(|&(c, d)| (&f.cols[c], d, f.numeric_text(c))).collect();
-            self.rows.sort_by(|&a, &b| {
+            super::par_sort(&mut self.rows, &|&a, &b| {
                 keys.iter()
                     .map(|(c, desc, nt)| {
                         let o = c.cmp(a as usize, b as usize, *nt);

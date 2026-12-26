@@ -1,7 +1,118 @@
 use super::*;
 use crate::bq::types::TableInfo;
 
-pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
+/// The explorer over the page: the tree with room for full names, and what
+/// is under the cursor beside it.
+pub fn float(b: &mut Buffer, body: Rect, app: &mut App) {
+    let t = app.theme.clone();
+    app.hits.push((body, Hit::Outside));
+    let w = body.width.saturating_sub(if body.width < 90 { 2 } else { 8 }).min(150);
+    let h = body.height.saturating_sub(if body.height < 30 { 1 } else { 4 });
+    let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
+    fill(b, r, t.panel);
+    if w < 76 {
+        return draw(b, r, app, true);
+    }
+    let lw = (w * 11 / 20).min(84);
+    draw(b, Rect { width: lw, ..r }, app, false);
+    let side = Rect { x: r.x + lw, width: w - lw, ..r };
+    fill(b, side, t.raised);
+    app.hits.push((side, Hit::ExplorerPane));
+    detail(b, Rect { x: side.x + 2, y: side.y + 1, width: side.width.saturating_sub(4), height: side.height.saturating_sub(2) }, &t, app);
+}
+
+/// Everything known about the row under the cursor, and what to do with it.
+fn detail(b: &mut Buffer, r: Rect, t: &Theme, app: &mut App) {
+    let e = &app.explorer;
+    let Some(node) = e.nodes.get(e.sel).cloned() else {
+        // Names are only known for projects that were opened once.
+        let rest: Vec<&String> = app.cat.projects.iter().chain(&app.cfg.extra_projects).filter(|p| !app.cat.datasets.contains_key(*p)).collect();
+        if !e.filter.is_empty() && !rest.is_empty() {
+            put(b, r.x, r.y, r.width, "Not searched, as they were never opened:", t.s(t.dim));
+            for (i, p) in rest.iter().enumerate().take(r.height.saturating_sub(2) as usize) {
+                put(b, r.x, r.y + 1 + i as u16, r.width, p, t.s(t.text));
+            }
+        }
+        return;
+    };
+    let mut y = r.y;
+    let name = |b: &mut Buffer, y: &mut u16, s: &str, st: Style| {
+        for part in s.chars().collect::<Vec<_>>().chunks(r.width.max(1) as usize).take(3) {
+            put(b, r.x, *y, r.width, &part.iter().collect::<String>(), st);
+            *y += 1;
+        }
+    };
+    let foot = r.bottom().saturating_sub(1);
+    let plural = |n: usize, w: &str| format!("{} {w}{}", util::count(n as u64), if n == 1 { "" } else { "s" });
+    let acts: &[(&str, &str)] = match &node {
+        Node::Table(tr, item, _) => {
+            name(b, &mut y, &tr.table, t.bold(t.text));
+            name(b, &mut y, &format!("{}.{}", tr.project, tr.dataset), t.s(t.dim));
+            y += 1;
+            match app.cat.infos.get(&app.cat.concrete(tr)) {
+                Some(i) => quick_look(b, Rect { y, height: foot.saturating_sub(y + 1), ..r }, t, i),
+                None => _ = put(b, r.x, y, r.width, &item.kind.to_lowercase().replace('_', " "), t.s(t.faint)),
+            }
+            &[("Enter", "open"), ("s", "query"), ("p", "preview"), ("t", "insert")]
+        }
+        Node::Dataset(p, d) => {
+            name(b, &mut y, d, t.bold(t.text));
+            name(b, &mut y, p, t.s(t.dim));
+            if let Some(x) = app.cat.datasets.get(p).and_then(|v| v.iter().find(|x| x.id == *d)) {
+                name(b, &mut y, &x.location, t.s(t.faint));
+            }
+            y += 1;
+            if let Some(v) = app.cat.tables.get(&(p.clone(), d.clone())) {
+                let ts = crate::catalog::fold_shards(v);
+                let size: i64 = v.iter().map(|x| x.bytes.max(0)).sum();
+                let s = if size > 0 { format!("{} · {}", plural(ts.len(), "table"), util::bytes(size as u64)) } else { plural(ts.len(), "table") };
+                put(b, r.x, y, r.width, &s, t.s(t.text));
+                y += 1;
+                for x in ts.iter().take(foot.saturating_sub(y + 1) as usize) {
+                    let tag = if x.bytes > 0 { util::bytes(x.bytes as u64) } else { String::new() };
+                    let e = put_right(b, r.x, r.right(), y, &tag, t.s(t.faint));
+                    let w = e.saturating_sub(r.x + 1);
+                    put(b, r.x, y, w, &util::fit_mid(&x.id, w as usize), t.s(t.dim));
+                    y += 1;
+                }
+            }
+            &[("Enter", "open or close"), ("y", "copy name"), ("u", "use project")]
+        }
+        Node::Project(p) => {
+            name(b, &mut y, p, t.bold(t.text));
+            if *p == app.project {
+                name(b, &mut y, "current project", t.s(t.accent));
+            }
+            if let Some(v) = app.cat.datasets.get(p) {
+                name(b, &mut y, &plural(v.len(), "dataset"), t.s(t.dim));
+            }
+            &[("Enter", "open or close"), ("u", "use project"), ("y", "copy name")]
+        }
+        Node::Group(_, n, k) => {
+            name(b, &mut y, n, t.bold(t.text));
+            name(b, &mut y, &plural(*k, "item"), t.s(t.dim));
+            &[("Enter", "open or close")]
+        }
+        Node::Note(m) => {
+            name(b, &mut y, m, t.s(t.dim));
+            &[]
+        }
+    };
+    let mut x = r.x;
+    for (k, what) in acts {
+        let w = (width(k) + width(what) + 3) as u16;
+        if x + w > r.right() {
+            break;
+        }
+        runs(b, x, foot, r.right(), &[(k, t.bold(t.accent)), (" ", Style::new()), (what, t.s(t.dim))]);
+        let key = if *k == "Enter" { KeyCode::Enter } else { KeyCode::Char(k.chars().next().unwrap_or(' ')) };
+        app.hits.push((Rect { x, y: foot, width: w - 2, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+        x += w;
+    }
+}
+
+/// The tree. `look` adds details of the current row below it.
+pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
     let t = app.theme.clone();
     let focused = app.focus == Focus::Explorer && app.overlay.is_none();
     fill(b, r, t.panel);
@@ -26,7 +137,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
         Some(Node::Table(tr, ..)) => app.cat.infos.get(&app.cat.concrete(tr)).cloned(),
         _ => None,
     };
-    let peek = if focused && r.height > 24 { 13 } else { 0 };
+    let peek = if look && focused && r.height > 24 { 13 } else { 0 };
     let h = (r.bottom() - y).saturating_sub(peek) as usize;
     let e = &mut app.explorer;
     e.page = h.max(1);
@@ -81,9 +192,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
                     _ => ("▦ ", t.func),
                 };
                 let tag = if item.bytes > 0 { util::bytes(item.bytes as u64) } else { item.partition.as_deref().map(str::to_lowercase).unwrap_or_default() };
-                let nx = put_right(b, r.x, right, yy, &tag, t.s(if sel { t.dim } else { t.faint }));
                 let x = if !flat { r.x + 7 } else if e.filter.is_empty() { r.x + 3 } else { r.x + 1 };
-                // The table comes first, so narrow panes cut the dataset instead.
+                // The table comes first, so narrow panes cut the dataset instead,
+                // and the kind of partition before either.
+                let room = right.saturating_sub(x + 3) as usize;
+                let tag = if item.bytes <= 0 && width(&tr.table) + width(&tag) + 1 > room { String::new() } else { tag };
+                let nx = put_right(b, r.x, right, yy, &tag, t.s(if sel { t.dim } else { t.faint }));
                 let ds = format!("  {}", tr.dataset);
                 let nst = if sel { t.bold(t.text) } else { t.s(t.text) };
                 runs(b, x, yy, nx.saturating_sub(1), &[(icon, t.s(c)), (&util::fit_mid(&tr.table, nx.saturating_sub(x + 3) as usize), nst), (if flat { &ds } else { "" }, t.s(if sel { t.dim } else { t.faint }))]);

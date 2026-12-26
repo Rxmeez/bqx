@@ -52,6 +52,8 @@ and leave the code simpler than you found it. Keep this file true.
 - `__TABLES__` is free but is a query job; `INFORMATION_SCHEMA` bills at least 10 MB.
 - Date-sharded tables appear as `name_*`; resolve with `Catalog::concrete` before an API call.
 - Dry runs report 0 bytes while parameters have no values.
+- A dry run calls 0 bytes "PRECISE" for `execute immediate`, and leaves it out of a script's total. `DryRun::unknown` covers it; never price from `bytes` alone.
+- The explorer floats while it has the focus unless pinned (`show_explorer`); anything that moves the focus closes it.
 - Ollama switches to its chat template when `suffix` is empty, so FIM prompts are sent raw.
 - Tables that are no longer written to: a filter counting back from today finds nothing. `next::recent` handles it.
 - Columns of bqx's own sheets carry a `Unit`; never key formatting on names or descriptions.
@@ -75,5 +77,6 @@ in a pseudo terminal and saves PNG and text (needs `pip install pyte pillow`);
 `scripts/shots.sh` runs many scenarios at once; `scripts/sheet.py` tiles the images.
 Set `BQX_HOME` to a scratch directory so real history and config stay untouched.
 
-New command: add it to `Action` and `SPECS` (with a leader key), handle it in `App::act`. Every bug fix
+New command: add it to `Action` and `SPECS` (with a leader key), handle it in `App::act`.
+A key that only works in one pane goes in `PANE_KEYS`, so that the finder has it. Every bug fix
 gets a test, in `e2e.rs` when it involves keys or messages.

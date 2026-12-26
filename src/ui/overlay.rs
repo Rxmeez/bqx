@@ -3,7 +3,7 @@ use crate::app::action::{EXTRA_KEYS, SPECS};
 use crate::app::overlay::*;
 
 /// Dims what is behind a dialog so the eye lands on it.
-fn shade(b: &mut Buffer, t: &Theme) {
+pub fn shade(b: &mut Buffer, t: &Theme) {
     for c in &mut b.content {
         // The pane seam is drawn with its foreground; leave it invisible.
         if c.symbol() != "▀" {
@@ -183,7 +183,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             None
         }
         Overlay::Menu { x, y, items, sel } => {
-            let w = items.iter().map(|i| width(i.label)).max().unwrap_or(10) as u16 + 8;
+            let w = items.iter().map(|i| width(&i.label)).max().unwrap_or(10).min(area.width as usize - 12) as u16 + 8;
             let h = items.len() as u16 + 2;
             let r = Rect { x: (*x).min(area.right().saturating_sub(w)), y: (*y).min(area.bottom().saturating_sub(h)), width: w, height: h };
             fill(b, r, t.raised);
@@ -196,7 +196,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 if i == *sel {
                     fill(b, line, t.sel);
                 }
-                put(b, r.x + 2, line.y, w - 6, it.label, t.s(t.text));
+                put(b, r.x + 2, line.y, w - 6, &util::fit(&it.label, w as usize - 6), t.s(t.text));
                 put_right(b, r.x + 2, r.right() - 2, line.y, &it.key.to_string(), t.s(t.accent));
                 app.hits.push((line, Hit::PickItem(i)));
             }
@@ -268,7 +268,7 @@ fn json_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, l: &str) {
 fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) -> Option<(u16, u16)> {
     let (name, hint) = match p.kind {
         PickKind::Anything => ("Find anything", "> commands   @ tables and datasets   . columns   # past queries"),
-        PickKind::Commands | PickKind::Next => ("Commands", ""),
+        PickKind::Commands | PickKind::Keys | PickKind::Next => ("Commands", ""),
         PickKind::Projects => ("Switch project", "The active project is billed for queries"),
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
         PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
@@ -326,7 +326,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
             _ => t.accent2,
         };
         put(b, line.x + 2, y, 1, it.icon, t.s(ic));
-        let rx = put_right(b, line.x + 4, line.right() - 2, y, &it.right, t.s(if matches!(it.kind, PickKind::Commands | PickKind::Next) { t.accent } else { t.dim }));
+        let rx = put_right(b, line.x + 4, line.right() - 2, y, &it.right, t.s(if matches!(it.kind, PickKind::Commands | PickKind::Keys | PickKind::Next) { t.accent } else { t.dim }));
         let room = rx.saturating_sub(line.x + 6);
         if it.kind == PickKind::History {
             let above = (p.top + row).checked_sub(1).map(|i| &p.items[p.view[i]]).filter(|a| a.kind == PickKind::History);

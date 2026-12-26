@@ -22,6 +22,17 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// Whether typed text can be a value of this type; doubts are BigQuery's to settle.
+    pub fn accepts(self, v: &str) -> bool {
+        let v = v.trim();
+        match self {
+            Self::Int => v.parse::<i64>().is_ok(),
+            Self::Float | Self::Numeric | Self::BigNumeric => v.parse::<f64>().is_ok(),
+            Self::Bool => ["true", "false"].iter().any(|b| v.eq_ignore_ascii_case(b)),
+            Self::Date => chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").is_ok(),
+            _ => true,
+        }
+    }
     pub fn parse(s: &str) -> Self {
         match s {
             "INTEGER" | "INT64" => Self::Int,
@@ -369,6 +380,8 @@ pub struct DryRun {
     pub bytes: u64,
     /// False when BigQuery only knows a lower or upper bound (scripts, ML, external).
     pub precise: bool,
+    /// `bytes` may leave part of the work out, so it is no price at all.
+    pub unknown: bool,
     pub statement: String,
     pub fields: Vec<Field>,
     pub tables: Vec<TableRef>,

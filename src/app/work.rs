@@ -186,7 +186,7 @@ impl App {
     /// Runs the current statement once its dry run has passed: parameters are
     /// filled in and expensive queries are confirmed first.
     pub fn run(&mut self, forced: bool) {
-        let (usd, limit) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd);
+        let (usd, limit, cap) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd, self.cfg.max_gb_billed);
         let remembered = |s: &crate::store::Store, n: &str| s.get(&format!("param/{n}")).unwrap_or_default();
         let Some(q) = self.q() else { return };
         if matches!(q.state, RunState::Running { .. }) {
@@ -214,8 +214,17 @@ impl App {
                     return;
                 }
                 let cost = util::cost(d.bytes, usd);
-                if !forced && cost > limit {
-                    let mut body = vec![format!("Scans {} for about {}.", util::bytes(d.bytes), util::usd(cost))];
+                if !forced && (d.unknown || cost > limit) {
+                    let mut body = vec![];
+                    if d.unknown {
+                        body.push("BigQuery cannot say what this will cost: dynamic SQL, temporary tables and loops are priced only as they run.".to_string());
+                        if d.bytes > 0 {
+                            body.push(format!("The part it can price scans {} for about {}.", util::bytes(d.bytes), util::usd(cost)));
+                        }
+                        body.push(if cap > 0.0 { format!("Each statement stops at your limit of {cap} GB.") } else { "No limit is set. max_gb_billed in the config sets one.".into() });
+                    } else {
+                        body.push(format!("Scans {} for about {}.", util::bytes(d.bytes), util::usd(cost)));
+                    }
                     body.extend(self.lint());
                     self.overlay = Some(Overlay::Confirm { title: "Run this query?".into(), body, yes: super::Action::ForceRun });
                     return;
@@ -524,7 +533,7 @@ impl App {
     }
 
     /// Writes (or repairs) a query with the local model. The draft is dry-run
-    /// once and any error is fed back, so most answers arrive already valid.
+    /// and any error is fed back, twice at most; `bad` says it is still wrong.
     pub fn ask(&mut self, request: &str) {
         if !self.need_ai() {
             return;
@@ -573,18 +582,23 @@ impl App {
                 }
             }
             let user = format!("{user}{notes}\nRequest: {request}");
+            let mut bad = false;
             let res = async {
                 let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, |_| {}).await?);
-                if let Err(e) = bq.dry_run(&project, &sql, &o).await {
+                let mut wrong = bq.dry_run(&project, &sql, &o).await.err();
+                for _ in 0..2 {
+                    let Some(e) = &wrong else { break };
                     let retry = format!("{user}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {e}\nReply with the corrected query.");
                     sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &retry, |_| {}).await?);
+                    wrong = bq.dry_run(&project, &sql, &o).await.err();
                 }
+                bad = wrong.is_some();
                 let sql = sql.trim().trim_end_matches(';').trim_end();
                 let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
                 anyhow::Ok(crate::sql::format::format(&sql).trim_end().to_string())
             }
             .await;
-            _ = tx.send(Msg::AiDone { tab, res, sql: true });
+            _ = tx.send(Msg::AiDone { tab, res, sql: true, bad });
         });
     }
 
@@ -613,7 +627,7 @@ impl App {
         self.spawn(|tx| async move {
             let t = tx.clone();
             let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, |s| _ = t.send(Msg::AiText { tab, text: s.into() })).await;
-            _ = tx.send(Msg::AiDone { tab, res, sql: false });
+            _ = tx.send(Msg::AiDone { tab, res, sql: false, bad: false });
         });
     }
 }

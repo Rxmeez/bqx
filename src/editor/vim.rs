@@ -24,12 +24,17 @@ pub struct Vim {
     pend: Option<char>,
     reg: String,
     linewise: bool,
+    /// Named registers, and the one chosen with `"` for the next command.
+    regs: std::collections::HashMap<char, (String, bool)>,
+    named: Option<char>,
     last_find: Option<(char, char)>,
     /// Keys of the command being typed, and the last one that changed text.
     rec: String,
     last: Option<(String, Option<String>)>,
     /// Where the current insertion started, when a command began it.
     ins_at: Option<usize>,
+    /// Undo steps before the command that began the current insertion.
+    ins_undo: Option<usize>,
     replaying: bool,
     /// Set by the application while it records a macro.
     pub recording: bool,
@@ -66,7 +71,7 @@ impl Vim {
     }
     /// In the middle of a command such as `d` or `3f`.
     pub fn busy(&self) -> bool {
-        self.op.is_some() || self.pend.is_some()
+        self.op.is_some() || self.pend.is_some() || self.named.is_some()
     }
     fn reset(&mut self) {
         self.count = None;
@@ -87,8 +92,12 @@ impl Editor {
             {
                 self.vim.last = Some((std::mem::take(&mut self.vim.rec), Some(s.to_string())));
             }
+            if let Some(n) = self.vim.ins_undo.take() {
+                self.join_undo(n);
+            }
             self.vim.mode = Mode::Normal;
             self.vim.reset();
+            self.vim.named = None;
             self.anchor = None;
             if was_insert && self.cur > self.line(self.line_of(self.cur)).start {
                 self.cur = self.prev(self.cur);
@@ -102,6 +111,10 @@ impl Editor {
             match k.code {
                 KeyCode::Char('d') => self.vertical(self.page as isize / 2, false),
                 KeyCode::Char('u') => self.vertical(-(self.page as isize) / 2, false),
+                KeyCode::Char(c @ ('a' | 'x')) if self.vim.mode == Mode::Normal => {
+                    let n = self.vim.count.take().unwrap_or(1) as i64;
+                    self.bump(if c == 'a' { n } else { -n });
+                }
                 _ => return Out::Pass,
             }
             return Out::Handled;
@@ -120,12 +133,19 @@ impl Editor {
         }
         let (visual, v0) = (self.vim.visual(), self.version);
         self.vim.rec.push(c);
+        let (steps, named) = (self.undo_mark(), self.vim.named);
         let out = self.command(c);
+        if named.is_some() && self.vim.op.is_none() && self.vim.pend.is_none() && self.vim.count.is_none() {
+            self.vim.named = None;
+        }
         self.clamp();
+        if self.vim.mode == Mode::Insert {
+            self.vim.ins_undo = Some(steps);
+        }
         if !visual && !self.vim.replaying && !self.vim.busy() && self.vim.count.is_none() {
             if self.vim.mode == Mode::Insert {
                 self.vim.ins_at = Some(self.cur);
-            } else if self.version != v0 && !matches!(c, 'u' | 'U') {
+            } else if self.version != v0 && !matches!(self.vim.rec.trim_start_matches(|c: char| c.is_ascii_digit()), "u" | "U") {
                 self.vim.last = Some((self.vim.rec.clone(), None));
             }
         }
@@ -136,6 +156,7 @@ impl Editor {
     fn repeat(&mut self) {
         let Some((keys, typed)) = self.vim.last.clone() else { return };
         self.vim.replaying = true;
+        let steps = self.undo_mark();
         for c in keys.chars() {
             self.command(c);
         }
@@ -146,6 +167,7 @@ impl Editor {
             }
             self.vim.mode = Mode::Normal;
         }
+        self.join_undo(steps);
         self.vim.reset();
         self.clamp();
         self.vim.replaying = false;
@@ -172,7 +194,7 @@ impl Editor {
         }
         let n = self.vim.count.unwrap_or(1);
         let cur = self.cur;
-        if matches!(c, 'm' | 'q' | '@' | '\'' | '`') && self.vim.op.is_none() {
+        if matches!(c, 'm' | 'q' | '@' | '\'' | '`' | '"') && self.vim.op.is_none() {
             self.vim.pend = Some(c);
             return Out::Handled;
         }
@@ -192,7 +214,7 @@ impl Editor {
             self.vim.reset();
             return Out::Handled;
         }
-        if matches!(c, 'd' | 'c' | 'y' | '>' | '<') || (self.vim.visual() && matches!(c, 'x' | 's')) {
+        if matches!(c, 'd' | 'c' | 'y' | '>' | '<') || (self.vim.visual() && matches!(c, 'x' | 's' | 'u' | 'U' | '~')) {
             if let Some(r) = self.selection().filter(|_| self.vim.visual()) {
                 let line = self.vim.mode == Mode::VisualLine;
                 let op = match c {
@@ -255,8 +277,14 @@ impl Editor {
             'C' => return self.operate('c', cur..l.end, false),
             'Y' => return self.operate('y', l, true),
             'p' | 'P' => {
-                let s = self.vim.reg.repeat(n);
-                if self.vim.linewise {
+                let (s, linewise) = match self.vim.named.take() {
+                    Some('+' | '*') => crate::util::paste().map(|s| (s, false)),
+                    Some(c) => self.vim.regs.get(&c.to_ascii_lowercase()).cloned(),
+                    None => None,
+                }
+                .unwrap_or_else(|| (self.vim.reg.clone(), self.vim.linewise));
+                let s = s.repeat(n);
+                if linewise {
                     let body = s.trim_end_matches('\n').to_string();
                     if c == 'p' {
                         self.replace(l.end..l.end, &format!("\n{body}"));
@@ -309,6 +337,21 @@ impl Editor {
                 return self.apply(p.min(cur)..p.max(cur), true);
             }
             ('m', _) => _ = self.vim.marks.insert(c, cur),
+            ('"', _) => {
+                self.vim.named = Some(c);
+                return Out::Handled;
+            }
+            // `gU`, `gu` and `g~` are operators.
+            ('g', 'U' | 'u' | '~') => {
+                if let Some(r) = self.selection().filter(|_| self.vim.visual()) {
+                    return self.operate(c, r, false);
+                }
+                if self.vim.op == Some(c) {
+                    return self.operate(c, self.line(self.line_of(cur)), true);
+                }
+                self.vim.op = Some(c);
+                return Out::Handled;
+            }
             ('\'' | '`', _) => {
                 if let Some(&m) = self.vim.marks.get(&c) {
                     // Edits above a mark shift it, so stay on a character.
@@ -548,10 +591,32 @@ impl Editor {
             self.cur = self.line(n).start;
             return Out::Handled;
         }
-        self.vim.reg = self.text[r.clone()].to_string();
-        self.vim.linewise = line;
+        if matches!(op, 'U' | 'u' | '~') {
+            let s = &self.text[r.clone()];
+            let s: String = match op {
+                'U' => s.to_uppercase(),
+                'u' => s.to_lowercase(),
+                _ => s.chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect(),
+            };
+            let at = if line && !was_visual { self.cur } else { r.start };
+            self.replace(r, &s);
+            self.cur = at;
+            return Out::Handled;
+        }
+        let named = self.vim.named.take();
+        let mut taken = self.text[r.clone()].to_string();
         if line {
-            self.vim.reg.push('\n');
+            taken.push('\n');
+        }
+        match named {
+            Some('_') => {}
+            Some(c) if c.is_alphanumeric() => {
+                let e = self.vim.regs.entry(c.to_ascii_lowercase()).or_default();
+                // A capital letter adds to the register.
+                if c.is_uppercase() { e.0.push_str(&taken) } else { e.0 = taken }
+                e.1 = line;
+            }
+            _ => (self.vim.reg, self.vim.linewise) = (taken, line),
         }
         match op {
             'y' => {
@@ -573,7 +638,27 @@ impl Editor {
             }
             _ => {}
         }
-        Out::Yank(self.vim.reg.clone())
+        // Only the unnamed register is shared with the system.
+        if named.is_some_and(|c| !matches!(c, '+' | '*')) { Out::Handled } else { Out::Yank(self.vim.reg.clone()) }
+    }
+
+    /// Ctrl+A and Ctrl+X: adds to the number at or after the cursor.
+    fn bump(&mut self, by: i64) {
+        let l = self.line(self.line_of(self.cur));
+        let b = self.text.as_bytes();
+        let Some(mut a) = (self.cur..l.end).find(|&i| b[i].is_ascii_digit()) else { return };
+        while a > l.start && b[a - 1].is_ascii_digit() {
+            a -= 1;
+        }
+        let z = (a..l.end).find(|&i| !b[i].is_ascii_digit()).unwrap_or(l.end);
+        // A minus after a value subtracts; it is not a sign.
+        let signed = a > l.start && b[a - 1] == b'-' && !self.text[l.start..a - 1].trim_end().ends_with(|c: char| c.is_alphanumeric() || matches!(c, ')' | '_' | '`' | '\'' | '-'));
+        let a = a - usize::from(signed);
+        let Ok(n) = self.text[a..z].parse::<i64>() else { return };
+        let zeros = if signed || !self.text[a..z].starts_with('0') { 0 } else { z - a };
+        let s = format!("{:0zeros$}", n.saturating_add(by));
+        self.replace(a..z, &s);
+        self.cur = a + s.len() - 1;
     }
 }
 
@@ -639,6 +724,40 @@ mod tests {
         assert_eq!(run("|a\nb\nc", "Vjd"), "|c");
         assert_eq!(run("|a", "oxy\u{1b}"), "a\nx|y");
         assert_eq!(run("|a", "gc"), "-- |a");
+    }
+
+    #[test]
+    fn an_insertion_is_one_undo_step() {
+        assert_eq!(run("select |alpha, b", "ciwgamma ray\u{1b}u"), "select |alpha, b");
+        assert_eq!(run("|a b", "i z z\u{1b}u"), "|a b");
+        assert_eq!(run("|a b", "ox y z\u{1b}u"), "a |b");
+        assert_eq!(run("|a b c", "cwx y\u{1b}w.u"), "x y |b c");
+        // Separate changes stay separate.
+        assert_eq!(run("|a b c", "xxu"), "| b c");
+        assert_eq!(run("|a b", "ix\u{1b}iy\u{1b}u"), "|xa b");
+        assert_eq!(run("|a b", "cwq r\u{1b}uU"), "q r| b");
+    }
+
+    #[test]
+    fn case_operators_registers_and_numbers() {
+        assert_eq!(run("se|lect a", "gUiw"), "|SELECT a");
+        assert_eq!(run("AB| Cd", "guu"), "ab| cd");
+        assert_eq!(run("|ab cd", "gUwwviwU"), "AB |CD");
+        assert_eq!(run("|ab cd", "gUiww."), "AB |CD");
+        assert_eq!(run("|a b c", "\"ayiwwyiw\"aP"), "a |ab c");
+        assert_eq!(run("|a b c", "yiww\"_diwP"), "a |a c");
+        assert_eq!(run("|ab", "\"ajx"), "|b");
+        let bump = |s: &str, by| {
+            let mut e = Editor::new(s);
+            e.cur = 0;
+            e.bump(by);
+            e.text().to_string()
+        };
+        assert_eq!(bump("limit 99", 1), "limit 100");
+        assert_eq!(bump("x = -1", 3), "x = 2");
+        assert_eq!(bump("a-1", 1), "a-2");
+        assert_eq!(bump("d 007", 1), "d 008");
+        assert_eq!(bump("none", 1), "none");
     }
 
     #[test]

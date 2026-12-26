@@ -1,5 +1,5 @@
 //! Input handling: overlays first, then global keys, then the focused pane.
-use super::action::{Action, SPECS};
+use super::action::{Action, PANE_KEYS, SPECS};
 use super::overlay::*;
 use super::state::*;
 use super::slice::Slice;
@@ -268,7 +268,7 @@ impl App {
     pub(super) fn omni(&mut self, query: &str, ex: bool) {
         let mut items = vec![];
         if let Some(n) = self.next.as_ref().filter(|n| n.ready) {
-            items.push(PickItem { label: n.label.clone(), detail: "suggested".into(), right: "Ctrl+N".into(), icon: "▸", id: 0, kind: PickKind::Next });
+            items.push(PickItem { label: n.label.clone(), detail: "suggested".into(), right: "Ctrl+N".into(), icon: "▸", kind: PickKind::Next, ..Default::default() });
         }
         items.extend(self.command_items());
         items.extend(self.tab_items().into_iter().filter(|i| i.id != self.active));
@@ -291,7 +291,16 @@ impl App {
             ("", l) => format!("␣{l}"),
             (k, l) => format!("{k}  ␣{l}"),
         };
-        SPECS.iter().enumerate().map(|(id, s)| PickItem { label: s.name.into(), detail: s.group.into(), right: keys(s), icon: "›", id, kind: PickKind::Commands }).collect()
+        let all = SPECS.iter().enumerate().map(|(id, s)| PickItem { label: s.name.into(), also: s.action.also(), detail: s.group.into(), right: keys(s), icon: "›", id, kind: PickKind::Commands });
+        // Keys of the pane in use are commands too, and win a tie.
+        let pane = match &self.tabs[self.active].kind {
+            _ if self.focus == Focus::Explorer => "Explorer",
+            TabKind::Jobs(_) => "Jobs",
+            TabKind::Table(t) if t.page != TablePage::Preview => "Table",
+            TabKind::Query(q) if q.grid.is_none() || q.show_plan => "",
+            _ => "Grid",
+        };
+        PANE_KEYS.iter().enumerate().filter(|(_, c)| c.0 == pane).map(|(id, c)| PickItem { label: c.2.into(), also: c.3, detail: c.0.into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys }).chain(all).collect()
     }
 
     fn project_items(&self) -> Vec<PickItem> {
@@ -304,7 +313,7 @@ impl App {
             .map(|(id, p)| {
                 let n = self.cat.datasets.get(&p).map(Vec::len);
                 let right = if p == self.project { "current".into() } else { n.map_or(String::new(), |n| format!("{n} datasets")) };
-                PickItem { label: p, right, detail: String::new(), icon: "◆", id, kind: PickKind::Projects }
+                PickItem { also: "", label: p, right, detail: String::new(), icon: "◆", id, kind: PickKind::Projects }
             })
             .collect()
     }
@@ -328,7 +337,7 @@ impl App {
                 }
                 let own = r.project == self.project;
                 let label = if own { format!("{}.{}", r.dataset, r.table) } else { r.full() };
-                PickItem { label, detail: r.full(), right: right.join(" · "), icon: if t.kind.contains("VIEW") { "◫" } else { "▦" }, id, kind: PickKind::Tables }
+                PickItem { also: "", label, detail: r.full(), right: right.join(" · "), icon: if t.kind.contains("VIEW") { "◫" } else { "▦" }, id, kind: PickKind::Tables }
             })
             .collect()
     }
@@ -339,7 +348,7 @@ impl App {
         all.into_iter()
             .map(|(other, p, d)| {
                 let n = self.cat.tables.get(&(p.clone(), d.clone())).map_or("dataset".into(), |t| format!("dataset · {} tables", util::count(t.len() as u64)));
-                PickItem { label: if other { format!("{p}.{d}") } else { d.clone() }, detail: format!("{p}.{d}"), right: n, icon: "▸", id: 0, kind: PickKind::Datasets }
+                PickItem { also: "", label: if other { format!("{p}.{d}") } else { d.clone() }, detail: format!("{p}.{d}"), right: n, icon: "▸", id: 0, kind: PickKind::Datasets }
             })
             .collect()
     }
@@ -355,7 +364,7 @@ impl App {
             .into_iter()
             .flat_map(|i| i.fields.iter().map(move |f| (i, f)))
             .take(20_000)
-            .map(|(i, f)| PickItem { label: f.name.clone(), detail: if i.r.project == *own { format!("{}.{}", i.r.dataset, i.r.table) } else { i.r.full() }, right: f.type_label().to_lowercase(), icon: "│", id: 0, kind: PickKind::Fields })
+            .map(|(i, f)| PickItem { also: "", label: f.name.clone(), detail: if i.r.project == *own { format!("{}.{}", i.r.dataset, i.r.table) } else { i.r.full() }, right: f.type_label().to_lowercase(), icon: "│", id: 0, kind: PickKind::Fields })
             .collect()
     }
 
@@ -378,7 +387,7 @@ impl App {
         self.tabs
             .iter()
             .enumerate()
-            .map(|(i, t)| PickItem { label: format!("{} {}", i + 1, t.title), detail: detail(t), icon: "▪", id: i, kind: PickKind::Tabs, right: String::new() })
+            .map(|(i, t)| PickItem { also: "", label: format!("{} {}", i + 1, t.title), detail: detail(t), icon: "▪", id: i, kind: PickKind::Tabs, right: String::new() })
             .collect()
     }
 
@@ -390,6 +399,7 @@ impl App {
             .map(|(id, h)| {
                 let sql = util::one_line(crate::sql::skip_comments(&h.sql), 4000);
                 PickItem {
+                    also: "",
                     label: h.name.as_ref().map_or_else(|| sql.clone(), |n| format!("{n} · {sql}")),
                     detail: String::new(),
                     right: util::ago(h.at),
@@ -450,6 +460,7 @@ impl App {
             A::Help => self.overlay = Some(Overlay::Help { top: 0 }),
             A::ToggleExplorer => {
                 self.show_explorer = !self.show_explorer;
+                self.store.set("explorer_pinned", if self.show_explorer { "1" } else { "0" });
                 if !self.show_explorer && self.focus == Focus::Explorer {
                     self.focus_main();
                 }
@@ -458,11 +469,10 @@ impl App {
                 if self.focus == Focus::Explorer {
                     self.focus_main();
                 } else {
-                    self.show_explorer = true;
-                    self.zoom = false;
                     self.focus = Focus::Explorer;
                 }
             }
+            A::Filters => self.filter_menu(None),
             A::FocusEditor => self.focus_main(),
             A::FocusResults => self.focus = Focus::Results,
             A::CycleFocus => {
@@ -550,7 +560,7 @@ impl App {
                 self.toast(Tone::Info, if on { "Vim keys on" } else { "Vim keys off" });
             }
             A::Theme => {
-                let items = theme::NAMES.iter().enumerate().map(|(id, n)| PickItem { label: (*n).into(), icon: "◐", id, ..Default::default() }).collect();
+                let items = theme::NAMES.iter().enumerate().map(|(id, n)| PickItem { also: "", label: (*n).into(), icon: "◐", id, ..Default::default() }).collect();
                 self.pick(PickKind::Themes, items);
             }
             A::OpenTableAtCursor => match self.table_at_cursor() {
@@ -578,7 +588,7 @@ impl App {
             A::GotoColumn => {
                 let Some(g) = self.grid() else { return };
                 let f = g.top().frame.clone();
-                let items = f.fields.iter().enumerate().map(|(id, c)| PickItem { label: c.name.clone(), right: c.type_label(), icon: "│", id, ..Default::default() }).collect();
+                let items = f.fields.iter().enumerate().map(|(id, c)| PickItem { also: "", label: c.name.clone(), right: c.type_label(), icon: "│", id, ..Default::default() }).collect();
                 self.pick(PickKind::Columns, items);
             }
             A::Browse => self.browse(),
@@ -641,7 +651,7 @@ impl App {
         }
     }
 
-    fn focus_main(&mut self) {
+    pub(super) fn focus_main(&mut self) {
         self.focus = if self.q().is_some() { Focus::Editor } else { Focus::Results };
     }
 
@@ -867,6 +877,9 @@ impl App {
                     if let Some(i) = vals.iter().position(|v| v.1.is_empty()) {
                         *sel = i;
                         self.toast(Tone::Info, format!("@{} needs a value", vals[i].0.name));
+                    } else if let Some(i) = vals.iter().position(|(p, v)| !p.ty.accepts(v)) {
+                        *sel = i;
+                        self.toast(Tone::Bad, format!("@{} is {}, and {} is not", vals[i].0.name, vals[i].0.ty.sql(), util::fit(&vals[i].1, 24)));
                     } else {
                         for (p, v) in &vals {
                             self.store.set(&format!("param/{}", p.name), v);
@@ -993,6 +1006,12 @@ impl App {
             PickKind::Anything => {}
             PickKind::Next => self.do_next(),
             PickKind::Commands => self.act(SPECS[i.id].action),
+            PickKind::Keys => {
+                if self.focus != Focus::Explorer {
+                    self.focus = Focus::Results;
+                }
+                self.pane_key(KeyEvent::from(K::Char(PANE_KEYS[i.id].1)));
+            }
             PickKind::Projects => self.set_project(&i.label),
             PickKind::Tabs => self.switch(i.id),
             PickKind::Themes => {
@@ -1269,10 +1288,10 @@ impl App {
         let mut retrigger = false;
         match k.code {
             K::Esc => {
-                if q.ghost.take().is_none()
-                    && q.ed.anchor.take().is_none() {
-                        self.focus = Focus::Results;
-                    }
+                // With vim keys Esc is a reflex, so it never leaves the editor.
+                if q.ghost.take().is_none() && q.ed.anchor.take().is_none() && !q.ed.vim.on {
+                    self.focus = Focus::Results;
+                }
                 return;
             }
             K::Char(' ') if ctrl => return self.suggest(true),
@@ -1694,10 +1713,18 @@ impl App {
         }
         let Some(g) = self.grid() else {
             match k.code {
-                K::Down | K::Char('j') => self.recent_sel = (self.recent_sel + 1).min(self.recent().len().saturating_sub(1)),
-                K::Up | K::Char('k') => self.recent_sel = self.recent_sel.saturating_sub(1),
+                K::Down | K::Char('j') => self.start_sel.1 += 1,
+                K::Up | K::Char('k') => self.start_sel.1 = self.start_sel.1.saturating_sub(1),
+                // The next draw clamps the row, and the column when one is empty.
+                K::Right | K::Char('l') => self.start_sel.0 = true,
+                K::Left | K::Char('h') => self.start_sel.0 = false,
                 K::Enter if self.q().is_some_and(|q| matches!(q.state, RunState::Idle)) => {
-                    if let Some(&i) = self.recent().get(self.recent_sel) {
+                    let (tables, i) = self.start_sel;
+                    if tables {
+                        if let Some((r, _)) = self.favourites().into_iter().nth(i) {
+                            self.open_table(r, TablePage::Schema);
+                        }
+                    } else if let Some(&i) = self.recent().get(i) {
                         self.open_history(i, false);
                     }
                 }

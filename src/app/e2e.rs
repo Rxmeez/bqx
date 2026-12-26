@@ -624,6 +624,7 @@ fn the_catalog_scales_and_opens_as_a_sheet() {
         rows: (1..=9).map(|d| ("ev".into(), TableItem { id: format!("log_2026010{d}"), kind: "TABLE".into(), rows: 10, bytes: 1 << 30, modified: 1_700_000_000_000, ..Default::default() })).collect(),
     });
     r.app.rebuild_nodes();
+    r.app.focus = Focus::Explorer;
     let s = r.screen();
     assert!(s.contains("ads-*") && s.contains("web-*") && !s.contains("ads-eu"), "projects fold by prefix\n{s}");
     r.ctrl('o');
@@ -964,4 +965,109 @@ fn columns_of_a_join_carry_the_alias() {
     r.app.q().unwrap().ed.cur = 7;
     r.app.insert_column(&TableRef::new("p", "shop", "orders"), "city");
     assert_eq!(r.text(), "select city from shop.orders");
+}
+
+#[test]
+fn the_explorer_floats_and_can_be_pinned() {
+    let mut r = Rig::new(140, 40);
+    assert!(!r.screen().contains("EXPLORER"));
+    r.ctrl('e');
+    let s = r.screen();
+    assert!(s.contains("EXPLORER") && s.contains("shop"));
+    // The page below keeps its place, and Esc gives it back.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!r.screen().contains("EXPLORER") && r.app.focus == Focus::Editor);
+    // Opening a table closes it.
+    r.ctrl('e');
+    r.typed("/orders");
+    r.screen();
+    assert!(r.screen().contains("city"), "columns beside the tree");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!r.screen().contains("EXPLORER"));
+    assert!(matches!(r.app.tab().kind, TabKind::Table(_)));
+    // A click outside closes it too.
+    r.ctrl('e');
+    r.screen();
+    assert_eq!(r.app.hits.iter().rev().find(|(a, _)| a.contains((0, 20).into())).unwrap().1, Hit::Outside);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    // Pinned it stays, also after a restart.
+    r.ctrl('b');
+    assert!(r.screen().contains("EXPLORER"));
+    assert_eq!(r.app.store.get("explorer_pinned").as_deref(), Some("1"));
+}
+
+#[test]
+fn hidden_filters_open_as_a_list() {
+    let mut r = Rig::new(100, 30);
+    r.typed("select 1");
+    r.dry(0, vec![]);
+    r.app.act(Action::Run);
+    r.answer(5, 5);
+    r.app.focus = Focus::Results;
+    let g = r.app.grid().unwrap();
+    for v in 0..6 {
+        g.top().filters.push(crate::grid::sheet::Filter { col: 0, op: crate::grid::sheet::Op::Ne, val: format!("a long value {v}") });
+    }
+    g.top().rebuild();
+    assert!(r.screen().contains(" ▼"));
+    assert!(r.app.hits.iter().any(|h| h.1 == Hit::Filters));
+    r.app.act(Action::Filters);
+    assert!(r.screen().contains("a long value 5"));
+    r.typed("6");
+    assert_eq!(r.app.grid().unwrap().top().filters.len(), 5);
+}
+
+#[test]
+fn esc_stays_in_the_editor_with_vim_keys() {
+    let mut r = Rig::new(120, 30);
+    r.app.q().unwrap().ed.vim.on = true;
+    (0..3).for_each(|_| r.key(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(r.app.focus, Focus::Editor);
+}
+
+#[test]
+fn work_without_a_price_asks_first() {
+    let mut r = Rig::new(140, 40);
+    r.typed("execute immediate 'select 1'");
+    let (tab, key) = (r.app.tab().id, r.app.q().unwrap().dry_key);
+    r.app.update(Msg::Dry { tab, key, offset: 0, res: Ok(DryRun { unknown: true, precise: true, statement: "SCRIPT".into(), ..Default::default() }) });
+    let s = r.screen();
+    assert!(s.contains("$ ?") && s.contains("cannot price"), "{s}");
+    r.app.act(Action::Run);
+    assert!(matches!(r.app.overlay, Some(Overlay::Confirm { .. })));
+    assert!(!matches!(r.app.q().unwrap().state, RunState::Running { .. }));
+}
+
+#[test]
+fn grid_keys_are_in_the_finder() {
+    for (typed, key) in [("sort", 's'), ("filter column", 'f'), ("transpose", 'v'), ("undo", 'u'), ("pin", 'P'), ("hide column", 'x')] {
+        let mut r = Rig::with_rows(50);
+        r.ctrl('k');
+        r.typed(typed);
+        let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
+        let i = p.current().unwrap();
+        assert_eq!(crate::app::action::PANE_KEYS[i.id].1, key, "{typed} found {}", i.label);
+    }
+    let mut r = Rig::with_rows(50);
+    r.app.focus = Focus::Editor;
+    r.ctrl('k');
+    r.typed("sort desc\n");
+    assert_eq!(r.app.grid().unwrap().top().sorts.len(), 1);
+    r.ctrl('k');
+    r.typed("download");
+    assert!(r.screen().contains("Export results"));
+}
+
+#[test]
+fn login_errors_are_not_for_the_model() {
+    let mut r = Rig::new(140, 40);
+    r.app.ask_ready = true;
+    for (m, at, offers) in [("Could not refresh the login", None, false), ("Syntax error: x", Some(0), true)] {
+        r.typed("x");
+        let q = r.app.q().unwrap();
+        q.dry = Dry::Err(m.into(), at);
+        q.state = RunState::Failed(m.into());
+        assert_eq!(r.app.ai_fix().is_some(), offers, "{m}");
+    }
 }

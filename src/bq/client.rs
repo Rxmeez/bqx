@@ -210,10 +210,13 @@ impl Client {
         }
         let v = self.json(Method::POST, &format!("projects/{}/jobs", seg(project)), &[], Some(&body)).await?;
         let q = &v["statistics"]["query"];
+        let accuracy = q["totalBytesProcessedAccuracy"].as_str().unwrap_or("PRECISE");
+        let statement = str_of(&q["statementType"]);
         Ok(DryRun {
+            unknown: matches!(accuracy, "LOWER_BOUND" | "UNKNOWN") || (matches!(statement.as_str(), "SCRIPT" | "CALL") && crate::sql::dynamic(sql)),
             bytes: num(&q["totalBytesProcessed"]).max(num(&v["statistics"]["totalBytesProcessed"])) as u64,
-            precise: q["totalBytesProcessedAccuracy"].as_str().is_none_or(|a| a == "PRECISE"),
-            statement: str_of(&q["statementType"]),
+            precise: accuracy == "PRECISE",
+            statement,
             fields: Field::from_api(&q["schema"]),
             tables: q["referencedTables"].as_array().map_or(vec![], |a| a.iter().map(TableRef::from_api).collect()),
             params: q["undeclaredQueryParameters"].as_array().map_or(vec![], |a| {

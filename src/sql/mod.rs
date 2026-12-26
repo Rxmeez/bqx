@@ -157,6 +157,17 @@ pub fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
+/// Runs SQL that only exists at run time. A dry run counts it as zero bytes
+/// and still calls its answer precise.
+pub fn dynamic(s: &str) -> bool {
+    let toks: Vec<Token> = lex(s).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.text(s).eq_ignore_ascii_case(w));
+    (0..toks.len()).any(|i| {
+        let starts = i == 0 || [";", "begin", "then", "else", "do", "loop", "repeat"].iter().any(|w| is(i - 1, w));
+        (is(i, "execute") && is(i + 1, "immediate")) || (starts && is(i, "call"))
+    })
+}
+
 /// Quotes a dotted path only when GoogleSQL requires it.
 pub fn quote_path(p: &str) -> String {
     let plain = p.split('.').all(|s| {
@@ -172,6 +183,16 @@ mod tests {
     fn at(sql: &str, pos: usize) -> &str {
         let (a, b) = statement_at(sql, &lex(sql), pos);
         &sql[a..b]
+    }
+
+    #[test]
+    fn finds_dynamic_sql() {
+        for s in ["execute immediate 'x'", "select 1; EXECUTE IMMEDIATE q", "call d.p()", "begin call d.p(); end"] {
+            assert!(dynamic(s), "{s}");
+        }
+        for s in ["select 1", "select call from t", "select 'execute immediate'", "-- call x\nselect 1"] {
+            assert!(!dynamic(s), "{s}");
+        }
     }
 
     #[test]

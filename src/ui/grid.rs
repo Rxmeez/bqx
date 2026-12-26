@@ -113,9 +113,33 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         }
         return;
     }
-    let x = title(b, r, &t, "RECENT QUERIES", focused);
-    put_right(b, x, r.right() - 2, r.y, "Ctrl+R searches all of them", t.s(t.faint));
-    app.recent_sel = app.recent_sel.min(recent.len() - 1);
+    let mut r = r;
+    let used = if r.width >= 96 { app.favourites() } else { vec![] };
+    let on_tables = app.start_sel.0 && !used.is_empty();
+    let len = if on_tables { used.len() } else { recent.len() };
+    app.start_sel = (on_tables, app.start_sel.1.min(len - 1));
+    let row = app.start_sel.1;
+    if !used.is_empty() {
+        let w = (r.width * 2 / 5).min(64);
+        let side = Rect { x: r.right() - w, width: w, ..r };
+        r.width -= w + 1;
+        let x = title(b, side, &t, "MOST USED TABLES", focused && on_tables);
+        put_right(b, x, side.right() - 2, r.y, "Ctrl+E explores all", t.s(t.faint));
+        for (n, (tr, item)) in used.iter().enumerate().take(side.height.saturating_sub(1) as usize) {
+            let y = side.y + 1 + n as u16;
+            let line = Rect { y, height: 1, ..side };
+            if focused && on_tables && n == row {
+                fill(b, line, t.sel);
+            }
+            let tag = if item.bytes > 0 { util::bytes(item.bytes as u64) } else { String::new() };
+            let e = put_right(b, side.x + 4, side.right() - 2, y, &tag, t.s(t.dim)).saturating_sub(1);
+            let name = util::fit_mid(&tr.table, e.saturating_sub(side.x + 4) as usize);
+            runs(b, side.x + 2, y, e, &[("▦ ", t.s(t.func)), (&name, t.s(t.text)), ("  ", Style::new()), (&tr.dataset, t.s(t.faint))]);
+            app.hits.push((line, Hit::Used(tr.clone())));
+        }
+    }
+    let x = title(b, r, &t, "RECENT QUERIES", focused && !on_tables);
+    put_right(b, x, r.right() - 2, r.y, "Ctrl+R searches all", t.s(t.faint));
     let usd = app.cfg.usd_per_tib;
     for (n, &i) in recent.iter().enumerate() {
         let y = r.y + 1 + n as u16;
@@ -124,7 +148,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         }
         let h = &app.history[i];
         let line = Rect { x: r.x, y, width: r.width, height: 1 };
-        if focused && n == app.recent_sel {
+        if focused && !on_tables && n == row {
             fill(b, line, t.sel);
         }
         put(b, r.x + 2, y, 1, if h.starred { "★" } else { "·" }, t.s(if h.starred { t.warn } else { t.faint }));
@@ -229,6 +253,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         // Keep room to say how many filters did not fit.
         if cx + w + if left > 1 { 6 } else { 0 } > right {
             put(b, cx, r.y, right.saturating_sub(cx), &format!(" +{left} ▼ "), t.s(t.bg).bg(t.warn));
+            chips.push((Rect { x: cx, y: r.y, width: 6.min(right.saturating_sub(cx)), height: 1 }, Hit::Filters));
             cx += 7;
             break;
         }

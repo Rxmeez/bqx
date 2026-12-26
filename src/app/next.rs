@@ -96,8 +96,8 @@ impl App {
         }
     }
 
-    fn ai_fix(&mut self) -> Option<Next> {
-        let broken = self.q().is_some_and(|q| matches!(q.dry, Dry::Err(..)) && matches!(q.state, RunState::Failed(_)));
+    pub(super) fn ai_fix(&mut self) -> Option<Next> {
+        let broken = self.q().is_some_and(|q| matches!(&q.dry, Dry::Err(m, at) if at.is_some() || m.starts_with("Not found: ")) && matches!(q.state, RunState::Failed(_)));
         (broken && self.ask_ready).then(|| Next { label: "Fix this with the local model".into(), what: Do::Act(Action::Fix), bytes: None, ready: true, kind: "ai", since: Instant::now() })
     }
 

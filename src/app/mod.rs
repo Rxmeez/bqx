@@ -56,7 +56,7 @@ pub enum Msg {
     Ghost { tab: u64, version: u64, cur: usize, text: String },
     Models(Vec<String>),
     AiText { tab: u64, text: String },
-    AiDone { tab: u64, res: Result<String>, sql: bool },
+    AiDone { tab: u64, res: Result<String>, sql: bool, bad: bool },
     Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
     ExportProgress(u64, u64),
     Toast(Tone, String),
@@ -94,6 +94,7 @@ pub struct App {
     next_id: u64,
     pub focus: Focus,
     pub zoom: bool,
+    /// The explorer is a sidebar. Otherwise it floats while it has the focus.
     pub show_explorer: bool,
     /// `None` shows the profile whenever the grid leaves room for it.
     pub show_profile: Option<bool>,
@@ -118,7 +119,8 @@ pub struct App {
     last_macro: char,
     playing: bool,
     catalog_at: Option<Instant>,
-    pub recent_sel: usize,
+    /// Cursor of the start screen: in the tables or the queries, and the row.
+    pub start_sel: (bool, usize),
     pub next: Option<next::Next>,
     next_key: u64,
     /// False when the last message changed nothing on screen.
@@ -182,7 +184,7 @@ impl App {
             next_id: 1,
             focus: Focus::Editor,
             zoom: false,
-            show_explorer: true,
+            show_explorer: false,
             show_profile: None,
             profiling: false,
             show_columns: true,
@@ -199,7 +201,7 @@ impl App {
             last_macro: '@',
             playing: false,
             catalog_at: None,
-            recent_sel: 0,
+            start_sel: (false, 0),
             next: None,
             next_key: 0,
             redraw: true,
@@ -226,6 +228,7 @@ impl App {
             quit: false,
             cfg,
         };
+        app.show_explorer = app.store.get("explorer_pinned").is_some_and(|v| v == "1");
         app.show_columns = app.store.get("columns").is_none_or(|v| v == "1");
         if let Some(v) = app.store.get("vim") {
             app.cfg.vim = v == "1";
@@ -945,7 +948,7 @@ impl App {
                     t.push_str(&text);
                 }
             }
-            Msg::AiDone { tab, res, sql } => {
+            Msg::AiDone { tab, res, sql, bad } => {
                 self.ai_busy = None;
                 match res {
                     Ok(s) if sql => {
@@ -957,7 +960,11 @@ impl App {
                             q.ghost = None;
                         }
                         self.after_input();
-                        self.toast(Tone::Good, "Query ready. Check the dry run before running");
+                        if bad {
+                            self.toast(Tone::Bad, "The model's draft still has an error, shown below it. Ctrl+Z restores yours");
+                        } else {
+                            self.toast(Tone::Good, "Query ready. Check the dry run before running");
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => self.toast(Tone::Bad, format!("Local AI: {e}")),
@@ -1129,7 +1136,7 @@ impl App {
     }
 
     /// Tables the user actually queries in this project.
-    fn favourites(&self) -> Vec<(TableRef, TableItem)> {
+    pub fn favourites(&self) -> Vec<(TableRef, TableItem)> {
         let mut v: Vec<_> = self.cat.usage.iter().filter(|(r, n)| r.project == self.project && **n > 1).collect();
         v.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.full().cmp(&b.0.full())));
         v.into_iter()
@@ -1138,7 +1145,7 @@ impl App {
                 let t = catalog::fold_shards(ts).into_iter().find(|t| t.id == r.table)?;
                 Some((r.clone(), t.into_owned()))
             })
-            .take(6)
+            .take(12)
             .collect()
     }
 
@@ -1147,7 +1154,8 @@ impl App {
         let mut out = vec![];
         let e = &self.explorer;
         if e.filter.is_empty() {
-            let top = self.favourites();
+            let mut top = self.favourites();
+            top.truncate(6);
             if !top.is_empty() {
                 out.push(Node::Group("used".into(), "most used".into(), top.len()));
                 if !e.open.contains("used") {
@@ -1189,14 +1197,16 @@ impl App {
             // Datasets match by name, also when their tables are not known yet.
             let mut ds: Vec<(&String, &String)> = self.cat.datasets.iter().flat_map(|(p, v)| v.iter().map(move |d| (p, &d.id))).filter(|(_, d)| util::contains_ci(d, &lower)).collect();
             ds.sort_by_key(|(p, d)| (**p != self.project, d.len() != lower.len(), *p, *d));
+            let mut nested = std::collections::HashSet::new();
             for (p, d) in ds.into_iter().take(100) {
                 out.push(Node::Dataset(p.clone(), d.clone()));
                 if e.open.contains(&format!("{p}.{d}")) {
+                    nested.insert((p, d));
                     let ts = self.cat.tables.get(&(p.clone(), d.clone()));
                     out.extend(ts.into_iter().flat_map(|t| catalog::fold_shards(t)).map(|t| Node::Table(TableRef::new(p, d, &t.id), t.into_owned(), false)));
                 }
             }
-            let mut all: Vec<_> = self.cat.each_listed().collect();
+            let mut all: Vec<_> = self.cat.each_listed().filter(|(r, _)| !nested.contains(&(&r.project, &r.dataset))).collect();
             // The current project first, then the tables used most.
             all.sort_by_cached_key(|(r, _)| (r.project != self.project, std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.full()));
             let names: Vec<String> = all.iter().map(|(r, _)| format!("{}.{}", r.dataset, r.table)).collect();
@@ -1329,7 +1339,6 @@ impl App {
 
     /// Shows a dataset in the explorer, with its tables.
     pub(super) fn reveal(&mut self, p: &str, d: &str) {
-        self.show_explorer = true;
         self.focus = Focus::Explorer;
         let e = &mut self.explorer;
         e.filtering = false;

@@ -217,6 +217,11 @@ pub fn contains_ci(hay: &str, lower: &str) -> bool {
     hay.to_lowercase().contains(lower)
 }
 
+/// Text on the system clipboard.
+pub fn paste() -> Option<String> {
+    if cfg!(test) { None } else { arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok() }
+}
+
 /// System clipboard, or OSC 52 so copying still works over SSH.
 pub fn copy(text: &str) {
     if cfg!(test) {
