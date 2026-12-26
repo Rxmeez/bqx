@@ -2,8 +2,11 @@
 //! on tokio and report back through `Msg`; nothing here ever blocks on I/O.
 pub mod action;
 pub mod keys;
+pub mod mouse;
+pub mod next;
 pub mod overlay;
 pub mod state;
+mod web;
 mod work;
 #[cfg(test)]
 mod e2e;
@@ -56,6 +59,8 @@ pub enum Msg {
     Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
     ExportProgress(u64, u64),
     Toast(Tone, String),
+    /// Bytes the suggested edit would scan, or `None` when it is invalid.
+    NextProof { key: u64, bytes: Option<u64> },
     ExportDone(Result<(std::path::PathBuf, u64)>),
 }
 
@@ -86,6 +91,19 @@ pub struct App {
     pub show_profile: bool,
     /// Share of the height given to the editor, in percent.
     pub split: u16,
+    /// The user dragged the divider, so automatic sizing stays out of the way.
+    pub split_set: bool,
+    pub explorer_w: Option<u16>,
+    pub hover: Option<(u16, u16)>,
+    drag: Option<mouse::Drag>,
+    click: Option<(Instant, u16, u16)>,
+    /// Keys typed so far of a sequence such as `Space f`.
+    pub prefix: Option<String>,
+    pub recent_sel: usize,
+    pub next: Option<next::Next>,
+    next_key: u64,
+    /// False when the last message changed nothing on screen.
+    pub redraw: bool,
     pub explorer: Explorer,
     pub overlay: Option<Overlay>,
     pub toast: Option<Toast>,
@@ -144,6 +162,16 @@ impl App {
             show_explorer: true,
             show_profile: false,
             split: 45,
+            split_set: false,
+            explorer_w: None,
+            hover: None,
+            drag: None,
+            click: None,
+            prefix: None,
+            recent_sel: 0,
+            next: None,
+            next_key: 0,
+            redraw: true,
             explorer: Explorer::default(),
             overlay: None,
             toast: None,
@@ -165,8 +193,8 @@ impl App {
             quit: false,
             cfg,
         };
-        if app.store.get("vim").is_some_and(|v| v == "1") {
-            app.cfg.vim = true;
+        if let Some(v) = app.store.get("vim") {
+            app.cfg.vim = v == "1";
         }
         let (saved, active) = app.store.tabs().unwrap_or_default();
         for t in saved {
@@ -238,7 +266,8 @@ impl App {
             ed.cur -= 1;
         }
         ed.vim.on = self.cfg.vim;
-        ed.vim.mode = if self.cfg.vim { vim::Mode::Normal } else { vim::Mode::Insert };
+        // An empty tab is for typing, so it never swallows the first keys.
+        ed.vim.mode = if self.cfg.vim && !t.sql.trim().is_empty() { vim::Mode::Normal } else { vim::Mode::Insert };
         let named = !t.title.starts_with("query ");
         let project = if t.project.is_empty() { self.project.clone() } else { t.project };
         let q = QueryTab { ed, project, named, ..Default::default() };
@@ -251,11 +280,6 @@ impl App {
         self.restore(SavedTab { title, sql: sql.into(), cursor: sql.len(), project: self.project.clone() });
         self.active = self.tabs.len() - 1;
         self.focus = Focus::Editor;
-        if sql.is_empty()
-            && let Some(q) = self.q()
-        {
-            q.ed.vim.mode = vim::Mode::Insert;
-        }
         self.zoom = false;
         self.queue_save();
     }
@@ -298,7 +322,7 @@ impl App {
     }
 
     /// The active query tab decides which project is billed.
-    fn sync_project(&mut self) {
+    pub(super) fn sync_project(&mut self) {
         if let Some(p) = self.q().map(|q| q.project.clone())
             && p != self.project
             && !p.is_empty()
@@ -420,14 +444,21 @@ impl App {
         let old = std::mem::replace(&mut self.history, self.store.history().unwrap_or_default());
         // An open picker refers to history by position.
         if let Some(Overlay::Picker(p)) = &self.overlay
-            && p.kind == overlay::PickKind::History
+            && matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything)
         {
-            let (query, chosen) = (p.input.clone(), p.current().map(|i| old[i.id].sql.clone()));
-            self.history_picker("");
+            let all = p.kind == overlay::PickKind::Anything;
+            let ex = p.ex;
+            let chosen = p.current().filter(|i| i.kind == overlay::PickKind::History).map(|i| old[i.id].sql.clone());
+            let (query, sel) = (p.input.clone(), p.sel);
+            if all { self.omni("", ex) } else { self.history_picker("") }
             if let Some(Overlay::Picker(p)) = &mut self.overlay {
                 p.input = query;
                 p.refresh();
-                if let Some(at) = p.view.iter().position(|&v| Some(&self.history[p.items[v].id].sql) == chosen.as_ref()) {
+                if chosen.is_none() {
+                    p.sel = sel.min(p.view.len().saturating_sub(1));
+                }
+                let same = |i: &overlay::PickItem| i.kind == overlay::PickKind::History && Some(&self.history[i.id].sql) == chosen.as_ref();
+                if let Some(at) = p.view.iter().position(|&v| same(&p.items[v])) {
                     p.sel = at;
                 }
             }
@@ -444,6 +475,15 @@ impl App {
             }
         }
         self.spend_today = self.store.spend_since(util::midnight_ms());
+    }
+
+    /// What was run within half an hour after `sql`, the last time it ran.
+    fn follow(&self, sql: &str) -> Option<String> {
+        let print = crate::store::fingerprint(sql);
+        let i = self.history.iter().take(3000).position(|h| crate::store::fingerprint(&h.sql) == print)?;
+        let next = &self.history[i.checked_sub(1)?];
+        let near = next.at - self.history[i].at < 30 * 60_000 && next.error.is_none() && next.project == self.history[i].project;
+        near.then(|| next.sql.clone())
     }
 
     /// Instant prediction from past queries: first the whole query, then the line.
@@ -508,7 +548,7 @@ impl App {
         let text = q.ed.text().to_string();
         if let Some(g) = self.history_ghost(&text, stmt.0.min(cur), cur) {
             self.q().unwrap().ghost = Some((g, true));
-        } else if self.ai_ready && self.cfg.ai.enabled && text[..cur].trim().len() > 5 {
+        } else if self.ai_ready && self.cfg.ai.enabled && text[..cur].trim().len() > 5 && starts_sane(&text[stmt.0.min(cur)..cur]) {
             self.ghost_at = Some(Instant::now() + Duration::from_millis(self.cfg.ai.debounce_ms));
         }
     }
@@ -525,6 +565,15 @@ impl App {
             return;
         };
         let (needs, ds) = (c.needs.clone(), c.needs_tables.clone());
+        // After a complete operand only a keyword can follow: `unnest(a) x`
+        // names an alias, it does not call a function.
+        let mut c = c;
+        let before = q.ed.toks().iter().rev().find(|k| k.end <= c.range.0).copied();
+        if let Some(k) = before.filter(|k| k.end < c.range.0)
+            && (matches!(k.kind, sql::Kind::Ident | sql::Kind::Quoted | sql::Kind::Number | sql::Kind::Str) || k.text(q.ed.text()) == ")")
+        {
+            c.items.retain(|i| i.kind == sql::complete::ItemKind::Keyword);
+        }
         // Nothing left to complete once the only match is already typed.
         let typed = &q.ed.text()[c.range.0..q.ed.cur];
         let done = c.items.first().is_some_and(|i| i.insert.eq_ignore_ascii_case(typed) || i.label.eq_ignore_ascii_case(typed));
@@ -576,6 +625,13 @@ impl App {
     // ---- messages ------------------------------------------------------
 
     pub fn update(&mut self, m: Msg) {
+        // Pointer movement decides for itself; it arrives in floods.
+        self.redraw |= !matches!(&m, Msg::Input(Event::Mouse(e)) if e.kind == ratatui::crossterm::event::MouseEventKind::Moved);
+        self.handle(m);
+        self.think();
+    }
+
+    fn handle(&mut self, m: Msg) {
         match m {
             Msg::Input(e) => {
                 self.input(e);
@@ -683,6 +739,9 @@ impl App {
                     }
                     _ => false,
                 };
+                if let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) {
+                    q.job_id = Some(job.clone());
+                }
                 if cancel {
                     self.cancel_run(tab, run, job);
                 }
@@ -765,11 +824,16 @@ impl App {
             Msg::Imported(project, jobs) => self.import(&project, jobs),
             Msg::ImportDone(project, newest) => _ = self.store.set(&format!("imported:{project}"), &newest.to_string()),
             Msg::Ghost { tab, version, cur, text } => {
-                if let Some(q) = self.q_by(tab)
+                let q = self.tabs.iter_mut().find(|t| t.id == tab).and_then(|t| match &mut t.kind {
+                    TabKind::Query(q) => Some(q),
+                    _ => None,
+                });
+                if let Some(q) = q
                     && q.ed.version == version
                     && q.ed.cur == cur
                     && q.ghost.is_none()
                     && !text.trim().is_empty()
+                    && plausible(&q.ed, &text, &q.project, &self.cat)
                 {
                     q.ghost = Some((text, false));
                 }
@@ -820,6 +884,7 @@ impl App {
                 }
             }
             Msg::Toast(t, s) => self.toast(t, s),
+            Msg::NextProof { key, bytes } => self.next_proof(key, bytes),
         }
     }
 
@@ -834,8 +899,14 @@ impl App {
     }
 
     fn finish_run(&mut self, tab: u64, run: u64, job: JobId, res: Result<FirstPage>) {
+        let ran = self.q_by(tab).map(|q| q.sql.clone());
+        let follow = ran.and_then(|s| self.follow(&s));
         let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) else { return };
         let RunState::Running { since, .. } = q.state else { return };
+        q.follow = follow;
+        if !job.id.is_empty() {
+            q.job_id = Some(job.clone());
+        }
         q.took = since.elapsed().as_millis() as i64;
         let mut h = HistoryItem { sql: q.sql.clone(), project: q.project.clone(), at: util::now_ms(), ms: q.took, rows: -1, ..Default::default() };
         if let Dry::Ok(d) = &q.dry {
@@ -1032,6 +1103,36 @@ impl QueryTab {
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
+}
+
+/// A statement begins with a keyword; anything else is a typo in progress, and
+/// a model would only build on it.
+fn starts_sane(stmt: &str) -> bool {
+    sql::lex(stmt).iter().find(|t| t.kind != sql::Kind::Comment).is_some_and(|t| t.kind == sql::Kind::Keyword || t.text(stmt) == "(")
+}
+
+/// Whether a model's continuation uses only names that exist: columns of the
+/// tables in scope, aliases, or names already in the query.
+fn plausible(ed: &Editor, ghost: &str, project: &str, cat: &Catalog) -> bool {
+    let text = format!("{}{ghost}", &ed.text()[ed.statement().0.min(ed.cur)..ed.cur]);
+    let at = text.len() - ghost.len();
+    let toks = sql::lex(&text);
+    let c = sql::scope::Ctx::new(&text, &toks, (0, text.len()), project);
+    let mut known: HashSet<String> = c.ctes.iter().map(|c| c.0.to_lowercase()).collect();
+    for t in c.tables() {
+        known.extend([&t.project, &t.dataset, &t.table].map(|s| s.to_lowercase()));
+        let real = cat.tables.get(&(t.project.clone(), t.dataset.clone())).is_none_or(|v| v.iter().any(|x| x.id == t.table));
+        if !real {
+            return false;
+        }
+        let Some(f) = cat.fields(&t) else { continue };
+        known.extend(f.iter().flat_map(|f| std::iter::once(&f.name).chain(f.fields.iter().map(|s| &s.name))).map(|s| s.to_lowercase()));
+    }
+    known.extend((0..toks.len()).filter(|&i| toks[i].start < at).map(|i| toks[i].text(&text).to_lowercase()));
+    let t = |i: usize| toks.get(i).map_or("", |k| k.text(&text));
+    // Aliases introduced by the suggestion itself.
+    known.extend((1..toks.len()).filter(|&i| t(i - 1).eq_ignore_ascii_case("as")).map(|i| t(i).to_lowercase()));
+    (0..toks.len()).filter(|&i| toks[i].end > at && toks[i].kind == sql::Kind::Ident).all(|i| t(i + 1) == "(" || known.contains(&t(i).to_lowercase()))
 }
 
 pub fn dry_key(q: &QueryTab) -> u64 {

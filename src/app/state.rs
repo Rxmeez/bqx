@@ -5,6 +5,7 @@ use crate::editor::Editor;
 use crate::grid::ops::Profile;
 use crate::grid::sheet::Sheet;
 use crate::sql::complete::Completion;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -100,6 +101,9 @@ pub struct QueryTab {
     pub affected: Option<i64>,
     pub took: i64,
     pub job: Option<Job>,
+    pub job_id: Option<JobId>,
+    /// The query that followed this one last time.
+    pub follow: Option<String>,
     pub show_plan: bool,
     pub plan_top: usize,
     pub popup: Option<Popup>,
@@ -231,8 +235,45 @@ pub enum Hit {
     ResultsPane,
     GridCell(usize, usize),
     GridHead(usize),
+    /// Right edge of a column heading.
+    HeadEdge(usize),
+    /// A filter chip; clicking removes it.
+    Filter(usize),
     Job(usize),
     TablePage(TablePage),
     PickItem(usize),
     Splitter,
+    ExplorerEdge,
+    CloseTab,
+    Bar(Pane),
+    /// A query on the start screen, by history position.
+    Recent(usize),
+    /// A key in the leader guide.
+    Leader(char),
+    /// Runs a command.
+    Do(super::Action),
+    /// Acts like a key press.
+    Press(KeyCode, KeyModifiers),
+    /// Inside a dialog, but on nothing in particular.
+    Card,
+    /// Export format and row choice.
+    Format(usize),
+    Rows(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pane {
+    Explorer,
+    Editor,
+    Grid,
+}
+
+impl TabKind {
+    #[cfg(test)]
+    pub fn query(&self) -> Option<&QueryTab> {
+        match self {
+            Self::Query(q) => Some(q),
+            _ => None,
+        }
+    }
 }

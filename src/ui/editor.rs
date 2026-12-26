@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::Action;
 use crate::app::overlay::{Overlay, PromptKind};
 use crate::sql::complete::{ItemKind, signature_at};
 
@@ -16,6 +17,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     app.hits.push((body, Hit::EditorPane));
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
+    let run_btn;
     let q = app.q()?;
     {
         let l = q.ed.line_of(q.ed.cur);
@@ -23,7 +25,11 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             Some(s) => format!("{} selected", s.len()),
             None => format!("{}:{}", l + 1, q.ed.col_of(q.ed.cur) + 1),
         };
-        put_right(b, x, r.right() - 1, r.y, &pos, t.s(t.faint));
+        let running = matches!(q.state, RunState::Running { .. });
+        let (l, c, a) = if running { (" ■ Stop ", t.bad, Action::Cancel) } else { (" ▶ Run ", t.accent, Action::Run) };
+        let bx = put_right(b, x, r.right() - 1, r.y, l, t.bold(t.bg).bg(c));
+        put_right(b, x, bx - 1, r.y, &pos, t.s(t.faint));
+        run_btn = (Rect { x: bx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Do(a));
     }
     q.ed.scroll(body.height as usize, body.width as usize);
     let ed = &q.ed;
@@ -117,6 +123,11 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         put(b, body.x + 2, body.y, body.width.saturating_sub(2), hint, t.s(t.faint));
     }
     scrollbar(b, Rect { y: body.y, height: body.height, ..r }, &t, ed.top, ed.line_count());
+    let long = ed.line_count() > body.height as usize;
+    app.hits.push(run_btn);
+    if long {
+        app.hits.push((Rect { x: r.right() - 1, width: 1, ..body }, Hit::Bar(Pane::Editor)));
+    }
     caret.filter(|_| focused)
 }
 
@@ -125,8 +136,31 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let usd = app.cfg.usd_per_tib;
     let lint = app.lint();
     let ai_busy = app.ai_busy == Some(app.tabs[app.active].id);
+    let mut right = r.right() - 1;
+    let mut lint = lint;
+    let scanned = match app.q().map(|q| q.dry.clone()) {
+        Some(Dry::Ok(d)) => Some(d.bytes),
+        _ => None,
+    };
+    if let Some(n) = app.next.as_ref().filter(|n| n.ready && !ai_busy) {
+        // The saving is the argument, so it is part of the suggestion.
+        let save = match (scanned, n.bytes) {
+            (Some(a), Some(z)) if z < a => {
+                let (a, z) = (util::cost(a, usd), util::cost(z, usd));
+                if util::usd(a) == util::usd(z) { format!("  {} → {}", util::bytes(scanned.unwrap()), util::bytes(n.bytes.unwrap())) } else { format!("  {} → {}", util::usd(a), util::usd(z)) }
+            }
+            _ => String::new(),
+        };
+        let room = (r.width as usize * 6 / 10).saturating_sub(width(&save) + 9);
+        let l = util::fit(&n.label, room);
+        let w = (width(&l) + width(&save) + 9) as u16;
+        let x = right.saturating_sub(w);
+        runs(b, x, r.y, right, &[(" Ctrl+N ", t.bold(t.accent2).bg(t.raised)), (&l, t.s(t.text).bg(t.raised)), (&save, t.bold(t.good).bg(t.raised)), (" ", t.s(t.dim).bg(t.raised))]);
+        app.hits.push((Rect { x, y: r.y, width: w, height: 1 }, Hit::Do(Action::Next)));
+        right = x.saturating_sub(1);
+        lint = None;
+    }
     let Some(q) = app.q() else { return };
-    let right = r.right() - 1;
     let x = r.x + 2;
     if ai_busy {
         runs(b, x, r.y, right, &[(spin(), t.s(t.accent2)), (" writing with the local model", t.s(t.dim))]);

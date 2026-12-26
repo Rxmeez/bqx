@@ -2,7 +2,7 @@
 use super::action::{Action, SPECS};
 use super::overlay::*;
 use super::state::*;
-use super::{App, Msg};
+use super::{App, Msg, web};
 use crate::bq::types::*;
 use crate::editor::vim;
 use crate::export::{Format, to_text};
@@ -10,7 +10,7 @@ use crate::grid::ops;
 use crate::grid::sheet::{Filter, Kind, Op, Sheet};
 use crate::ui::theme;
 use crate::util;
-use ratatui::crossterm::event::{Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M};
 use std::time::{Duration, Instant};
 
 impl App {
@@ -42,14 +42,54 @@ impl App {
         }
     }
 
-    fn key(&mut self, k: KeyEvent) {
+    /// Whether plain characters are text right now rather than commands.
+    pub(super) fn typing(&mut self) -> bool {
+        match self.focus {
+            Focus::Editor => self.q().is_some_and(|q| q.ed.vim.typing()),
+            _ => self.is_filtering(),
+        }
+    }
+
+    pub(super) fn key(&mut self, k: KeyEvent) {
         if self.overlay.is_some() {
             return self.overlay_key(k);
+        }
+        if let Some(p) = self.prefix.take() {
+            return self.prefixed(&p, k);
         }
         let ctrl = k.modifiers.contains(M::CONTROL);
         let alt = k.modifiers.contains(M::ALT);
         let shift = k.modifiers.contains(M::SHIFT);
+        let cmd = k.modifiers.contains(M::SUPER);
+        if ctrl && self.focus == Focus::Editor && self.q().is_some_and(|q| q.popup.is_some()) {
+            match k.code {
+                K::Char('n') => return self.editor_key(KeyEvent::from(K::Down)),
+                K::Char('p') if !shift => return self.editor_key(KeyEvent::from(K::Up)),
+                _ => {}
+            }
+        }
+        if !self.typing() && !ctrl && !alt && !cmd {
+            let busy = self.focus == Focus::Editor && self.q().is_some_and(|q| q.ed.vim.busy());
+            match k.code {
+                K::Char(' ') if !busy => return self.prefix = Some(" ".into()),
+                K::Char(':') if !busy => return self.omni("", true),
+                K::Char('g') if self.focus != Focus::Editor => return self.prefix = Some("g".into()),
+                _ => {}
+            }
+        }
+        if ctrl && k.code == K::Char('w') && self.cfg.vim {
+            // Vim: delete a word while typing, otherwise the window prefix.
+            if self.typing() && self.focus == Focus::Editor {
+                return self.editor_key(KeyEvent::new(K::Backspace, M::CONTROL));
+            }
+            self.prefix = Some("^w".into());
+            return;
+        }
         let global = match k.code {
+            K::Char('p' | 'P') if (ctrl || cmd) && shift => Some(Action::Palette),
+            K::Char('P') if ctrl => Some(Action::Palette),
+            K::Char('k' | 'p') if cmd => Some(Action::Palette),
+            K::Char('n') if ctrl => Some(Action::Next),
             K::Char('q') if ctrl => Some(Action::Quit),
             K::Char('k') if ctrl => Some(Action::Palette),
             K::Char('p') if ctrl => Some(Action::Projects),
@@ -91,12 +131,16 @@ impl App {
                 K::Char('[') => return self.act(Action::PrevTab),
                 K::Char('?') => return self.act(Action::Help),
                 K::Char('z') => return self.act(Action::Zoom),
-                K::Char(':') => return self.act(Action::Palette),
                 K::Tab | K::BackTab if !matches!(self.tab().kind, TabKind::Table(_)) || self.focus == Focus::Explorer => return self.act(Action::CycleFocus),
                 K::Char(c @ '1'..='9') if !matches!(self.tab().kind, TabKind::Table(_)) => return self.switch(c as usize - '1' as usize),
                 _ => {}
             }
         }
+        self.pane_key(k);
+    }
+
+    /// Sends a key to the focused pane.
+    pub(super) fn pane_key(&mut self, k: KeyEvent) {
         match self.focus {
             Focus::Explorer => self.explorer_key(k),
             Focus::Editor => self.editor_key(k),
@@ -120,6 +164,192 @@ impl App {
         }
     }
 
+    /// Second and later keys of a sequence: Space (leader), `g` or Ctrl+W.
+    fn prefixed(&mut self, p: &str, k: KeyEvent) {
+        let K::Char(c) = k.code else {
+            if k.code == K::Backspace && p.len() > 1 && p.starts_with(' ') {
+                self.prefix = Some(p[..p.len() - 1].into());
+            }
+            return;
+        };
+        use Action as A;
+        let a = match (p, c) {
+            ("g", 'g') => return self.pane_key(KeyEvent::from(K::Char('g'))),
+            ("g", _) => return self.go_to(c),
+            ("^w", 'h') => A::FocusExplorer,
+            ("^w", 'j') => A::FocusResults,
+            ("^w", 'k' | 'l') => A::FocusEditor,
+            ("^w", 'w') => A::CycleFocus,
+            ("^w", 'o') => A::Zoom,
+            ("^w", 'c' | 'q') => A::CloseTab,
+            ("^w", _) => return,
+            _ => {
+                let seq = format!("{p}{c}");
+                let s = &seq[1..];
+                if let Some(x) = SPECS.iter().find(|x| x.leader == s) {
+                    x.action
+                } else {
+                    if SPECS.iter().any(|x| x.leader.starts_with(s)) {
+                        self.prefix = Some(seq);
+                    } else {
+                        self.toast(Tone::Info, format!("Space {s} is not a command. Space Space finds them all"));
+                    }
+                    return;
+                }
+            }
+        };
+        if a == A::FocusExplorer && self.focus == Focus::Explorer {
+            return;
+        }
+        self.act(a);
+    }
+
+    /// Vim's `g` commands that leave the text alone.
+    fn go_to(&mut self, c: char) {
+        self.act(match c {
+            't' => Action::NextTab,
+            'T' => Action::PrevTab,
+            'd' => Action::OpenTableAtCursor,
+            'x' => Action::WebConsole,
+            _ => return,
+        });
+    }
+
+    /// Vim's command line. Returns false when `s` is not an ex command.
+    fn ex(&mut self, s: &str) -> bool {
+        let s = s.trim();
+        if let Ok(n) = s.parse::<usize>() {
+            if let Some(q) = self.q() {
+                let p = q.ed.line(n.clamp(1, q.ed.line_count()) - 1).start;
+                q.ed.go(p, false);
+            } else if let Some(g) = self.grid() {
+                g.top().row = 0;
+                g.top().move_row(n.max(1) as isize - 1);
+            }
+            return true;
+        }
+        if let Some(b) = s.strip_prefix("%s/") {
+            let mut it = b.splitn(3, '/');
+            let (a, z) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            if !a.is_empty() {
+                self.submit(PromptKind::Replace, &format!("{a} => {z}"), false);
+            }
+            return true;
+        }
+        self.act(match s {
+            "w" => Action::Save,
+            "q" | "bd" | "tabc" | "tabclose" => Action::CloseTab,
+            "qa" | "q!" | "qa!" | "wqa" | "xa" => Action::Quit,
+            "e" | "tabnew" | "enew" | "new" => Action::NewTab,
+            "ls" | "b" | "buffers" => Action::TabList,
+            "bn" | "tabn" => Action::NextTab,
+            "bp" | "tabp" => Action::PrevTab,
+            "h" | "help" => Action::Help,
+            "colo" | "colorscheme" => Action::Theme,
+            "noh" => {
+                if let Some(q) = self.q() {
+                    q.ed.search.clear();
+                }
+                return true;
+            }
+            _ => return false,
+        });
+        true
+    }
+
+    /// One box that finds anything: commands, tabs, projects, tables and past
+    /// queries. `>`, `@` and `#` narrow it to commands, tables or queries.
+    pub(super) fn omni(&mut self, query: &str, ex: bool) {
+        let mut items = vec![];
+        if let Some(n) = self.next.as_ref().filter(|n| n.ready) {
+            items.push(PickItem { label: n.label.clone(), detail: "suggested".into(), right: "Ctrl+N".into(), icon: "▸", id: 0, kind: PickKind::Next });
+        }
+        items.extend(self.command_items());
+        items.extend(self.tab_items().into_iter().filter(|i| i.id != self.active));
+        items.extend(self.project_items());
+        items.extend(self.table_items());
+        items.extend(self.history_items());
+        self.pick(PickKind::Anything, items);
+        if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            p.ex = ex;
+            p.input = Input::new(query);
+            p.refresh();
+        }
+    }
+
+    fn command_items(&self) -> Vec<PickItem> {
+        let keys = |s: &super::action::Spec| match (s.key, s.leader) {
+            (k, "") => k.to_string(),
+            ("", l) => format!("␣{l}"),
+            (k, l) => format!("{k}  ␣{l}"),
+        };
+        SPECS.iter().enumerate().map(|(id, s)| PickItem { label: s.name.into(), detail: s.group.into(), right: keys(s), icon: "›", id, kind: PickKind::Commands }).collect()
+    }
+
+    fn project_items(&self) -> Vec<PickItem> {
+        let mut all: Vec<String> = Some(self.project.clone()).filter(|_| self.known_project()).into_iter().collect();
+        // Public data can be read from any project but never billed.
+        let extra = self.cfg.extra_projects.iter().filter(|p| *p != "bigquery-public-data" && !self.cat.projects.contains(p));
+        all.extend(self.cat.projects.iter().chain(extra).filter(|p| **p != self.project).cloned());
+        all.into_iter()
+            .enumerate()
+            .map(|(id, p)| {
+                let n = self.cat.datasets.get(&p).map(Vec::len);
+                let right = if p == self.project { "current".into() } else { n.map_or(String::new(), |n| format!("{n} datasets")) };
+                PickItem { label: p, right, detail: String::new(), icon: "◆", id, kind: PickKind::Projects }
+            })
+            .collect()
+    }
+
+    fn table_items(&self) -> Vec<PickItem> {
+        let mut all: Vec<_> = self.cat.each_table().map(|(r, t)| (r, t.kind.as_str())).collect();
+        all.sort_by_cached_key(|(r, _)| (std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.project != self.project, r.full()));
+        all.into_iter()
+            .enumerate()
+            .map(|(id, (r, kind))| {
+                let right = match self.cat.infos.get(&r) {
+                    Some(i) if i.previewable() => format!("{} rows · {}", util::short_count(i.rows), util::bytes(i.bytes)),
+                    _ => kind.to_lowercase().replace('_', " "),
+                };
+                let own = r.project == self.project;
+                let label = if own { format!("{}.{}", r.dataset, r.table) } else { r.full() };
+                PickItem { label, detail: r.full(), right, icon: if kind.contains("VIEW") { "◫" } else { "▦" }, id, kind: PickKind::Tables }
+            })
+            .collect()
+    }
+
+    fn tab_items(&self) -> Vec<PickItem> {
+        let detail = |t: &Tab| match &t.kind {
+            TabKind::Query(q) => util::one_line(q.ed.text(), 80),
+            TabKind::Table(t) => t.r.full(),
+            _ => String::new(),
+        };
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| PickItem { label: format!("{} {}", i + 1, t.title), detail: detail(t), icon: "▪", id: i, kind: PickKind::Tabs, right: String::new() })
+            .collect()
+    }
+
+    fn history_items(&self) -> Vec<PickItem> {
+        self.history
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| self.hist_all || h.project == self.project)
+            .map(|(id, h)| {
+                let sql = util::one_line(crate::sql::skip_comments(&h.sql), 4000);
+                PickItem {
+                    label: h.name.as_ref().map_or_else(|| sql.clone(), |n| format!("{n} · {sql}")),
+                    detail: String::new(),
+                    right: util::ago(h.at),
+                    icon: if h.starred { "★" } else if h.error.is_some() { "✗" } else { "·" },
+                    id,
+                    kind: PickKind::History,
+                }
+            })
+            .collect()
+    }
+
     // ---- commands ------------------------------------------------------
 
     pub fn act(&mut self, a: Action) {
@@ -133,61 +363,18 @@ impl App {
             A::ForceRun => self.run(true),
             A::Cancel => self.do_cancel(),
             A::Quit => self.quit = true,
-            A::Palette => {
-                let items = SPECS
-                    .iter()
-                    .enumerate()
-                    .map(|(id, s)| PickItem { label: s.name.into(), detail: s.group.into(), right: s.key.into(), icon: "›", id })
-                    .collect();
-                self.pick(PickKind::Commands, items);
-            }
+            A::Palette => self.omni("", false),
             A::Projects => {
-                let mut all: Vec<String> = Some(self.project.clone()).filter(|_| self.known_project()).into_iter().collect();
-                all.extend(self.cat.projects.iter().filter(|p| **p != self.project).cloned());
-                let items = all
-                    .into_iter()
-                    .enumerate()
-                    .map(|(id, p)| {
-                        let n = self.cat.datasets.get(&p).map(Vec::len);
-                        let right = if p == self.project { "current".into() } else { n.map_or(String::new(), |n| format!("{n} datasets")) };
-                        PickItem { label: p, right, icon: "◆", id, ..Default::default() }
-                    })
-                    .collect();
+                let items = self.project_items();
                 self.pick(PickKind::Projects, items);
             }
             A::FindTable => {
-                let mut all: Vec<_> = self.cat.each_table().map(|(r, t)| (r, t.kind.clone())).collect();
-                all.sort_by_cached_key(|(r, _)| (std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.project != self.project, r.full()));
-                let items = all
-                    .into_iter()
-                    .enumerate()
-                    .map(|(id, (r, kind))| {
-                        let right = match self.cat.infos.get(&r) {
-                            Some(i) if i.previewable() => format!("{} rows · {}", util::short_count(i.rows), util::bytes(i.bytes)),
-                            _ => kind.to_lowercase().replace('_', " "),
-                        };
-                        let own = r.project == self.project;
-                        let label = if own { format!("{}.{}", r.dataset, r.table) } else { r.full() };
-                        PickItem { label, detail: r.full(), right, icon: if kind.contains("VIEW") { "◫" } else { "▦" }, id }
-                    })
-                    .collect();
+                let items = self.table_items();
                 self.pick(PickKind::Tables, items);
             }
             A::History => self.history_picker(""),
             A::TabList => {
-                let items = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        let detail = match &t.kind {
-                            TabKind::Query(q) => util::one_line(q.ed.text(), 80),
-                            TabKind::Table(t) => t.r.full(),
-                            _ => String::new(),
-                        };
-                        PickItem { label: format!("{} {}", i + 1, t.title), detail, icon: "▪", id: i, ..Default::default() }
-                    })
-                    .collect();
+                let items = self.tab_items();
                 self.pick(PickKind::Tabs, items);
                 let active = self.active;
                 if let Some(Overlay::Picker(p)) = &mut self.overlay {
@@ -347,12 +534,56 @@ impl App {
                 let items = f.fields.iter().enumerate().map(|(id, c)| PickItem { label: c.name.clone(), right: c.type_label(), icon: "│", id, ..Default::default() }).collect();
                 self.pick(PickKind::Columns, items);
             }
+            A::Next => self.do_next(),
+            A::WebConsole => self.open_web(),
+            A::Menu => self.open_menu(None),
+            A::Peek => match self.table_at_cursor() {
+                Some(r) => {
+                    self.fetch_table(&r, false);
+                    self.overlay = Some(Overlay::Peek(r));
+                }
+                None => self.toast(Tone::Info, "No table under the cursor"),
+            },
             A::Plan => {
                 if let Some(q) = self.q() {
                     q.show_plan = !q.show_plan;
                     q.plan_top = 0;
                     self.focus = Focus::Results;
                 }
+            }
+        }
+    }
+
+    /// Opens whatever is in front of the user in the Google Cloud console.
+    fn open_web(&mut self) {
+        let project = self.project.clone();
+        let node = (self.focus == Focus::Explorer).then(|| self.explorer.nodes.get(self.explorer.sel).cloned()).flatten();
+        let mut copied = false;
+        let url = match (node, &self.tabs[self.active].kind) {
+            (Some(Node::Table(r, ..)), _) => web::table(&project, &r),
+            (Some(Node::Dataset(p, d)), _) => web::table(&project, &TableRef::new(&p, &d, "")),
+            (Some(Node::Project(p)), _) => web::workspace(&p),
+            (_, TabKind::Table(t)) => web::table(&project, &t.r),
+            (_, TabKind::Jobs(j)) => j.current().map_or_else(|| web::workspace(&project), |j| web::job(&j.id)),
+            (_, TabKind::Query(q)) => match &q.job_id {
+                // The job shows exactly this query only until the text changes.
+                Some(j) if q.sql == q.statement_text() => web::job(j),
+                _ => {
+                    copied = !q.statement_text().trim().is_empty();
+                    if copied {
+                        util::copy(q.statement_text());
+                    }
+                    web::workspace(&q.project)
+                }
+            },
+            _ => web::workspace(&project),
+        };
+        match web::open(&url) {
+            Ok(()) if copied => self.toast(Tone::Good, "Opened the console. This query has not run, so its SQL is on your clipboard"),
+            Ok(()) => self.toast(Tone::Good, "Opened in the web console"),
+            Err(_) => {
+                util::copy(&url);
+                self.toast(Tone::Info, "No browser found, so the link was copied");
             }
         }
     }
@@ -370,23 +601,7 @@ impl App {
     }
 
     pub(super) fn history_picker(&mut self, query: &str) {
-        let items = self
-            .history
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| self.hist_all || h.project == self.project)
-            .map(|(id, h)| {
-                let sql = util::one_line(crate::sql::skip_comments(&h.sql), 4000);
-                let label = h.name.as_ref().map_or_else(|| sql.clone(), |n| format!("{n} · {sql}"));
-                PickItem {
-                    label,
-                    detail: String::new(),
-                    right: util::ago(h.at),
-                    icon: if h.starred { "★" } else if h.error.is_some() { "✗" } else { "·" },
-                    id,
-                }
-            })
-            .collect();
+        let items = self.history_items();
         self.pick(PickKind::History, items);
         if let Some(Overlay::Picker(p)) = &mut self.overlay
             && !query.is_empty()
@@ -473,7 +688,7 @@ impl App {
 
     // ---- overlays ------------------------------------------------------
 
-    fn overlay_key(&mut self, k: KeyEvent) {
+    pub(super) fn overlay_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(M::CONTROL);
         if k.code == K::Char('q') && ctrl {
             self.quit = true;
@@ -500,10 +715,14 @@ impl App {
                     K::Char('p' | 'k') if ctrl => p.step(-1),
                     K::PageDown => p.step(p.page as isize),
                     K::PageUp => p.step(-(p.page as isize)),
+                    // VS Code habits: `>` in any list finds commands.
+                    K::Char('>') if p.input.text.is_empty() && p.kind != PickKind::Anything => return self.omni(">", false),
+                    K::Backspace if p.input.text.is_empty() && p.kind != PickKind::Anything => return self.omni("", false),
+                    K::Enter if p.ex && self.ex(&p.input.text.clone()) => return,
                     K::Enter => {
                         let alt = !(k.modifiers & (M::ALT | M::SHIFT | M::CONTROL)).is_empty();
                         let hit = p.current().cloned();
-                        let kind = p.kind;
+                        let kind = if p.kind == PickKind::Anything { hit.as_ref().map_or(p.kind, |i| i.kind) } else { p.kind };
                         if let Some(i) = hit {
                             self.picked(kind, i, alt);
                         }
@@ -538,7 +757,7 @@ impl App {
                     }
                     K::Char('y') if ctrl => {
                         if let Some(i) = p.current() {
-                            let s = match p.kind {
+                            let s = match i.kind {
                                 PickKind::History => self.history[i.id].sql.clone(),
                                 PickKind::Tables => i.detail.clone(),
                                 _ => i.label.clone(),
@@ -651,6 +870,39 @@ impl App {
                 K::Char('q') | K::Enter => return,
                 _ => {}
             },
+            Overlay::Peek(r) => {
+                let r = r.clone();
+                match k.code {
+                    K::Enter => self.open_table(r, TablePage::Schema),
+                    K::Char('p') => self.open_table(r, TablePage::Preview),
+                    K::Char('s') => self.select_from(&r),
+                    _ => {}
+                }
+                return;
+            }
+            Overlay::Menu { items, sel, .. } => {
+                let n = items.len();
+                let go = match k.code {
+                    K::Down | K::Char('j') if !items.iter().any(|i| i.key == 'j') => {
+                        *sel = (*sel + 1) % n;
+                        None
+                    }
+                    K::Up | K::Char('k') if !items.iter().any(|i| i.key == 'k') => {
+                        *sel = (*sel + n - 1) % n;
+                        None
+                    }
+                    K::Enter => Some(*sel),
+                    K::Char(c) => match items.iter().position(|i| i.key == c) {
+                        Some(i) => Some(i),
+                        None => return,
+                    },
+                    _ => None,
+                };
+                if let Some(i) = go {
+                    let d = items[i].what.clone();
+                    return self.menu_do(d);
+                }
+            }
             Overlay::Help { top } => match k.code {
                 K::Down | K::Char('j') => *top += 1,
                 K::Up | K::Char('k') => *top = top.saturating_sub(1),
@@ -668,6 +920,8 @@ impl App {
 
     fn picked(&mut self, kind: PickKind, i: PickItem, alt: bool) {
         match kind {
+            PickKind::Anything => {}
+            PickKind::Next => self.do_next(),
             PickKind::Commands => self.act(SPECS[i.id].action),
             PickKind::Projects => self.set_project(&i.label),
             PickKind::Tabs => self.switch(i.id),
@@ -686,29 +940,39 @@ impl App {
                 if alt { self.insert_name(&r) } else { self.open_table(r, TablePage::Schema) }
             }
             PickKind::History => {
-                let h = self.history[i.id].clone();
-                // An empty tab is reused; anything else is left untouched.
-                let empty = self.q().is_some_and(|q| q.ed.text().trim().is_empty());
-                if empty && !alt {
-                    let q = self.q().unwrap();
-                    q.ed.set(&h.sql);
-                    q.project = h.project.clone();
-                } else {
-                    self.new_query(&h.sql, None);
-                    if let Some(q) = self.q() {
-                        q.project = h.project.clone();
-                    }
-                }
-                if let Some(n) = h.name {
-                    self.tab().title = n;
-                    if let Some(q) = self.q() {
-                        q.named = true;
-                    }
-                }
-                self.sync_project();
-                self.focus = Focus::Editor;
+                self.open_history(i.id, alt);
             }
         }
+    }
+
+    /// Reopens a past query ready to edit: long one-liners are laid out, and
+    /// the cursor waits on the first literal, the part that usually changes.
+    pub(super) fn open_history(&mut self, i: usize, new_tab: bool) {
+        let Some(h) = self.history.get(i).cloned() else { return };
+        let long = h.sql.lines().any(|l| util::width(l) > 90) && h.sql.len() < 20_000;
+        let sql = if long { crate::sql::format::format(h.sql.trim()).trim_end().to_string() } else { h.sql.trim_end().to_string() };
+        // An empty tab is reused; anything else is left untouched.
+        let empty = self.q().is_some_and(|q| q.ed.text().trim().is_empty());
+        if empty && !new_tab {
+            self.q().unwrap().ed.set(&sql);
+        } else {
+            self.new_query(&sql, None);
+        }
+        let on = self.cfg.vim;
+        if let Some(q) = self.q() {
+            q.project = h.project.clone();
+            q.named = h.name.is_some();
+            let lit = q.ed.toks().iter().find(|t| matches!(t.kind, crate::sql::Kind::Str | crate::sql::Kind::Number)).map_or(0, |t| t.start);
+            q.ed.go(lit, false);
+            if on {
+                q.ed.vim.mode = vim::Mode::Normal;
+            }
+        }
+        if let Some(n) = h.name {
+            self.tab().title = n;
+        }
+        self.sync_project();
+        self.focus = Focus::Editor;
     }
 
     fn submit(&mut self, kind: PromptKind, text: &str, back: bool) {
@@ -857,6 +1121,9 @@ impl App {
                     return util::copy(&s);
                 }
                 vim::Out::Search => return self.act(Action::Find),
+                vim::Out::Go(':') => return self.omni("", true),
+                vim::Out::Go('K') => return self.act(Action::Peek),
+                vim::Out::Go(c) => return self.go_to(c),
             }
         }
         let typing = q.ed.vim.typing();
@@ -901,7 +1168,6 @@ impl App {
             K::Char('u') if ctrl => q.ed.delete_to_start(),
             K::Char('f') if ctrl => return self.act(Action::Find),
             K::Char('h') if ctrl => return self.act(Action::Replace),
-            K::Char('n') if ctrl => _ = q.ed.find(false, false),
             // Ctrl+/ arrives as Ctrl+7 or Ctrl+_ in many terminals.
             K::Char('/' | '7' | '_') if ctrl => q.ed.toggle_comment(),
             K::Up if alt => q.ed.move_lines(false),
@@ -995,6 +1261,8 @@ impl App {
         match k.code {
             K::Down | K::Char('j') => step(e, 1),
             K::Up | K::Char('k') => step(e, -1),
+            K::Char('d') if k.modifiers.contains(M::CONTROL) => step(e, e.page as isize / 2),
+            K::Char('u') if k.modifiers.contains(M::CONTROL) => step(e, -(e.page as isize) / 2),
             K::PageDown => step(e, e.page as isize),
             K::PageUp => step(e, -(e.page as isize)),
             K::Home | K::Char('g') => e.sel = 0,
@@ -1012,7 +1280,7 @@ impl App {
                 }
                 return;
             }
-            K::Enter | K::Right | K::Char('l' | ' ') => return self.explorer_open(),
+            K::Enter | K::Right | K::Char('l') => return self.explorer_open(),
             K::Left | K::Char('h') => {
                 // From a child, jump to its parent; on a parent, collapse it.
                 let open = match &e.nodes.get(e.sel) {
@@ -1073,7 +1341,7 @@ impl App {
         self.peek_at = Some(Instant::now() + Duration::from_millis(90));
     }
 
-    fn explorer_open(&mut self) {
+    pub(super) fn explorer_open(&mut self) {
         match self.explorer.nodes.get(self.explorer.sel).cloned() {
             Some(Node::Table(r, ..)) => self.open_table(r, TablePage::Schema),
             Some(_) => self.toggle_node(None),
@@ -1085,17 +1353,8 @@ impl App {
     /// partitions whenever the table is partitioned.
     pub fn select_from(&mut self, r: &TableRef) {
         let mut sql = format!("SELECT\n  *\nFROM {}", r.sql(&self.project));
-        if let Some(i) = self.cat.infos.get(r)
-            && let Some((c, g)) = &i.partition
-        {
-            let ty = i.fields.iter().find(|f| f.name == *c).map_or(Ty::Timestamp, |f| f.ty);
-            let days = if g == "MONTH" || g == "YEAR" { 90 } else { 7 };
-            match ty {
-                Ty::Date => sql += &format!("\nWHERE {c} >= DATE_SUB(CURRENT_DATE(), INTERVAL {days} DAY)"),
-                Ty::Datetime => sql += &format!("\nWHERE {c} >= DATETIME_SUB(CURRENT_DATETIME(), INTERVAL {days} DAY)"),
-                Ty::Timestamp => sql += &format!("\nWHERE {c} >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {days} DAY)"),
-                _ => {}
-            }
+        if let Some((c, _)) = self.cat.infos.get(r).and_then(|i| super::next::recent(i)) {
+            sql += &format!("\nWHERE {c}");
         }
         sql += "\nLIMIT 1000";
         self.new_query(&sql, Some(r.table.clone()));
@@ -1139,6 +1398,8 @@ impl App {
             K::Char('3') => self.set_page(TablePage::Details),
             K::Down | K::Char('j') => t.sel += 1,
             K::Up | K::Char('k') => t.sel = t.sel.saturating_sub(1),
+            K::Char('d') if k.modifiers.contains(M::CONTROL) => t.sel += 10,
+            K::Char('u') if k.modifiers.contains(M::CONTROL) => t.sel = t.sel.saturating_sub(10),
             K::PageDown => t.sel += 20,
             K::PageUp => t.sel = t.sel.saturating_sub(20),
             K::Home | K::Char('g') => t.sel = 0,
@@ -1195,6 +1456,8 @@ impl App {
         match k.code {
             K::Down | K::Char('j') => step(j, 1),
             K::Up | K::Char('k') => step(j, -1),
+            K::Char('d') if k.modifiers.contains(M::CONTROL) => step(j, j.page as isize / 2),
+            K::Char('u') if k.modifiers.contains(M::CONTROL) => step(j, -(j.page as isize) / 2),
             K::PageDown => step(j, j.page as isize),
             K::PageUp => step(j, -(j.page as isize)),
             K::Home | K::Char('g') => step(j, isize::MIN / 2),
@@ -1283,6 +1546,13 @@ impl App {
         }
         let Some(g) = self.grid() else {
             match k.code {
+                K::Down | K::Char('j') => self.recent_sel = (self.recent_sel + 1).min(self.recent().len().saturating_sub(1)),
+                K::Up | K::Char('k') => self.recent_sel = self.recent_sel.saturating_sub(1),
+                K::Enter if self.q().is_some_and(|q| matches!(q.state, RunState::Idle)) => {
+                    if let Some(&i) = self.recent().get(self.recent_sel) {
+                        self.open_history(i, false);
+                    }
+                }
                 K::Esc | K::Char('i') | K::Enter => self.focus_main(),
                 K::Char('s') => {
                     if let TabKind::Table(t) = &self.tab().kind {
@@ -1323,7 +1593,18 @@ impl App {
             K::Char('>') => s.resize(3),
             K::Char('{') => s.shift_col(-1),
             K::Char('}') => s.shift_col(1),
-            K::Char(' ') => s.toggle_select(),
+            K::Char('m') => s.toggle_select(),
+            K::Char('V') => s.toggle_visual(),
+            K::Char('w') => s.move_col(1),
+            K::Char('b') => s.move_col(-1),
+            K::Char('^') => s.col = 0,
+            K::Char('H') => s.row = s.top,
+            K::Char('M') => s.row = (s.top + s.page / 2).min(s.rows.len().saturating_sub(1)),
+            K::Char('*') => {
+                s.search = s.cell().unwrap_or_default();
+                s.find(false, false);
+            }
+            K::Char('f') if ctrl => s.move_row(page),
             K::Char('a') => s.select_all(),
             K::Char('n') => _ = s.find(false, false),
             K::Char('N') => _ = s.find(true, false),
@@ -1340,7 +1621,7 @@ impl App {
             }
             K::Char('o') => {
                 if s.selected.is_empty() {
-                    return self.toast(Tone::Info, "Select rows with Space first");
+                    return self.toast(Tone::Info, "Select rows with V or m first");
                 }
                 self.derive(ops::only_selected);
             }
@@ -1366,19 +1647,40 @@ impl App {
             K::Esc => {
                 if depth > 1 {
                     g.sheets.pop();
-                } else if !s.selected.is_empty() {
+                } else if !s.selected.is_empty() || s.visual.is_some() {
                     s.selected.clear();
+                    s.visual = None;
                 } else {
                     self.focus_main();
                 }
             }
             _ => {}
         }
+        if let Some(g) = self.grid() {
+            g.top().extend_visual();
+        }
         self.maybe_more();
     }
 
+    /// Past queries listed on the start screen: starred first, then newest.
+    pub fn recent(&self) -> Vec<usize> {
+        let mine = |s: bool| self.history.iter().enumerate().filter(move |(_, h)| h.starred == s && h.error.is_none() && h.project == self.project).map(|x| x.0);
+        mine(true).take(5).chain(mine(false)).take(12).collect()
+    }
+
+    /// Click on a filter chip.
+    pub(super) fn drop_filter(&mut self, i: usize) {
+        if let Some(g) = self.grid() {
+            let s = g.top();
+            if i < s.filters.len() {
+                s.filters.remove(i);
+                s.rebuild();
+            }
+        }
+    }
+
     /// Drills into whatever the cursor is on.
-    fn grid_enter(&mut self) {
+    pub(super) fn grid_enter(&mut self) {
         let Some(g) = self.grid() else { return };
         let s = g.top();
         let Some(r) = s.cur() else { return };
@@ -1416,143 +1718,6 @@ impl App {
             text = serde_json::to_string_pretty(&v).unwrap_or(text);
         }
         self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
-    }
-
-    // ---- mouse ---------------------------------------------------------
-
-    fn mouse(&mut self, m: MouseEvent) {
-        let at = |a: &Self| a.hits.iter().rev().find(|(r, _)| r.contains((m.column, m.row).into())).cloned();
-        match m.kind {
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let d: isize = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
-                if let Some(o) = &mut self.overlay {
-                    match o {
-                        Overlay::Picker(p) => p.step(d.signum()),
-                        Overlay::Cell { top, .. } | Overlay::Help { top } => *top = top.saturating_add_signed(d),
-                        _ => {}
-                    }
-                    return;
-                }
-                match at(self).map(|h| h.1) {
-                    Some(Hit::Explorer(_) | Hit::ExplorerPane) => {
-                        let e = &mut self.explorer;
-                        e.sel = e.sel.saturating_add_signed(d).min(e.nodes.len().saturating_sub(1));
-                        self.peek_at = Some(Instant::now() + Duration::from_millis(120));
-                    }
-                    Some(Hit::EditorPane) => {
-                        if let Some(q) = self.q() {
-                            q.ed.vertical(d, false);
-                        }
-                    }
-                    Some(_) => {
-                        if let Some(g) = self.grid() {
-                            g.top().move_row(d);
-                            self.maybe_more();
-                        } else {
-                            match &mut self.tab().kind {
-                                TabKind::Jobs(j) => {
-                                    j.sel = j.sel.saturating_add_signed(d).min(j.view.len().saturating_sub(1));
-                                    self.detail_at = Some(Instant::now() + Duration::from_millis(200));
-                                }
-                                TabKind::Table(t) => t.sel = t.sel.saturating_add_signed(d),
-                                TabKind::Query(q) => q.plan_top = q.plan_top.saturating_add_signed(d),
-                                TabKind::File(_) => {}
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                let Some((r, h)) = at(self) else { return };
-                if self.overlay.is_some() {
-                    if let (Hit::PickItem(i), Some(Overlay::Picker(p))) = (h, &mut self.overlay) {
-                        p.sel = i;
-                        self.overlay_key(KeyEvent::from(K::Enter));
-                    }
-                    return;
-                }
-                match h {
-                    Hit::Tab(i) => self.switch(i),
-                    Hit::NewTab => self.act(Action::NewTab),
-                    Hit::Project => self.act(Action::Projects),
-                    Hit::Explorer(i) => {
-                        let again = self.focus == Focus::Explorer && self.explorer.sel == i;
-                        self.focus = Focus::Explorer;
-                        self.explorer.sel = i;
-                        if again || !matches!(self.explorer.nodes.get(i), Some(Node::Table(..))) {
-                            self.explorer_open();
-                        }
-                        self.peek_at = Some(Instant::now());
-                    }
-                    Hit::ExplorerPane => self.focus = Focus::Explorer,
-                    Hit::ResultsPane => self.focus = Focus::Results,
-                    Hit::EditorPane => {
-                        self.focus = Focus::Editor;
-                        self.place_cursor(r, m, false);
-                    }
-                    Hit::GridCell(row, col) => {
-                        self.focus = Focus::Results;
-                        if let Some(g) = self.grid() {
-                            let s = g.top();
-                            let again = s.row == row && s.col == col;
-                            s.row = row;
-                            s.col = col;
-                            if again {
-                                self.grid_enter();
-                            }
-                        }
-                    }
-                    Hit::GridHead(col) => {
-                        self.focus = Focus::Results;
-                        if let Some(g) = self.grid() {
-                            let s = g.top();
-                            s.col = col;
-                            let asc = s.src().is_some_and(|c| s.sorts == [(c, false)]);
-                            s.sort(asc, false);
-                        }
-                    }
-                    Hit::Job(i) => {
-                        self.focus = Focus::Results;
-                        if let TabKind::Jobs(j) = &mut self.tab().kind {
-                            j.sel = i;
-                            j.scroll = 0;
-                        }
-                        self.detail_at = Some(Instant::now());
-                    }
-                    Hit::TablePage(p) => {
-                        self.focus = Focus::Results;
-                        self.set_page(p);
-                    }
-                    Hit::PickItem(_) | Hit::Splitter => {}
-                }
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if self.overlay.is_some() {
-                    return;
-                }
-                let splitter = self.hits.iter().find(|h| h.1 == Hit::Splitter).map(|h| h.0);
-                if let Some(s) = splitter
-                    && m.row.abs_diff(s.y) <= 2
-                    && self.focus != Focus::Editor
-                {
-                    let h = self.area.height.saturating_sub(2).max(1);
-                    self.split = (m.row.saturating_sub(1) * 100 / h).clamp(15, 85);
-                } else if let Some((r, Hit::EditorPane)) = at(self) {
-                    self.place_cursor(r, m, true);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn place_cursor(&mut self, r: ratatui::layout::Rect, m: MouseEvent, select: bool) {
-        let Some(q) = self.q() else { return };
-        let line = (q.ed.top + (m.row - r.y) as usize).min(q.ed.line_count() - 1);
-        let p = q.ed.at_col(line, q.ed.left + (m.column - r.x) as usize);
-        q.ed.go(p, select);
-        q.popup = None;
-        q.ghost = None;
     }
 }
 

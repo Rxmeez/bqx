@@ -20,6 +20,7 @@ pub struct Config {
     /// Rows fetched automatically; scrolling or `L` loads more.
     pub autoload_rows: u64,
     pub theme: String,
+    /// Modal editing. New tabs start in insert mode either way.
     pub vim: bool,
     pub mouse: bool,
     /// Where exports are written.
@@ -62,7 +63,7 @@ impl Default for Config {
             max_gb_billed: 0.0,
             autoload_rows: 20_000,
             theme: "midnight".into(),
-            vim: false,
+            vim: true,
             mouse: true,
             export_dir: "~/Downloads".into(),
             ai: Ai::default(),

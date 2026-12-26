@@ -131,12 +131,17 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())).ok(),
             None => Some(rx.recv()?),
         };
+        // A timer fired: spinners and toasts need a frame.
+        app.redraw |= first.is_none();
         // Drain the queue so bursts of input or pages cost one redraw.
         for m in first.into_iter().chain(rx.try_iter().take(256)) {
             app.update(m);
         }
         app.tick();
-        draw(term, app)?;
+        if app.redraw {
+            draw(term, app)?;
+            app.redraw = false;
+        }
     }
     Ok(())
 }

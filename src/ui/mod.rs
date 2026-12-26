@@ -14,6 +14,7 @@ use crate::sql::{Kind, Token};
 use crate::util::{self, width};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use theme::Theme;
@@ -156,9 +157,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     top_bar(b, Rect { height: 1, ..area }, app);
     let body = Rect { y: area.y + 1, height: area.height - 2, ..area };
     let mut main = body;
-    if app.show_explorer && !(app.zoom && app.focus != Focus::Explorer) && area.width >= 70 {
-        let w = if app.zoom { body.width } else { (area.width / 4).clamp(26, 44) };
+    // A narrow terminal shows the explorer only while it is in use.
+    let room = area.width >= 100 || app.focus == Focus::Explorer;
+    if app.show_explorer && room && !(app.zoom && app.focus != Focus::Explorer) {
+        let w = if app.zoom { body.width } else { app.explorer_w.unwrap_or((area.width / 5).clamp(28, 44)).min(area.width / 2) };
         explorer::draw(b, Rect { width: w, ..body }, app);
+        app.hits.push((Rect { x: body.x + w, width: 1, ..body }, Hit::ExplorerEdge));
         main = Rect { x: body.x + w + 1, width: body.width.saturating_sub(w + 1), ..body };
     }
     let mut caret = None;
@@ -175,12 +179,81 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     status_bar(b, Rect { y: area.bottom() - 1, height: 1, ..area }, app);
+    if let Some(p) = app.prefix.clone().filter(|p| p.starts_with(' ')) {
+        key_guide(b, Rect { height: area.height - 1, ..area }, app, &p[1..]);
+    }
     if app.overlay.is_some() {
         caret = overlay::draw(b, area, app);
     }
     toast(b, area, app);
+    hover(b, app);
     if let Some(p) = caret {
         f.set_cursor_position(p);
+    }
+}
+
+/// Lights up whatever a click would act on.
+fn hover(b: &mut Buffer, app: &App) {
+    let Some((x, y)) = app.hover else { return };
+    let Some((r, h)) = app.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())) else { return };
+    let t = &app.theme;
+    match h {
+        Hit::EditorPane | Hit::ResultsPane | Hit::ExplorerPane | Hit::Card | Hit::GridCell(..) | Hit::Bar(_) => {}
+        Hit::Splitter | Hit::ExplorerEdge | Hit::HeadEdge(_) => {
+            for y in r.top()..r.bottom() {
+                for x in r.left()..r.right() {
+                    b[(x, y)].set_symbol(if *h == Hit::Splitter { "━" } else { "┃" }).set_fg(t.accent);
+                }
+            }
+        }
+        _ => {
+            for y in r.top()..r.bottom() {
+                for x in r.left()..r.right() {
+                    let c = &mut b[(x, y)];
+                    if c.bg == t.panel || c.bg == t.raised || c.bg == t.bg {
+                        c.set_bg(t.line);
+                    } else {
+                        c.modifier.insert(Modifier::UNDERLINED);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The keys that can follow Space, grouped like a menu.
+fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
+    use crate::app::action::{LEADERS, SPECS};
+    let t = app.theme.clone();
+    let mut v: Vec<(char, String, bool)> = vec![];
+    for s in SPECS.iter().filter(|s| !s.leader.is_empty() && s.leader.starts_with(typed)) {
+        let rest = &s.leader[typed.len()..];
+        let c = rest.chars().next().unwrap_or(' ');
+        if rest.chars().count() == 1 {
+            v.push((c, s.name.into(), false));
+        } else if !v.iter().any(|x| x.0 == c) {
+            let n = LEADERS.iter().find(|l| l.0 == c).map_or("", |l| l.1);
+            v.push((c, format!("{n} …"), true));
+        }
+    }
+    v.sort_by_key(|x| (!x.2, x.0.to_ascii_lowercase()));
+    let cw = 44;
+    let cols = (area.width.saturating_sub(4) / cw).max(1);
+    let rows = (v.len() as u16).div_ceil(cols);
+    let h = rows + 3;
+    let r = Rect { x: area.x, y: area.bottom().saturating_sub(h), width: area.width, height: h };
+    fill(b, r, t.raised);
+    for x in r.x..r.right() {
+        put(b, x, r.y, 1, "▔", t.s(t.accent).bg(t.raised));
+    }
+    let name = LEADERS.iter().find(|l| typed.starts_with(l.0)).map_or("", |l| l.1);
+    runs(b, r.x + 2, r.y + 1, r.right(), &[("Space ", t.bold(t.accent)), (typed, t.bold(t.accent)), (if name.is_empty() { "" } else { "  " }, t.s(t.dim)), (name, t.s(t.dim))]);
+    put_right(b, r.x + 30, r.right() - 2, r.y + 1, "Esc cancels", t.s(t.faint));
+    for (i, (c, n, group)) in v.iter().enumerate() {
+        let (cx, cy) = (r.x + 2 + (i as u16 / rows) * cw, r.y + 2 + i as u16 % rows);
+        let k = if *c == ' ' { "␣".to_string() } else { c.to_string() };
+        runs(b, cx, cy, (cx + cw - 1).min(r.right()), &[(&k, t.bold(if *group { t.accent2 } else { t.accent })), ("  ", Style::new()), (n, t.s(if *group { t.accent2 } else { t.text }))]);
+        app.hits.push((Rect { x: cx, y: cy, width: cw - 2, height: 1 }, Hit::Leader(*c)));
     }
 }
 
@@ -192,9 +265,9 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         (top, bottom) = (Rect::default(), r);
     } else if !app.zoom {
         // Until something has run, the editor gets most of the room.
-        let share = if has { app.split } else { 72 };
+        let share = if has || app.split_set { app.split } else { 60 };
         let mut h = r.height * share / 100;
-        if has {
+        if has && !app.split_set {
             // Short queries hand their unused lines to the results.
             let lines = app.q().map_or(0, |q| q.ed.line_count()).min(500) as u16;
             h = h.min((lines + 4).max(8));
@@ -275,6 +348,10 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         }
         let st = if i == app.active { t.bold(t.text).bg(t.panel) } else { t.s(t.dim) };
         put(b, x, r.y, w, l, st);
+        let shut = i == app.active && x + w + 2 <= right;
+        if shut {
+            put(b, x + w, r.y, 2, "× ", t.s(t.faint).bg(t.panel));
+        }
         if let (TabKind::Query(q), true) = (&app.tabs[i].kind, i == app.active) {
             let c = match q.state {
                 RunState::Done => Some(t.good),
@@ -287,6 +364,10 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
             }
         }
         app.hits.push((Rect { x, width: w, ..r }, Hit::Tab(i)));
+        if shut {
+            app.hits.push((Rect { x: x + w, width: 2, ..r }, Hit::CloseTab));
+            x += 2;
+        }
         x += w + 1;
     }
     if x + 3 < right {
@@ -298,8 +379,10 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
 fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme.clone();
     let mut x = r.x + 1;
+    let editing = app.focus == Focus::Editor;
     if let Some(q) = app.q()
         && q.ed.vim.on
+        && editing
     {
         let m = format!(" {} ", q.ed.vim.label());
         x = put(b, x, r.y, 10, &m, t.bold(t.bg).bg(t.accent2)) + 1;
@@ -320,8 +403,32 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         if x + w > right {
             break;
         }
+        if let Some((c, m)) = key_of(k) {
+            app.hits.push((Rect { x: x.saturating_sub(1), width: w, ..r }, Hit::Press(c, m)));
+        }
         x = runs(b, x, r.y, right, &[(k, t.s(t.accent)), (" ", Style::new()), (v, t.s(t.dim)), ("  ", Style::new())]);
     }
+}
+
+/// Reads a label such as `Ctrl+R`, `Enter` or `s/S` back into a key press.
+pub fn key_of(l: &str) -> Option<(KeyCode, KeyModifiers)> {
+    let (m, k) = match l.split_once('+').filter(|x| !x.1.is_empty()) {
+        Some(("Ctrl", k)) => (KeyModifiers::CONTROL, k),
+        Some(("Alt", k)) => (KeyModifiers::ALT, k),
+        _ => (KeyModifiers::NONE, l),
+    };
+    let c = match k {
+        "Enter" => KeyCode::Enter,
+        "Esc" => KeyCode::Esc,
+        "Tab" => KeyCode::Tab,
+        "Space" => KeyCode::Char(' '),
+        _ if k.len() > 1 && k.starts_with('F') => KeyCode::F(k[1..].parse().ok()?),
+        _ => {
+            let c = k.chars().next()?;
+            KeyCode::Char(if m.is_empty() { c } else { c.to_ascii_lowercase() })
+        }
+    };
+    Some((c, m))
 }
 
 /// The handful of keys most useful right now.
@@ -331,12 +438,15 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     }
     let depth = app.grid().map_or(0, |g| g.sheets.len());
     match (app.focus, &app.tabs[app.active].kind) {
-        (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Ctrl+O", "find table"), ("?", "keys")],
-        (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "commands"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
+        (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Space", "menu"), ("?", "keys")],
+        (Focus::Editor, TabKind::Query(q)) if !q.ed.vim.typing() => {
+            vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Esc", "results")]
+        }
+        (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "find anything"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
         _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("s/S", "sort"), ("f", "filter"), ("e", "export"), ("?", "keys")],
-        _ if depth == 1 => vec![("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("i", "profile"), ("e", "export"), ("p", "plan"), ("z", "zoom"), ("?", "keys")],
+        _ if depth == 1 => vec![("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("i", "profile"), ("e", "export"), ("V", "select"), ("Space", "menu"), ("?", "keys")],
         _ => vec![("Esc", "editor"), ("p", "plan"), ("?", "keys")],
     }
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl App {
-    fn spawn<F>(&self, f: impl FnOnce(std::sync::mpsc::Sender<Msg>) -> F)
+    pub(super) fn spawn<F>(&self, f: impl FnOnce(std::sync::mpsc::Sender<Msg>) -> F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -109,7 +109,7 @@ impl App {
         });
     }
 
-    fn opts(&self, params: Vec<Param>) -> RunOpts {
+    pub(super) fn opts(&self, params: Vec<Param>) -> RunOpts {
         let gb = self.cfg.max_gb_billed;
         RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then(|| (gb * (1u64 << 30) as f64) as u64) }
     }
@@ -205,6 +205,8 @@ impl App {
         q.state = RunState::Running { since: Instant::now(), job: None, cancel: false, progress: None };
         q.grid = None;
         q.job = None;
+        q.job_id = None;
+        q.follow = None;
         q.affected = None;
         q.show_plan = false;
         let (sql, project, params) = (q.sql.clone(), q.project.clone(), q.param_list());

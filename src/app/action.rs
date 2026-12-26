@@ -54,75 +54,96 @@ pub enum Action {
     GotoColumn,
     Plan,
     Quit,
+    /// Take the suggested next move.
+    Next,
+    WebConsole,
+    /// Actions for the thing under the cursor.
+    Menu,
+    Peek,
 }
+
+/// Names of the leader groups, for the key guide.
+pub const LEADERS: &[(char, &str)] = &[('f', "find"), ('q', "query"), ('d', "data"), ('a', "ask AI"), ('t', "tabs"), ('y', "copy"), ('u', "view")];
 
 pub struct Spec {
     pub action: Action,
     pub name: &'static str,
     pub key: &'static str,
+    /// Keys after Space, outside text entry.
+    pub leader: &'static str,
     pub group: &'static str,
 }
 
-const fn s(action: Action, name: &'static str, key: &'static str, group: &'static str) -> Spec {
-    Spec { action, name, key, group }
+const fn s(action: Action, name: &'static str, key: &'static str, leader: &'static str, group: &'static str) -> Spec {
+    Spec { action, name, key, leader, group }
 }
 
 use Action as A;
 pub const SPECS: &[Spec] = &[
-    s(A::Run, "Run statement or selection", "Ctrl+Enter / F5", "Query"),
-    s(A::Cancel, "Cancel running query", "Ctrl+X in results", "Query"),
-    s(A::History, "Search query history", "Ctrl+R", "Query"),
-    s(A::Ask, "Ask local AI to write a query", "Ctrl+L", "Query"),
-    s(A::Fix, "Fix query error with local AI", "", "Query"),
-    s(A::Explain, "Explain query with local AI", "", "Query"),
-    s(A::Format, "Format SQL", "Alt+F / F8", "Query"),
-    s(A::ExpandStar, "Expand SELECT * into columns", "F9", "Query"),
-    s(A::OpenTableAtCursor, "Open table under cursor", "F4", "Query"),
-    s(A::Save, "Save query with a name", "Ctrl+S", "Query"),
-    s(A::Complete, "Suggest completions", "Ctrl+Space", "Query"),
-    s(A::Find, "Find in query", "Ctrl+F", "Query"),
-    s(A::Replace, "Replace all in query", "Ctrl+H", "Query"),
-    s(A::Comment, "Toggle comment", "Ctrl+/", "Query"),
-    s(A::CopySql, "Copy whole query", "", "Query"),
-    s(A::Projects, "Switch project", "Ctrl+P", "Navigate"),
-    s(A::FindTable, "Find table", "Ctrl+O", "Navigate"),
-    s(A::Jobs, "Job history", "F3", "Navigate"),
-    s(A::TabList, "Switch tab", "Ctrl+G", "Navigate"),
-    s(A::NextTab, "Next tab", "Ctrl+PgDn / ]", "Navigate"),
-    s(A::PrevTab, "Previous tab", "Ctrl+PgUp / [", "Navigate"),
-    s(A::NewTab, "New query tab", "Ctrl+T", "Navigate"),
-    s(A::CloseTab, "Close tab", "Ctrl+W", "Navigate"),
-    s(A::ReopenTab, "Reopen closed tab", "Alt+T", "Navigate"),
-    s(A::RenameTab, "Rename tab", "F2", "Navigate"),
-    s(A::CycleFocus, "Next pane", "F6 / Tab", "Navigate"),
-    s(A::FocusExplorer, "Focus explorer", "Ctrl+E", "Navigate"),
-    s(A::FocusEditor, "Focus editor", "", "Navigate"),
-    s(A::FocusResults, "Focus results", "Esc in editor", "Navigate"),
-    s(A::ToggleExplorer, "Show or hide explorer", "Ctrl+B", "View"),
-    s(A::Zoom, "Zoom current pane", "F7 / z", "View"),
-    s(A::Theme, "Change theme", "", "View"),
-    s(A::ToggleVim, "Toggle vim keys", "", "View"),
-    s(A::ToggleGhost, "Toggle AI ghost text", "", "View"),
-    s(A::Refresh, "Refresh metadata", "r", "View"),
-    s(A::Export, "Export results to CSV, Parquet or JSON", "e", "Results"),
-    s(A::LoadAll, "Load all rows", "L", "Results"),
-    s(A::Freq, "Frequency table of column", "F", "Results"),
-    s(A::Group, "Group by pinned columns", "A", "Results"),
-    s(A::Describe, "Describe all columns", "D", "Results"),
-    s(A::Profile, "Column profile panel", "i", "Results"),
-    s(A::GotoColumn, "Go to column", "c", "Results"),
-    s(A::Plan, "Query plan and job details", "p", "Results"),
-    s(A::CopyTsv, "Copy rows as TSV (for Sheets)", "Y", "Results"),
-    s(A::CopyMarkdown, "Copy rows as Markdown", "", "Results"),
-    s(A::CopyJson, "Copy rows as JSON", "", "Results"),
-    s(A::CopyIn, "Copy column as SQL IN (…) list", "", "Results"),
-    s(A::Palette, "Command palette", "Ctrl+K", "App"),
-    s(A::Help, "Keyboard shortcuts", "F1 / ?", "App"),
-    s(A::Quit, "Quit", "Ctrl+Q", "App"),
+    s(A::Run, "Run statement or selection", "Ctrl+Enter / F5", "r", "Query"),
+    s(A::Cancel, "Cancel running query", "Ctrl+X in results", "x", "Query"),
+    s(A::Next, "Take the suggested next move", "Ctrl+N", "n", "Query"),
+    s(A::WebConsole, "Open in the Google Cloud console", "gx", "o", "Navigate"),
+    s(A::Peek, "Peek at the table under the cursor", "K", "k", "Query"),
+    s(A::Menu, "Actions for the item under the cursor", "right click", "m", "App"),
+    s(A::History, "Search query history", "Ctrl+R", "fh", "Query"),
+    s(A::Ask, "Ask local AI to write a query", "Ctrl+L", "aa", "Query"),
+    s(A::Fix, "Fix query error with local AI", "", "af", "Query"),
+    s(A::Explain, "Explain query with local AI", "", "ae", "Query"),
+    s(A::Format, "Format SQL", "Alt+F / F8", "qf", "Query"),
+    s(A::ExpandStar, "Expand SELECT * into columns", "F9", "qe", "Query"),
+    s(A::OpenTableAtCursor, "Open table under cursor", "gd / F4", "qt", "Query"),
+    s(A::Save, "Save query with a name", "Ctrl+S", "qs", "Query"),
+    s(A::Complete, "Suggest completions", "Ctrl+Space", "", "Query"),
+    s(A::Find, "Find in query", "Ctrl+F", "q/", "Query"),
+    s(A::Replace, "Replace all in query", "Ctrl+H", "qr", "Query"),
+    s(A::Comment, "Toggle comment", "Ctrl+/", "qc", "Query"),
+    s(A::CopySql, "Copy whole query", "", "qy", "Query"),
+    s(A::Projects, "Switch project", "Ctrl+P", "fp", "Navigate"),
+    s(A::FindTable, "Find table", "Ctrl+O", "ft", "Navigate"),
+    s(A::Jobs, "Job history", "F3", "j", "Navigate"),
+    s(A::TabList, "Switch tab", "Ctrl+G", "fb", "Navigate"),
+    s(A::NextTab, "Next tab", "gt / ]", "tl", "Navigate"),
+    s(A::PrevTab, "Previous tab", "gT / [", "th", "Navigate"),
+    s(A::NewTab, "New query tab", "Ctrl+T", "tn", "Navigate"),
+    s(A::CloseTab, "Close tab", ":q / F10", "tc", "Navigate"),
+    s(A::ReopenTab, "Reopen closed tab", "Alt+T", "tu", "Navigate"),
+    s(A::RenameTab, "Rename tab", "F2", "tr", "Navigate"),
+    s(A::CycleFocus, "Next pane", "F6 / Tab", "", "Navigate"),
+    s(A::FocusExplorer, "Focus explorer", "Ctrl+E", "e", "Navigate"),
+    s(A::FocusEditor, "Focus editor", "", "", "Navigate"),
+    s(A::FocusResults, "Focus results", "Esc in editor", "", "Navigate"),
+    s(A::ToggleExplorer, "Show or hide explorer", "Ctrl+B", "ue", "View"),
+    s(A::Zoom, "Zoom current pane", "F7 / z", "uz", "View"),
+    s(A::Theme, "Change theme", "", "ut", "View"),
+    s(A::ToggleVim, "Toggle vim keys", "", "uv", "View"),
+    s(A::ToggleGhost, "Toggle AI ghost text", "", "ug", "View"),
+    s(A::Refresh, "Refresh metadata", "r", "ur", "View"),
+    s(A::Export, "Export results to CSV, Parquet or JSON", "e", "de", "Results"),
+    s(A::LoadAll, "Load all rows", "L", "dl", "Results"),
+    s(A::Freq, "Frequency table of column", "F", "df", "Results"),
+    s(A::Group, "Group by pinned columns", "A", "dg", "Results"),
+    s(A::Describe, "Describe all columns", "D", "dd", "Results"),
+    s(A::Profile, "Column profile panel", "i", "dp", "Results"),
+    s(A::GotoColumn, "Go to column", "c", "dc", "Results"),
+    s(A::Plan, "Query plan and job details", "p", "di", "Results"),
+    s(A::CopyTsv, "Copy rows as TSV (for Sheets)", "Y", "yt", "Results"),
+    s(A::CopyMarkdown, "Copy rows as Markdown", "", "ym", "Results"),
+    s(A::CopyJson, "Copy rows as JSON", "", "yj", "Results"),
+    s(A::CopyIn, "Copy column as SQL IN (…) list", "", "yi", "Results"),
+    s(A::Palette, "Find anything", "Ctrl+K / Ctrl+Shift+P / :", " ", "App"),
+    s(A::Help, "Keyboard shortcuts", "F1 / ?", "?", "App"),
+    s(A::Quit, "Quit", "Ctrl+Q", "Q", "App"),
 ];
 
 /// Keys that act on the grid or explorer cursor rather than as commands.
 pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
+    ("Vim", "Space", "Every command, one key at a time"),
+    ("Vim", "Ctrl+W h j k l", "Move between panes"),
+    ("Vim", ":42 :w :q :qa :%s/a/b", "Command line"),
+    ("Vim", "U", "Redo (Ctrl+R searches history)"),
+    ("Vim", ".", "Repeat the last change"),
+    ("Vim", "ciw da( yip >> gcc", "Operators and text objects"),
     ("Editing", "Tab", "Accept suggestion, or indent"),
     ("Editing", "→ at end of line", "Accept ghost text"),
     ("Editing", "Alt+→", "Accept one word of ghost text"),
@@ -130,8 +151,8 @@ pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
     ("Editing", "Ctrl+D", "Duplicate line"),
     ("Editing", "Ctrl+Z / Ctrl+Y", "Undo / redo"),
     ("Editing", "Ctrl+C / X / V", "Copy / cut / paste (whole line without a selection)"),
-    ("Grid", "h j k l, arrows", "Move"),
-    ("Grid", "g / G", "First / last row"),
+    ("Grid", "h j k l, w b, 0 $", "Move"),
+    ("Grid", "gg / G", "First / last row"),
     ("Grid", "Enter", "Inspect cell; in a frequency table, filter by it"),
     ("Grid", "s / S", "Sort ascending / descending (Alt adds a key)"),
     ("Grid", "f", "Filter column: text, >10, !=x, null"),
@@ -143,7 +164,7 @@ pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
     ("Grid", "{ }", "Move column left / right"),
     ("Grid", "(", "Expand STRUCT into columns"),
     ("Grid", "v", "View row vertically"),
-    ("Grid", "Space / a", "Select row / all"),
+    ("Grid", "V / m / a", "Select a range / one row / all"),
     ("Grid", "o", "Open selected rows as a sheet"),
     ("Grid", "y", "Copy cell"),
     ("Grid", "q", "Back to previous sheet"),
@@ -158,3 +179,19 @@ pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
     ("Jobs", "Enter", "Open query in a new tab"),
     ("Jobs", "x", "Cancel job"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leader_keys_are_unambiguous() {
+        for a in SPECS.iter().filter(|a| !a.leader.is_empty()) {
+            let clash = SPECS.iter().filter(|b| b.leader.starts_with(a.leader)).count();
+            assert_eq!(clash, 1, "Space {} ({})", a.leader, a.name);
+            if a.leader.len() > 1 {
+                assert!(LEADERS.iter().any(|l| a.leader.starts_with(l.0)), "{}", a.leader);
+            }
+        }
+    }
+}

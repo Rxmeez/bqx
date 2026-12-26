@@ -3,7 +3,7 @@ use super::*;
 use crate::bq::client::FirstPage;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 struct Rig {
     app: App,
@@ -16,7 +16,7 @@ impl Rig {
     fn new(w: u16, h: u16) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut app = App::new(Config { project: Some("p".into()), ..Default::default() }, Store::memory().unwrap(), rt.handle().clone(), tx).unwrap();
+        let mut app = App::new(Config { project: Some("p".into()), vim: false, ..Default::default() }, Store::memory().unwrap(), rt.handle().clone(), tx).unwrap();
         app.project = "p".into();
         app.q().unwrap().project = "p".into();
         app.cat.projects = vec!["p".into()];
@@ -237,7 +237,11 @@ fn survives_random_input() {
         for i in 0..4000 {
             let ch = (b' ' + next(95) as u8) as char;
             let special = [KeyCode::Esc, KeyCode::Tab, KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right, KeyCode::Backspace, KeyCode::PageDown, KeyCode::Home];
-            match next(12) {
+            match next(14) {
+                12 => {
+                    let k = [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Down(MouseButton::Right), MouseEventKind::Drag(MouseButton::Left), MouseEventKind::ScrollDown, MouseEventKind::Moved];
+                    r.mouse(k[next(5)], next(100) as u16, next(30) as u16);
+                }
                 0 => r.key(special[next(9)], [KeyModifiers::NONE, KeyModifiers::ALT, KeyModifiers::SHIFT][next(3)]),
                 // Everything except quit and the clipboard.
                 1 => r.ctrl(['k', 'p', 'o', 'r', 't', 'g', 'b', 'e', 'f', 'a', 'z', 'd', 'u', 'h'][next(14)]),
@@ -357,4 +361,155 @@ fn late_reply_after_cancel_is_ignored() {
     r.key(KeyCode::F(5), KeyModifiers::NONE);
     r.answer(5, 5);
     assert!(r.screen().contains("5 rows"), "the tab can run again at once");
+}
+
+impl Rig {
+    fn vim() -> Self {
+        let mut r = Self::new(140, 40);
+        r.app.act(Action::ToggleVim);
+        r
+    }
+    fn click(&mut self, b: MouseButton, h: &Hit) {
+        self.screen();
+        let r = self.app.hits.iter().rev().find(|x| x.1 == *h).unwrap_or_else(|| panic!("{h:?} is not on screen")).0;
+        self.mouse(MouseEventKind::Down(b), r.x, r.y);
+        self.mouse(MouseEventKind::Up(b), r.x, r.y);
+    }
+    fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) {
+        self.app.update(Msg::Input(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })));
+    }
+    fn with_rows(n: i64) -> Self {
+        let mut r = Self::new(140, 40);
+        r.typed("select * from shop.orders");
+        r.dry(10, vec![]);
+        r.key(KeyCode::F(5), KeyModifiers::NONE);
+        r.answer(n, n as u64);
+        r.key(KeyCode::Esc, KeyModifiers::NONE);
+        r
+    }
+}
+
+#[test]
+fn vim_habits_work() {
+    let mut r = Rig::vim();
+    r.typed("iselect a, bb from t");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("0wciwx");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("ww.");
+    assert_eq!(r.text(), "select x, x from t", ". repeats a change with its typed text");
+    r.typed("uU");
+    assert_eq!(r.text(), "select x, x from t");
+    r.ctrl('w');
+    assert_eq!(r.app.tabs.len(), 1);
+    r.typed("j");
+    assert_eq!(r.app.focus, Focus::Results);
+    r.ctrl('w');
+    r.typed("k:tabnew\n");
+    assert_eq!(r.app.tabs.len(), 2);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("gT");
+    assert_eq!(r.app.active, 0);
+    r.typed(":%s/x/yy\n");
+    assert_eq!(r.text(), "select yy, yy from t");
+    r.typed(" tn");
+    assert_eq!(r.app.tabs.len(), 3, "Space t n");
+    // Typing in insert mode is never a command.
+    r.typed("a b:c g");
+    assert_eq!(r.text(), "a b:c g");
+    r.ctrl('w');
+    assert_eq!(r.text(), "a b:c ");
+}
+
+#[test]
+fn one_box_finds_everything() {
+    let mut r = Rig::new(140, 40);
+    r.app.update(Msg::Imported("p".into(), vec![Job { kind: "QUERY".into(), sql: "select margin from x".into(), created: 5, ..Default::default() }]));
+    r.key(KeyCode::Char('P'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+    r.typed("margin");
+    assert!(r.screen().contains("select margin"));
+    r.ctrl('u');
+    r.typed("@custom\n");
+    assert!(matches!(&r.app.tab().kind, TabKind::Table(t) if t.r.table == "customers"));
+    r.ctrl('p');
+    r.typed(">theme");
+    assert!(r.screen().contains("Change theme"), "> reaches commands from any list");
+}
+
+#[test]
+fn mouse_reaches_everything() {
+    let mut r = Rig::with_rows(200);
+    r.click(MouseButton::Right, &Hit::GridCell(1, 1));
+    assert!(r.screen().contains("Keep only this value"));
+    r.click(MouseButton::Left, &Hit::PickItem(0));
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 133, "kept Rome");
+    r.click(MouseButton::Left, &Hit::Filter(0));
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 200);
+    // The view scrolls; the cursor only follows to stay on screen.
+    r.click(MouseButton::Left, &Hit::GridCell(9, 0));
+    let at = r.app.hits.iter().find(|h| h.1 == Hit::GridCell(5, 0)).unwrap().0;
+    r.mouse(MouseEventKind::ScrollDown, at.x, at.y);
+    let s = r.app.grid().unwrap().top();
+    assert_eq!((s.top, s.row), (3, 9));
+    // A fast drag keeps hold of the divider.
+    r.screen();
+    let d = r.app.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
+    r.mouse(MouseEventKind::Down(MouseButton::Left), d.x + 5, d.y);
+    r.mouse(MouseEventKind::Drag(MouseButton::Left), d.x + 5, 30);
+    r.mouse(MouseEventKind::Up(MouseButton::Left), d.x + 5, 30);
+    r.screen();
+    let d = r.app.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
+    assert!((29..=31).contains(&d.y), "{}", d.y);
+    r.click(MouseButton::Left, &Hit::CloseTab);
+    assert_eq!(r.text(), "");
+}
+
+#[test]
+fn suggestions_are_proven_before_they_show() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select * from shop.orders where day > 1");
+    r.dry(10 << 30, vec![]);
+    assert!(r.app.next.is_none(), "already filtered");
+    r.ctrl('u');
+    r.typed("select * from shop.orders");
+    r.dry(10 << 30, vec![]);
+    let key = |r: &mut Rig| r.app.next_key;
+    assert!(!r.screen().contains("Ctrl+N "), "hidden until a dry run accepts it");
+    let k = key(&mut r);
+    r.app.update(Msg::NextProof { key: k, bytes: Some(1 << 20) });
+    let s = r.screen();
+    assert!(s.contains("Only the last 7 days") && s.contains("$0.061 → <$0.001"), "{s}");
+    r.ctrl('n');
+    assert_eq!(r.text(), "select * from shop.orders\nwhere day >= timestamp_sub(current_timestamp(), interval 7 day)");
+}
+
+#[test]
+fn past_queries_open_ready_to_edit() {
+    let mut r = Rig::new(140, 40);
+    let sql = "select city, count(*) as n, sum(amount) as total from shop.orders where city = 'Oslo' and amount > 10 group by city order by n desc";
+    r.app.update(Msg::Imported("p".into(), vec![Job { kind: "QUERY".into(), sql: sql.into(), created: 5, ..Default::default() }]));
+    r.ctrl('r');
+    r.typed("oslo\n");
+    let q = r.app.q().unwrap();
+    assert!(q.ed.line_count() > 5 && q.ed.text()[q.ed.cur..].starts_with("'Oslo'"), "{}", q.ed.text());
+}
+
+#[test]
+fn invented_names_are_not_suggested() {
+    let mut r = Rig::new(120, 40);
+    r.typed("select * from shop.orders where ");
+    let ok = |r: &mut Rig, g: &str| plausible(&r.app.tabs[0].kind.query().unwrap().ed, g, "p", &r.app.cat);
+    assert!(ok(&mut r, "city = 'x' and lower(city) = 'y' limit 5"));
+    assert!(!ok(&mut r, "created_at > 1"));
+    assert!(!starts_sane("selct 1 frm x"));
+}
+
+#[test]
+fn a_restored_empty_tab_accepts_typing() {
+    let mut r = Rig::vim();
+    r.app.save_tabs();
+    r.app.tabs.clear();
+    r.app.restore(SavedTab { title: "query 1".into(), sql: String::new(), cursor: 0, project: "p".into() });
+    r.typed("select 1");
+    assert_eq!(r.text(), "select 1");
 }

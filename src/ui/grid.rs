@@ -24,17 +24,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
     let mid = r.y + r.height / 2;
     match &q.state {
         RunState::Idle => {
-            title(b, r, &t, "RESULTS", focused);
-            let rows = [("Ctrl+Enter", "run the statement under the cursor"), ("Ctrl+R", "search every query you have run"), ("Ctrl+O", "jump to any table"), ("Ctrl+K", "all commands")];
-            let y0 = mid.saturating_sub(2).max(r.y + 1);
-            for (i, (k, v)) in rows.iter().enumerate() {
-                let y = y0 + i as u16;
-                if y < r.bottom() {
-                    let x = r.x + (r.width.saturating_sub(48)) / 2;
-                    put_right(b, x, x + 11, y, k, t.s(t.accent));
-                    put(b, x + 13, y, 40, v, t.s(t.dim));
-                }
-            }
+            start(b, r, app, focused);
         }
         RunState::Running { since, progress, cancel, .. } => {
             title(b, r, &t, "RUNNING", focused);
@@ -75,8 +65,14 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
                 y += 1;
             }
             if y + 1 < r.bottom() {
-                let fix = if app.ask_ready { "Ctrl+K then “fix” repairs it with the local model" } else { "The failing token is underlined in the editor" };
-                put(b, r.x + 4, y + 1, r.width - 5, fix, t.s(t.dim));
+                match app.next.as_ref().filter(|n| n.ready) {
+                    Some(n) => {
+                        let l = format!(" Ctrl+N  {} ", n.label);
+                        let e = put(b, r.x + 4, y + 1, r.width - 5, &l, t.bold(t.bg).bg(t.accent2));
+                        app.hits.push((Rect { x: r.x + 4, y: y + 1, width: e - r.x - 4, height: 1 }, Hit::Do(crate::app::Action::Next)));
+                    }
+                    None => _ = put(b, r.x + 4, y + 1, r.width - 5, "The failing token is underlined in the editor", t.s(t.dim)),
+                }
             }
         }
         RunState::Done if q.grid.is_none() => {
@@ -89,6 +85,51 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             put(b, r.x + (r.width.saturating_sub(width(&s) as u16)) / 2, mid, r.width, &s, t.bold(t.good));
         }
         RunState::Done => draw(b, r, app, "RESULTS", false),
+    }
+}
+
+/// Before anything has run: past queries one key away.
+fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
+    let t = app.theme.clone();
+    let recent = app.recent();
+    if recent.is_empty() {
+        title(b, r, &t, "RESULTS", focused);
+        let rows = [("Ctrl+Enter", "run the statement under the cursor"), ("Ctrl+O", "jump to any table"), ("Ctrl+K", "find anything")];
+        for (i, (k, v)) in rows.iter().enumerate() {
+            let (x, y) = (r.x + r.width.saturating_sub(48) / 2, r.y + r.height / 2 + i as u16);
+            if y < r.bottom() {
+                put_right(b, x, x + 11, y, k, t.s(t.accent));
+                put(b, x + 13, y, 40, v, t.s(t.dim));
+            }
+        }
+        return;
+    }
+    let x = title(b, r, &t, "RECENT QUERIES", focused);
+    put_right(b, x, r.right() - 2, r.y, "Ctrl+R searches all of them", t.s(t.faint));
+    app.recent_sel = app.recent_sel.min(recent.len() - 1);
+    let usd = app.cfg.usd_per_tib;
+    for (n, &i) in recent.iter().enumerate() {
+        let y = r.y + 1 + n as u16;
+        if y >= r.bottom() {
+            break;
+        }
+        let h = &app.history[i];
+        let line = Rect { x: r.x, y, width: r.width, height: 1 };
+        if focused && n == app.recent_sel {
+            fill(b, line, t.sel);
+        }
+        put(b, r.x + 2, y, 1, if h.starred { "★" } else { "·" }, t.s(if h.starred { t.warn } else { t.faint }));
+        let cost = if h.bytes > 0 { util::usd(util::cost(h.bytes as u64, usd)) } else { String::new() };
+        let e = put_right(b, r.x + 4, r.right() - 2, y, &format!("{cost:>8} {:>8}", util::ago(h.at)), t.s(t.dim));
+        let room = e.saturating_sub(r.x + 5);
+        let s = util::one_line(crate::sql::skip_comments(&h.sql), room as usize);
+        let toks = crate::sql::lex(&s);
+        let sx = match &h.name {
+            Some(m) => put(b, r.x + 4, y, room / 3, m, t.bold(t.text)) + 2,
+            None => r.x + 4,
+        };
+        sql_line(b, sx, y, e.saturating_sub(sx + 1), &t, &s, &toks, 0, s.len(), 0);
+        app.hits.push((line, Hit::Recent(i)));
     }
 }
 
@@ -136,9 +177,11 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         cx = runs(b, cx, r.y, right, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
     }
     let s = g.top();
-    for f in &s.filters {
-        let l = format!(" {} ", util::fit(&f.label(&s.frame), 30));
+    let mut chips = vec![];
+    for (i, f) in s.filters.iter().enumerate() {
+        let l = format!(" {} × ", util::fit(&f.label(&s.frame), 30));
         if cx + (width(&l) as u16) < right {
+            chips.push((Rect { x: cx, y: r.y, width: width(&l) as u16, height: 1 }, Hit::Filter(i)));
             cx = put(b, cx, r.y, right - cx, &l, t.s(t.warn).bg(t.raised)) + 1;
         }
     }
@@ -151,6 +194,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         body.width -= w;
         profile(b, Rect { x: body.right(), width: w, ..body }, &t, g);
     }
+    app.hits.extend(chips);
     table(b, body, app, focused);
 }
 
@@ -211,7 +255,8 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             let e = put(b, x, r.y, w, &nm, hst);
             put(b, e + 1, r.y, (x + w).saturating_sub(e + 1), &tail, tst);
         }
-        hits.push((Rect { x, y: r.y, width: w + 2, height: 1 }, Hit::GridHead(ci)));
+        hits.push((Rect { x, y: r.y, width: w + 1, height: 1 }, Hit::GridHead(ci)));
+        hits.push((Rect { x: x + w, y: r.y, width: 2, height: 1 }, Hit::HeadEdge(ci)));
         // Cells
         for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
             let i = s.top + row;
@@ -289,6 +334,9 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         put(b, r.x + gutter, r.y + 2, r.width.saturating_sub(gutter), m, t.s(t.dim));
     }
     scrollbar(b, Rect { y: r.y + 1, height: h as u16, ..r }, &t, s.top, s.rows.len());
+    if s.rows.len() > h {
+        hits.push((Rect { x: r.right() - 1, y: r.y + 1, width: 1, height: h as u16 }, Hit::Bar(Pane::Grid)));
+    }
     app.hits.extend(hits);
 }
 

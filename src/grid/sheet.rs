@@ -126,6 +126,8 @@ pub struct Sheet {
     pub sorts: Vec<(usize, bool)>,
     pub filters: Vec<Filter>,
     pub selected: HashSet<u32>,
+    /// Row where `V` started; moving selects everything in between.
+    pub visual: Option<usize>,
     pub row: usize,
     /// Index into the visible columns.
     pub col: usize,
@@ -153,6 +155,7 @@ impl Sheet {
             sorts: vec![],
             filters: vec![],
             selected: HashSet::new(),
+            visual: None,
             row: 0,
             col: 0,
             top: 0,
@@ -237,6 +240,7 @@ impl Sheet {
     pub fn rebuild(&mut self) {
         let keep = self.cur();
         self.rows = self.matching(0);
+        self.visual = None;
         let f = self.frame.clone();
         if !self.sorts.is_empty() {
             let keys: Vec<_> = self.sorts.iter().map(|&(c, d)| (&f.cols[c], d, f.numeric_text(c))).collect();
@@ -392,6 +396,17 @@ impl Sheet {
                 self.selected.insert(r);
             }
             self.move_row(1);
+        }
+    }
+
+    pub fn toggle_visual(&mut self) {
+        self.visual = if self.visual.is_some() { None } else { Some(self.row) };
+    }
+
+    pub fn extend_visual(&mut self) {
+        if let Some(a) = self.visual {
+            let (a, z) = (a.min(self.row), a.max(self.row));
+            self.selected = self.rows.iter().take(z + 1).skip(a).copied().collect();
         }
     }
 

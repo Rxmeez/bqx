@@ -1,0 +1,405 @@
+//! Mouse input. Views record what each region means in `App::hits`; everything
+//! here works from that map, so nothing needs to know the layout.
+use super::overlay::*;
+use super::state::*;
+use super::{Action, App};
+use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind as E};
+use ratatui::layout::Rect;
+use std::time::{Duration, Instant};
+
+/// What a held button is moving. Captured on press, so a fast pointer that
+/// leaves the thin handle keeps dragging it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Drag {
+    Split,
+    Explorer,
+    /// Visible column, the pointer's start and the width it had.
+    Column(usize, u16, u16),
+    Text(Rect),
+    /// Scrollbar track.
+    Bar(Rect, Pane),
+}
+
+const DOUBLE: Duration = Duration::from_millis(400);
+
+impl App {
+    fn hit(&self, x: u16, y: u16) -> Option<(Rect, Hit)> {
+        self.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())).cloned()
+    }
+
+    pub(super) fn mouse(&mut self, m: MouseEvent) {
+        let (x, y) = (m.column, m.row);
+        match m.kind {
+            E::Moved => {
+                let old = self.hover.and_then(|(x, y)| self.hit(x, y));
+                self.hover = Some((x, y));
+                // Repaint only when the pointer reaches something else.
+                self.redraw = old != self.hit(x, y);
+            }
+            E::ScrollDown | E::ScrollUp if m.modifiers.contains(M::SHIFT) => self.wheel_x(if m.kind == E::ScrollDown { 1 } else { -1 }),
+            E::ScrollRight => self.wheel_x(1),
+            E::ScrollLeft => self.wheel_x(-1),
+            E::ScrollDown => self.wheel(x, y, 3),
+            E::ScrollUp => self.wheel(x, y, -3),
+            E::Down(b) => {
+                let prefix = self.prefix.take();
+                if let (Some(p), Some((_, Hit::Leader(c)))) = (prefix, self.hit(x, y)) {
+                    self.prefix = Some(p);
+                    return self.key(KeyEvent::from(K::Char(c)));
+                }
+                let now = Instant::now();
+                let twice = self.click.is_some_and(|(t, cx, cy)| now - t < DOUBLE && (cx, cy) == (x, y));
+                self.click = (!twice).then_some((now, x, y));
+                self.press(b, m, twice);
+            }
+            E::Drag(MouseButton::Left) => self.dragged(m),
+            E::Up(_) => self.drag = None,
+            E::Drag(_) => {}
+        }
+    }
+
+    fn wheel_x(&mut self, d: isize) {
+        if self.overlay.is_none()
+            && let Some(g) = self.grid()
+        {
+            g.top().move_col(d);
+        }
+    }
+
+    /// Scrolls the view under the pointer; a cursor moves only to stay visible.
+    fn wheel(&mut self, x: u16, y: u16, d: isize) {
+        let slide = |top: &mut usize, sel: &mut usize, page: usize, n: usize| {
+            *top = top.saturating_add_signed(d).min(n.saturating_sub(page));
+            *sel = (*sel).clamp(*top, (*top + page.max(1) - 1).min(n.saturating_sub(1)).max(*top));
+        };
+        if let Some(o) = &mut self.overlay {
+            match o {
+                Overlay::Picker(p) => {
+                    let n = p.view.len();
+                    slide(&mut p.top, &mut p.sel, p.page, n);
+                }
+                Overlay::Cell { top, .. } | Overlay::Help { top } => *top = top.saturating_add_signed(d),
+                _ => {}
+            }
+            return;
+        }
+        match self.hit(x, y).map(|h| h.1) {
+            Some(Hit::Explorer(_) | Hit::ExplorerPane | Hit::Bar(Pane::Explorer)) => {
+                let e = &mut self.explorer;
+                let n = e.nodes.len();
+                slide(&mut e.top, &mut e.sel, e.page, n);
+                self.peek_at = Some(Instant::now() + Duration::from_millis(120));
+            }
+            Some(Hit::EditorPane | Hit::Bar(Pane::Editor)) => {
+                if let Some(q) = self.q() {
+                    q.ed.wheel(d);
+                }
+            }
+            Some(_) => {
+                if let Some(g) = self.grid() {
+                    let s = g.top();
+                    let n = s.rows.len();
+                    slide(&mut s.top, &mut s.row, s.page, n);
+                    self.maybe_more();
+                    return;
+                }
+                match &mut self.tab().kind {
+                    TabKind::Jobs(j) => {
+                        let n = j.view.len();
+                        slide(&mut j.top, &mut j.sel, j.page, n);
+                        let end = j.top + j.page + 20 >= n && j.next.is_some();
+                        self.detail_at = Some(Instant::now() + Duration::from_millis(200));
+                        if end {
+                            self.jobs_page(true);
+                        }
+                    }
+                    TabKind::Table(t) => t.sel = t.sel.saturating_add_signed(d),
+                    TabKind::Query(q) => q.plan_top = q.plan_top.saturating_add_signed(d),
+                    TabKind::File(_) => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn press(&mut self, b: MouseButton, m: MouseEvent, twice: bool) {
+        let at = self.hit(m.column, m.row);
+        if self.overlay.is_some() {
+            match at {
+                Some((_, Hit::PickItem(i))) => {
+                    match &mut self.overlay {
+                        Some(Overlay::Picker(p)) => p.sel = i,
+                        Some(Overlay::Menu { sel, .. }) => *sel = i,
+                        _ => {}
+                    }
+                    self.overlay_key(KeyEvent::from(K::Enter));
+                }
+                Some((_, Hit::Press(k, mods))) => self.overlay_key(KeyEvent::new(k, mods)),
+                Some((_, Hit::Format(i))) => {
+                    if let Some(Overlay::Export { format, .. }) = &self.overlay {
+                        for _ in 0..(i + 3 - *format) % 3 {
+                            self.overlay_key(KeyEvent::from(K::Tab));
+                        }
+                    }
+                }
+                Some((_, Hit::Rows(want))) => {
+                    if let Some(Overlay::Export { all, .. }) = &mut self.overlay {
+                        *all = want;
+                    }
+                }
+                Some((_, Hit::Card)) => {}
+                // Clicking beside a dialog closes it, like everywhere else.
+                _ => {
+                    self.overlay_key(KeyEvent::from(K::Esc));
+                    if b == MouseButton::Right {
+                        self.press(b, m, false);
+                    }
+                }
+            }
+            return;
+        }
+        let Some((r, h)) = at else { return };
+        if b == MouseButton::Middle {
+            if let Hit::Tab(i) = h {
+                self.switch(i);
+                self.close_tab();
+            }
+            return;
+        }
+        let right = b == MouseButton::Right;
+        match h {
+            Hit::Tab(i) => self.switch(i),
+            Hit::CloseTab => return self.close_tab(),
+            Hit::NewTab => return self.act(Action::NewTab),
+            Hit::Project => return self.act(Action::Projects),
+            Hit::Do(a) => return self.act(a),
+            Hit::Recent(i) => return self.open_history(i, false),
+            Hit::Press(k, mods) => return self.key(KeyEvent::new(k, mods)),
+            Hit::Explorer(i) => {
+                self.focus = Focus::Explorer;
+                self.explorer.sel = i;
+                self.peek_at = Some(Instant::now());
+                if !right {
+                    // Folders open on one click, tables on two.
+                    let table = matches!(self.explorer.nodes.get(i), Some(Node::Table(..)));
+                    if table == twice {
+                        self.explorer_open();
+                    }
+                    return;
+                }
+            }
+            Hit::ExplorerPane => self.focus = Focus::Explorer,
+            Hit::ResultsPane => self.focus = Focus::Results,
+            Hit::ExplorerEdge => return self.drag = Some(Drag::Explorer),
+            Hit::Splitter => return self.drag = Some(Drag::Split),
+            Hit::Bar(p) => {
+                self.drag = Some(Drag::Bar(r, p));
+                return self.dragged(m);
+            }
+            Hit::EditorPane => {
+                self.focus = Focus::Editor;
+                if right && self.q().is_some_and(|q| q.ed.selection().is_some()) {
+                    return self.open_menu(Some((m.column, m.row)));
+                }
+                self.place_cursor(r, m, false);
+                if twice && let Some(q) = self.q() {
+                    let w = q.ed.word_at(q.ed.cur);
+                    q.ed.go(w.start, false);
+                    q.ed.go(w.end, true);
+                }
+                self.drag = Some(Drag::Text(r));
+            }
+            Hit::GridCell(row, col) => {
+                self.focus = Focus::Results;
+                if let Some(g) = self.grid() {
+                    let s = g.top();
+                    if m.modifiers.contains(M::SHIFT) {
+                        s.visual.get_or_insert(s.row);
+                    } else if !right {
+                        s.visual = None;
+                    }
+                    (s.row, s.col) = (row, col);
+                    s.extend_visual();
+                    if twice {
+                        return self.grid_enter();
+                    }
+                }
+            }
+            Hit::HeadEdge(col) => {
+                if let Some(g) = self.grid() {
+                    let s = g.top();
+                    let i = s.visible()[col];
+                    if twice {
+                        s.col = col;
+                        return s.toggle_width();
+                    }
+                    let w = s.cols[i].width;
+                    self.drag = Some(Drag::Column(col, m.column, w));
+                }
+                return;
+            }
+            Hit::GridHead(col) => {
+                self.focus = Focus::Results;
+                let Some(g) = self.grid() else { return };
+                let s = g.top();
+                s.col = col;
+                if !right {
+                    let asc = s.src().is_some_and(|c| s.sorts == [(c, false)]);
+                    return self.key(KeyEvent::from(K::Char(if asc { 'S' } else { 's' })));
+                }
+            }
+            Hit::Filter(i) => return self.drop_filter(i),
+            Hit::Job(i) => {
+                self.focus = Focus::Results;
+                if let TabKind::Jobs(j) = &mut self.tab().kind {
+                    j.sel = i;
+                    j.scroll = 0;
+                }
+                self.detail_at = Some(Instant::now());
+                if twice {
+                    return self.key(KeyEvent::from(K::Enter));
+                }
+            }
+            Hit::TablePage(p) => {
+                self.focus = Focus::Results;
+                return self.set_page(p);
+            }
+            Hit::PickItem(_) | Hit::Leader(_) | Hit::Card | Hit::Format(_) | Hit::Rows(_) => {}
+        }
+        if right {
+            self.open_menu(Some((m.column, m.row)));
+        }
+    }
+
+    fn dragged(&mut self, m: MouseEvent) {
+        match self.drag {
+            Some(Drag::Split) => {
+                let h = self.area.height.saturating_sub(2).max(1);
+                self.split = (m.row.saturating_sub(1) * 100 / h).clamp(12, 88);
+                self.split_set = true;
+            }
+            Some(Drag::Explorer) => self.explorer_w = Some(m.column.saturating_sub(self.area.x).clamp(18, (self.area.width / 2).max(18))),
+            Some(Drag::Column(col, x0, w)) => {
+                if let Some(g) = self.grid() {
+                    let s = g.top();
+                    if let Some(&i) = s.visible().get(col) {
+                        s.cols[i].width = (w as i32 + m.column as i32 - x0 as i32).clamp(3, 300) as u16;
+                        s.cols[i].base = s.cols[i].width;
+                    }
+                }
+            }
+            Some(Drag::Text(r)) => {
+                let m = MouseEvent { column: m.column.clamp(r.x, r.right() - 1), row: m.row.clamp(r.y, r.bottom() - 1), ..m };
+                self.place_cursor(r, m, true);
+            }
+            Some(Drag::Bar(r, p)) => {
+                let at = |n: usize| (m.row.saturating_sub(r.y) as usize).min(r.height as usize - 1) * n.saturating_sub(1) / (r.height as usize - 1).max(1);
+                match p {
+                    Pane::Explorer => self.explorer.sel = at(self.explorer.nodes.len()),
+                    Pane::Editor => {
+                        if let Some(q) = self.q() {
+                            let l = at(q.ed.line_count());
+                            let p = q.ed.line(l).start;
+                            q.ed.go(p, false);
+                        }
+                    }
+                    Pane::Grid => {
+                        if let Some(g) = self.grid() {
+                            let s = g.top();
+                            s.row = at(s.rows.len());
+                            self.maybe_more();
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn place_cursor(&mut self, r: Rect, m: MouseEvent, select: bool) {
+        let Some(q) = self.q() else { return };
+        let line = (q.ed.top + (m.row - r.y) as usize).min(q.ed.line_count() - 1);
+        let p = q.ed.at_col(line, q.ed.left + (m.column - r.x) as usize);
+        q.ed.go(p, select);
+        q.popup = None;
+        q.ghost = None;
+    }
+
+    /// Actions for the focused item. `at` is the pointer; without it the menu
+    /// opens beside the cursor.
+    pub fn open_menu(&mut self, at: Option<(u16, u16)>) {
+        use MenuDo::{Act, Key};
+        let mut v: Vec<(&'static str, char, MenuDo)> = vec![];
+        let sel = self.explorer.sel;
+        let mut want = None;
+        match (self.focus, &self.tabs[self.active].kind) {
+            (Focus::Explorer, _) => {
+                want = Some(Hit::Explorer(sel));
+                match self.explorer.nodes.get(sel) {
+                    Some(Node::Table(..)) => {
+                        v.extend([("Open", 'l', Key('l')), ("Preview rows (free)", 'p', Key('p')), ("Query recent rows", 's', Key('s'))]);
+                        v.extend([("Insert name into query", 't', Key('t')), ("Copy name", 'y', Key('y'))]);
+                    }
+                    Some(_) => v.extend([("Expand or collapse", 'l', Key('l')), ("Use this project", 'u', Key('u')), ("Copy name", 'y', Key('y'))]),
+                    None => {}
+                }
+                v.push(("Open in web console", 'o', Act(Action::WebConsole)));
+                v.push(("Refresh", 'r', Key('r')));
+            }
+            (Focus::Editor, TabKind::Query(_)) => v.extend([
+                ("Run", 'r', Act(Action::Run)),
+                ("Format", 'f', Act(Action::Format)),
+                ("Expand *", 'e', Act(Action::ExpandStar)),
+                ("Peek at table", 'k', Act(Action::Peek)),
+                ("Open table", 'd', Act(Action::OpenTableAtCursor)),
+                ("Ask the local model", 'a', Act(Action::Ask)),
+                ("Copy query", 'y', Act(Action::CopySql)),
+                ("Open in web console", 'o', Act(Action::WebConsole)),
+            ]),
+            (_, TabKind::Jobs(j)) => {
+                want = Some(Hit::Job(j.sel));
+                v.extend([("Open query in a new tab", 'l', MenuDo::Key('\n')), ("Copy query", 'y', Key('y')), ("Copy job ID", 'i', Key('i'))]);
+                v.push(("Open in web console", 'o', Act(Action::WebConsole)));
+                if j.current().is_some_and(|j| j.running()) {
+                    v.push(("Cancel job", 'x', Key('x')));
+                }
+            }
+            _ => {
+                if let Some(g) = self.grid() {
+                    let s = g.top();
+                    want = Some(Hit::GridCell(s.row, s.col));
+                    v.extend([
+                        ("Keep only this value", '=', Key('=')),
+                        ("Exclude this value", '-', Key('-')),
+                        ("Filter column…", 'f', Key('f')),
+                        ("Sort ascending", 's', Key('s')),
+                        ("Sort descending", 'S', Key('S')),
+                        ("Count values", 'F', Key('F')),
+                        ("Group by this column", 'A', Key('A')),
+                        ("Pin column", 'P', Key('P')),
+                        ("Hide column", 'x', Key('x')),
+                        ("View row", 'v', Key('v')),
+                        ("Copy cell", 'y', Key('y')),
+                        ("Export…", 'e', Key('e')),
+                    ]);
+                } else {
+                    v.push(("Open in web console", 'o', Act(Action::WebConsole)));
+                }
+            }
+        }
+        let (x, y) = at.unwrap_or_else(|| {
+            let near = self.hits.iter().find(|h| Some(&h.1) == want.as_ref()).map(|h| (h.0.x + h.0.width.min(12), h.0.y + 1));
+            near.unwrap_or((self.area.width / 3, self.area.height / 3))
+        });
+        let items = v.into_iter().map(|(label, key, what)| MenuItem { label, key, what }).collect();
+        self.overlay = Some(Overlay::Menu { x, y, items, sel: 0 });
+    }
+
+    pub(super) fn menu_do(&mut self, d: MenuDo) {
+        match d {
+            MenuDo::Act(a) => self.act(a),
+            MenuDo::Key('\n') => self.pane_key(KeyEvent::from(K::Enter)),
+            MenuDo::Key(c) => self.pane_key(KeyEvent::from(K::Char(c))),
+        }
+    }
+}

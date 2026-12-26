@@ -134,6 +134,13 @@ def main():
             app.pump(0.15)
         elif op == "wait":
             app.pump(float(arg))
+        elif op in ("click", "rclick", "hover"):
+            x, y = (int(v) + 1 for v in arg.split(","))
+            b = {"click": 0, "rclick": 2, "hover": 35}[op]
+            os.write(app.fd, f"\x1b[<{b};{x};{y}M".encode())
+            if op != "hover":
+                os.write(app.fd, f"\x1b[<{b};{x};{y}m".encode())
+            app.pump(0.15)
         elif op == "until":
             app.until(arg)
         elif op == "shot":

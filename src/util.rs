@@ -208,6 +208,9 @@ pub fn contains_ci(hay: &str, lower: &str) -> bool {
 
 /// System clipboard, or OSC 52 so copying still works over SSH.
 pub fn copy(text: &str) {
+    if cfg!(test) {
+        return;
+    }
     use std::io::Write;
     let remote = std::env::var_os("SSH_CONNECTION").is_some();
     if !remote && arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok() {

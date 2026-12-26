@@ -78,6 +78,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
         }
     }
     scrollbar(b, Rect { y, height: h as u16, ..r }, &t, e.top, e.nodes.len());
+    if e.nodes.len() > h {
+        app.hits.push((Rect { x: r.right() - 1, y, width: 1, height: h as u16 }, Hit::Bar(Pane::Explorer)));
+    }
+    let e = &app.explorer;
     if e.nodes.is_empty() && flat {
         put(b, r.x + 2, y, r.width - 2, "No tables match", t.s(t.dim));
     }
@@ -95,7 +99,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
 }
 
 /// Size, freshness and first columns of the table under the cursor.
-fn quick_look(b: &mut Buffer, r: Rect, t: &Theme, i: &TableInfo) {
+pub fn quick_look(b: &mut Buffer, r: Rect, t: &Theme, i: &TableInfo) {
     let mut y = r.y;
     let stat = if i.previewable() { format!("{} rows · {}", util::short_count(i.rows), util::bytes(i.bytes)) } else { i.kind.to_lowercase().replace('_', " ") };
     let x = put(b, r.x, y, r.width, &stat, t.bold(t.text));

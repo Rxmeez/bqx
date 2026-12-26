@@ -1,6 +1,6 @@
 //! Modal surfaces: pickers, prompts and dialogs.
 use super::action::Action;
-use crate::bq::types::{Param, Ty};
+use crate::bq::types::{Param, TableRef, Ty};
 use crate::export::Format;
 use crate::util::Fuzzy;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -70,8 +70,12 @@ impl Input {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PickKind {
+    /// Everything at once; each item carries its own kind.
+    Anything,
+    Next,
+    #[default]
     Commands,
     Projects,
     Tables,
@@ -90,6 +94,7 @@ pub struct PickItem {
     pub icon: &'static str,
     /// Meaning depends on the picker: an index or database id.
     pub id: usize,
+    pub kind: PickKind,
 }
 
 pub struct Picker {
@@ -100,29 +105,43 @@ pub struct Picker {
     pub sel: usize,
     pub top: usize,
     pub page: usize,
+    /// Opened with `:`, so ex commands such as `42` or `wq` work.
+    pub ex: bool,
     fuzzy: Fuzzy,
 }
 
 impl Picker {
     pub fn new(kind: PickKind, items: Vec<PickItem>) -> Self {
-        let mut p = Self { kind, input: Input::default(), items, view: vec![], sel: 0, top: 0, page: 10, fuzzy: Fuzzy::default() };
+        let mut p = Self { kind, input: Input::default(), items, view: vec![], sel: 0, top: 0, page: 10, ex: false, fuzzy: Fuzzy::default() };
         p.refresh();
         p
     }
     pub fn refresh(&mut self) {
-        self.view.clear();
+        let text = self.input.text.trim();
         // Queries are long enough for scattered letters to match nearly all of
         // them, so whole words win, newest first. Fuzzy only rescues typos.
-        if self.kind == PickKind::History {
-            let words: Vec<String> = self.input.text.split_whitespace().map(str::to_lowercase).collect();
-            let hit = |i: &PickItem| {
-                let l = i.label.to_lowercase();
-                words.iter().all(|w| l.contains(w.as_str()))
+        let hits = |items: &[PickItem], text: &str| -> Vec<usize> {
+            let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
+            let hit = |i: &PickItem| words.iter().all(|w| crate::util::contains_ci(&i.label, w));
+            (0..items.len()).filter(|&i| items[i].kind == PickKind::History && hit(&items[i])).collect()
+        };
+        if self.kind == PickKind::Anything {
+            let (only, rest) = match text.chars().next() {
+                Some('>') => (Some(PickKind::Commands), text[1..].trim()),
+                Some('@') => (Some(PickKind::Tables), text[1..].trim()),
+                Some('#') => (Some(PickKind::History), text[1..].trim()),
+                _ => (None, text),
             };
-            self.view = (0..self.items.len()).filter(|&i| hit(&self.items[i])).collect();
-        }
-        if self.view.is_empty() {
-            self.view = self.fuzzy.rank(&self.input.text, self.items.iter().map(|i| i.label.as_str()));
+            let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k)).collect();
+            self.view = self.fuzzy.rank(rest, pool.iter().map(|&i| self.items[i].label.as_str())).into_iter().map(|n| pool[n]).collect();
+            if only.is_none_or(|k| k == PickKind::History) && (only.is_some() || rest.len() > 1) {
+                self.view.extend(hits(&self.items, rest));
+            }
+        } else {
+            self.view = if self.kind == PickKind::History { hits(&self.items, text) } else { vec![] };
+            if self.view.is_empty() {
+                self.view = self.fuzzy.rank(text, self.items.iter().map(|i| i.label.as_str()));
+            }
         }
         self.sel = 0;
         self.top = 0;
@@ -162,6 +181,23 @@ pub enum Overlay {
     Confirm { title: String, body: Vec<String>, yes: Action },
     Cell { title: String, text: String, sql: bool, top: usize },
     Help { top: usize },
+    /// A table's columns, shown over the query.
+    Peek(TableRef),
+    /// Actions for the thing under the pointer or cursor.
+    Menu { x: u16, y: u16, items: Vec<MenuItem>, sel: usize },
+}
+
+pub struct MenuItem {
+    pub label: &'static str,
+    pub key: char,
+    pub what: MenuDo,
+}
+
+#[derive(Clone, Debug)]
+pub enum MenuDo {
+    Act(Action),
+    /// Pressed in the focused pane.
+    Key(char),
 }
 
 pub const PARAM_TYPES: &[Ty] = &[Ty::String, Ty::Int, Ty::Float, Ty::Bool, Ty::Date, Ty::Datetime, Ty::Timestamp, Ty::Time, Ty::Numeric, Ty::Bytes];

@@ -25,6 +25,12 @@ pub struct Vim {
     reg: String,
     linewise: bool,
     last_find: Option<(char, char)>,
+    /// Keys of the command being typed, and the last one that changed text.
+    rec: String,
+    last: Option<(String, Option<String>)>,
+    /// Where the current insertion started, when a command began it.
+    ins_at: Option<usize>,
+    replaying: bool,
 }
 
 pub enum Out {
@@ -33,6 +39,8 @@ pub enum Out {
     Pass,
     Yank(String),
     Search,
+    /// A command for the application: `gt`, `gT`, `gd`, `gx`, `K` or `:`.
+    Go(char),
 }
 
 impl Vim {
@@ -50,6 +58,10 @@ impl Vim {
             Mode::VisualLine => "V-LINE",
         }
     }
+    /// In the middle of a command such as `d` or `3f`.
+    pub fn busy(&self) -> bool {
+        self.op.is_some() || self.pend.is_some()
+    }
     fn reset(&mut self) {
         self.count = None;
         self.op = None;
@@ -64,6 +76,11 @@ impl Editor {
                 return Out::Pass;
             }
             let was_insert = self.vim.mode == Mode::Insert;
+            if let (true, Some(a)) = (was_insert, self.vim.ins_at.take())
+                && let Some(s) = self.text.get(a..self.cur)
+            {
+                self.vim.last = Some((std::mem::take(&mut self.vim.rec), Some(s.to_string())));
+            }
             self.vim.mode = Mode::Normal;
             self.vim.reset();
             self.anchor = None;
@@ -87,9 +104,45 @@ impl Editor {
         if k.modifiers.contains(KeyModifiers::ALT) {
             return Out::Pass;
         }
+        let fresh = !self.vim.busy() && self.vim.count.is_none();
+        if c == '.' && fresh && self.vim.mode == Mode::Normal {
+            self.repeat();
+            return Out::Handled;
+        }
+        if fresh {
+            self.vim.rec.clear();
+        }
+        let (visual, v0) = (self.vim.visual(), self.version);
+        self.vim.rec.push(c);
         let out = self.command(c);
         self.clamp();
+        if !visual && !self.vim.replaying && !self.vim.busy() && self.vim.count.is_none() {
+            if self.vim.mode == Mode::Insert {
+                self.vim.ins_at = Some(self.cur);
+            } else if self.version != v0 && !matches!(c, 'u' | 'U') {
+                self.vim.last = Some((self.vim.rec.clone(), None));
+            }
+        }
         out
+    }
+
+    /// `.`: runs the last change again, including what was typed after it.
+    fn repeat(&mut self) {
+        let Some((keys, typed)) = self.vim.last.clone() else { return };
+        self.vim.replaying = true;
+        for c in keys.chars() {
+            self.command(c);
+        }
+        if let Some(s) = typed {
+            if self.vim.mode == Mode::Insert {
+                self.insert(&s);
+                self.cur = self.prev(self.cur);
+            }
+            self.vim.mode = Mode::Normal;
+        }
+        self.vim.reset();
+        self.clamp();
+        self.vim.replaying = false;
     }
 
     /// Normal mode never rests past the last character of a line.
@@ -206,6 +259,8 @@ impl Editor {
                 }
             }
             'u' => (0..n).for_each(|_| self.undo()),
+            'U' => (0..n).for_each(|_| self.redo()),
+            'K' | ':' => return Out::Go(c),
             'J' => {
                 if l.end < self.text.len() {
                     let nx = self.line(self.line_of(cur) + 1);
@@ -245,6 +300,10 @@ impl Editor {
                 self.vim.reset();
                 self.vim.mode = Mode::Normal;
                 self.anchor = None;
+            }
+            ('g', 't' | 'T' | 'd' | 'x') => {
+                self.vim.reset();
+                return Out::Go(c);
             }
             ('f' | 't' | 'F' | 'T', _) => {
                 self.vim.last_find = Some((p, c));

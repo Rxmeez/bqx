@@ -507,6 +507,17 @@ impl Editor {
         hit.is_some()
     }
 
+    /// Moves the view by `d` lines; the cursor follows only to stay visible.
+    pub fn wheel(&mut self, d: isize) {
+        let n = self.line_count();
+        self.top = self.top.saturating_add_signed(d).min(n.saturating_sub(self.page));
+        let l = self.line_of(self.cur);
+        let to = l.clamp(self.top, (self.top + self.page - 1).min(n - 1).max(self.top));
+        if to != l {
+            self.vertical(to as isize - l as isize, false);
+        }
+    }
+
     pub fn scroll(&mut self, h: usize, w: usize) {
         self.page = h.max(1);
         let l = self.line_of(self.cur);

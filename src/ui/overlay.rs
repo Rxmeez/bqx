@@ -44,7 +44,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
     let mut o = app.overlay.take()?;
     let small = matches!(&o, Overlay::Prompt { kind: PromptKind::Find | PromptKind::Replace | PromptKind::SearchGrid | PromptKind::Filter, .. });
     // Live search and theme preview need the page behind them in full colour.
-    let live = small || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
+    let live = small || matches!(&o, Overlay::Menu { .. }) || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
     if !live {
         shade(b, &t);
     }
@@ -86,15 +86,20 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         Overlay::Export { format, all, can_all, path, view_rows, total } => {
             let r = card(b, area, &t, 78, if *can_all { 10 } else { 8 });
+            app.hits.push((r, Hit::Card));
             put(b, r.x + 2, r.y + 1, r.width - 4, "Export", t.bold(t.text));
             let mut x = r.x + 2;
             for (i, f) in Overlay::formats().iter().enumerate() {
                 let st = if i == *format { t.bold(t.bg).bg(t.accent) } else { t.s(t.dim).bg(t.panel) };
-                x = put(b, x, r.y + 3, 12, &format!(" {} ", f.ext()), st) + 1;
+                let l = format!(" {} ", f.ext());
+                app.hits.push((Rect { x, y: r.y + 3, width: width(&l) as u16, height: 1 }, Hit::Format(i)));
+                x = put(b, x, r.y + 3, 12, &l, st) + 1;
             }
             put(b, x + 1, r.y + 3, 12, "Tab", t.s(t.faint));
             let mut y = r.y + 5;
             if *can_all {
+                app.hits.push((Rect { y, height: 1, ..r }, Hit::Rows(true)));
+                app.hits.push((Rect { y: y + 1, height: 1, ..r }, Hit::Rows(false)));
                 for (on, l) in [(*all, format!("All {} rows, streamed from BigQuery (free)", util::count(*total))), (!*all, format!("Current view, {} rows as filtered and sorted", util::count(*view_rows as u64)))] {
                     put(b, r.x + 2, y, r.width - 4, &format!("{} {l}", if on { "●" } else { "○" }), t.s(if on { t.text } else { t.dim }));
                     y += 1;
@@ -103,7 +108,40 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
             let c = field(b, Rect { x: r.x + 2, y, width: r.width - 4, height: 1 }, &t, path, true);
             put(b, r.x + 2, y + 1, r.width - 4, if *can_all { "Enter: export   Tab: format   ↑↓: rows   Esc: cancel" } else { "Enter: export   Tab: format   Esc: cancel" }, t.s(t.dim));
+            app.hits.push((Rect { x: r.x + 2, y: y + 1, width: 13, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             Some(c)
+        }
+        Overlay::Peek(tr) => {
+            let r = card(b, area, &t, 64, 26);
+            put(b, r.x + 2, r.y + 1, r.width - 4, &format!("{}.{}", tr.dataset, tr.table), t.bold(t.accent));
+            let inner = Rect { x: r.x + 2, y: r.y + 3, width: r.width - 4, height: r.height - 5 };
+            match app.cat.infos.get(tr) {
+                Some(i) => explorer::quick_look(b, inner, &t, i),
+                None => _ = put(b, inner.x, inner.y, inner.width, "Loading columns", t.s(t.dim)),
+            }
+            put(b, r.x + 2, r.bottom() - 1, r.width - 4, "Enter: open   p: preview   s: query it   Esc: close", t.s(t.dim));
+            app.hits.push((r, Hit::Card));
+            None
+        }
+        Overlay::Menu { x, y, items, sel } => {
+            let w = items.iter().map(|i| width(i.label)).max().unwrap_or(10) as u16 + 8;
+            let h = items.len() as u16 + 2;
+            let r = Rect { x: (*x).min(area.right().saturating_sub(w)), y: (*y).min(area.bottom().saturating_sub(h)), width: w, height: h };
+            fill(b, r, t.raised);
+            app.hits.push((r, Hit::Card));
+            for x in r.x..r.right() {
+                put(b, x, r.y, 1, "▔", t.s(t.accent).bg(t.raised));
+            }
+            for (i, it) in items.iter().enumerate() {
+                let line = Rect { y: r.y + 1 + i as u16, height: 1, ..r };
+                if i == *sel {
+                    fill(b, line, t.sel);
+                }
+                put(b, r.x + 2, line.y, w - 6, it.label, t.s(t.text));
+                put_right(b, r.x + 2, r.right() - 2, line.y, &it.key.to_string(), t.s(t.accent));
+                app.hits.push((line, Hit::PickItem(i)));
+            }
+            None
         }
         Overlay::Confirm { title, body, .. } => {
             let lines: Vec<String> = body.iter().flat_map(|l| wrap(l, 56)).collect();
@@ -112,6 +150,9 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             for (i, l) in lines.iter().enumerate() {
                 put(b, r.x + 2, r.y + 2 + i as u16, r.width - 4, l, t.s(t.text));
             }
+            app.hits.push((r, Hit::Card));
+            app.hits.push((Rect { x: r.x + 2, y: r.bottom() - 2, width: 14, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            app.hits.push((Rect { x: r.x + 18, y: r.bottom() - 2, width: 12, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
             runs(b, r.x + 2, r.bottom() - 2, r.right(), &[(" Enter ", t.bold(t.bg).bg(t.warn)), (" run it   ", t.s(t.dim)), (" Esc ", t.s(t.text).bg(t.panel)), (" cancel", t.s(t.dim))]);
             None
         }
@@ -167,7 +208,8 @@ fn json_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, l: &str) {
 
 fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) -> Option<(u16, u16)> {
     let (name, hint) = match p.kind {
-        PickKind::Commands => ("Commands", ""),
+        PickKind::Anything => ("Find anything", "> commands   @ tables   # past queries"),
+        PickKind::Commands | PickKind::Next => ("Commands", ""),
         PickKind::Projects => ("Switch project", "The active project is billed for queries"),
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
         PickKind::History => ("Query history", "Enter: open   Alt+Enter: new tab   Ctrl+Y: copy   Ctrl+S: star   Ctrl+D: forget   Tab: all projects"),
@@ -180,9 +222,11 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::History => (area.width.saturating_sub(8).min(170), area.height.saturating_sub(4)),
         PickKind::Tables => (100, 24),
         PickKind::Themes => (34, 11),
+        PickKind::Anything => (100, area.height * 7 / 10),
         _ => (76, 22),
     };
     let r = card(b, area, t, w, h);
+    app.hits.push((r, Hit::Card));
     let scope = if hist && app.hist_all { " · all projects" } else { "" };
     put(b, r.x + 2, r.y + 1, r.width - 4, &format!("{name}{scope}"), t.bold(t.text));
     put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} / {}", p.view.len(), p.items.len()), t.s(t.faint));
@@ -218,18 +262,20 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         let ic = match it.icon {
             "★" => t.warn,
             "✗" => t.bad,
+            "›" => t.faint,
+            "◆" | "▸" => t.accent,
             _ => t.accent2,
         };
         put(b, line.x + 2, y, 1, it.icon, t.s(ic));
-        let rx = put_right(b, line.x + 4, line.right() - 2, y, &it.right, t.s(if p.kind == PickKind::Commands { t.accent } else { t.dim }));
+        let rx = put_right(b, line.x + 4, line.right() - 2, y, &it.right, t.s(if matches!(it.kind, PickKind::Commands | PickKind::Next) { t.accent } else { t.dim }));
         let room = rx.saturating_sub(line.x + 6);
-        if hist {
+        if it.kind == PickKind::History {
             let s = util::fit(&it.label, room as usize);
             let toks = crate::sql::lex(&s);
             sql_line(b, line.x + 4, y, room, t, &s, &toks, 0, s.len(), 0);
         } else {
             let e = put(b, line.x + 4, y, room, &util::fit(&it.label, room as usize), if on { t.bold(t.text) } else { t.s(t.text) });
-            if p.kind != PickKind::Tables && e + 4 < rx {
+            if it.kind != PickKind::Tables && e + 4 < rx {
                 put(b, e + 2, y, rx - e - 4, &util::fit(&it.detail, (rx - e - 4) as usize), t.s(t.faint));
             }
         }
