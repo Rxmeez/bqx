@@ -41,6 +41,7 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 | `Ctrl+R` | search past queries, including those run in the web UI |
 | `Tab` in normal mode | hop between the values in a query, then `ciw` or `ci'` |
 | `Ctrl+O` / `Ctrl+P` | jump to a table / switch project |
+| `/` in the explorer | filter projects, datasets and tables by name |
 | `Space b` | all tables as a sheet: size, age, how often you use them |
 | `K` / `gd` | peek at / open the table under the cursor |
 | `gx` | open the job, query or table in the Google Cloud console |
@@ -50,7 +51,7 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 
 In results: `s`/`S` sort, `f` filter, `=`/`-` keep or drop a value, `F` frequency,
 `A` group, `D` describe, `i` column profile, `P` pin, `V` select rows, `Enter` inspect
-or drill in, `q` one step back, `p` query plan, `e` export to CSV, Parquet or JSON lines.
+or drill in, `q` undoes the last step, `p` query plan, `e` export to CSV, Parquet or JSON lines.
 
 Wide windows show the columns of the tables in your query beside it: click one to
 insert it, `Space u s` hides them. Long lines wrap; `gj` and `gk` move by screen row.

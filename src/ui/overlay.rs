@@ -267,13 +267,13 @@ fn json_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, l: &str) {
 
 fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) -> Option<(u16, u16)> {
     let (name, hint) = match p.kind {
-        PickKind::Anything => ("Find anything", "> commands   @ tables   . columns   # past queries"),
+        PickKind::Anything => ("Find anything", "> commands   @ tables and datasets   . columns   # past queries"),
         PickKind::Commands | PickKind::Next => ("Commands", ""),
         PickKind::Projects => ("Switch project", "The active project is billed for queries"),
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
         PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
         PickKind::Tabs => ("Switch tab", "Press a number to jump"),
-        PickKind::Columns | PickKind::Fields => ("Go to column", ""),
+        PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
         PickKind::Themes => ("Theme", ""),
     };
     let hist = p.kind == PickKind::History;
@@ -343,7 +343,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
             sql_line(b, line.x + 4, y, room, t, &s, &toks, 0, s.len(), 0);
         } else {
             let e = put(b, line.x + 4, y, room, &util::fit(&it.label, room as usize), if on { t.bold(t.text) } else { t.s(t.text) });
-            if it.kind != PickKind::Tables && e + 4 < rx {
+            if !matches!(it.kind, PickKind::Tables | PickKind::Datasets) && e + 4 < rx {
                 put(b, e + 2, y, rx - e - 4, &util::fit(&it.detail, (rx - e - 4) as usize), t.s(if on || it.kind == PickKind::Fields { t.dim } else { t.faint }));
             }
         }

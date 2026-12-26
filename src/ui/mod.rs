@@ -324,10 +324,21 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
     let used: std::collections::HashSet<String> = app.q().map_or_else(Default::default, |q| q.ed.toks().iter().map(|k| k.text(q.ed.text()).trim_matches('`').to_lowercase()).collect());
     let mut hits = vec![];
     let (x, right) = (r.x + 2, r.right() - 1);
-    let share = r.height / tables.len() as u16;
+    // Short tables hand the rows they do not need to longer ones.
+    let need = |tr: &crate::bq::types::TableRef| app.cat.infos.get(&app.cat.concrete(tr)).map_or(1, |i| i.fields.len() as u16 + 1);
+    let mut order: Vec<usize> = (0..tables.len()).collect();
+    order.sort_by_key(|&i| need(&tables[i]));
+    let mut left = r.height;
+    let mut heights = vec![0; tables.len()];
+    for (k, &i) in order.iter().enumerate() {
+        heights[i] = need(&tables[i]).min(left / (order.len() - k) as u16);
+        left -= heights[i];
+    }
+    let mut next = r.y;
     for (n, tr) in tables.iter().enumerate() {
-        let mut y = r.y + n as u16 * share;
-        let end = if n + 1 == tables.len() { r.bottom() } else { y + share };
+        let mut y = next;
+        let end = y + heights[n];
+        next = end;
         let Some(i) = app.cat.infos.get(&app.cat.concrete(tr)) else { continue };
         let size = if i.previewable() { util::bytes(i.bytes) } else { "view".into() };
         let nx = put_right(b, x, right, y, &size, t.s(t.dim));
@@ -352,7 +363,7 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
             if key {
                 put(b, e + 1, y, 1, "◷", t.s(t.warn));
             }
-            hits.push((Rect { x: x - 1, y, width: r.width - 2, height: 1 }, Hit::Insert(f.name.clone())));
+            hits.push((Rect { x: x - 1, y, width: r.width - 2, height: 1 }, Hit::Insert(tr.clone(), f.name.clone())));
             y += 1;
         }
     }
@@ -494,6 +505,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         return vec![("Enter", "keep"), ("Esc", "clear")];
     }
     let depth = app.grid().map_or(0, |g| g.sheets.len() + usize::from(g.parent.is_some()));
+    let rows = app.grid().is_some_and(|g| matches!(g.top().kind, crate::grid::sheet::Kind::Data));
     match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Space", "menu"), ("?", "keys")],
         (Focus::Editor, TabKind::Query(q)) if !q.ed.vim.typing() => {
@@ -503,6 +515,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("b", "bqx's own"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
         (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
+        _ if depth > 1 && rows => vec![("q", "back"), ("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
         _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("s/S", "sort"), ("f", "filter"), ("e", "export"), ("?", "keys")],
         _ if depth == 1 => vec![("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("i", "profile"), ("e", "export"), ("V", "select"), ("Space", "menu"), ("?", "keys")],
         _ => vec![("Esc", "editor"), ("p", "plan"), ("?", "keys")],

@@ -82,6 +82,7 @@ pub enum PickKind {
     History,
     Tabs,
     Columns,
+    Datasets,
     /// A column of any table with a known schema.
     Fields,
     Themes,
@@ -135,7 +136,7 @@ impl Picker {
                 Some('#') => (Some(PickKind::History), text[1..].trim()),
                 _ => (None, text),
             };
-            let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k)).collect();
+            let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k || (k == PickKind::Tables && self.items[i].kind == PickKind::Datasets))).collect();
             self.view = self.fuzzy.rank(rest, pool.iter().map(|&i| self.items[i].label.as_str())).into_iter().map(|n| pool[n]).collect();
             if only.is_none_or(|k| k == PickKind::History) && (only.is_some() || rest.len() > 1) {
                 self.view.extend(hits(&self.items, rest));

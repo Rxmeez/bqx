@@ -84,8 +84,15 @@ impl App {
         let Some(g) = self.grid() else { return };
         let s = g.top();
         match op {
-            Slice::Filter(v) => v.into_iter().for_each(|f| s.add_filter(f)),
-            Slice::Sort(desc, add) => s.sort(desc, add),
+            Slice::Filter(v) if v.iter().all(|f| s.filters.contains(f)) => {}
+            Slice::Filter(v) => {
+                s.mark(false);
+                v.into_iter().for_each(|f| s.add_filter(f));
+            }
+            Slice::Sort(desc, add) => {
+                s.mark(true);
+                s.sort(desc, add);
+            }
             Slice::Freq => self.derive(ops::freq),
             Slice::Group => self.derive(ops::group),
             Slice::Describe => self.derive(|s| Some(ops::describe(s))),
@@ -154,8 +161,8 @@ impl App {
             if let Some(g) = self.grid() {
                 g.loaded_only = true;
                 if let Some(d) = g.drilled.take() {
-                    let before = g.sheets[0].filters.clone();
-                    g.trail.push((d, before));
+                    let at = g.sheets[0].steps();
+                    g.trail.push((d, at));
                 }
             }
             return self.slice_here(op);
@@ -297,7 +304,7 @@ impl App {
         if left.is_none() {
             return;
         }
-        let before = self.grid().map(|g| g.sheets[0].filters.clone()).unwrap_or_default();
+        let before = self.grid().map_or(0, |g| g.sheets[0].steps());
         self.slice(Slice::Filter(picked));
         let asking = matches!(self.overlay, Some(Overlay::Scope(_)));
         if let Some(g) = self.grid() {
@@ -322,18 +329,23 @@ impl App {
         }
     }
 
-    /// Leaves the topmost sheet or slice. False at the root.
+    /// Undoes the last step: a filter, a sort, a drill-down, or the sheet
+    /// itself. False when nothing is left to undo.
     pub(super) fn grid_back(&mut self) -> bool {
         let Some(g) = self.grid() else { return false };
-        if g.sheets.len() > 1 {
-            g.sheets.pop();
-        } else if let Some((from, before)) = g.trail.pop() {
+        let steps = g.top().steps();
+        if g.sheets.len() == 1 && g.trail.last().is_some_and(|t| steps <= t.1 + 1) {
+            let Some((from, at)) = g.trail.pop() else { return false };
             g.pending = None;
-            g.sheets[0].filters = before;
-            g.sheets[0].rebuild();
+            if steps > at {
+                g.top().undo();
+            }
             g.drilled = Some(from);
             let tab = self.tab().id;
             self.undrill(tab);
+        } else if g.top().undo() {
+        } else if g.sheets.len() > 1 {
+            g.sheets.pop();
         } else if let Some(p) = g.parent.take() {
             *g = *p;
         } else {

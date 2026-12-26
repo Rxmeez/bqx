@@ -63,6 +63,8 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
         }
         RunState::Failed(m) => {
             title(b, r, &t, "ERROR", focused);
+            // Errors raised while running have no place in the text.
+            let placed = matches!(q.dry, Dry::Err(_, Some(_)));
             let w = r.width.saturating_sub(6) as usize;
             let mut y = r.y + 2;
             for l in wrap(m, w).iter().take(r.height.saturating_sub(4) as usize) {
@@ -77,6 +79,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
                         let e = put(b, r.x + 4, y + 1, r.width - 5, &l, t.bold(t.bg).bg(t.accent2));
                         app.hits.push((Rect { x: r.x + 4, y: y + 1, width: e - r.x - 4, height: 1 }, Hit::Do(crate::app::Action::Next)));
                     }
+                    None if !placed => {}
                     None => _ = put(b, r.x + 4, y + 1, r.width - 5, "The failing token is underlined in the editor", t.s(t.dim)),
                 }
             }
@@ -198,7 +201,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     // What narrows the rows must stay visible, so the facts give way first:
     // bill, then time, then how much is loaded.
     let crumbs = if path.is_empty() { 0 } else { width(&path.join(" › ")) + 4 };
-    let labels = |cap: usize| s.filters.iter().map(|f| format!(" {} × ", util::fit(&f.label(&s.frame), cap))).collect::<Vec<_>>();
+    let labels = |cap: usize| s.filters.iter().map(|f| format!(" {} × ", f.short_label(&s.frame, cap))).collect::<Vec<_>>();
     let need = |v: &[String]| crumbs + v.iter().map(|l| width(l) + 1).sum::<usize>() + if partial { 14 } else { 0 };
     let room = (r.right() - 1).saturating_sub(x) as usize;
     let mut names = labels(30);

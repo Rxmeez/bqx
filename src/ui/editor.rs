@@ -186,7 +186,12 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     }
     let sig = signature_at(q.ed.text(), q.ed.toks(), q.ed.cur);
     match &q.dry {
-        Dry::Idle => _ = put(b, x, r.y, right - x, "Dry run cost appears here as you type", t.s(t.faint)),
+        Dry::Idle => {
+            let s = "Dry run cost appears here as you type";
+            if x + width(s) as u16 <= right {
+                put(b, x, r.y, right - x, s, t.s(t.faint));
+            }
+        }
         Dry::Pending => _ = runs(b, x, r.y, right, &[(spin(), t.s(t.accent)), (" checking cost", t.s(t.dim))]),
         Dry::Err(m, at) => {
             let m = util::one_line(m, 400);

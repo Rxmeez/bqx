@@ -892,3 +892,76 @@ fn advice_nobody_takes_stops() {
     r.app.store.set("next:count", "1 40");
     assert_eq!(next(&mut r), Some("count"), "taken once, it stays");
 }
+
+#[test]
+fn large_projects_are_searchable_before_their_tables_load() {
+    let mut r = Rig::new(120, 40);
+    let d = |i: usize| Dataset { id: format!("google_ads_geo_mapping_region_{i:03}"), location: "US".into() };
+    r.app.cat.extra.push("big".into());
+    r.app.update(Msg::Datasets("big".into(), Ok((0..200).map(d).collect())));
+    r.app.explorer.open.insert("big".into());
+    // The explorer filter, then the find-anything box, by dataset name.
+    r.app.act(Action::FocusExplorer);
+    r.typed("/region_123");
+    let hit = |r: &Rig| r.app.explorer.nodes.iter().filter(|n| matches!(n, Node::Dataset(p, d) if p == "big" && d.ends_with("_123"))).count();
+    assert_eq!(hit(&r), 1);
+    assert!(r.screen().contains("region_123"), "long names are cut in the middle");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.ctrl('k');
+    r.typed("@region_123");
+    assert!(r.screen().contains("big.google_ads_geo_mapping_region_123"));
+    r.typed("\n");
+    assert_eq!(hit(&r), 1);
+    assert!(matches!(&r.app.explorer.nodes[r.app.explorer.sel], Node::Dataset(_, d) if d.ends_with("_123")));
+    // With this many rows the tree refreshes after a pause, without a key press.
+    let ds = r.app.explorer.nodes[r.app.explorer.sel].clone();
+    let Node::Dataset(_, id) = ds else { unreachable!() };
+    (r.app.save_at, r.app.dry_at) = (None, None);
+    r.app.update(Msg::Tables("big".into(), id, Ok(vec![TableItem { id: "late".into(), ..Default::default() }])));
+    assert!(r.app.next_deadline().is_some());
+    std::thread::sleep(std::time::Duration::from_millis(160));
+    r.app.tick();
+    assert!(r.app.explorer.nodes.iter().any(|n| matches!(n, Node::Table(t, ..) if t.table == "late")));
+    // Typing the path fetches the tables, and the list opens when they arrive.
+    r.app.act(Action::FocusEditor);
+    let ds = d(7).id;
+    r.typed(&format!("select * from big.{ds}."));
+    assert!(r.app.explorer.loading.contains(&format!("big.{ds}")));
+    r.app.update(Msg::Tables("big".into(), ds.clone(), Ok(vec![TableItem { id: "criteria".into(), kind: "TABLE".into(), ..Default::default() }])));
+    assert!(r.app.q().unwrap().popup.as_ref().unwrap().c.items.iter().any(|i| i.label.ends_with("criteria")));
+}
+
+#[test]
+fn filters_and_sorts_are_steps_too() {
+    let mut r = Rig::with_rows(500);
+    r.typed("lF\n");
+    let shown = |r: &mut Rig| {
+        let g = r.app.grid().unwrap();
+        let s = &g.sheets[0];
+        (g.sheets.len(), s.filters.len(), s.sorts.len(), s.rows.len())
+    };
+    let some = shown(&mut r).3;
+    r.typed("h=sS");
+    assert_eq!(shown(&mut r), (1, 2, 1, 1));
+    r.typed("q");
+    assert_eq!(shown(&mut r), (1, 2, 0, 1), "both sorts are one step");
+    r.typed("q");
+    assert_eq!(shown(&mut r), (1, 1, 0, some));
+    r.typed("q");
+    assert_eq!(shown(&mut r).0, 2, "back at the count");
+    r.typed("qq");
+    assert_eq!(shown(&mut r), (1, 0, 0, 500));
+}
+
+#[test]
+fn columns_of_a_join_carry_the_alias() {
+    let mut r = Rig::new(160, 40);
+    r.typed("select  from shop.orders o join shop.orders u on o.id = u.id");
+    r.app.q().unwrap().ed.cur = 7;
+    r.app.insert_column(&TableRef::new("p", "shop", "orders"), "city");
+    assert_eq!(&r.text()[..20], "select o.city from s");
+    r.app.q().unwrap().ed.set("select  from shop.orders");
+    r.app.q().unwrap().ed.cur = 7;
+    r.app.insert_column(&TableRef::new("p", "shop", "orders"), "city");
+    assert_eq!(r.text(), "select city from shop.orders");
+}

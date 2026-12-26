@@ -292,10 +292,12 @@ impl Editor {
     /// Puts a column name where it makes sense near the cursor: after the word
     /// being typed is replaced, never glued to a neighbour, with a comma where
     /// the clause is a list.
-    pub fn insert_name(&mut self, name: &str) {
+    /// `by` is the table's alias where several tables are read.
+    pub fn insert_name(&mut self, name: &str, by: Option<&str>) {
         use crate::sql::Kind as K;
+        let mut full = by.map_or_else(|| name.to_string(), |b| format!("{b}.{name}"));
         if self.selection().is_some() {
-            return self.insert(name);
+            return self.insert(&full);
         }
         let toks: Vec<Token> = self.toks.iter().filter(|t| t.kind != K::Comment).copied().collect();
         let word = |t: &Token| matches!(t.kind, K::Keyword | K::Function | K::Type | K::Ident | K::Quoted | K::Str | K::Number | K::Param);
@@ -316,9 +318,14 @@ impl Editor {
         let before: Vec<&Token> = toks.iter().take_while(|t| t.end <= from).collect();
         let clause = before.iter().rev().find(|t| ["select", "by", "from", "where", "on", "having", "limit", "qualify"].iter().any(|w| is(t, w)));
         let list = clause.is_some_and(|t| is(t, "select") || is(t, "by"));
-        let operand = |t: &Token| (word(t) && t.kind != K::Keyword) || is(t, ")") || (t.kind == K::Keyword && ["end", "null", "true", "false"].iter().any(|w| is(t, w)));
+        // `select *` is an item; in `a * ` the star multiplies.
+        let star = before.len() > 1 && before.last().is_some_and(|t| is(t, "*")) && ["select", "distinct", "all", ",", "."].iter().any(|w| is(before[before.len() - 2], w));
+        let operand = |t: &Token| star || (word(t) && t.kind != K::Keyword) || is(t, ")") || (t.kind == K::Keyword && ["end", "null", "true", "false", "asc", "desc", "last", "first"].iter().any(|w| is(t, w)));
         let (mut pre, mut post) = ("", "");
         if let Some(p) = before.last() {
+            if is(p, ".") {
+                full = name.into();
+            }
             let glued = p.end == from;
             let open = is(p, "(") || is(p, ".") || is(p, "[");
             pre = match (list && operand(p) && !self.text[p.end..from].contains(';'), glued) {
@@ -328,7 +335,7 @@ impl Editor {
                     from = p.end;
                     ", "
                 }
-                (false, true) if !open => " ",
+                (_, true) if !open => " ",
                 _ => "",
             };
         }
@@ -341,7 +348,7 @@ impl Editor {
                 _ => "",
             };
         }
-        self.replace(from..at, &format!("{pre}{name}{post}"));
+        self.replace(from..at, &format!("{pre}{full}{post}"));
         self.cur -= post.len();
     }
 
@@ -789,7 +796,7 @@ mod tests {
     fn names_are_inserted_at_token_boundaries() {
         let put = |s: &str| {
             let mut e = at(s);
-            e.insert_name("city");
+            e.insert_name("city", None);
             show(&e)
         };
         assert_eq!(put("select a from t group by |1"), "select a from t group by city|, 1");
@@ -804,6 +811,17 @@ mod tests {
         assert_eq!(put("select 1 from t where | = 'x'"), "select 1 from t where city| = 'x'");
         assert_eq!(put("select 1 from t where a > |'2026'"), "select 1 from t where a > city| '2026'");
         assert_eq!(put("|"), "city|");
+        assert_eq!(put("select a from t order by a desc|"), "select a from t order by a desc, city|");
+        assert_eq!(put("select *| from t"), "select *, city| from t");
+        assert_eq!(put("select a *| from t"), "select a * city| from t");
+        let by = |s: &str| {
+            let mut e = at(s);
+            e.insert_name("city", Some("o"));
+            show(&e)
+        };
+        assert_eq!(by("select a,| from t o join u using (id)"), "select a, o.city| from t o join u using (id)");
+        assert_eq!(by("select ci| from t o join u using (id)"), "select o.city| from t o join u using (id)");
+        assert_eq!(by("select o.| from t o join u using (id)"), "select o.city| from t o join u using (id)");
     }
 
     #[test]

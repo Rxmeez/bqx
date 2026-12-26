@@ -126,8 +126,9 @@ pub fn json_row(f: &Frame, r: usize) -> String {
 
 fn arrow_type(f: &Field) -> DataType {
     match f.ty {
-        // Arrays and structs are stored as JSON text.
-        _ if f.repeated => DataType::Utf8,
+        // Structs, also in arrays, are stored as JSON text.
+        Ty::Record | Ty::Json if f.repeated => DataType::Utf8,
+        _ if f.repeated => DataType::List(Arc::new(AField::new_list_field(list_item(f.ty), true))),
         Ty::Int => DataType::Int64,
         Ty::Float => DataType::Float64,
         Ty::Bool => DataType::Boolean,
@@ -138,6 +139,40 @@ fn arrow_type(f: &Field) -> DataType {
         Ty::Numeric => DataType::Decimal128(38, 9),
         Ty::Bytes => DataType::Binary,
         _ => DataType::Utf8,
+    }
+}
+
+fn list_item(ty: Ty) -> DataType {
+    match ty {
+        Ty::Int => DataType::Int64,
+        Ty::Float => DataType::Float64,
+        Ty::Bool => DataType::Boolean,
+        _ => DataType::Utf8,
+    }
+}
+
+/// An array column, kept in the frame as JSON text, as a list per row.
+fn list_array<'a>(ty: Ty, rows: impl Iterator<Item = Option<&'a str>>) -> aa::ArrayRef {
+    use aa::builder::{BooleanBuilder, Float64Builder, Int64Builder, ListBuilder, StringBuilder};
+    use serde_json::Value;
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    let rows = rows.map(|r| r.and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()));
+    macro_rules! build {
+        ($b:expr, $get:expr) => {{
+            let mut b = ListBuilder::new($b);
+            for r in rows {
+                let some = r.is_some();
+                r.into_iter().flatten().for_each(|v| b.values().append_option(if v.is_null() { None } else { $get(&v) }));
+                b.append(some);
+            }
+            Arc::new(b.finish())
+        }};
+    }
+    match ty {
+        Ty::Int => build!(Int64Builder::new(), |v: &Value| text(v).parse::<i64>().ok()),
+        Ty::Float => build!(Float64Builder::new(), |v: &Value| text(v).parse::<f64>().ok()),
+        Ty::Bool => build!(BooleanBuilder::new(), |v: &Value| text(v).parse::<bool>().ok()),
+        _ => build!(StringBuilder::new(), |v: &Value| Some(text(v))),
     }
 }
 
@@ -157,6 +192,9 @@ fn arrow_array(f: &Frame, i: usize) -> aa::ArrayRef {
         Data::Ts(v) => Arc::new(typed!(v).collect::<aa::TimestampMicrosecondArray>().with_timezone("UTC")),
         Data::Text(_) => {
             let s = |r: usize| c.str(r);
+            if field.repeated && !matches!(field.ty, Ty::Record | Ty::Json) {
+                return list_array(field.ty, (0..n).map(s));
+            }
             if field.repeated {
                 return Arc::new((0..n).map(s).collect::<aa::StringArray>());
             }
@@ -375,5 +413,16 @@ mod tests {
         assert_eq!(to_text(&s, "in"), r"('a', 'o\'k')");
         assert_eq!(decimal9("1.5"), Some(1_500_000_000));
         assert_eq!(decimal9("-0.000000001"), Some(-1));
+    }
+
+    #[test]
+    fn arrays_become_lists_in_parquet() {
+        use aa::Array;
+        let rows = |v: &[Option<&'static str>]| v.to_vec().into_iter();
+        let a = list_array(Ty::Int, rows(&[Some("[1,\"2\",null]"), None, Some("[]")]));
+        let l = a.as_any().downcast_ref::<aa::ListArray>().unwrap();
+        assert_eq!((l.len(), l.is_null(1), l.value(0).len(), l.value(2).len(), l.value(0).null_count()), (3, true, 3, 0, 1));
+        let s = list_array(Ty::Date, rows(&[Some("[\"2026-01-31\"]")]));
+        assert_eq!(s.data_type(), &DataType::List(Arc::new(AField::new_list_field(DataType::Utf8, true))));
     }
 }

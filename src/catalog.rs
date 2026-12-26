@@ -8,6 +8,8 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct Catalog {
     pub projects: Vec<String>,
+    /// Projects added in the configuration, such as public data.
+    pub extra: Vec<String>,
     pub datasets: HashMap<String, Vec<Dataset>>,
     /// Keyed by `(project, dataset)`.
     pub tables: HashMap<(String, String), Vec<TableItem>>,
@@ -19,6 +21,10 @@ pub struct Catalog {
 impl Catalog {
     pub fn fields(&self, r: &TableRef) -> Option<&[Field]> {
         self.infos.get(r).map(|i| i.fields.as_slice())
+    }
+
+    pub fn knows(&self, project: &str) -> bool {
+        self.projects.iter().chain(&self.extra).any(|p| p == project)
     }
 
     pub fn each_table(&self) -> impl Iterator<Item = (TableRef, &TableItem)> {

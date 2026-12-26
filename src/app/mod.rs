@@ -135,6 +135,8 @@ pub struct App {
     pub spend_today: i64,
     pub hist_all: bool,
     requested: HashSet<TableRef>,
+    /// Text version and cursor of a completion that lacked data.
+    waiting: Option<(u64, usize)>,
     /// Projects whose most used schemas were asked for.
     learned: HashSet<String>,
     imported: HashSet<String>,
@@ -152,7 +154,7 @@ impl App {
         let project = store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default();
         let theme = Theme::named(&store.get("theme").unwrap_or(cfg.theme.clone()));
         let ai = Ai::new(&cfg.ai.url);
-        let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), ..Default::default() };
+        let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), extra: cfg.extra_projects.clone(), ..Default::default() };
         for (p, d) in store.cache_prefix::<(String, Vec<Dataset>)>("ds/") {
             cat.datasets.insert(p, d);
         }
@@ -212,6 +214,7 @@ impl App {
             spend_today: 0,
             hist_all: false,
             requested: HashSet::new(),
+            waiting: None,
             learned: HashSet::new(),
             imported: HashSet::new(),
             dry_at: None,
@@ -601,6 +604,7 @@ impl App {
             return;
         };
         let (needs, ds) = (c.needs.clone(), c.needs_tables.clone());
+        let waits = (!needs.is_empty() || !ds.is_empty()).then_some((q.ed.version, q.ed.cur));
         // After a complete operand only a keyword can follow: `unnest(a) x`
         // names an alias, it does not call a function.
         let mut c = c;
@@ -620,7 +624,17 @@ impl App {
             self.fetch_table(&r, false);
         }
         for (p, d) in ds {
-            self.fetch_tables(&p, &d);
+            if d.is_empty() { self.open_project(&p, false) } else { self.fetch_tables(&p, &d) }
+        }
+        self.waiting = waits;
+    }
+
+    /// Completes again once a schema or listing it was missing has arrived.
+    fn resume_popup(&mut self) {
+        let Some(at) = self.waiting else { return };
+        let here = self.focus == Focus::Editor && self.overlay.is_none();
+        if here && self.q().is_some_and(|q| (q.ed.version, q.ed.cur) == at && q.popup.as_ref().is_none_or(|p| !p.touched)) {
+            self.suggest(false);
         }
     }
 
@@ -631,7 +645,7 @@ impl App {
         let busy = pricing || self.ai_busy.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let anim = busy.then(|| Instant::now() + Duration::from_millis(80));
-        [self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
+        [self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
     }
 
     pub fn tick(&mut self) {
@@ -720,6 +734,7 @@ impl App {
                     }
                 }
                 self.rebuild_nodes();
+                self.resume_popup();
             }
             Msg::Tables(p, d, res) => {
                 let key = format!("{p}.{d}");
@@ -733,6 +748,7 @@ impl App {
                     Err(e) => _ = self.explorer.errors.insert(key, e.to_string()),
                 }
                 self.catalog_changed();
+                self.resume_popup();
             }
             Msg::Sizes { project, datasets, rows } => {
                 self.explorer.loading.remove(&format!("sizes/{project}"));
@@ -760,11 +776,7 @@ impl App {
                     Ok(i) => {
                         self.store.cache_put(&format!("ti/{}", r.full()), &i);
                         self.cat.infos.insert(r.clone(), Arc::new(i));
-                        // New columns may belong in the popup that is open now.
-                        let typing = self.focus == Focus::Editor && self.overlay.is_none();
-                        if typing && self.q().is_some_and(|q| q.popup.as_ref().is_some_and(|p| !p.touched) || q.popup.is_none() && q.ed.cur > 0 && q.ed.text()[..q.ed.cur].ends_with('.')) {
-                            self.suggest(false);
-                        }
+                        self.resume_popup();
                     }
                     Err(e) => {
                         for t in &mut self.tabs {
@@ -1174,6 +1186,16 @@ impl App {
         } else {
             let lower = e.filter.to_lowercase();
             out.extend(self.cat.projects.iter().chain(&self.cfg.extra_projects).filter(|p| util::contains_ci(p, &lower)).take(20).map(|p| Node::Project(p.clone())));
+            // Datasets match by name, also when their tables are not known yet.
+            let mut ds: Vec<(&String, &String)> = self.cat.datasets.iter().flat_map(|(p, v)| v.iter().map(move |d| (p, &d.id))).filter(|(_, d)| util::contains_ci(d, &lower)).collect();
+            ds.sort_by_key(|(p, d)| (**p != self.project, d.len() != lower.len(), *p, *d));
+            for (p, d) in ds.into_iter().take(100) {
+                out.push(Node::Dataset(p.clone(), d.clone()));
+                if e.open.contains(&format!("{p}.{d}")) {
+                    let ts = self.cat.tables.get(&(p.clone(), d.clone()));
+                    out.extend(ts.into_iter().flat_map(|t| catalog::fold_shards(t)).map(|t| Node::Table(TableRef::new(p, d, &t.id), t.into_owned(), false)));
+                }
+            }
             let mut all: Vec<_> = self.cat.each_listed().collect();
             // The current project first, then the tables used most.
             all.sort_by_cached_key(|(r, _)| (r.project != self.project, std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.full()));
@@ -1303,6 +1325,52 @@ impl App {
             }
         }
         self.rebuild_nodes();
+    }
+
+    /// Shows a dataset in the explorer, with its tables.
+    pub(super) fn reveal(&mut self, p: &str, d: &str) {
+        self.show_explorer = true;
+        self.focus = Focus::Explorer;
+        let e = &mut self.explorer;
+        e.filtering = false;
+        e.filter.clear();
+        e.open.insert(p.into());
+        e.open.insert(format!("{p}.{d}"));
+        if !self.cat.tables.contains_key(&(p.into(), d.into())) {
+            self.fetch_tables(p, d);
+        }
+        self.rebuild_nodes();
+        let find = |e: &Explorer| e.nodes.iter().position(|n| matches!(n, Node::Dataset(a, b) if a == p && b == d));
+        if find(&self.explorer).is_none() {
+            // Its project is folded into a group.
+            self.explorer.filter = d.into();
+            self.rebuild_nodes();
+        }
+        // Near the top, so that its tables are in view.
+        self.explorer.sel = find(&self.explorer).unwrap_or(0);
+        self.explorer.top = self.explorer.sel.saturating_sub(2);
+    }
+
+    /// The name of a table's columns at the cursor: `o.` in a query that joins
+    /// `orders o` with something else, nothing when one table is read.
+    pub(super) fn qualifier(&mut self, r: &TableRef) -> Option<String> {
+        use sql::scope::{Ctx, Target};
+        let project = self.project.clone();
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
+        let c = Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project);
+        let n = c.toks.len();
+        let mut blocks = vec![0..n];
+        blocks.extend((0..n).filter(|&i| c.is(i, "(")).map(|i| i + 1..c.close(i)));
+        // Innermost block around the cursor that reads the table, else any.
+        blocks.sort_by_key(|b| {
+            let holds = c.toks.get(b.start).is_some_and(|t| t.start <= q.ed.cur) && c.toks.get(b.end).is_none_or(|t| q.ed.cur <= t.start);
+            (!holds, b.len())
+        });
+        blocks.into_iter().find_map(|b| {
+            let rels = c.rels(b);
+            let own = rels.iter().find(|x| matches!(&x.target, Target::Table(t) if t == r || self.cat.concrete(t) == *r))?;
+            Some((rels.len() > 1 && !own.alias.is_empty()).then(|| own.alias.clone()))
+        })?
     }
 
     /// Resolves the table name under the editor cursor.

@@ -59,6 +59,15 @@ impl Filter {
         }
     }
 
+    /// The label in at most `w` columns. The value says more than the name, so
+    /// the name is cut first.
+    pub fn short_label(&self, f: &Frame, w: usize) -> String {
+        let (n, all) = (&f.fields[self.col].name, self.label(f));
+        let rest = &all[n.len()..];
+        let room = w.saturating_sub(crate::util::width(rest)).max(6);
+        crate::util::fit(&format!("{}{rest}", crate::util::fit_mid(n, room)), w)
+    }
+
     /// Returns a predicate with the needle prepared once for the whole scan.
     fn compile<'a>(&'a self, f: &'a Frame) -> Box<dyn Fn(usize) -> bool + 'a> {
         let c = &f.cols[self.col];
@@ -117,6 +126,15 @@ pub enum Kind {
 }
 
 #[derive(Clone, Debug)]
+struct View {
+    filters: Vec<Filter>,
+    sorts: Vec<(usize, bool)>,
+    row: usize,
+    top: usize,
+    sort: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct Sheet {
     pub title: String,
     pub kind: Kind,
@@ -138,6 +156,9 @@ pub struct Sheet {
     pub version: u64,
     /// Rows on screen at the last draw; used for page movement.
     pub page: usize,
+    /// Filters, sorts, row and scroll before each step, and whether the step
+    /// was a sort.
+    back: Vec<View>,
     /// Struct columns split into fields: `(parent, first child, count)`.
     expanded: Vec<(usize, usize, usize)>,
 }
@@ -161,6 +182,7 @@ impl Sheet {
             top: 0,
             left: 0,
             search: String::new(),
+            back: vec![],
             version: 0,
             page: 20,
             expanded: vec![],
@@ -287,19 +309,32 @@ impl Sheet {
         self.top = 0;
     }
 
+    /// Remembers the view before a step. Sorts in a row count as one.
+    pub fn mark(&mut self, sort: bool) {
+        if !(sort && self.back.last().is_some_and(|v| v.sort)) {
+            self.back.push(View { filters: self.filters.clone(), sorts: self.sorts.clone(), row: self.row, top: self.top, sort });
+        }
+    }
+
+    /// How many steps can be undone.
+    pub fn steps(&self) -> usize {
+        self.back.len()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(v) = self.back.pop() else { return false };
+        (self.filters, self.sorts) = (v.filters, v.sorts);
+        self.rebuild();
+        self.row = v.row.min(self.rows.len().saturating_sub(1));
+        self.top = v.top;
+        true
+    }
+
     pub fn add_filter(&mut self, f: Filter) {
         if !self.filters.contains(&f) {
             self.filters.push(f);
             self.rebuild();
         }
-    }
-
-    pub fn pop_filter(&mut self) -> bool {
-        let had = self.filters.pop().is_some();
-        if had {
-            self.rebuild();
-        }
-        had
     }
 
     /// A filter from the current cell: keep equal rows, or drop them.
@@ -552,12 +587,15 @@ pub mod tests {
     #[test]
     fn filters_compose_and_pop() {
         let mut s = sample();
+        s.mark(false);
         s.add_filter(Filter::parse(0, "=Oslo").unwrap());
+        s.mark(false);
         s.add_filter(Filter::parse(1, ">3").unwrap());
         assert_eq!(s.rows, [3]);
-        s.pop_filter();
+        s.undo();
         assert_eq!(s.rows, [0, 3]);
-        s.pop_filter();
+        s.undo();
+        s.mark(false);
         s.add_filter(Filter::parse(0, "!=Oslo").unwrap());
         assert_eq!(s.rows, [1, 2], "nulls survive a not-equal filter");
     }
@@ -610,5 +648,13 @@ pub mod tests {
         assert_eq!(s.visible_src(), [1, 2]);
         assert_eq!(s.frame.text(1, 0), "4");
         assert!(s.frame.cols[2].is_null(1));
+    }
+
+    #[test]
+    fn short_labels_keep_the_value() {
+        let f = Frame::new(vec![Field::new("channel_name_long", Ty::String)]);
+        let l = Filter { col: 0, op: Op::Eq, val: "store".into() };
+        assert_eq!(l.short_label(&f, 40), "channel_name_long = store");
+        assert!(l.short_label(&f, 16).ends_with("= store") && l.short_label(&f, 16).starts_with("ch"));
     }
 }

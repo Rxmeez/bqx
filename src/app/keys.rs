@@ -274,6 +274,7 @@ impl App {
         items.extend(self.tab_items().into_iter().filter(|i| i.id != self.active));
         items.extend(self.project_items());
         items.extend(self.table_items());
+        items.extend(self.dataset_items());
         items.extend(self.field_items());
         items.extend(self.history_items());
         self.pick(PickKind::Anything, items);
@@ -332,6 +333,17 @@ impl App {
             .collect()
     }
 
+    fn dataset_items(&self) -> Vec<PickItem> {
+        let mut all: Vec<_> = self.cat.datasets.iter().flat_map(|(p, v)| v.iter().map(move |d| (*p != self.project, p, &d.id))).collect();
+        all.sort();
+        all.into_iter()
+            .map(|(other, p, d)| {
+                let n = self.cat.tables.get(&(p.clone(), d.clone())).map_or("dataset".into(), |t| format!("dataset · {} tables", util::count(t.len() as u64)));
+                PickItem { label: if other { format!("{p}.{d}") } else { d.clone() }, detail: format!("{p}.{d}"), right: n, icon: "▸", id: 0, kind: PickKind::Datasets }
+            })
+            .collect()
+    }
+
     /// Columns of every table whose schema is known, those of the current
     /// query first.
     fn field_items(&mut self) -> Vec<PickItem> {
@@ -345,6 +357,16 @@ impl App {
             .take(20_000)
             .map(|(i, f)| PickItem { label: f.name.clone(), detail: if i.r.project == *own { format!("{}.{}", i.r.dataset, i.r.table) } else { i.r.full() }, right: f.type_label().to_lowercase(), icon: "│", id: 0, kind: PickKind::Fields })
             .collect()
+    }
+
+    pub(super) fn insert_column(&mut self, r: &TableRef, name: &str) {
+        let by = self.qualifier(r);
+        if let Some(q) = self.q() {
+            q.ed.insert_name(name, by.as_deref());
+            q.popup = None;
+            q.ghost = None;
+        }
+        self.focus = Focus::Editor;
     }
 
     fn tab_items(&self) -> Vec<PickItem> {
@@ -983,15 +1005,15 @@ impl App {
                     self.focus = Focus::Results;
                 }
             }
+            PickKind::Datasets => {
+                if let Some((p, d)) = i.detail.rsplit_once('.') {
+                    self.reveal(p, d);
+                }
+            }
             PickKind::Fields => {
                 let Some(r) = crate::sql::scope::parse_path(&i.detail, &self.project) else { return };
-                if self.scope_tables().contains(&r) {
-                    if let Some(q) = self.q() {
-                        q.ed.insert_name(&i.label);
-                        q.popup = None;
-                        q.ghost = None;
-                    }
-                    self.focus = Focus::Editor;
+                if self.scope_tables().iter().any(|t| *t == r || self.cat.concrete(t) == r) {
+                    self.insert_column(&r, &i.label);
                 } else {
                     self.open_table(r, TablePage::Schema);
                 }
@@ -1713,9 +1735,7 @@ impl App {
                 }
             }
             K::Char('u') => {
-                if !s.pop_filter() {
-                    self.grid_back();
-                }
+                self.grid_back();
             }
             K::Char('R') => self.slice(Slice::Again),
             K::Char('x') => s.hide(),
@@ -1807,6 +1827,7 @@ impl App {
         if let Some(g) = self.grid() {
             let s = g.top();
             if i < s.filters.len() {
+                s.mark(false);
                 s.filters.remove(i);
                 s.rebuild();
             }

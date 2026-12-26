@@ -150,6 +150,17 @@ pub fn fit(s: &str, w: usize) -> String {
     out
 }
 
+/// Truncates in the middle: names that share a long prefix differ at the end.
+pub fn fit_mid(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if width(s) <= w || n != width(s) || w < 5 {
+        return fit(s, w);
+    }
+    let tail = (w - 1) * 2 / 5;
+    let head: String = s.chars().take(w - 1 - tail).collect();
+    head + "…" + &s.chars().skip(n - tail).collect::<String>()
+}
+
 pub fn pad(s: &str, w: usize) -> String {
     let mut s = fit(s, w);
     let n = width(&s);

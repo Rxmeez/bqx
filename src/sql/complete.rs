@@ -34,7 +34,8 @@ pub struct Completion {
     pub items: Vec<Item>,
     /// Schemas that would improve the list; the app fetches them.
     pub needs: Vec<TableRef>,
-    /// Dataset listings worth fetching, as `(project, dataset)`.
+    /// Listings worth fetching, as `(project, dataset)`; without a dataset, the
+    /// datasets of the project.
     pub needs_tables: Vec<(String, String)>,
 }
 
@@ -301,7 +302,7 @@ fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, ou
     }
     let (dp, dq) = match owner {
         "" => (project, true),
-        o if cat.datasets.contains_key(o) || cat.projects.iter().any(|p| p == o) => (o, true),
+        o if cat.datasets.contains_key(o) || cat.knows(o) => (o, true),
         _ => (project, false),
     };
     if dq {
@@ -314,7 +315,7 @@ fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, ou
         }
     }
     if owner.is_empty() && !last.is_empty() {
-        for p in cat.projects.iter().filter(|p| *p != project) {
+        for p in cat.projects.iter().chain(&cat.extra).filter(|p| *p != project) {
             if let Some(s) = quality(p, last) {
                 let insert = if quoted { format!("`{p}.$0`") } else { format!("{p}.") };
                 out.items.push(Item { label: p.clone(), insert, kind: ItemKind::Dataset, detail: "project".into(), score: s * 10 - 200 });
@@ -323,7 +324,11 @@ fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, ou
     }
     if !owner.is_empty() {
         let (p, d) = owner.rsplit_once('.').unwrap_or((project, owner));
-        if !cat.tables.contains_key(&(p.into(), d.into())) && cat.projects.iter().any(|x| x == p) {
+        if cat.knows(owner) {
+            if !cat.datasets.contains_key(owner) {
+                out.needs_tables.push((owner.into(), String::new()));
+            }
+        } else if !cat.tables.contains_key(&(p.into(), d.into())) && cat.knows(p) {
             out.needs_tables.push((p.into(), d.into()));
         }
     }

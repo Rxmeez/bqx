@@ -3,7 +3,7 @@ use crate::bq::client::Source;
 use crate::bq::types::*;
 use crate::editor::Editor;
 use crate::grid::ops::Profile;
-use crate::grid::sheet::{Filter, Sheet};
+use crate::grid::sheet::Sheet;
 use crate::sql::complete::Completion;
 use super::slice::{Slice, Slicing};
 use crate::grid::remote::Remote;
@@ -61,9 +61,9 @@ pub struct Grid {
     pub parent: Option<Box<Grid>>,
     /// What a drill-down left, until its slice has arrived.
     pub drilled: Option<Drilled>,
-    /// Counts that led to the filters on screen, with the filters before
-    /// each; `q` walks back through them.
-    pub trail: Vec<(Drilled, Vec<Filter>)>,
+    /// Counts that led to the filters on screen, each with the number of
+    /// steps in the root sheet it stands for; `q` walks back through them.
+    pub trail: Vec<(Drilled, usize)>,
     /// How to reach the complete data when it differs from `source`.
     pub remote: Option<Remote>,
     /// The source itself was limited, so even all its rows are not everything.
@@ -294,7 +294,7 @@ pub enum Hit {
     /// A key in the leader guide.
     Leader(char),
     /// A name to insert at the cursor.
-    Insert(String),
+    Insert(TableRef, String),
     /// Runs a command.
     Do(super::Action),
     /// Acts like a key press.

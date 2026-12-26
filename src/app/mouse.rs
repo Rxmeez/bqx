@@ -181,14 +181,7 @@ impl App {
             Hit::NewTab => return self.act(Action::NewTab),
             Hit::Project => return self.act(Action::Projects),
             Hit::Do(a) => return self.act(a),
-            Hit::Insert(s) => {
-                if let Some(q) = self.q() {
-                    q.ed.insert_name(&s);
-                    q.popup = None;
-                    q.ghost = None;
-                }
-                return self.focus = Focus::Editor;
-            }
+            Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),
             Hit::Press(k, mods) => return self.key(KeyEvent::new(k, mods)),
             Hit::Explorer(i) => {
