@@ -1043,6 +1043,7 @@ impl App {
                     let vim = self.q().is_some_and(|q| q.ed.vim.on);
                     let plain = label != ".";
                     if let Some(q) = self.q().filter(|_| plain) {
+                        q.ed.plain_selection();
                         q.ed.vim.on = false;
                     }
                     self.editor_key(k);
@@ -1342,6 +1343,11 @@ impl App {
                 return;
             }
             K::Char(' ') if ctrl => return self.suggest(true),
+            K::Char(c @ ('c' | 'x')) if ctrl && q.ed.block().is_some() => {
+                q.ed.vim_key(KeyEvent::from(K::Char(if c == 'c' { 'y' } else { 'd' })));
+                let s = q.ed.vim.taken().to_string();
+                util::copy(&s);
+            }
             K::Char('c') if ctrl => {
                 let s = q.ed.selected().map_or_else(|| q.ed.text()[q.ed.line(q.ed.line_of(q.ed.cur))].to_string() + "\n", Into::into);
                 util::copy(&s);

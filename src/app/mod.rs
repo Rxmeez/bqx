@@ -860,8 +860,12 @@ impl App {
                             return self.load_rows(tab, u64::MAX);
                         }
                         let pending = if last { g.pending.take() } else { None };
-                        if let Some(a) = pending.filter(|_| self.tab().id == tab) {
-                            self.slice_here(a);
+                        // Whoever opened another sheet meanwhile has moved on.
+                        if let Some((op, col)) = pending.filter(|_| g.sheets.len() == 1) {
+                            g.top().col = col;
+                            if self.tab().id == tab {
+                                self.slice_here(op);
+                            }
                         }
                     }
                     Err(e) => {

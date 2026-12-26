@@ -1172,13 +1172,12 @@ fn the_whole_query_can_be_selected_with_vim_keys() {
 #[test]
 fn everyday_phrases_find_their_command() {
     use crate::app::{action::SPECS, overlay::PickKind};
-    for (typed, want) in [("filter tables", Action::FocusExplorer), ("open query", Action::Jobs)] {
+    for (typed, want) in [("filter tables", Action::FocusExplorer), ("open query", Action::Jobs), ("open query", Action::History)] {
         let mut r = Rig::new(120, 30);
         r.ctrl('k');
         r.typed(typed);
         let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
-        let i = p.current().unwrap();
-        assert!(i.kind == PickKind::Commands && SPECS[i.id].action == want, "{typed} found {}", i.label);
+        assert!(p.view.iter().take(3).map(|&i| &p.items[i]).any(|i| i.kind == PickKind::Commands && SPECS[i.id].action == want), "{typed}");
     }
 }
 
@@ -1206,4 +1205,48 @@ fn a_second_sort_mark_leaves_the_name() {
     let s = r.screen();
     let head = s.lines().find(|l| l.contains('▲')).unwrap();
     assert!(names.iter().take(2).all(|n| head.contains(n.as_str())), "{head}");
+}
+
+#[test]
+fn a_late_count_stays_off_another_sheet() {
+    let mut r = Rig::with_rows(120_000);
+    r.typed("FVjo");
+    assert_eq!(r.app.grid().unwrap().sheets.len(), 2);
+    let m = r._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    r.app.update(m);
+    assert_eq!(r.app.grid().unwrap().sheets.len(), 2);
+}
+
+#[test]
+fn finder_edits_act_on_a_visual_selection() {
+    let mut r = Rig::new(120, 30);
+    r.typed("a\nb\nc");
+    r.app.q().unwrap().ed.vim.on = true;
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("ggVj");
+    r.ctrl('k');
+    r.typed("duplicate line\n");
+    let q = r.app.q().unwrap();
+    assert_eq!(q.ed.text(), "a\nb\na\nb\nc");
+    assert_eq!(q.ed.vim.label(), "NORMAL");
+}
+
+#[test]
+fn a_waiting_count_keeps_its_column_and_sheet() {
+    for (keys, sheets, title) in [("lFh", 2, "freq"), ("FVjo", 2, "2 selected")] {
+        let mut r = Rig::new(120, 40);
+        r.typed("select * from shop.orders");
+        r.dry(10, vec![]);
+        r.key(KeyCode::F(5), KeyModifiers::NONE);
+        r.answer(30, 60);
+        r.key(KeyCode::Esc, KeyModifiers::NONE);
+        r.typed(keys);
+        let want = r.app.grid().unwrap().sheets[0].frame.fields[1].name.clone();
+        let (tab, gen_id) = (r.app.tab().id, r.app.grid().unwrap().gen_id);
+        r.app.update(Msg::Rows { tab, gen_id, start: 30, res: Ok((rows(30, 30), 60)), last: true });
+        let g = r.app.grid().unwrap();
+        assert_eq!(g.sheets.len(), sheets, "{keys}");
+        let t = &g.top().title;
+        assert!(t.starts_with(title) && (title != "freq" || t.ends_with(&want)), "{keys}: {t}");
+    }
 }

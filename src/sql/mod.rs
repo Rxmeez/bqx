@@ -38,7 +38,10 @@ pub fn lower_keywords(sql: &str) -> String {
     let mut at = 0;
     // The names of a user's own functions are case-sensitive.
     let plain = |t: &&Token| matches!(t.kind, Kind::Keyword | Kind::Type) || (t.kind == Kind::Function && dict::is_function(t.text(sql)));
-    for t in lex(sql).iter().filter(plain) {
+    let toks = lex(sql);
+    // `row` is a keyword only in `current row`.
+    let row = |i: usize| i > 0 && toks[i].is(sql, "row") && toks[i - 1].is(sql, "current");
+    for t in toks.iter().enumerate().filter(|(i, t)| plain(t) || row(*i)).map(|x| x.1) {
         out += &sql[at..t.start];
         out += &t.text(sql).to_lowercase();
         at = t.end;
@@ -49,6 +52,7 @@ pub fn lower_keywords(sql: &str) -> String {
 #[cfg(test)]
 #[test]
 fn cases_and_selections() {
+    assert_eq!(lower_keywords("SELECT ROW, 1 AND CURRENT ROW"), "select ROW, 1 and current row");
     assert_eq!(lower_keywords("SELECT COUNT(*) AS N, d.MyFn(X) FROM T WHERE A = 'SELECT'"), "select count(*) as N, d.MyFn(X) from T where A = 'SELECT'");
     for (s, yes) in [("select 1", true), ("(select 1) union all (select 2)", true), ("with a as (select 1) select * from a", true), ("city", false), ("select", false), ("from t", false), ("from t |> limit 5", true), ("(a, b)", false), ("if(a, b, c)", false)] {
         assert_eq!(runnable(s), yes, "{s}");

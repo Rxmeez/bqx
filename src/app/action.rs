@@ -159,7 +159,7 @@ impl Action {
             A::FocusExplorer => "sidebar tree browse schema filter find search",
             A::ToggleExplorer => "sidebar tree show hide",
             A::WebConsole => "browser ui url link web",
-            A::History => "past recent previous queries starred saved favourites favorites",
+            A::History => "past recent previous open query queries starred saved favourites favorites",
             A::Jobs => "history running queries open query of a job",
             A::Cancel => "stop kill abort",
             A::Format => "prettify beautify indent",

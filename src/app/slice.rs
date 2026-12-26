@@ -67,7 +67,7 @@ impl App {
         }
         let per_row = g.sheets[0].frame.bytes() as u64 / g.loaded().max(1);
         if !g.truncated && g.total <= QUICK_ROWS && per_row * g.total <= QUICK_BYTES {
-            g.pending = Some(op);
+            g.pending = Some((op, g.sheets[0].col));
             return self.load_rows(tab, u64::MAX);
         }
         let key = self.id();
@@ -110,7 +110,7 @@ impl App {
         if g.top().rows.len() < BIG {
             return self.derive(f);
         }
-        g.counting = Some((id, g.top().version));
+        g.counting = Some((id, (g.sheets.len(), g.top().version)));
         let s = g.top().clone();
         self.spawn(|tx| async move {
             if let Ok(s) = tokio::task::spawn_blocking(move || f(&s)).await {
@@ -121,10 +121,10 @@ impl App {
 
     pub(super) fn derived(&mut self, tab: u64, id: u64, sheet: Option<Box<Sheet>>) {
         let Some(g) = self.tab_grid(tab) else { return };
-        let Some((want, version)) = g.counting else { return };
+        let Some((want, of)) = g.counting else { return };
         if want == id {
             g.counting = None;
-            if let Some(s) = sheet.filter(|_| g.top().version == version) {
+            if let Some(s) = sheet.filter(|_| (g.sheets.len(), g.top().version) == of) {
                 g.sheets.push(*s);
             }
         }

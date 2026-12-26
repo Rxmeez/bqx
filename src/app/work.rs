@@ -586,11 +586,17 @@ impl App {
             let res = async {
                 let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, 0.1, |_| {}).await?);
                 let mut wrong = bq.dry_run(&project, &sql, &o).await.err();
-                // The last attempt gets more freedom, or it repeats itself.
-                for heat in [0.1, 0.5] {
+                // Repair, start afresh, repair: small models repeat their mistakes.
+                for step in 0..3 {
+                    if wrong.as_ref().is_some_and(|e| e.to_string().contains("STRUCT<")) {
+                        let other = ai::rename_ctes(&sql);
+                        if bq.dry_run(&project, &other, &o).await.is_ok() {
+                            (sql, wrong) = (other, None);
+                        }
+                    }
                     let Some(e) = &wrong else { break };
-                    let retry = ai::repair(&user, &sql, &e.to_string());
-                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &retry, heat, |_| {}).await?);
+                    let (ask, heat) = if step == 1 { (user.clone(), 0.7) } else { (ai::repair(&user, &sql, &e.to_string()), 0.1) };
+                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ask, heat, |_| {}).await?);
                     wrong = bq.dry_run(&project, &sql, &o).await.err();
                 }
                 bad = wrong.is_some();

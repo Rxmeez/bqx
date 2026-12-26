@@ -128,10 +128,12 @@ Rules that are easy to get wrong in BigQuery:
 - Rolling days: one row per day first, then rows between 6 preceding and current row.
 - \"Last N days of data\" counts back from the max date in the table, not from today.
 - Ratios: safe_divide(a, b). Every CTE is listed in from before its columns are used.
+- First, second or next of something: number all rows with row_number() in one CTE, then compare number 2 with number 1. Never remove rows before numbering.
 - A CTE never has the name of one of its columns: call it daily, not revenue.";
 
 /// What usually helps against an error, in words a small model follows.
 const HINTS: &[(&str, &str)] = &[
+    ("DATEDIFF", "BigQuery has date_diff(later, earlier, day), with an underscore and the unit last."),
     ("neither grouped nor aggregated", "Add the column to the group by of that select, or compute it in a CTE before."),
     ("not allowed in GROUP BY", "Aggregate in one CTE and group by its result in the next."),
     ("STRUCT<", "That name is a CTE as well as a column. Rename the CTE."),
@@ -139,17 +141,37 @@ const HINTS: &[(&str, &str)] = &[
     ("Unrecognized name", "Only columns of the tables in from exist there. Add the column to the CTE it should come from, or join its table."),
     ("nalytic function", "Compute the window function in its own CTE and use its result in the next one."),
     ("No matching signature", "Convert the argument first, for example date(x) for a timestamp."),
+    ("Unexpected keyword", "If that word is a name you chose, it is reserved: pick another name. Otherwise that part is incomplete."),
     ("OVER keyword", "approx_quantiles takes no over (). For the percentile of each row use percent_rank() over (order by x)."),
     ("Syntax error", "GoogleSQL does not have this syntax. Write that part in another way."),
 ];
 
-/// Names the real columns that look like the one a query made up.
+/// Renames CTEs, because small models give one the name of its own column and
+/// BigQuery then takes the name for the whole row.
+pub fn rename_ctes(sql: &str) -> String {
+    let toks: Vec<_> = crate::sql::lex(sql).into_iter().filter(|t| !matches!(t.kind, crate::sql::Kind::Comment)).collect();
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is(sql, w));
+    let ctes: Vec<&str> = (1..toks.len()).filter(|&i| (is(i - 1, "with") || is(i - 1, ",") || is(i - 1, "recursive")) && is(i + 1, "as") && is(i + 2, "(")).map(|i| toks[i].text(sql)).collect();
+    let mut out = sql.to_string();
+    for i in (1..toks.len()).rev() {
+        let t = &toks[i];
+        let table = is(i - 1, "from") || is(i - 1, "join") || is(i + 1, ".") || (is(i + 1, "as") && is(i + 2, "("));
+        if table && ctes.iter().any(|c| t.is(sql, c)) {
+            out.insert_str(t.end, "_rows");
+        }
+    }
+    out
+}
+
+/// Names the real columns that look like the one a query made up, and what the
+/// tables it reads have instead.
 /// `request` lists the tables as `-- name (column TYPE, …)`.
-fn like(request: &str, error: &str) -> String {
+fn like(request: &str, sql: &str, error: &str) -> String {
     let Some(name) = error.split_once("Unrecognized name: ").map(|x| x.1).or_else(|| error.split_once("Name ").filter(|x| x.1.contains("not found inside")).map(|x| x.1)) else { return String::new() };
     let name = name.split([' ', ';']).next().unwrap_or("").rsplit('.').next().unwrap_or("").to_lowercase();
     let mut out = vec![];
-    for (table, cols) in request.lines().filter_map(|l| l.strip_prefix("-- ")?.split_once(" (")) {
+    let tables: Vec<_> = request.lines().filter_map(|l| l.strip_prefix("-- ")?.split_once(" (")).collect();
+    for (table, cols) in &tables {
         for c in cols.split(", ").filter_map(|c| c.split(' ').next()) {
             let low = c.to_lowercase();
             if low.len() > 2 && name.len() > 2 && (low.contains(&name) || name.contains(&low)) {
@@ -158,7 +180,14 @@ fn like(request: &str, error: &str) -> String {
         }
     }
     out.truncate(6);
-    if out.is_empty() { out } else { vec![format!("\nColumns that exist: {}.", out.join(", "))] }.concat()
+    let mut s = if out.is_empty() { String::new() } else { format!("\nColumns that exist: {}.", out.join(", ")) };
+    for (table, cols) in tables {
+        let cols: Vec<_> = cols.rsplit_once(')').map_or(cols, |x| x.0).split(", ").filter_map(|c| c.split(' ').next()).collect();
+        if sql.contains(table) && !cols.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+            s += &format!("\n{table} has no {name}. It has only: {}.", cols.join(", "));
+        }
+    }
+    s
 }
 
 /// Asks for a correction: the error, the line it is in and a hint.
@@ -166,7 +195,7 @@ pub fn repair(request: &str, sql: &str, error: &str) -> String {
     let line = error.rsplit_once(" at [").and_then(|x| x.1.split(':').next()?.parse::<usize>().ok()).and_then(|n| sql.lines().nth(n.checked_sub(1)?));
     let at = line.map_or(String::new(), |l| format!("\nThe error is in this line: {}", l.trim()));
     let hint = HINTS.iter().find(|h| error.contains(h.0)).map_or(String::new(), |h| format!("\n{}", h.1));
-    format!("{request}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {error}{at}{hint}{}\nReply with the whole corrected query.", like(request, error))
+    format!("{request}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {error}{at}{hint}{}\nReply with the whole corrected query.", like(request, sql, error))
 }
 
 #[cfg(test)]
@@ -188,11 +217,19 @@ mod tests {
     }
 
     #[test]
+    fn ctes_get_their_own_names() {
+        let s = rename_ctes("with rev as (select d, sum(x) as rev from t group by d), b as (select avg(rev) as m from rev) select rev.d, m from rev join b on true");
+        assert_eq!(s, "with rev_rows as (select d, sum(x) as rev from t group by d), b_rows as (select avg(rev) as m from rev_rows) select rev_rows.d, m from rev_rows join b_rows on true");
+    }
+
+    #[test]
     fn repairs_point_at_the_line() {
         let s = repair("r", "select a\nfrom t", "Unrecognized name: a at [1:8]");
         assert!(s.contains("this line: select a\nOnly columns"));
         assert!(!repair("r", "select a", "odd").contains("this line"));
         let s = repair("Tables:\n-- `d.c` (id INT64, city STRING) partitioned by x\n", "select 1", "Name customer_city not found inside o at [1:1]");
         assert!(s.contains("Columns that exist: city in `d.c`."), "{s}");
+        let s = repair("-- `d.c` (id INT64, city STRING) partitioned by x\n", "select day from `d.c`", "Unrecognized name: day at [1:8]");
+        assert!(s.contains("`d.c` has no day. It has only: id, city."), "{s}");
     }
 }

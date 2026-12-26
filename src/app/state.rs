@@ -56,7 +56,8 @@ pub struct Grid {
     pub gen_id: u64,
     pub profile: Option<(ProfileKey, Profile)>,
     /// Aggregation asked for while rows were still arriving.
-    pub pending: Option<Slice>,
+    /// With the column it was asked for.
+    pub pending: Option<(Slice, usize)>,
     /// The rows this one was cut from; `q` returns to them.
     pub parent: Option<Box<Grid>>,
     /// What a drill-down left, until its slice has arrived.
@@ -71,8 +72,8 @@ pub struct Grid {
     /// The user chose to work with the loaded rows only.
     pub loaded_only: bool,
     pub slicing: Option<Slicing>,
-    /// A count or group under way: its id and the view it belongs to.
-    pub counting: Option<(u64, u64)>,
+    /// A count or group under way: its id, and the depth and version of its sheet.
+    pub counting: Option<(u64, (usize, u64))>,
     /// For a slice: milliseconds taken, then bytes billed and cache use.
     pub took: i64,
     pub bill: Option<(i64, bool)>,
