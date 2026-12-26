@@ -1743,7 +1743,10 @@ impl App {
     /// Past queries listed on the start screen: starred first, then newest.
     pub fn recent(&self) -> Vec<usize> {
         let mine = |s: bool| self.history.iter().enumerate().filter(move |(_, h)| h.starred == s && h.error.is_none() && h.project == self.project).map(|x| x.0);
-        mine(true).take(5).chain(mine(false)).take(12).collect()
+        // One line per query; Ctrl+R has the variants.
+        let mut seen = std::collections::HashSet::new();
+        let mut fresh = |i: &usize| seen.insert(crate::sql::shape(&self.history[*i].sql));
+        mine(true).take(5).chain(mine(false).take(60)).filter(|i| fresh(i)).take(12).collect()
     }
 
     /// Click on a filter chip.

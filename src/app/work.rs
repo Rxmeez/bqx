@@ -591,7 +591,7 @@ impl App {
         }
         let tab = self.tab().id;
         let Some(q) = self.q() else { return };
-        let user = format!("Explain what this BigQuery query does in at most 8 short lines, then list any correctness or cost risks.\n\n{}", q.statement_text());
+        let user = format!("Explain what this BigQuery query does in at most 6 short, plain lines. If you see a definite bug in it, add one line that starts with 'Watch out:'. Do not mention general or hypothetical risks.\n\n{}", q.statement_text());
         self.overlay = Some(Overlay::Cell { title: "Explain".into(), text: String::new(), sql: false, top: 0 });
         self.ai_busy = Some(tab);
         let (ai, m) = (self.ai.clone(), self.cfg.ai.ask_model.clone());
