@@ -273,6 +273,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
         PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
         PickKind::Tabs => ("Switch tab", "Press a number to jump"),
+        PickKind::Compare => ("Compare with", "Earlier results of this tab, and other tabs"),
         PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
         PickKind::Themes => ("Theme", ""),
     };

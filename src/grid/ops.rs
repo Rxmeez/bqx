@@ -160,6 +160,9 @@ pub fn describe(s: &Sheet) -> Sheet {
 
 /// The current row turned on its side: one line per column.
 pub fn record(s: &Sheet) -> Option<Sheet> {
+    if s.diff.is_some() {
+        return s.both_sides();
+    }
     let r = s.cur()?;
     let mut f = Frame::new(vec![Field::new("column", Ty::String), Field::new("type", Ty::String), Field::new("value", Ty::String)]);
     for c in s.visible_src() {

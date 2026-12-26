@@ -296,6 +296,29 @@ fn perf() {
     let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
     r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f, total: 1_000_000, affected: None }) });
     r.app.focus = Focus::Results;
+    let side = |t: &str, by: i64| {
+        let mut f = Frame::new([("id", Ty::Int), ("name", Ty::String), ("n", Ty::Int), ("v", Ty::Float)].map(|(n, t)| Field::new(n, t)).to_vec());
+        for i in 0..1_000_000i64 {
+            f.cols[0].push_int(i * 7919 % 1_000_003);
+            f.cols[1].push_str(&format!("name {}", i % 5000));
+            f.cols[2].push_int(if i % 100 == 0 { i + by } else { i });
+            f.cols[3].push_float(i as f64 / 3.0);
+        }
+        f.len = 1_000_000;
+        crate::grid::diff::Side { name: t.into(), frame: Arc::new(f), total: 1_000_000 }
+    };
+    let (a, b) = (side("a", 0), side("b", 1));
+    let mut d = None;
+    time("compare two results of 1M rows (aside)", 1, || d = crate::grid::diff::compare(&a, &b, &[]).ok());
+    let mut d = d.unwrap();
+    time("switch sides", 200, || d.flip());
+    time("next change", 200, || _ = d.next_change(false, false));
+    r.app.grid().unwrap().sheets.push(d);
+    time("frame, comparison", 200, || {
+        r.typed("C");
+        r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    });
+    r.app.grid().unwrap().sheets.pop();
     time("frame, 1M-row grid", 200, || {
         r.typed("j");
         _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
@@ -1249,4 +1272,134 @@ fn a_waiting_count_keeps_its_column_and_sheet() {
         let t = &g.top().title;
         assert!(t.starts_with(title) && (title != "freq" || t.ends_with(&want)), "{keys}: {t}");
     }
+}
+
+impl Rig {
+    /// Runs the query again and answers with these cities and numbers.
+    fn rerun(&mut self, rows: &[(&str, i64)], total: u64) {
+        self.app.focus = Focus::Editor;
+        self.typed(" ");
+        self.dry(10, vec![]);
+        self.key(KeyCode::F(5), KeyModifiers::NONE);
+        let mut f = Frame::new(vec![Field::new("city", Ty::String), Field::new("n", Ty::Int)]);
+        for (c, n) in rows {
+            f.cols[0].push_str(c);
+            f.cols[1].push_int(*n);
+        }
+        f.len = rows.len();
+        let (tab, run) = (self.app.tab().id, self.app.q().unwrap().run_id);
+        self.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f, total, affected: None }) });
+        self.app.focus = Focus::Results;
+    }
+    fn compared(&mut self) {
+        loop {
+            let m = self._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+            let done = matches!(m, Msg::Compared { .. });
+            self.app.update(m);
+            if done {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn compares_with_the_last_run() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select city, n from shop.orders");
+    r.rerun(&[("Oslo", 10), ("Rome", 20), ("Bern", 30)], 3);
+    r.typed("C");
+    assert!(r.app.toast.as_ref().unwrap().text.contains("Nothing to compare"));
+    assert!(!r.screen().contains("compare with last"));
+    r.rerun(&[("Oslo", 15), ("Bern", 30), ("Kyiv", 40)], 3);
+    assert!(r.screen().contains("compare with last"));
+    r.typed("C");
+    assert!(r.screen().contains("comparing 3 rows with 3"));
+    r.compared();
+    let s = r.screen();
+    for want in ["Before  After", "+1 −1 ~1", "by city", "changes only", "10 → 15 (+5, +50.0%)", "added", "Rome"] {
+        assert!(s.contains(want), "{want}\n{s}");
+    }
+    assert!(!s.contains("Bern"), "equal rows are out of the way\n{s}");
+    // C switches in place, and so does a click.
+    let at = |r: &mut Rig| {
+        let s = r.app.grid().unwrap().top();
+        (s.row, s.col, s.cell().unwrap())
+    };
+    assert_eq!(at(&mut r), (0, 2, "15".into()));
+    r.typed("C");
+    assert_eq!(at(&mut r), (0, 2, "10".into()));
+    r.screen();
+    r.click(MouseButton::Left, &Hit::Do(Action::Compare));
+    assert_eq!(at(&mut r), (0, 2, "15".into()));
+    r.typed("\n");
+    let s = r.screen();
+    assert!(s.contains("Before") && s.contains("After  (+5, +50.0%)"), "{s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("v");
+    assert!(r.screen().contains("change"));
+    r.typed("qd");
+    assert!(r.screen().contains("Bern"));
+    r.screen();
+    r.click(MouseButton::Left, &Hit::Changes("added"));
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 1);
+    // Every step is undone by q.
+    r.typed("qqq");
+    let g = r.app.grid().unwrap();
+    assert!(g.sheets.len() == 1 && g.top().diff.is_none());
+}
+
+#[test]
+fn comparisons_survive_errors_and_say_when_rows_are_missing() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select city, n from shop.orders");
+    r.rerun(&[("Oslo", 10)], 1);
+    // A failed run in between does not lose the result.
+    r.app.focus = Focus::Editor;
+    r.typed(" ");
+    r.dry(10, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::First { tab, run, job: JobId::default(), res: Err(anyhow::anyhow!("no")) });
+    r.rerun(&[("Oslo", 10), ("Rome", 1)], 9_000_000);
+    r.typed("C");
+    r.compared();
+    let s = r.screen();
+    assert!(s.contains(" part ") && s.contains("Only the first rows"), "{s}");
+    r.typed("q");
+    // Leaving early drops the answer.
+    r.typed("Cq");
+    r.compared();
+    assert_eq!(r.app.grid().unwrap().sheets.len(), 1);
+    // Another tab's result can be chosen too.
+    r.ctrl('t');
+    r.typed("select city, n from shop.orders");
+    r.rerun(&[("Oslo", 11)], 1);
+    r.typed("C");
+    let s = r.screen();
+    assert!(s.contains("Compare with") && s.contains("in another tab"), "{s}");
+    r.typed("\n");
+    r.compared();
+    assert!(r.screen().contains("10 → 11"));
+}
+
+#[test]
+fn a_count_inside_a_comparison_goes_back_step_by_step() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select city, n from shop.orders");
+    r.rerun(&[("Oslo", 10), ("Rome", 20)], 2);
+    r.rerun(&[("Oslo", 15), ("Kyiv", 40)], 2);
+    r.typed("C");
+    r.compared();
+    r.typed("0F\n");
+    let depth = |r: &mut Rig| (r.app.grid().unwrap().sheets.len(), r.app.grid().unwrap().top().filters.len());
+    assert_eq!(depth(&mut r), (2, 2), "Enter filters the comparison");
+    r.typed("q");
+    assert_eq!(depth(&mut r), (3, 0), "back to the count");
+    r.typed("q");
+    assert_eq!(depth(&mut r), (2, 1));
+    r.typed("q");
+    assert_eq!(depth(&mut r), (1, 0));
+    r.typed("q");
+    assert_eq!(depth(&mut r).0, 1, "nothing stale is left");
 }

@@ -260,6 +260,13 @@ impl App {
                 }
             }
             Hit::Filter(i) => return self.drop_filter(i),
+            Hit::Changes(w) => {
+                self.focus = Focus::Results;
+                if let Some(g) = self.grid() {
+                    g.top().only_change(w);
+                }
+                return;
+            }
             Hit::Filters => return self.filter_menu(Some((m.column, m.row + 1))),
             Hit::Job(i) => {
                 self.focus = Focus::Results;
@@ -414,7 +421,7 @@ impl App {
         let (x, y) = at.unwrap_or((self.area.width / 3, self.area.height / 3));
         let Some(g) = self.grid() else { return };
         let s = g.top();
-        let items: Vec<MenuItem> = s.filters.iter().enumerate().take(35).map(|(i, f)| MenuItem { label: format!("× {}", f.label(&s.frame)), key: char::from_digit(i as u32 + 1, 36).unwrap_or(' '), what: MenuDo::Drop(i) }).collect();
+        let items: Vec<MenuItem> = (0..s.filters.len().min(35)).map(|i| MenuItem { label: format!("× {}", s.filter_label(i, 200)), key: char::from_digit(i as u32 + 1, 36).unwrap_or(' '), what: MenuDo::Drop(i) }).collect();
         if items.is_empty() {
             return self.toast(Tone::Info, "No filters to remove");
         }

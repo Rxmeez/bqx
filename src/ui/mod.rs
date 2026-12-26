@@ -527,6 +527,8 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         return vec![("Enter", "open"), ("↓", "choose"), ("Tab", "keep the list"), ("Esc", "cancel")];
     }
     let depth = app.grid().map_or(0, |g| g.sheets.len() + usize::from(g.parent.is_some()));
+    let diff = app.grid().is_some_and(|g| g.top().diff.is_some());
+    let again = app.q().is_some_and(|q| !q.past.is_empty());
     let rows = app.grid().is_some_and(|g| matches!(g.top().kind, crate::grid::sheet::Kind::Data));
     match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Ctrl+B", "pin"), ("Space", "menu"), ("Esc", "close")],
@@ -543,8 +545,10 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("b", "bqx's own"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
         (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
+        _ if diff => vec![("C", "switch sides"), ("n/N", "next change"), ("d", "all rows"), ("v", "row, both sides"), ("Enter", "both values"), ("f", "filter"), ("s/S", "sort"), ("e", "export"), ("q", "back"), ("?", "keys")],
         _ if depth > 1 && rows => vec![("q", "back"), ("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
         _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("s/S", "sort"), ("f", "filter"), ("e", "export"), ("?", "keys")],
+        _ if depth == 1 && again => vec![("C", "compare with last"), ("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("e", "export"), ("V", "select"), ("Space", "menu"), ("?", "keys")],
         _ if depth == 1 => vec![("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("i", "profile"), ("e", "export"), ("V", "select"), ("Space", "menu"), ("?", "keys")],
         _ => vec![("Esc", "editor"), ("p", "plan"), ("?", "keys")],
     }

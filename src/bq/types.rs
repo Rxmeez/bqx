@@ -93,12 +93,14 @@ pub enum Unit {
     Bytes,
     Count,
     Ago,
+    /// What happened to a row: added, removed, changed or same.
+    Change,
 }
 
 impl Unit {
     pub fn write(self, n: f64) -> Option<String> {
         Some(match self {
-            Self::Plain => return None,
+            Self::Plain | Self::Change => return None,
             Self::Bytes | Self::Count if n == 0.0 => "–".into(),
             Self::Bytes => crate::util::bytes(n as u64),
             Self::Count => crate::util::count(n as u64),

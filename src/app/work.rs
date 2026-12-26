@@ -238,7 +238,7 @@ impl App {
                 RunState::Failed(p) if *p == m => self.launch(),
                 _ => {
                     q.state = RunState::Failed(m);
-                    q.grid = None;
+                    q.retire();
                     q.job = None;
                 }
             },
@@ -255,10 +255,10 @@ impl App {
         let run = self.id();
         let tab = self.tab().id;
         let Some(q) = self.q() else { return };
+        q.retire();
         q.run_id = run;
         q.sql = q.statement_text().to_string();
         q.state = RunState::Running { since: Instant::now(), job: None, cancel: false, progress: None };
-        q.grid = None;
         q.job = None;
         q.job_id = None;
         q.follow = None;
@@ -687,7 +687,7 @@ impl App {
 type Page = (u64, anyhow::Result<(crate::grid::frame::Frame, u64)>);
 
 /// Ordered stream of row pages, four requests in flight.
-fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
+pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
     let starts: Vec<u64> = (from..to).step_by(PAGE as usize).collect();
     futures::stream::iter(starts)
         .map(move |s| {

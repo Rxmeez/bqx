@@ -161,6 +161,8 @@ pub struct Sheet {
     back: Vec<View>,
     /// Struct columns split into fields: `(parent, first child, count)`.
     expanded: Vec<(usize, usize, usize)>,
+    /// Two results lined up, with one of them on screen.
+    pub diff: Option<super::diff::Diff>,
 }
 
 const MAX_W: u16 = 40;
@@ -186,12 +188,19 @@ impl Sheet {
             version: 0,
             page: 20,
             expanded: vec![],
+            diff: None,
         };
         s.autosize();
         s
     }
 
     fn natural(&self, src: usize, sample: usize) -> u16 {
+        // Columns keep their width when the other side comes on screen.
+        let twin = self.diff.as_ref().and_then(|d| d.twin(src));
+        self.fit(src, sample).max(twin.map_or(0, |t| self.fit(t, sample)))
+    }
+
+    fn fit(&self, src: usize, sample: usize) -> u16 {
         let f = &self.frame;
         let head = width(&f.fields[src].name) + 2;
         let mut buf = String::new();
@@ -216,7 +225,7 @@ impl Sheet {
         }
     }
 
-    fn autosize(&mut self) {
+    pub(super) fn autosize(&mut self) {
         for i in 0..self.cols.len() {
             let w = self.natural(self.cols[i].src, 200).min(MAX_W);
             self.cols[i].width = w;
@@ -334,6 +343,17 @@ impl Sheet {
         if !self.filters.contains(&f) {
             self.filters.push(f);
             self.rebuild();
+        }
+    }
+
+    /// The name of a filter on its chip, in at most `w` columns.
+    pub fn filter_label(&self, i: usize, w: usize) -> String {
+        let f = &self.filters[i];
+        let l = f.short_label(&self.frame, w);
+        match &self.diff {
+            Some(_) if *f == super::diff::only() => "changes only".into(),
+            Some(d) if d.is_old(f.col) => format!("{}: {l}", crate::util::fit(&d.names[0], 10)),
+            _ => l,
         }
     }
 

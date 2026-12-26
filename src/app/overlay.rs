@@ -83,6 +83,8 @@ pub enum PickKind {
     Tables,
     History,
     Tabs,
+    /// A result to compare with, by the id of its run or tab.
+    Compare,
     Columns,
     Datasets,
     /// A column of any table with a known schema.

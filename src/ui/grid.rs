@@ -216,11 +216,23 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if let Some(s) = &g.slicing {
         facts = if s.cancel { "Cancelling".into() } else { format!("{} {} over every row {} · Ctrl+X cancels", spin(), s.what, util::duration(s.since.elapsed().as_millis() as i64)) };
     }
-    if g.counting.is_some() {
-        facts = format!("{} counting {} rows · q cancels", spin(), util::count(g.top().rows.len() as u64));
+    if let Some(a) = &g.counting {
+        facts = format!("{} {} · q cancels", spin(), a.what);
+    } else if g.top().diff.is_some() {
+        facts = match g.top().change_here() {
+            Some((a, b, by)) => {
+                let by = if by.is_empty() { by } else { format!(" ({by})") };
+                format!("{} → {}{by}", util::one_line(&a, 18), util::one_line(&b, 18))
+            }
+            None => format!("{} of {} rows", util::count(shown), util::count(g.top().frame.len as u64)),
+        };
     }
     let mut path = g.remote.as_ref().map(|r| r.steps.clone()).unwrap_or_default();
     path.extend(g.sheets.iter().skip(1).map(|s| s.title.clone()));
+    // The sides say well enough that this is a comparison.
+    if g.top().diff.is_some() {
+        path.pop();
+    }
     let partial = g.loaded_only && !g.whole() && g.sheets.len() == 1;
     let busy = g.slicing.is_some();
     let s = g.top();
@@ -228,10 +240,23 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     // What narrows the rows must stay visible, so the facts give way first:
     // bill, then time, then how much is loaded.
     let crumbs = if path.is_empty() { 0 } else { width(&path.join(" › ")) + 4 };
-    let labels = |cap: usize| s.filters.iter().map(|f| format!(" {} × ", f.short_label(&s.frame, cap))).collect::<Vec<_>>();
+    let labels = |cap: usize| (0..s.filters.len()).map(|i| format!(" {} × ", s.filter_label(i, cap))).collect::<Vec<_>>();
+    let mut sides = s.diff.as_ref().map(|d| sides(&t, d, &s.filters)).unwrap_or_default();
+    let sides_w = |v: &[Part]| v.iter().map(|p| width(&p.0) + usize::from(p.3)).sum::<usize>();
     let need = |v: &[String]| crumbs + v.iter().map(|l| width(l) + 1).sum::<usize>() + if partial { 14 } else { 0 };
     let room = (r.right() - 1).saturating_sub(x) as usize;
     let mut names = labels(30);
+    // How the comparison was made gives way to what it found.
+    while s.diff.is_some() && sides.len() > 2 && need(&names) + sides_w(&sides) + width(&facts) + 2 > room {
+        match sides.iter().rposition(|p| p.2.is_none()) {
+            Some(i) => _ = sides.remove(i),
+            None => break,
+        }
+    }
+    let room = room.saturating_sub(sides_w(&sides));
+    if s.diff.is_some() && need(&names) + width(&facts) + 2 > room {
+        facts.truncate(facts.find(" (").unwrap_or(facts.len()));
+    }
     while !busy && need(&names) + width(&facts) + 2 > room {
         let Some(i) = facts.rfind(" · ") else { break };
         facts.truncate(i);
@@ -250,6 +275,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         cx = runs(b, cx, r.y, right, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
     }
     let mut chips = vec![];
+    for (l, st, hit, gap) in sides {
+        let w = (width(&l) as u16).min(right.saturating_sub(cx));
+        put(b, cx, r.y, w, &l, st);
+        chips.extend(hit.map(|h| (Rect { x: cx, y: r.y, width: w, height: 1 }, h)));
+        cx += w + u16::from(gap);
+    }
     for (i, l) in names.iter().enumerate() {
         let left = names.len() - i;
         let w = width(l) as u16;
@@ -275,7 +306,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     let s = g.top();
     // Unasked, the profile only takes space nothing else uses.
     let taken: usize = s.visible().iter().map(|&i| s.cols[i].width as usize + 2).sum();
-    let spare = taken + 52 < r.width as usize && s.frame.len > 1 && s.frame.len <= 50_000 && r.height > 14;
+    let spare = s.diff.is_none() && taken + 52 < r.width as usize && s.frame.len > 1 && s.frame.len <= 50_000 && r.height > 14;
     let show_profile = !plain && r.width > 70 && want.unwrap_or(spare);
     let s_kind = g.top().kind.clone();
     if show_profile && s_kind == SheetKind::Data {
@@ -287,6 +318,47 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     app.profiling = on;
     app.hits.extend(chips);
     table(b, body, app, focused);
+}
+
+/// A piece of the heading: text, style, what a click does, and a gap after it.
+type Part = (String, Style, Option<Hit>, bool);
+
+/// The heading of a comparison: which side is on screen, and what differs.
+fn sides(t: &Theme, d: &crate::grid::diff::Diff, filters: &[crate::grid::sheet::Filter]) -> Vec<Part> {
+    use crate::grid::{diff::By, sheet::Op};
+    let flip = || Some(Hit::Do(crate::app::Action::Compare));
+    let tab = |on: bool, c| if on { t.bold(t.bg).bg(c) } else { t.s(t.dim).bg(t.raised) };
+    let mut v = vec![
+        (format!(" {} ", util::fit(&d.names[0], 14)), tab(d.old, t.bad), flip(), false),
+        (format!(" {} ", util::fit(&d.names[1], 14)), tab(!d.old, t.good), flip(), true),
+    ];
+    for (n, sign, word, c) in [(d.added, "+", "added", t.good), (d.removed, "−", "removed", t.bad), (d.changed, "~", "changed", t.warn)] {
+        let on = filters.iter().any(|f| f.col == 0 && f.op == Op::Eq && f.val == word);
+        let st = if n == 0 { t.s(t.faint) } else { t.bold(c) };
+        v.push((format!("{sign}{}", util::count(n as u64)), if on { st.add_modifier(Modifier::UNDERLINED) } else { st }, Some(Hit::Changes(word)), true));
+    }
+    if d.part.iter().any(|p| p.is_some()) {
+        v.push((" part ".into(), t.s(t.bg).bg(t.warn), Some(Hit::Do(crate::app::Action::LoadAll)), true));
+    }
+    v.push((
+        match &d.by {
+            By::Columns(c) => format!("by {}", util::fit(&c.join(", "), 24)),
+            // With one row on each side there is nothing to match.
+            By::Position if d.same + d.changed == 1 => String::new(),
+            By::Position => "by row number".into(),
+            By::Whole => "whole rows".into(),
+        },
+        t.s(t.dim),
+        None,
+        true,
+    ));
+    v.retain(|p| !p.0.is_empty());
+    for (n, sign) in [(d.gained, "+"), (d.lost, "−")] {
+        if n > 0 {
+            v.push((format!("{sign}{n} column{}", if n == 1 { "" } else { "s" }), t.s(t.dim), None, true));
+        }
+    }
+    v
 }
 
 fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
@@ -328,11 +400,18 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             _ if numeric => "#",
             _ => "",
         };
-        let sort = s.sorts.iter().position(|k| k.0 == cv.src).map(|i| {
+        let twin = s.diff.as_ref().and_then(|d| d.twin(cv.src));
+        let sort = s.sorts.iter().position(|k| k.0 == cv.src || Some(k.0) == twin).map(|i| {
             let a = if s.sorts[i].1 { "▼" } else { "▲" };
             if s.sorts.len() > 1 { format!("{a}{}", i + 1) } else { a.to_string() }
         });
-        let hst = if on_col && focused { t.bold(t.accent) } else { t.bold(t.text) }.bg(t.raised);
+        // In a comparison the heading tells which columns are worth a look.
+        let head = match &s.diff {
+            Some(d) if d.hot(cv.src) => t.warn,
+            Some(d) => d.alone(cv.src).map_or(t.text, |old| if old { t.bad } else { t.good }),
+            None => t.text,
+        };
+        let hst = if on_col && focused { t.bold(t.accent) } else { t.bold(head) }.bg(t.raised);
         let tail = sort.clone().unwrap_or_else(|| icon.into());
         let nw = (w as usize).saturating_sub(width(&tail) + usize::from(!tail.is_empty()));
         // A short name matters more than the rank of its sort key.
@@ -373,8 +452,21 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             }
             hits.push((cell, Hit::GridCell(i, ci)));
             let hot = on_row && on_col && focused;
+            let absent = s.diff.as_ref().is_some_and(|d| d.absent(&s.frame, cv.src, src));
+            // A key stays readable where its row is missing; the rest is blank.
+            if absent && (col.is_null(src) || s.diff.as_ref().is_some_and(|d| d.alone(cv.src).is_some())) {
+                let st = t.s(if hot { t.bg } else { t.faint });
+                if numeric { put_right(b, x, x + w, y, "·", st) } else { put(b, x, y, w, "·", st) };
+                continue;
+            }
+            // Old values in red, new ones in green, so that a switch is seen.
+            let mark = s.diff.as_ref().and_then(|d| {
+                let word = s.frame.cols[0].str(src);
+                let new = !absent && cv.src > 0 && matches!(word, Some("added" | "removed"));
+                (new || d.changed(&s.frame, cv.src, src)).then_some(if d.old { t.bad } else { t.good })
+            });
             if col.is_null(src) {
-                let st = t.s(if hot { t.bg } else { t.faint }).add_modifier(Modifier::ITALIC);
+                let st = t.s(if hot { t.bg } else { mark.unwrap_or(t.faint) }).add_modifier(Modifier::ITALIC);
                 // In the table sheet a missing size has not arrived yet.
                 let word = if f.unit == crate::bq::types::Unit::Plain { "null" } else { "…" };
                 if numeric { put_right(b, x, x + w, y, word, st) } else { put(b, x, y, w, word, st) };
@@ -391,6 +483,20 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             }
             let fg = if hot {
                 t.bg
+            } else if f.unit == crate::bq::types::Unit::Change {
+                match buf.as_str() {
+                    "added" => t.good,
+                    "removed" => t.bad,
+                    "changed" => t.warn,
+                    _ => t.faint,
+                }
+            } else if absent {
+                t.faint
+            } else if let Some(c) = mark {
+                c
+            } else if s.diff.is_some() {
+                // Type colours would drown the changes.
+                if cv.pinned { t.text } else { t.dim }
             } else if matches!(s.kind, SheetKind::Freq(_)) && f.name == "share" {
                 t.accent
             } else {
@@ -404,6 +510,11 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
                 }
             };
             let mut st = t.s(fg);
+            if absent {
+                st = st.add_modifier(Modifier::CROSSED_OUT);
+            } else if mark.is_some() {
+                st = st.add_modifier(Modifier::BOLD);
+            }
             if hot {
                 st = st.add_modifier(Modifier::BOLD);
             } else if !search.is_empty() && util::contains_ci(&buf, &search) {

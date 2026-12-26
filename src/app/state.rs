@@ -5,10 +5,11 @@ use crate::editor::Editor;
 use crate::grid::ops::Profile;
 use crate::grid::sheet::Sheet;
 use crate::sql::complete::Completion;
+use super::compare::Past;
 use super::slice::{Slice, Slicing};
 use crate::grid::remote::Remote;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -63,8 +64,9 @@ pub struct Grid {
     /// What a drill-down left, until its slice has arrived.
     pub drilled: Option<Drilled>,
     /// Counts that led to the filters on screen, each with the number of
-    /// steps in the root sheet it stands for; `q` walks back through them.
-    pub trail: Vec<(Drilled, usize)>,
+    /// steps in its sheet it stands for and the depth of that sheet; `q`
+    /// walks back through them.
+    pub trail: Vec<(Drilled, usize, usize)>,
     /// How to reach the complete data when it differs from `source`.
     pub remote: Option<Remote>,
     /// The source itself was limited, so even all its rows are not everything.
@@ -72,11 +74,20 @@ pub struct Grid {
     /// The user chose to work with the loaded rows only.
     pub loaded_only: bool,
     pub slicing: Option<Slicing>,
-    /// A count or group under way: its id, and the depth and version of its sheet.
-    pub counting: Option<(u64, (usize, u64))>,
+    /// A count, group or comparison under way.
+    pub counting: Option<Aside>,
     /// For a slice: milliseconds taken, then bytes billed and cache use.
     pub took: i64,
     pub bill: Option<(i64, bool)>,
+}
+/// Work on the rows that another thread does.
+pub struct Aside {
+    pub id: u64,
+    /// Where the answer goes. It is dropped when the sheet is no longer on top,
+    /// or has changed since, if that matters.
+    pub depth: usize,
+    pub version: Option<u64>,
+    pub what: String,
 }
 /// The count or group a drill-down started from.
 pub enum Drilled {
@@ -133,6 +144,9 @@ pub struct QueryTab {
     pub state: RunState,
     pub sql: String,
     pub grid: Option<Grid>,
+    /// When the result on screen arrived, and those before it, newest first.
+    pub at: i64,
+    pub past: VecDeque<Past>,
     pub affected: Option<i64>,
     pub took: i64,
     pub job: Option<Job>,
@@ -292,6 +306,8 @@ pub enum Hit {
     GridHead(usize),
     /// Right edge of a column heading.
     HeadEdge(usize),
+    /// Shows only the rows that were added, removed or changed.
+    Changes(&'static str),
     /// A filter chip; clicking removes it.
     Filter(usize),
     Job(usize),

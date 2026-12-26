@@ -1,6 +1,7 @@
 //! Application state and the single-threaded update loop. Background tasks run
 //! on tokio and report back through `Msg`; nothing here ever blocks on I/O.
 pub mod action;
+pub mod compare;
 pub mod keys;
 pub mod mouse;
 pub mod next;
@@ -57,6 +58,8 @@ pub enum Msg {
     Models(Vec<String>),
     AiText { tab: u64, text: String },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
+    /// Two results compared, and whether loading the rest of one failed.
+    Compared { tab: u64, id: u64, res: Result<Box<crate::grid::sheet::Sheet>, String>, failed: bool },
     /// `note` says what a draft assumes about the data.
     AiDone { tab: u64, res: Result<String>, sql: bool, bad: bool, note: (String, bool) },
     /// Values that short text columns hold, from the free preview.
@@ -999,6 +1002,7 @@ impl App {
             Msg::SliceJob { tab, key, job } => self.slice_job(tab, key, job),
             Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
             Msg::Derived { tab, id, sheet } => self.derived(tab, id, sheet),
+            Msg::Compared { tab, id, res, failed } => self.compared(tab, id, res, failed),
             Msg::NextProof { key, bytes } => self.next_proof(key, bytes),
         }
     }
@@ -1035,6 +1039,7 @@ impl App {
                 q.affected = p.affected;
                 h.rows = p.affected.unwrap_or(p.total as i64);
                 q.state = RunState::Done;
+                q.at = h.at;
                 q.grid = (!p.frame.fields.is_empty())
                     .then(|| Grid::new(Sheet::new("results", Kind::Data, Arc::new(p.frame)), Some(Source::Job(job.clone())), p.total, run));
                 let ddl = q.grid.is_none();

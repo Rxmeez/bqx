@@ -496,6 +496,8 @@ impl App {
                 }
             }
             A::Filters => self.filter_menu(None),
+            A::Compare => self.compare(),
+            A::CompareWith => self.compare_menu(),
             A::Config => {
                 let title = crate::config::config_path().display().to_string();
                 let text = format!("# In effect now. `bqx --config` writes the file; a restart applies changes.\n\n{}", self.cfg.text());
@@ -615,8 +617,8 @@ impl App {
             A::Profile => self.show_profile = Some(!self.profiling),
             A::GotoColumn => {
                 let Some(g) = self.grid() else { return };
-                let f = g.top().frame.clone();
-                let items = f.fields.iter().enumerate().map(|(id, c)| PickItem { also: "", label: c.name.clone(), right: c.type_label(), icon: "│", id, ..Default::default() }).collect();
+                let s = g.top();
+                let items = s.cols.iter().map(|c| (c.src, &s.frame.fields[c.src])).map(|(id, c)| PickItem { also: "", label: c.name.clone(), right: c.type_label(), icon: "│", id, ..Default::default() }).collect();
                 self.pick(PickKind::Columns, items);
             }
             A::Browse => self.browse(),
@@ -683,7 +685,7 @@ impl App {
         self.focus = if self.q().is_some() { Focus::Editor } else { Focus::Results };
     }
 
-    fn pick(&mut self, kind: PickKind, items: Vec<PickItem>) {
+    pub(super) fn pick(&mut self, kind: PickKind, items: Vec<PickItem>) {
         self.overlay = Some(Overlay::Picker(Box::new(Picker::new(kind, items))));
     }
 
@@ -1062,6 +1064,7 @@ impl App {
             }
             PickKind::Projects => self.set_project(&i.label),
             PickKind::Tabs => self.switch(i.id),
+            PickKind::Compare => self.compare_with(i.id as u64),
             PickKind::Themes => {
                 self.theme = theme::Theme::named(&i.label);
                 self.store.set("theme", &i.label);
@@ -1870,10 +1873,15 @@ impl App {
             }
             K::Char('f') if ctrl => s.move_row(page),
             K::Char('a') => s.select_all(),
+            K::Char(c @ ('n' | 'N')) if s.search.is_empty() && s.diff.is_some() => _ = s.next_change(c == 'N', false),
             K::Char('n') => _ = s.find(false, false),
             K::Char('N') => _ = s.find(true, false),
+            K::Char('C') => self.compare(),
+            K::Char('d') if s.diff.is_some() => s.toggle_same(),
             K::Char('(') => {
-                if !s.expand_struct() {
+                if s.diff.is_some() {
+                    self.toast(Tone::Info, "Not in a comparison. Enter shows both values");
+                } else if !s.expand_struct() {
                     self.toast(Tone::Info, "Only STRUCT columns expand. Enter shows arrays and JSON");
                 }
             }
@@ -1977,17 +1985,33 @@ impl App {
             let picked = picked.collect();
             return self.drill(picked);
         }
-        let c = if s.kind == Kind::Record { Some(2) } else { s.src() };
+        // Both sides of a cell in a comparison.
+        if let Some((a, b, by)) = s.change_here() {
+            let [old, new] = s.diff.as_ref().map(|d| d.names.clone()).unwrap_or_default();
+            let title = s.src().map(|c| s.frame.fields[c].name.clone()).unwrap_or_default();
+            let by = if by.is_empty() { by } else { format!("  ({by})") };
+            let text = format!("{old}\n{}\n\n{new}{by}\n{}", pretty(a), pretty(b));
+            self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
+            return;
+        }
+        // A row of a comparison has the old value first, then the new one.
+        let both = s.kind == Kind::Record && s.frame.cols.len() == 4 && s.src() == Some(1);
+        let c = if both { Some(1) } else if s.kind == Kind::Record { Some(2) } else { s.src() };
         let Some(c) = c else { return };
         let title = if s.kind == Kind::Record { s.frame.text(0, r) } else { s.frame.fields[c].name.clone() };
-        let mut text = if s.frame.cols[c].is_null(r) { "NULL".to_string() } else { s.frame.text(c, r) };
-        if text.starts_with(['{', '['])
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-        {
-            text = serde_json::to_string_pretty(&v).unwrap_or(text);
-        }
+        let text = pretty(if s.frame.cols[c].is_null(r) { "NULL".to_string() } else { s.frame.text(c, r) });
         self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
     }
+}
+
+/// JSON over several lines; anything else as it is.
+fn pretty(text: String) -> String {
+    if text.starts_with(['{', '['])
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        return serde_json::to_string_pretty(&v).unwrap_or(text);
+    }
+    text
 }
 
 /// Lets the terminal thread hand events over without knowing about `Msg`.

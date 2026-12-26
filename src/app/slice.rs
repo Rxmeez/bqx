@@ -57,6 +57,10 @@ pub struct Slicing {
 const QUICK_ROWS: u64 = 300_000;
 const QUICK_BYTES: u64 = 150 << 20;
 
+pub fn quick(per_row: u64, total: u64) -> bool {
+    total <= QUICK_ROWS && per_row * total <= QUICK_BYTES
+}
+
 impl App {
     pub(super) fn slice(&mut self, op: Slice) {
         let tab = self.tab().id;
@@ -66,7 +70,7 @@ impl App {
             return self.slice_here(op);
         }
         let per_row = g.sheets[0].frame.bytes() as u64 / g.loaded().max(1);
-        if !g.truncated && g.total <= QUICK_ROWS && per_row * g.total <= QUICK_BYTES {
+        if !g.truncated && quick(per_row, g.total) {
             g.pending = Some((op, g.sheets[0].col));
             return self.load_rows(tab, u64::MAX);
         }
@@ -110,7 +114,8 @@ impl App {
         if g.top().rows.len() < BIG {
             return self.derive(f);
         }
-        g.counting = Some((id, (g.sheets.len(), g.top().version)));
+        let what = format!("counting {} rows", util::count(g.top().rows.len() as u64));
+        g.counting = Some(Aside { id, depth: g.sheets.len(), version: Some(g.top().version), what });
         let s = g.top().clone();
         self.spawn(|tx| async move {
             if let Ok(s) = tokio::task::spawn_blocking(move || f(&s)).await {
@@ -121,12 +126,9 @@ impl App {
 
     pub(super) fn derived(&mut self, tab: u64, id: u64, sheet: Option<Box<Sheet>>) {
         let Some(g) = self.tab_grid(tab) else { return };
-        let Some((want, of)) = g.counting else { return };
-        if want == id {
-            g.counting = None;
-            if let Some(s) = sheet.filter(|_| (g.sheets.len(), g.top().version) == of) {
-                g.sheets.push(*s);
-            }
+        let Some(a) = g.counting.take_if(|a| a.id == id) else { return };
+        if let Some(s) = sheet.filter(|_| g.sheets.len() == a.depth && Some(g.top().version) == a.version) {
+            g.sheets.push(*s);
         }
     }
 
@@ -192,7 +194,7 @@ impl App {
                 g.loaded_only = true;
                 if let Some(d) = g.drilled.take() {
                     let at = g.sheets[0].steps();
-                    g.trail.push((d, at));
+                    g.trail.push((d, at, 1));
                 }
             }
             return self.slice_here(op);
@@ -334,13 +336,13 @@ impl App {
         if left.is_none() {
             return;
         }
-        let before = self.grid().map_or(0, |g| g.sheets[0].steps());
+        let (before, depth) = self.grid().map_or((0, 1), |g| (g.top().steps(), g.sheets.len()));
         self.slice(Slice::Filter(picked));
         let asking = matches!(self.overlay, Some(Overlay::Scope(_)));
         if let Some(g) = self.grid() {
             match left {
                 left if asking => g.drilled = left,
-                Some(l) => g.trail.push((l, before)),
+                Some(l) => g.trail.push((l, before, depth)),
                 None => {}
             }
         }
@@ -369,8 +371,8 @@ impl App {
         }
         let Some(g) = self.grid() else { return false };
         let steps = g.top().steps();
-        if g.sheets.len() == 1 && g.trail.last().is_some_and(|t| steps <= t.1 + 1) {
-            let Some((from, at)) = g.trail.pop() else { return false };
+        if g.trail.last().is_some_and(|t| t.2 == g.sheets.len() && steps <= t.1 + 1) {
+            let Some((from, at, _)) = g.trail.pop() else { return false };
             g.pending = None;
             if steps > at {
                 g.top().undo();

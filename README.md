@@ -52,11 +52,29 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 | `Ctrl+L` | describe a query or a change in plain words |
 
 In results: `s`/`S` sort, `f` filter, `=`/`-` keep or drop a value, `F` frequency,
-`A` group, `D` describe, `i` column profile, `P` pin, `V` select rows, `Enter` inspect
+`A` group, `D` describe, `i` column profile, `P` pin, `V` select rows, `C` compare with the last run, `Enter` inspect
 or drill in, `q` undoes the last step, `p` query plan, `e` export to CSV, Parquet or JSON lines.
 
 Wide windows show the columns of the tables in your query beside it: click one to
 insert it, `Space u s` hides them. Long lines wrap; `gj` and `gk` move by screen row.
+
+## What changed?
+
+Run a query, edit it, run it again and press `C`. Rows are lined up by the columns that
+name them, and only what was added, removed or changed is shown.
+
+- `C` again switches between before and after in place: same row, same column, so the
+  values change under your eyes. A click on `Before` or `After` does the same.
+- `n` and `N` go to the next and previous change; the heading shows `75 → 81 (+6, +8.0%)`.
+- `d` brings back the equal rows, `v` shows a row with both sides, `Enter` both values in full.
+- `+3 −1 ~17` are the added, removed and changed rows; click one to see only those.
+- `Space d V` compares with an older run, or with a result, table preview or file in another tab.
+
+The heading says what rows are matched by. To choose yourself, pin the key columns with `P`
+before pressing `C`. Decimals (FLOAT64) that differ only after the ninth digit count as equal,
+because BigQuery's own sums do. It costs nothing: up to 300,000 rows are loaded for free, and
+of larger results the loaded part is compared, with a warning. Earlier results are kept until
+you close the tab: at most eight, and about 100 MB.
 
 ## Results of any size
 
