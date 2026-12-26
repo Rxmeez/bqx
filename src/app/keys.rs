@@ -293,6 +293,7 @@ impl App {
         };
         let all = SPECS.iter().enumerate().map(|(id, s)| PickItem { label: s.name.into(), also: s.action.also(), detail: s.group.into(), right: keys(s), icon: "›", id, kind: PickKind::Commands });
         // Keys of the pane in use are commands too, and win a tie.
+        let edits = self.focus == Focus::Editor;
         let pane = match &self.tabs[self.active].kind {
             _ if self.focus == Focus::Explorer => "Explorer",
             TabKind::Jobs(_) => "Jobs",
@@ -300,7 +301,7 @@ impl App {
             TabKind::Query(q) if q.grid.is_none() || q.show_plan => "",
             _ => "Grid",
         };
-        PANE_KEYS.iter().enumerate().filter(|(_, c)| c.0 == pane).map(|(id, c)| PickItem { label: c.2.into(), also: c.3, detail: c.0.into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys }).chain(all).collect()
+        PANE_KEYS.iter().enumerate().filter(|(_, c)| c.0 == pane || (edits && c.0 == "Editor")).map(|(id, c)| PickItem { label: c.2.into(), also: c.3, detail: c.0.into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys }).chain(all).collect()
     }
 
     fn project_items(&self) -> Vec<PickItem> {
@@ -461,6 +462,9 @@ impl App {
             A::ToggleExplorer => {
                 self.show_explorer = !self.show_explorer;
                 self.store.set("explorer_pinned", if self.show_explorer { "1" } else { "0" });
+                if self.show_explorer && self.area.width < 100 {
+                    self.toast(Tone::Info, "Pinned. The sidebar shows once the window is 100 columns wide");
+                }
                 if !self.show_explorer && self.focus == Focus::Explorer {
                     self.focus_main();
                 }
@@ -470,9 +474,19 @@ impl App {
                     self.focus_main();
                 } else {
                     self.focus = Focus::Explorer;
+                    // A heading is no place to start.
+                    if self.explorer.sel == 0 && matches!(self.explorer.nodes.first(), Some(Node::Group(..))) && self.explorer.nodes.len() > 1 {
+                        self.explorer.sel = 1;
+                        self.peek_at = Some(Instant::now());
+                    }
                 }
             }
             A::Filters => self.filter_menu(None),
+            A::Config => {
+                let title = crate::config::config_path().display().to_string();
+                let text = format!("# In effect now. `bqx --config` writes the file; a restart applies changes.\n\n{}", self.cfg.text());
+                self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
+            }
             A::FocusEditor => self.focus_main(),
             A::FocusResults => self.focus = Focus::Results,
             A::CycleFocus => {
@@ -1007,10 +1021,26 @@ impl App {
             PickKind::Next => self.do_next(),
             PickKind::Commands => self.act(SPECS[i.id].action),
             PickKind::Keys => {
+                let (pane, label, ..) = PANE_KEYS[i.id];
+                let Some((c, m)) = crate::ui::key_of(label) else { return };
+                let k = KeyEvent::new(c, m);
+                if pane == "Editor" {
+                    // In normal mode Ctrl+D and others scroll, so vim steps aside.
+                    let vim = self.q().is_some_and(|q| q.ed.vim.on);
+                    let plain = label != ".";
+                    if let Some(q) = self.q().filter(|_| plain) {
+                        q.ed.vim.on = false;
+                    }
+                    self.editor_key(k);
+                    if let Some(q) = self.q() {
+                        q.ed.vim.on = vim;
+                    }
+                    return;
+                }
                 if self.focus != Focus::Explorer {
                     self.focus = Focus::Results;
                 }
-                self.pane_key(KeyEvent::from(K::Char(PANE_KEYS[i.id].1)));
+                self.pane_key(k);
             }
             PickKind::Projects => self.set_project(&i.label),
             PickKind::Tabs => self.switch(i.id),
@@ -1386,13 +1416,18 @@ impl App {
                 K::Esc => {
                     e.filter.clear();
                     e.filtering = false;
-                    return self.rebuild_nodes();
+                    let home = e.home.take();
+                    self.rebuild_nodes();
+                    let e = &mut self.explorer;
+                    e.sel = home.and_then(|h| e.nodes.iter().position(|n| n.same(&h))).unwrap_or(0);
+                    return;
                 }
                 K::Enter => {
                     e.filtering = false;
-                    if n == 1 {
-                        return self.explorer_open();
-                    }
+                    return self.explorer_open();
+                }
+                K::Tab => {
+                    e.filtering = false;
                     return;
                 }
                 K::Down | K::Up => {}
@@ -1426,17 +1461,30 @@ impl App {
             K::End | K::Char('G') => e.sel = n.saturating_sub(1),
             K::Char('/') => {
                 e.filtering = true;
+                e.home = e.nodes.get(e.sel).cloned();
                 e.sel = 0;
             }
             K::Esc => {
                 if e.filter.is_empty() {
                     self.focus_main();
                 } else {
-                    e.filter.clear();
-                    self.rebuild_nodes();
+                    // Back to the whole tree, still on what was found.
+                    match e.nodes.get(e.sel).cloned() {
+                        Some(Node::Table(r, ..)) => {
+                            self.reveal(&r.project, &r.dataset);
+                            let e = &mut self.explorer;
+                            e.sel = e.nodes.iter().rposition(|n| matches!(n, Node::Table(t, ..) if *t == r)).unwrap_or(e.sel);
+                        }
+                        Some(Node::Dataset(p, d)) => self.reveal(&p, &d),
+                        _ => {
+                            e.filter.clear();
+                            self.rebuild_nodes();
+                        }
+                    }
                 }
                 return;
             }
+            K::Char('q') => return self.focus_main(),
             K::Enter | K::Right | K::Char('l') => return self.explorer_open(),
             K::Left | K::Char('h') => {
                 // From a child, jump to its parent; on a parent, collapse it.
@@ -1520,6 +1568,9 @@ impl App {
             sql += &format!("\nWHERE {c}");
         }
         sql += "\nLIMIT 1000";
+        if self.history.first().is_some_and(|h| crate::sql::writes_lower(&h.sql)) {
+            sql = crate::sql::lower_keywords(&sql);
+        }
         self.new_query(&sql, Some(r.table.clone()));
     }
 

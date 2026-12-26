@@ -17,8 +17,33 @@ fn key(f: &Frame, cols: &[usize], r: usize, buf: &mut String) {
     }
 }
 
+fn grouped<K: std::hash::Hash + Eq>(rows: &[u32], key: impl Fn(usize) -> K) -> Vec<(u32, Vec<u32>)> {
+    let mut idx: HashMap<K, usize> = HashMap::new();
+    let mut out: Vec<(u32, Vec<u32>)> = vec![];
+    for &r in rows {
+        let i = *idx.entry(key(r as usize)).or_insert(out.len());
+        match out.get_mut(i) {
+            Some(g) => g.1.push(r),
+            None => out.push((r, vec![r])),
+        }
+    }
+    out.sort_by_key(|g| std::cmp::Reverse(g.1.len()));
+    out
+}
+
 /// Groups target rows by `cols`; returns `(first row, member rows)` per group.
 fn groups(s: &Sheet, cols: &[usize]) -> Vec<(u32, Vec<u32>)> {
+    // One column is the usual case, and needs no text key.
+    if let [c] = cols {
+        let col = &s.frame.cols[*c];
+        let rows = s.targets();
+        return match &col.data {
+            Data::Int(v) | Data::Ts(v) => grouped(&rows, |r| (!col.is_null(r)).then(|| v[r])),
+            Data::Float(v) => grouped(&rows, |r| (!col.is_null(r)).then(|| v[r].to_bits())),
+            Data::Bool(v) => grouped(&rows, |r| (!col.is_null(r)).then(|| v[r])),
+            Data::Text(_) => grouped(&rows, |r| col.str(r)),
+        };
+    }
     let mut idx: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<(u32, Vec<u32>)> = vec![];
     let mut k = String::new();

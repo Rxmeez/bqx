@@ -9,6 +9,13 @@ pub fn float(b: &mut Buffer, body: Rect, app: &mut App) {
     let w = body.width.saturating_sub(if body.width < 90 { 2 } else { 8 }).min(150);
     let h = body.height.saturating_sub(if body.height < 30 { 1 } else { 4 });
     let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
+    // A dark rim and a bright edge set it apart from the page.
+    let rim = Rect { x: r.x - 1, y: r.y, width: r.width + 2, height: r.height + 1 }.intersection(body);
+    fill(b, rim, t.bg);
+    for x in rim.x..rim.right() {
+        put(b, x, r.y, 1, "▔", t.s(t.accent).bg(t.bg));
+    }
+    let r = Rect { y: r.y + 1, height: r.height - 1, ..r };
     fill(b, r, t.panel);
     if w < 76 {
         return draw(b, r, app, true);
@@ -26,7 +33,8 @@ fn detail(b: &mut Buffer, r: Rect, t: &Theme, app: &mut App) {
     let e = &app.explorer;
     let Some(node) = e.nodes.get(e.sel).cloned() else {
         // Names are only known for projects that were opened once.
-        let rest: Vec<&String> = app.cat.projects.iter().chain(&app.cfg.extra_projects).filter(|p| !app.cat.datasets.contains_key(*p)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let rest: Vec<&String> = app.cat.projects.iter().chain(&app.cfg.extra_projects).filter(|p| !app.cat.datasets.contains_key(*p) && seen.insert(*p)).collect();
         if !e.filter.is_empty() && !rest.is_empty() {
             put(b, r.x, r.y, r.width, "Not searched, as they were never opened:", t.s(t.dim));
             for (i, p) in rest.iter().enumerate().take(r.height.saturating_sub(2) as usize) {
@@ -85,6 +93,21 @@ fn detail(b: &mut Buffer, r: Rect, t: &Theme, app: &mut App) {
             }
             if let Some(v) = app.cat.datasets.get(p) {
                 name(b, &mut y, &plural(v.len(), "dataset"), t.s(t.dim));
+                y += 1;
+                let room = foot.saturating_sub(y + 1) as usize;
+                for (n, x) in v.iter().enumerate().take(room) {
+                    if n + 1 == room && v.len() > room {
+                        put(b, r.x, y, r.width, &format!("+{} more", v.len() - n), t.s(t.faint));
+                        break;
+                    }
+                    let tag = app.cat.tables.get(&(p.clone(), x.id.clone())).map_or(x.location.clone(), |t| plural(t.len(), "table"));
+                    let e = put_right(b, r.x, r.right(), y, &tag, t.s(t.faint));
+                    let w = e.saturating_sub(r.x + 1);
+                    put(b, r.x, y, w, &util::fit_mid(&x.id, w as usize), t.s(t.text));
+                    y += 1;
+                }
+            } else {
+                name(b, &mut y, "Enter lists its datasets, for free", t.s(t.faint));
             }
             &[("Enter", "open or close"), ("u", "use project"), ("y", "copy name")]
         }
@@ -198,7 +221,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
                 let room = right.saturating_sub(x + 3) as usize;
                 let tag = if item.bytes <= 0 && width(&tr.table) + width(&tag) + 1 > room { String::new() } else { tag };
                 let nx = put_right(b, r.x, right, yy, &tag, t.s(if sel { t.dim } else { t.faint }));
-                let ds = format!("  {}", tr.dataset);
+                let ds = if tr.project == app.project { format!("  {}", tr.dataset) } else { format!("  {} · {}", tr.dataset, tr.project) };
                 let nst = if sel { t.bold(t.text) } else { t.s(t.text) };
                 runs(b, x, yy, nx.saturating_sub(1), &[(icon, t.s(c)), (&util::fit_mid(&tr.table, nx.saturating_sub(x + 3) as usize), nst), (if flat { &ds } else { "" }, t.s(if sel { t.dim } else { t.faint }))]);
             }

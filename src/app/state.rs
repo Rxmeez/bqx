@@ -249,6 +249,8 @@ pub struct Explorer {
     pub page: usize,
     pub filter: String,
     pub filtering: bool,
+    /// Where the cursor was before a filter was typed.
+    pub home: Option<Node>,
     pub loading: HashSet<String>,
     pub errors: HashMap<String, String>,
 }

@@ -502,10 +502,15 @@ pub fn key_of(l: &str) -> Option<(KeyCode, KeyModifiers)> {
         "Esc" => KeyCode::Esc,
         "Tab" => KeyCode::Tab,
         "Space" => KeyCode::Char(' '),
+        "Home" => KeyCode::Home,
+        "↑" => KeyCode::Up,
+        "↓" => KeyCode::Down,
+        "←" => KeyCode::Left,
+        "→" => KeyCode::Right,
         _ if k.len() > 1 && k.starts_with('F') => KeyCode::F(k[1..].parse().ok()?),
         _ => {
             let c = k.chars().next()?;
-            KeyCode::Char(if m.is_empty() { c } else { c.to_ascii_lowercase() })
+            KeyCode::Char(if m == KeyModifiers::CONTROL { c.to_ascii_lowercase() } else { c })
         }
     };
     Some((c, m))
@@ -514,12 +519,12 @@ pub fn key_of(l: &str) -> Option<(KeyCode, KeyModifiers)> {
 /// The handful of keys most useful right now.
 fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     if app.explorer.filtering && app.focus == Focus::Explorer {
-        return vec![("Enter", "keep"), ("Esc", "clear")];
+        return vec![("Enter", "open"), ("↓", "choose"), ("Tab", "keep the list"), ("Esc", "cancel")];
     }
     let depth = app.grid().map_or(0, |g| g.sheets.len() + usize::from(g.parent.is_some()));
     let rows = app.grid().is_some_and(|g| matches!(g.top().kind, crate::grid::sheet::Kind::Data));
     match (app.focus, &app.tabs[app.active].kind) {
-        (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Space", "menu"), ("?", "keys")],
+        (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Ctrl+B", "pin"), ("Space", "menu"), ("Esc", "close")],
         (Focus::Editor, TabKind::Query(q)) if !q.ed.vim.typing() => {
             vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Ctrl+E", "explore"), ("Tab", "next value"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Ctrl+W j", "results")]
         }

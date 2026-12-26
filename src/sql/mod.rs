@@ -68,11 +68,14 @@ pub fn runnable(sql: &str) -> bool {
 pub fn is_script(sql: &str, toks: &[Token]) -> bool {
     let mut prev_create = false;
     let mut start = true;
-    for t in toks.iter().filter(|t| t.kind != Kind::Comment) {
+    let code: Vec<&Token> = toks.iter().filter(|t| t.kind != Kind::Comment).collect();
+    for (i, t) in code.iter().enumerate() {
         let w = &sql[t.start..t.end];
+        // `name: BEGIN`, a labelled block.
+        let label = start && code.get(i + 1).is_some_and(|c| c.text(sql) == ":");
         if t.kind != Kind::Punct {
             let is = |k: &str| w.eq_ignore_ascii_case(k);
-            if start && ["DECLARE", "BEGIN", "LOOP", "WHILE", "REPEAT", "FOR", "IF", "SET"].iter().any(|k| is(k)) {
+            if start && ["DECLARE", "BEGIN", "LOOP", "WHILE", "REPEAT", "FOR", "IF", "SET", "CASE"].iter().any(|k| is(k)) {
                 return true;
             }
             if prev_create && (is("TEMP") || is("TEMPORARY")) {
@@ -80,7 +83,7 @@ pub fn is_script(sql: &str, toks: &[Token]) -> bool {
             }
             prev_create = is("CREATE") || (prev_create && (is("OR") || is("REPLACE")));
         }
-        start = w == ";";
+        start = w == ";" || label || (start && w == ":");
     }
     false
 }
@@ -208,6 +211,11 @@ mod tests {
         let s = "declare x int64 default 1; select x;";
         assert_eq!(at(s, 30), s);
         assert!(is_script("create or replace temp table t as select 1; select * from t", &lex("create or replace temp table t as select 1; select * from t")));
+        for s in ["lbl: begin select 1; end lbl", "case when true then select 1; end case", "select 1; x: loop break; end loop"] {
+            assert!(is_script(s, &lex(s)), "{s}");
+            assert_eq!(statement_at(s, &lex(s), 0), (0, s.len()));
+        }
+        assert!(!is_script("select case when a then 1 end; select 2", &lex("select case when a then 1 end; select 2")));
         assert!(!is_script("select if(true,1,2); select 2", &lex("select if(true,1,2); select 2")));
     }
 

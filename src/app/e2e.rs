@@ -1047,7 +1047,7 @@ fn grid_keys_are_in_the_finder() {
         r.typed(typed);
         let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
         let i = p.current().unwrap();
-        assert_eq!(crate::app::action::PANE_KEYS[i.id].1, key, "{typed} found {}", i.label);
+        assert_eq!(crate::app::action::PANE_KEYS[i.id].1, key.to_string(), "{typed} found {}", i.label);
     }
     let mut r = Rig::with_rows(50);
     r.app.focus = Focus::Editor;
@@ -1070,4 +1070,57 @@ fn login_errors_are_not_for_the_model() {
         q.state = RunState::Failed(m.into());
         assert_eq!(r.app.ai_fix().is_some(), offers, "{m}");
     }
+}
+
+#[test]
+fn projects_open_in_place_and_filters_give_the_place_back() {
+    let mut r = Rig::new(140, 40);
+    r.app.cat.projects = (0..20).map(|i| format!("zz-{i:02}")).chain(["p".into()]).collect();
+    r.app.cat.datasets.insert("zz-02".into(), vec![Dataset { id: "orders".into(), location: "EU".into() }]);
+    r.app.cat.tables.insert(("zz-02".into(), "orders".into()), vec![TableItem { id: "daily".into(), kind: "TABLE".into(), ..Default::default() }]);
+    r.app.explorer.open.insert("group/zz".into());
+    r.app.rebuild_nodes();
+    r.ctrl('e');
+    let at = |r: &Rig, p: &str| r.app.explorer.nodes.iter().position(|n| matches!(n, Node::Project(x) if x == p)).unwrap();
+    let before = at(&r, "zz-02");
+    r.app.explorer.sel = before;
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(at(&r, "zz-02"), before);
+    // A found table names its project, and is still there without the filter.
+    r.typed("/daily");
+    assert!(r.screen().contains("orders · zz-02"));
+    r.key(KeyCode::Tab, KeyModifiers::NONE);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    let e = &r.app.explorer;
+    assert!(e.filter.is_empty() && matches!(&e.nodes[e.sel], Node::Table(t, ..) if t.table == "daily"));
+    // Giving up on a filter goes back to where it began.
+    r.typed("gg");
+    let first = r.app.explorer.nodes[0].clone();
+    r.typed("/zz-1");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.explorer.nodes[r.app.explorer.sel].same(&first));
+    r.typed("q");
+    assert_eq!(r.app.focus, Focus::Editor);
+}
+
+#[test]
+fn every_pane_key_can_be_pressed_from_the_finder() {
+    for (_, label, name, _) in crate::app::action::PANE_KEYS {
+        assert!(crate::ui::key_of(label).is_some(), "{name}");
+    }
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.ctrl('k');
+    r.typed("duplicate line\n");
+    assert_eq!(r.app.q().unwrap().ed.text(), "select 1\nselect 1");
+    r.ctrl('k');
+    r.typed("undo\n");
+    assert_eq!(r.app.q().unwrap().ed.text(), "select 1");
+    let mut r = Rig::with_rows(50);
+    r.ctrl('k');
+    r.typed("last row\n");
+    assert_eq!(r.app.grid().unwrap().top().row, 49);
+    r.ctrl('k');
+    r.typed("settings\n");
+    assert!(r.screen().contains("confirm_above_usd"));
 }

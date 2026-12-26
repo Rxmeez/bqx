@@ -68,6 +68,7 @@ and leave the code simpler than you found it. Keep this file true.
 ```sh
 cargo test                                             # about 10 s, offline
 cargo test --release perf -- --ignored --nocapture     # timings on 1M rows
+cargo test vim_parity -- --ignored --nocapture         # vim mode against the real vim
 cargo build --release
 scripts/startup.py target/release/bqx                  # time to first frame, set BQX_HOME
 ```

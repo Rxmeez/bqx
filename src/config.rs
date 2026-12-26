@@ -95,6 +95,11 @@ impl Config {
         }
     }
 
+    /// The settings in effect, as the file would hold them.
+    pub fn text(&self) -> String {
+        toml::to_string_pretty(self).unwrap_or_default()
+    }
+
     pub fn write_default() -> anyhow::Result<PathBuf> {
         let p = config_path();
         if !p.exists() {

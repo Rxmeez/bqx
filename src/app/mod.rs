@@ -1114,7 +1114,8 @@ impl App {
         let mut sizes: HashMap<String, usize> = HashMap::new();
         let fold = all.len() > 15;
         // Projects in use stay in plain sight.
-        let loose = |p: &str| used.contains_key(p) || self.explorer.open.contains(p);
+        // An open one leaves a closed group, but stays where it is in an open one.
+        let loose = |p: &str| used.contains_key(p) || (self.explorer.open.contains(p) && !self.explorer.open.contains(&format!("group/{}", word(p))));
         all.iter().filter(|p| fold && !loose(p)).for_each(|p| *sizes.entry(word(p)).or_default() += 1);
         let mut out: Vec<Node> = Some(self.project.clone()).filter(|p| !p.is_empty()).map(Node::Project).into_iter().collect();
         let mut done = HashSet::new();
