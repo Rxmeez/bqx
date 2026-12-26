@@ -19,7 +19,9 @@ ollama pull qwen2.5-coder:1.5b   # ghost text
 ollama pull qwen2.5-coder:7b     # ask, fix, explain
 ```
 
-Everything else works without it. Queries and schemas are never sent to a hosted model.
+Everything else works without it. Queries, schemas and, for `Ctrl+L`, a few values of
+columns such as a status or a channel go only to that Ollama address (`ai.url`), which is
+your own machine unless you change it.
 
 ## Finding your way
 

@@ -146,6 +146,108 @@ const HINTS: &[(&str, &str)] = &[
     ("Syntax error", "GoogleSQL does not have this syntax. Write that part in another way."),
 ];
 
+/// The values of text columns that hold few of them.
+pub type Samples = Vec<(String, Vec<String>)>;
+
+/// Picks columns such as a status or a channel. Names, emails and other free
+/// text have too many different values and stay out.
+pub fn samples(f: &crate::grid::frame::Frame) -> Samples {
+    use crate::bq::types::Ty;
+    let mut out = vec![];
+    for (c, field) in f.fields.iter().enumerate().filter(|(_, x)| x.ty == Ty::String && !x.repeated) {
+        let mut v: Vec<String> = vec![];
+        let mut rows = 0;
+        for r in (0..f.len).filter(|&r| !f.cols[c].is_null(r)) {
+            let s = f.text(c, r);
+            rows += 1;
+            if !v.iter().any(|x| **x == *s) {
+                v.push(s.to_string());
+            }
+            if v.len() > 12 {
+                break;
+            }
+        }
+        if (1..=12).contains(&v.len()) && rows >= v.len() * 3 && v.iter().all(|s| s.len() <= 30 && !s.contains(['\'', '\n'])) {
+            v.sort();
+            out.push((field.name.clone(), v));
+        }
+    }
+    out
+}
+
+fn quoted(v: &[String]) -> String {
+    v.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ")
+}
+
+pub fn sample_notes(all: &[(String, Samples)]) -> String {
+    let lines: Vec<_> = all.iter().flat_map(|(t, s)| s.iter().map(move |(c, v)| format!("  {c} in {t}: {}\n", quoted(v)))).collect();
+    if lines.is_empty() { String::new() } else { format!("Values in a sample of rows, spelled exactly like this:\n{}", lines.concat()) }
+}
+
+/// Each `column = 'text'`, `!=` and `in (…)` of a query.
+fn compared(sql: &str) -> Vec<(String, String)> {
+    use crate::sql::Kind;
+    let toks: Vec<_> = crate::sql::lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let text = |i: usize| toks[i].text(sql);
+    let mut out = vec![];
+    for i in 2..toks.len() {
+        if toks[i].kind != Kind::Str {
+            continue;
+        }
+        let mut k = i - 1;
+        if matches!(text(k), "(" | ",") {
+            while k > 1 && (text(k) == "," || toks[k].kind == Kind::Str) {
+                k -= 1;
+            }
+            if text(k) != "(" || !toks[k - 1].is(sql, "in") {
+                continue;
+            }
+            k -= if k > 2 && toks[k - 2].is(sql, "not") { 2 } else { 1 };
+        } else if !matches!(text(k), "=" | "!=" | "<>") {
+            continue;
+        }
+        if k > 0 && matches!(toks[k - 1].kind, Kind::Ident | Kind::Quoted) {
+            out.push((text(k - 1).trim_matches('`').to_lowercase(), text(i).trim_matches(['\'', '"']).to_string()));
+        }
+    }
+    out
+}
+
+/// Explains which compared values the sample does not have.
+pub fn unseen(sql: &str, all: &[(String, Samples)]) -> Option<String> {
+    let mut out = String::new();
+    for (col, val) in compared(sql) {
+        let known: Vec<_> = all.iter().filter(|(t, _)| sql.contains(t.as_str())).flat_map(|(_, s)| s).filter(|(c, _)| c.eq_ignore_ascii_case(&col)).collect();
+        if known.is_empty() || known.iter().any(|(_, v)| v.contains(&val)) {
+            continue;
+        }
+        out += &format!("No row in the sample has {col} = '{val}'. It holds {}. ", quoted(&known[0].1));
+        // The value may belong to another column.
+        for (t, s) in all {
+            for (c, v) in s.iter().filter(|(c, _)| !c.eq_ignore_ascii_case(&col)) {
+                if let Some(x) = v.iter().find(|x| x.eq_ignore_ascii_case(&val)) {
+                    out += &format!("'{x}' is a value of {c} in {t}. ");
+                }
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// What a draft takes for granted, for the user to check.
+pub fn assumes(sql: &str, all: &[(String, Samples)]) -> String {
+    let mut v: Vec<String> = vec![];
+    for (col, val) in compared(sql) {
+        let known = all.iter().flat_map(|(_, s)| s).filter(|(c, _)| c.eq_ignore_ascii_case(&col)).any(|(_, v)| v.contains(&val));
+        let s = format!("{col} '{val}'{}", if known { "" } else { " (not seen in the first rows)" });
+        if !v.contains(&s) {
+            v.push(s);
+        }
+    }
+    v.truncate(3);
+    if v.is_empty() { String::new() } else { format!("It relies on {}. ", v.join(", ")) }
+}
+
 /// Renames CTEs, because small models give one the name of its own column and
 /// BigQuery then takes the name for the whole row.
 pub fn rename_ctes(sql: &str) -> String {
@@ -231,5 +333,15 @@ mod tests {
         assert!(s.contains("Columns that exist: city in `d.c`."), "{s}");
         let s = repair("-- `d.c` (id INT64, city STRING) partitioned by x\n", "select day from `d.c`", "Unrecognized name: day at [1:8]");
         assert!(s.contains("`d.c` has no day. It has only: id, city."), "{s}");
+    }
+
+    #[test]
+    fn values_are_checked_against_the_sample() {
+        let all = vec![("`d.o`".to_string(), vec![("channel".to_string(), vec!["social".to_string(), "web".into()])]), ("`d.s`".to_string(), vec![("city".to_string(), vec!["chicago".to_string()])])];
+        assert!(unseen("select 1 from `d.o` where channel in ('web', 'social')", &all).is_none());
+        let e = unseen("select 1 from `d.o` o where o.channel not in ('web', 'Chicago')", &all).unwrap();
+        assert_eq!(e, "No row in the sample has channel = 'Chicago'. It holds 'social', 'web'. 'chicago' is a value of city in `d.s`. ");
+        assert_eq!(assumes("select 1 from `d.o` where channel = 'web' and x = 'y'", &all), "It relies on channel 'web', x 'y' (not seen in the first rows). ");
+        assert_eq!(assumes("select 'web' as channel", &all), "");
     }
 }

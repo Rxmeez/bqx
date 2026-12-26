@@ -34,13 +34,14 @@ pub struct Vim {
     seen: Option<Seen>,
     /// `$` in block mode: the block reaches the end of every line.
     to_end: bool,
-    /// Right edge of a block that is being repeated.
-    wide: Option<usize>,
+    /// Edges of a block that is being repeated: its lines may be shorter.
+    edges: Option<(usize, usize)>,
     /// Lines that repeat an insertion made in block mode, and its column;
     /// without one it goes to the end of each line.
     block_ins: Option<(Vec<usize>, Option<usize>, bool)>,
-    /// First corner of that block, where the cursor ends up.
-    corner: usize,
+    /// First corner of that block, where the cursor ends up; after `c` it
+    /// stays where the typing ended.
+    corner: Option<usize>,
     last_find: Option<(char, char)>,
     /// Keys of the command being typed, and the last one that changed text.
     rec: String,
@@ -262,25 +263,24 @@ impl Editor {
         self.vim.mode = Mode::VisualBlock;
         self.vim.to_end = width == 0;
         let last = (line + rows - 1).min(self.line_count() - 1);
-        // The block is as wide as before even when its last line is shorter.
-        self.vim.wide = Some(col + width.max(1));
+        self.vim.edges = Some((col, col + width.max(1)));
         self.cur = self.at_col(last, col);
         for c in it.next().unwrap_or("").chars() {
             self.command(c);
         }
-        self.vim.wide = None;
+        self.vim.edges = None;
     }
 
     /// Puts what was typed on the first line of a block on the others too.
     fn spread(&mut self, s: &str) {
         let Some((lines, col, pad)) = self.vim.block_ins.take() else { return };
+        let end = self.cur;
         if !s.contains('\n') && !s.is_empty() {
             for &n in lines.iter().rev() {
                 self.put_at(n, col, s, pad);
             }
         }
-        // Back on the block's first corner.
-        self.cur = self.next(self.vim.corner.min(self.text.len()));
+        self.cur = self.vim.corner.map_or(end, |p| self.next(p.min(self.text.len())));
     }
 
     /// Column after the character at `p`.
@@ -326,9 +326,10 @@ impl Editor {
     pub fn block(&self) -> Option<Vec<(usize, Range<usize>)>> {
         let a = self.anchor.filter(|_| self.vim.on && self.vim.mode == Mode::VisualBlock)?;
         let (x, y) = (self.col_of(a), self.col_of(self.cur));
-        let hi = if self.vim.to_end { usize::MAX } else { self.vim.wide.unwrap_or_else(|| self.right_col(a).max(self.right_col(self.cur))) };
+        let (lo, hi) = self.vim.edges.unwrap_or_else(|| (x.min(y), self.right_col(a).max(self.right_col(self.cur))));
+        let hi = if self.vim.to_end { usize::MAX } else { hi };
         let (l, m) = (self.line_of(a.min(self.cur)), self.line_of(a.max(self.cur)));
-        Some((l..=m).map(|n| (n, self.at_col(n, x.min(y))..self.at_col(n, hi))).collect())
+        Some((l..=m).map(|n| (n, self.at_col(n, lo)..self.at_col(n, hi))).collect())
     }
 
     /// Inserts at a screen column of a line, or at its end. A line that is too
@@ -367,7 +368,7 @@ impl Editor {
             e.put_at(lines[0], col, "", pad);
             e.cur = col.map_or(e.line(lines[0]).end, |c| e.at_col(lines[0], c));
             e.vim.ins_at = Some(e.cur);
-            e.vim.corner = first.start;
+            e.vim.corner = (c != 'c' && c != 's' && c != 'C').then_some(first.start);
             e.vim.rec.clear();
             e.vim.block_ins = Some((lines[1..].to_vec(), col, pad));
         };
@@ -407,15 +408,19 @@ impl Editor {
                 match put {
                     Some(s) if lines_put => {
                         // Whole lines go below the block.
+                        let steps = self.undo_mark();
                         each(self, &|_| String::new());
                         let end = self.line(last).end;
                         self.replace(end..end, &format!("\n{}", s.strip_suffix('\n').unwrap_or(&s)));
                         self.cur = self.first_char(end + 1);
+                        self.join_undo(steps);
                     }
                     Some(s) if !s.contains(['\n', BLOCK]) => each(self, &|_| s.clone()),
                     Some(s) => {
+                        let steps = self.undo_mark();
                         each(self, &|_| String::new());
                         self.put_block(&s, 1, self.cur);
+                        self.join_undo(steps);
                     }
                     None => each(self, &|_| String::new()),
                 }
@@ -429,9 +434,12 @@ impl Editor {
                 'U' => s.to_uppercase(),
                 _ => s.chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect(),
             }),
-            'I' => insert(self, Some(self.col_of(self.anchor?).min(self.col_of(self.cur))), false),
+            'I' => {
+                let at = self.vim.edges.map_or_else(|| self.col_of(rows_anchor).min(self.col_of(self.cur)), |e| e.0);
+                insert(self, Some(at), false);
+            }
             'A' => {
-                let right = self.vim.wide.unwrap_or_else(|| self.right_col(rows_anchor).max(self.right_col(self.cur)));
+                let right = self.vim.edges.map_or_else(|| self.right_col(rows_anchor).max(self.right_col(self.cur)), |e| e.1);
                 insert(self, (!self.vim.to_end).then_some(right), true);
             }
             '>' | '<' => {
@@ -724,8 +732,16 @@ impl Editor {
                     self.cur = self.prev(self.cur);
                 }
             }
-            'u' => (0..n).for_each(|_| self.undo()),
-            'U' => (0..n).for_each(|_| self.redo()),
+            'u' | 'U' => {
+                let old = self.text.clone();
+                (0..n).for_each(|_| if c == 'u' { self.undo() } else { self.redo() });
+                // A change to several lines leaves the cursor on the first of them.
+                let same = old.bytes().zip(self.text.bytes()).take_while(|(a, b)| a == b).count();
+                let at = (0..=same.min(self.text.len())).rev().find(|&i| self.text.is_char_boundary(i)).unwrap_or(0);
+                if old != self.text && self.line_of(at) < self.line_of(self.cur) {
+                    self.cur = at;
+                }
+            }
             'K' | ':' => return Out::Go(c),
             'J' => {
                 let n = self.joined(n);
@@ -972,8 +988,12 @@ impl Editor {
             }
             '{' | '}' => {
                 let blank = |i: usize| self.text[self.line(i)].trim().is_empty();
-                let t = if c == '}' { (line + 1..=last).find(|&i| blank(i)).unwrap_or(last) } else { (0..line).rev().find(|&i| blank(i)).unwrap_or(0) };
-                ranged(if t == last && c == '}' { self.text.len() } else { self.line(t).start })
+                // Over the blank lines at hand, then to the next one.
+                let mut t = Some(line);
+                for _ in 0..n {
+                    t = t.and_then(|t| if c == '}' { (t..=last).skip_while(|&i| blank(i)).find(|&i| blank(i)) } else { (0..=t).rev().skip_while(|&i| blank(i)).find(|&i| blank(i)) });
+                }
+                ranged(t.map_or(if c == '}' { self.text.len() } else { 0 }, |t| self.line(t).start))
             }
             '%' => {
                 let at = (cur..l.end).find(|&i| b"()[]".contains(&self.text.as_bytes()[i]) && self.matching(i).is_some_and(|m| m.0 == i))?;
@@ -1074,17 +1094,19 @@ impl Editor {
             }
             'p' => {
                 let blank = |i: usize| self.text[self.line(i)].trim().is_empty();
-                let l = self.line_of(cur);
-                let a = (0..l).rev().find(|&i| blank(i)).map_or(0, |i| i + 1);
-                let z = (l..self.line_count()).find(|&i| blank(i)).map_or(self.line_count() - 1, |i| i.saturating_sub(1).max(a));
-                // `ap` takes the blank lines after it, or else those before.
-                let after = (z + 1..self.line_count()).take_while(|&i| blank(i)).last();
-                let before = (0..a).rev().take_while(|&i| blank(i)).last();
-                let (a, z) = match (around, after, before) {
-                    (true, Some(z), _) => (a, z),
-                    (true, None, Some(a)) => (a, z),
-                    _ => (a, z),
-                };
+                let (l, lines) = (self.line_of(cur), self.line_count());
+                // Paragraphs and the blank lines between them take turns.
+                let first = |i: usize| (0..=i).rev().take_while(|&k| blank(k) == blank(i)).last().unwrap_or(i);
+                let end = |i: usize| (i..lines).take_while(|&k| blank(k) == blank(i)).last().unwrap_or(i);
+                let (mut a, mut z) = (first(l), end(l));
+                for _ in 1..if around { 2 * n } else { n } {
+                    if z + 1 < lines {
+                        z = end(z + 1);
+                    } else if around && a > 0 && !blank(a) {
+                        // Without blank lines below, `ap` takes those above.
+                        a = first(a - 1);
+                    }
+                }
                 Some(self.line(a).start..self.line(z).end)
             }
             _ => None,
@@ -1353,7 +1375,7 @@ mod tests {
         assert_eq!(run("|ab\ncd\nef", "\u{16}jjI- \u{1b}"), "|- ab\n- cd\n- ef");
         assert_eq!(run("|ab\ncd\nef", "\u{16}jjI- \u{1b}u"), "|ab\ncd\nef");
         assert_eq!(run("|a\nbcd\ne", "\u{16}jj$A,\u{1b}"), "|a,\nbcd,\ne,");
-        assert_eq!(run("|ab\ncd", "\u{16}jcxy\u{1b}"), "|xyb\nxyd");
+        assert_eq!(run("|ab\ncd", "\u{16}jcxy\u{1b}"), "x|yb\nxyd");
         assert_eq!(run("|ab\ncd", "\u{16}jy$p"), "ab|a\ncdc");
         assert_eq!(run("|ab\ncd", "\u{16}jlr-"), "|--\n--");
         assert_eq!(run("|ab", "viwr-"), "|--");
@@ -1363,6 +1385,8 @@ mod tests {
         assert_eq!(run("|ab\ncd", "\u{16}jI- \u{1b}gvld"), "|ab\ncd");
         assert_eq!(run("|a\nbcd\ne", "$\u{16}jjA,\u{1b}"), "|a,\nbcd,\ne,");
         assert_eq!(run("|ab\ncd", "\u{16}jgU"), "|Ab\nCd");
+        assert_eq!(run("|ab\ncd", "yy\u{16}jpu"), "|ab\ncd");
+        assert_eq!(run("a|bc\nabc\nabc\n\n", "\u{16}jxjj."), "ac\nac\na|c\n\n");
         assert_eq!(run("a|\u{4e2d}b\na\u{4e2d}b", "\u{16}jA-\u{1b}"), "a|\u{4e2d}-b\na\u{4e2d}-b");
     }
 

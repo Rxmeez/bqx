@@ -144,6 +144,11 @@ pub fn sql_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, sql: &str, to
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    // Rows may still be arriving while the dialog asks about them.
+    let have = app.grid().map(|g| g.loaded());
+    if let (Some(n), Some(crate::app::overlay::Overlay::Scope(o))) = (have, &mut app.overlay) {
+        o.loaded = n;
+    }
     let area = f.area();
     app.area = area;
     app.hits.clear();

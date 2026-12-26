@@ -45,6 +45,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     };
     let pair = ed.matching(ed.cur);
     let ghost: Vec<&str> = q.ghost.as_ref().map(|g| g.0.split('\n').collect()).unwrap_or_default();
+    let mut below: Vec<&str> = vec![];
     let search = (!ed.search.is_empty() && finding).then(|| ed.search.to_ascii_lowercase());
     let mut y = body.y;
     let mut caret = None;
@@ -107,8 +108,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let mut end_x = xs(l.end);
         if on && !ghost.is_empty() && focused {
             // Drawn at the cursor; closers such as `)` slide to its right.
-            let x = put(b, xs(ed.cur), y, body.right().saturating_sub(xs(ed.cur)), ghost[0], t.s(t.faint).add_modifier(Modifier::ITALIC));
-            end_x = put(b, x, y, body.right().saturating_sub(x), &ed.text()[ed.cur..l.end], t.s(t.dim));
+            let w = body.width as usize;
+            let mut parts = wrap(ghost[0], body.right().saturating_sub(xs(ed.cur)) as usize, w);
+            let x = put(b, xs(ed.cur), y, body.right().saturating_sub(xs(ed.cur)), parts.remove(0), t.s(t.faint).add_modifier(Modifier::ITALIC));
+            end_x = put(b, x, y, body.right().saturating_sub(x), if parts.is_empty() { &ed.text()[ed.cur..l.end] } else { "" }, t.s(t.dim));
+            below = parts;
+            below.extend(ghost[1..].iter().flat_map(|g| wrap(g, w, w)));
         }
         if let Some((m, Some(at))) = err
             && l.start <= at
@@ -127,8 +132,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         y += 1;
         if on && focused {
-            for g in ghost.iter().skip(1) {
+            for g in std::mem::take(&mut below) {
                 if y >= body.bottom() {
+                    // Tab would insert more than fits here.
+                    put(b, body.right() - 1, y - 1, 1, "…", t.s(t.warn));
                     break;
                 }
                 rows.push(l.clone());
@@ -307,4 +314,32 @@ pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
         }
     }
     scrollbar(b, r, &t, p.top, p.c.items.len());
+}
+
+/// Splits text into screen rows, after a space where that is possible.
+fn wrap(s: &str, first: usize, rest: usize) -> Vec<&str> {
+    let (mut out, mut a, mut used, mut space, mut room) = (vec![], 0, 0, None, first);
+    for (i, c) in s.char_indices() {
+        let w = width(&s[i..i + c.len_utf8()]);
+        if used + w > room {
+            // The first row may be too narrow for even one word.
+            let cut = space.unwrap_or(if out.is_empty() && room < rest { a } else { i });
+            out.push(&s[a..cut]);
+            (a, used, space, room) = (cut, width(&s[cut..i]), None, rest.max(1));
+        }
+        used += w;
+        if c == ' ' {
+            space = Some(i + 1);
+        }
+    }
+    out.push(&s[a..]);
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn ghost_text_wraps() {
+    assert_eq!(wrap("where a > 1 order by 2", 8, 10), ["where a ", "> 1 order ", "by 2"]);
+    assert_eq!(wrap("where a", 3, 10), ["", "where a"]);
+    assert_eq!(wrap("abcdef", 3, 3), ["abc", "def"]);
 }

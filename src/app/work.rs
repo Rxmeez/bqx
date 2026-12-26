@@ -561,6 +561,8 @@ impl App {
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
         tables.extend(ranked.into_iter().take(6).map(|x| x.1));
         let mut user = String::from("Tables:\n");
+        let mut infos: Vec<_> = tables.iter().filter_map(|t| self.cat.infos.get(t).cloned()).collect();
+        let mut samples: Vec<(TableRef, ai::Samples)> = tables.iter().filter_map(|t| Some((t.clone(), self.cat.samples.get(t)?.clone()))).collect();
         let missing: Vec<TableRef> = tables.iter().filter(|t| !self.cat.infos.contains_key(t)).cloned().collect();
         let known = self.schema_notes(&tables);
         if !current.is_empty() {
@@ -578,11 +580,31 @@ impl App {
                 if let Ok(i) = bq.table(&t).await {
                     let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
                     notes += &format!("-- {} ({})\n", t.sql(&project), cols.join(", "));
+                    infos.push(Arc::new(i.clone()));
                     _ = tx.send(Msg::Table(t, Ok(i)));
                 }
             }
-            let user = format!("{user}{notes}\nRequest: {request}");
+            // The first rows are free to read and show how values are spelled.
+            let mut jobs = tokio::task::JoinSet::new();
+            for i in infos.into_iter().filter(|i| i.view_sql.is_none() && !samples.iter().any(|s| s.0 == i.r)) {
+                let bq = bq.clone();
+                jobs.spawn(async move {
+                    let f = Arc::new(i.fields.clone());
+                    let rows = tokio::time::timeout(Duration::from_secs(4), bq.rows(&Source::Table(i.r.clone()), &f, 0, 500)).await.ok()?.ok()?;
+                    Some((i.r.clone(), ai::samples(&rows.0)))
+                });
+            }
+            while let Some(r) = jobs.join_next().await {
+                if let Ok(Some((t, s))) = r {
+                    samples.push((t.clone(), s.clone()));
+                    _ = tx.send(Msg::Samples(t, s));
+                }
+            }
+            samples.sort_by_key(|s| s.0.full());
+            let samples: Vec<(String, ai::Samples)> = samples.into_iter().map(|(t, s)| (t.sql(&project), s)).collect();
+            let user = format!("{user}{notes}{}\nRequest: {request}", ai::sample_notes(&samples));
             let mut bad = false;
+            let mut note = String::new();
             let res = async {
                 let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, 0.1, |_| {}).await?);
                 let mut wrong = bq.dry_run(&project, &sql, &o).await.err();
@@ -600,12 +622,22 @@ impl App {
                     wrong = bq.dry_run(&project, &sql, &o).await.err();
                 }
                 bad = wrong.is_some();
+                if !bad {
+                    // A value that no row has gives an empty answer, not an error.
+                    if let Some(e) = ai::unseen(&sql, &samples) {
+                        let other = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ai::repair(&user, &sql, &e), 0.1, |_| {}).await?);
+                        if bq.dry_run(&project, &other, &o).await.is_ok() {
+                            sql = other;
+                        }
+                    }
+                    note = ai::assumes(&sql, &samples);
+                }
                 let sql = sql.trim().trim_end_matches(';').trim_end();
                 let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
                 anyhow::Ok(crate::sql::format::format(&sql).trim_end().to_string())
             }
             .await;
-            _ = tx.send(Msg::AiDone { tab, res, sql: true, bad });
+            _ = tx.send(Msg::AiDone { tab, res, sql: true, bad, note });
         });
     }
 
@@ -634,7 +666,7 @@ impl App {
         self.spawn(|tx| async move {
             let t = tx.clone();
             let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { tab, text: s.into() })).await;
-            _ = tx.send(Msg::AiDone { tab, res, sql: false, bad: false });
+            _ = tx.send(Msg::AiDone { tab, res, sql: false, bad: false, note: String::new() });
         });
     }
 }

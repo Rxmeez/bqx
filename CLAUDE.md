@@ -62,6 +62,7 @@ and leave the code simpler than you found it. Keep this file true.
 - `Sheet::mark` goes before every filter or sort; `Grid::trail` and `Grid::parent` are the way back: every step in the grid must be undone by `q`.
 - Editor rows are wrapped: map cells with `Editor::at_cell`, never `top + row`.
 - Vim: `src/editor/parity.txt` lists key sequences checked against the real vim. About 20 differ, mostly because the comparison sets `nosol` and counts all keys as one undo.
+- AI drafts see values of text columns with few of them (`ai::samples`, first 500 rows, free). `ai::unseen` checks the draft against them; a value missing there may still exist, so only warn.
 - Visual block has no single range: use `Editor::block`, not `selection`.
 - Counts, groups and describe of 100,000 rows or more run aside (`derive_big`); the answer is dropped if the sheet changed.
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
