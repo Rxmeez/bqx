@@ -153,6 +153,7 @@ impl App {
             self.overlay = None;
             if let Some(g) = self.grid() {
                 g.loaded_only = true;
+                g.drilled = None;
             }
             return self.slice_here(op);
         }
@@ -175,8 +176,12 @@ impl App {
             return;
         }
         let sql = std::mem::take(&mut o.sql);
+        let op = o.op.clone();
         self.overlay = None;
-        self.new_query(&sql, None);
+        let stored = self.grid().is_some_and(|g| matches!(plan(g, &op).0.base, Source::Job(_)));
+        let tab = self.tab().id;
+        self.undrill(tab);
+        self.new_query(&if stored { with_result(&sql) } else { sql }, None);
         self.focus = Focus::Editor;
     }
 
@@ -226,6 +231,7 @@ impl App {
         // Without a job id yet, `slice_job` finishes the cancellation.
         if let Some(j) = s.job.take() {
             g.slicing = None;
+            self.undrill(tab);
             self.send_cancel(j);
         }
         true
@@ -258,14 +264,51 @@ impl App {
                         s.goto_src(c);
                     }
                 }
+                child.took = s.since.elapsed().as_millis() as i64;
                 child.truncated = truncated;
                 child.remote = Some(remote);
-                let parent = std::mem::replace(g, child);
+                let mut parent = std::mem::replace(g, child);
+                parent.drilled = None;
                 g.parent = Some(Box::new(parent));
                 self.fetch_job_info(tab, key, job);
                 self.load_rows(tab, auto);
             }
-            Err(e) => self.toast(Tone::Bad, e.to_string()),
+            Err(e) => {
+                self.undrill(tab);
+                self.toast(Tone::Bad, e.to_string());
+            }
+        }
+    }
+
+    /// Goes into the rows behind a count. The count comes back if that is
+    /// cancelled or fails.
+    pub(super) fn drill(&mut self, picked: Vec<Filter>) {
+        let Some(g) = self.grid() else { return };
+        let left = if g.sheets.len() > 1 {
+            g.sheets.pop().map(|s| Drilled::Sheet(Box::new(s)))
+        } else {
+            g.parent.take().map(|p| Drilled::Grid(Box::new(std::mem::replace(g, *p))))
+        };
+        if left.is_none() {
+            return;
+        }
+        self.slice(Slice::Filter(picked));
+        let asking = matches!(self.overlay, Some(Overlay::Scope(_)));
+        if let Some(g) = self.grid().filter(|_| asking) {
+            g.drilled = left;
+        }
+    }
+
+    /// Returns to where a drill-down started.
+    pub(super) fn undrill(&mut self, tab: u64) {
+        let Some(g) = self.tab_grid(tab) else { return };
+        match g.drilled.take() {
+            Some(Drilled::Sheet(s)) => g.sheets.push(*s),
+            Some(Drilled::Grid(c)) => {
+                let parent = std::mem::replace(g, *c);
+                g.parent = Some(Box::new(parent));
+            }
+            None => {}
         }
     }
 
@@ -289,6 +332,13 @@ impl App {
             _ => Slice::Describe,
         });
     }
+}
+
+/// Names the long temporary table of a stored answer once, at the top.
+fn with_result(sql: &str) -> String {
+    let Some(table) = sql.split_once("from `").and_then(|x| x.1.split('`').next()) else { return sql.into() };
+    let table = format!("`{table}`");
+    format!("-- The stored answer of the query; it expires after 24 hours\nwith result as (\n  select * from {table}\n)\n{}", sql.replace(&table, "result"))
 }
 
 fn describe(op: &Slice, s: &Sheet) -> String {

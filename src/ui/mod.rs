@@ -270,7 +270,7 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let mut h = r.height * share / 100;
         if has && !app.split_set {
             // Short queries hand their unused lines to the results.
-            let lines = app.q().map_or(0, |q| q.ed.line_count()).min(500) as u16;
+            let lines = app.q().map_or(0, |q| q.ed.height(200)) as u16;
             h = h.min((lines + 4).max(8));
         }
         let h = h.clamp(4, r.height.saturating_sub(4));
@@ -279,6 +279,13 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     }
     let mut caret = None;
     if top.height > 0 {
+        // Wide screens have room for the columns next to the query.
+        let side = if top.width >= 120 && top.height >= 6 && app.show_columns { app.scope_tables() } else { vec![] };
+        if !side.is_empty() {
+            let w = 38;
+            top.width -= w;
+            columns(b, Rect { x: top.right(), width: w, ..top }, app, &side);
+        }
         caret = editor::draw(b, top, app);
     }
     if bottom.height > 0 {
@@ -305,6 +312,51 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         editor::popup(b, r, app);
     }
     caret
+}
+
+/// The tables of the current statement with their columns; a click inserts one.
+fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::TableRef]) {
+    let t = app.theme.clone();
+    fill(b, r, t.panel);
+    for y in r.y..r.bottom() {
+        put(b, r.x, y, 1, "│", t.s(t.border));
+    }
+    let used: std::collections::HashSet<String> = app.q().map_or_else(Default::default, |q| q.ed.toks().iter().map(|k| k.text(q.ed.text()).trim_matches('`').to_lowercase()).collect());
+    let mut hits = vec![];
+    let (x, right) = (r.x + 2, r.right() - 1);
+    let share = r.height / tables.len() as u16;
+    for (n, tr) in tables.iter().enumerate() {
+        let mut y = r.y + n as u16 * share;
+        let end = if n + 1 == tables.len() { r.bottom() } else { y + share };
+        let Some(i) = app.cat.infos.get(&app.cat.concrete(tr)) else { continue };
+        let size = if i.previewable() { util::bytes(i.bytes) } else { "view".into() };
+        let nx = put_right(b, x, right, y, &size, t.s(t.dim));
+        put(b, x, y, nx.saturating_sub(x + 1), &util::fit(&tr.table, nx.saturating_sub(x + 1) as usize), t.bold(t.accent));
+        y += 1;
+        // Columns in use first, then the rest in table order.
+        let (a, z): (Vec<_>, Vec<_>) = i.fields.iter().partition(|f| used.contains(&f.name.to_lowercase()));
+        let total = i.fields.len();
+        for (k, f) in a.iter().chain(&z).enumerate() {
+            if y >= end {
+                break;
+            }
+            if y + 1 == end && k + 1 < total {
+                put(b, x, y, 20, &format!("+{} more", total - k), t.s(t.faint));
+                break;
+            }
+            let key = i.partition.as_ref().is_some_and(|p| p.0 == f.name);
+            let ty = f.type_label().to_lowercase();
+            let nx = put_right(b, x, right, y, &util::fit(&ty, 14), t.s(t.ty));
+            let st = if k < a.len() { t.bold(t.text) } else { t.s(t.dim) };
+            let e = put(b, x, y, nx.saturating_sub(x + 3), &util::fit(&f.name, nx.saturating_sub(x + 3) as usize), st);
+            if key {
+                put(b, e + 1, y, 1, "◷", t.s(t.warn));
+            }
+            hits.push((Rect { x: x - 1, y, width: r.width - 2, height: 1 }, Hit::Insert(f.name.clone())));
+            y += 1;
+        }
+    }
+    app.hits.extend(hits);
 }
 
 fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
@@ -448,7 +500,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
             vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Tab", "next value"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Esc", "results")]
         }
         (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "find anything"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
-        (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
+        (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("b", "bqx's own"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
         (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
         _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("s/S", "sort"), ("f", "filter"), ("e", "export"), ("?", "keys")],

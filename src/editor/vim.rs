@@ -324,6 +324,7 @@ impl Editor {
                 self.vim.reset();
                 return Out::Play(c);
             }
+            ('g', 'j' | 'k') => self.vertical_row(if c == 'j' { 1 } else { -1 }, self.vim.visual()),
             ('g', 'c') => {
                 self.toggle_comment();
                 self.vim.reset();

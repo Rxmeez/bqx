@@ -56,6 +56,11 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             title(b, r, &t, "CANCELLED", focused);
             put(b, r.x + 2, r.y + 2, r.width.saturating_sub(3), "Stopped at your request", t.s(t.dim));
         }
+        // Once the text has been fixed, the old message is history.
+        RunState::Failed(_) if matches!(q.dry, Dry::Ok(_)) && q.sql != q.statement_text() => {
+            title(b, r, &t, "READY", focused);
+            put(b, r.x + 2, r.y + 2, r.width.saturating_sub(3), "The error of the last run is gone. Ctrl+Enter runs the query", t.s(t.dim));
+        }
         RunState::Failed(m) => {
             title(b, r, &t, "ERROR", focused);
             let w = r.width.saturating_sub(6) as usize;
@@ -139,7 +144,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     let t = app.theme.clone();
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
-    let show_profile = app.show_profile && r.width > 70;
+    let want = app.show_profile;
     let x = title(b, r, &t, name, focused);
     let run = app.q().map(|q| (q.took, q.job.as_ref().map(|j| (j.billed, j.cache_hit))));
     let Some(g) = app.grid() else { return };
@@ -162,6 +167,14 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     } else if let (Some((took, info)), false, false) = (run, plain, g.parent.is_some()) {
         facts += &format!(" · {}", util::duration(took));
         match info {
+            Some((_, true)) => facts += " · cached, free",
+            Some((n, _)) => facts += &format!(" · {} billed · {}", util::bytes(n as u64), util::usd(util::cost(n as u64, usd))),
+            None => {}
+        }
+    }
+    if g.parent.is_some() {
+        facts += &format!(" · {}", util::duration(g.took));
+        match g.bill {
             Some((_, true)) => facts += " · cached, free",
             Some((n, _)) => facts += &format!(" · {} billed · {}", util::bytes(n as u64), util::usd(util::cost(n as u64, usd))),
             None => {}
@@ -204,11 +217,19 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         put(b, cx, r.y, right.saturating_sub(cx), &format!("{} selected", util::count(s.selected.len() as u64)), t.s(t.good));
     }
     let mut body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
-    if show_profile && s.kind == SheetKind::Data {
+    let s = g.top();
+    // Unasked, the profile only takes space nothing else uses.
+    let taken: usize = s.visible().iter().map(|&i| s.cols[i].width as usize + 2).sum();
+    let spare = taken + 52 < r.width as usize && s.frame.len > 1 && s.frame.len <= 50_000 && r.height > 14;
+    let show_profile = !plain && r.width > 70 && want.unwrap_or(spare);
+    let s_kind = g.top().kind.clone();
+    if show_profile && s_kind == SheetKind::Data {
         let w = 38;
         body.width -= w;
         profile(b, Rect { x: body.right(), width: w, ..body }, &t, g);
     }
+    let on = show_profile && s_kind == SheetKind::Data;
+    app.profiling = on;
     app.hits.extend(chips);
     table(b, body, app, focused);
 }
@@ -295,13 +316,15 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             let hot = on_row && on_col && focused;
             if col.is_null(src) {
                 let st = t.s(if hot { t.bg } else { t.faint }).add_modifier(Modifier::ITALIC);
-                if numeric { put_right(b, x, x + w, y, "null", st) } else { put(b, x, y, w, "null", st) };
+                // In the table sheet a missing size has not arrived yet.
+                let word = if f.unit == crate::bq::types::Unit::Plain { "null" } else { "…" };
+                if numeric { put_right(b, x, x + w, y, word, st) } else { put(b, x, y, w, word, st) };
                 continue;
             }
             buf.clear();
-            match col.num(src) {
-                Some(n) if f.description == "bytes" => buf += &util::bytes(n as u64),
-                _ => col.write(src, &mut buf),
+            match col.num(src).and_then(|n| f.unit.write(n)) {
+                Some(t) => buf += &t,
+                None => col.write(src, &mut buf),
             }
             if let Some(n) = buf.find('\n') {
                 buf.truncate(n);
@@ -414,7 +437,9 @@ fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid) {
             put(b, x, y, lw, &util::fit(&util::one_line(l, 60), lw as usize), t.s(t.text));
         }
         let bw = nx.saturating_sub(x + lw + 2);
-        put(b, x + lw + 1, y, bw, &ops::bar(*n as f64 / top, bw as usize), t.s(t.accent));
+        // Low blocks leave a gap, so even bars read as bars.
+        let len = ((*n as f64 / top * f64::from(bw)).round() as usize).max(usize::from(*n > 0));
+        put(b, x + lw + 1, y, bw, &"▆".repeat(len), t.s(t.accent));
         y += 1;
     }
 }

@@ -28,6 +28,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     let billed: i64 = j.view.iter().map(|&i| j.jobs[i].billed).sum();
     let failed = j.view.iter().filter(|&&i| j.jobs[i].error.is_some()).count();
     let more = if j.next.is_some() { "+" } else { "" };
+    let own = j.hidden();
+    if own > 0 && r.width > 110 {
+        x = runs(b, x, r.y, r.right(), &[(&format!("{own} by bqx hidden "), t.s(t.faint)), ("b", t.s(t.accent)), (" ", Style::new())]);
+    }
     let sum = format!("{}{more} jobs · {failed} failed · {} · {}", j.view.len(), util::bytes(billed as u64), util::usd(util::cost(billed as u64, usd)));
     put_right(b, x + 2, r.right() - 1, r.y, &sum, t.s(t.dim));
 

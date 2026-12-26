@@ -82,6 +82,8 @@ pub enum PickKind {
     History,
     Tabs,
     Columns,
+    /// A column of any table with a known schema.
+    Fields,
     Themes,
 }
 
@@ -129,6 +131,7 @@ impl Picker {
             let (only, rest) = match text.chars().next() {
                 Some('>') => (Some(PickKind::Commands), text[1..].trim()),
                 Some('@') => (Some(PickKind::Tables), text[1..].trim()),
+                Some('.') => (Some(PickKind::Fields), text[1..].trim()),
                 Some('#') => (Some(PickKind::History), text[1..].trim()),
                 _ => (None, text),
             };

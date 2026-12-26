@@ -9,6 +9,9 @@ use crate::sql::scope::{Ctx, Target};
 use crate::util;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::time::{Duration, Instant};
+
+const MIN_BILL: u64 = 10 << 20;
 
 pub struct Next {
     pub label: String,
@@ -17,6 +20,9 @@ pub struct Next {
     pub bytes: Option<u64>,
     /// Edits stay hidden until the dry run accepts them.
     pub ready: bool,
+    /// What sort of advice it is; how often it is taken decides its rank.
+    pub kind: &'static str,
+    since: Instant,
 }
 
 pub enum Do {
@@ -38,11 +44,16 @@ impl App {
         } else {
             id.hash(&mut h);
         }
+        // History may arrive after the start screen is up.
+        self.history.first().map(|x| x.at).hash(&mut h);
         let key = h.finish();
         if key == self.next_key {
             return;
         }
         self.next_key = key;
+        if let Some(n) = self.next.take().filter(|n| n.ready && n.since.elapsed() > Duration::from_secs(3)) {
+            self.learn(n.kind, false);
+        }
         self.next = self.guess();
         if let Some(Next { what: Do::Edit(r, s), .. }) = &self.next {
             let (r, s) = (r.clone(), s.clone());
@@ -66,6 +77,16 @@ impl App {
         if key != self.next_key {
             return;
         }
+        // A filter that matches nothing, or saves nothing, is no advice.
+        // BigQuery bills at least 10 MB for a table, so less cannot be saved.
+        let before = self.q().and_then(|q| if let Dry::Ok(d) = &q.dry { Some((d.bytes, q.dry_key)) } else { None });
+        if let (Some(b), Some((was, dry))) = (bytes, before)
+            && (b == 0 || b >= was || was <= MIN_BILL)
+        {
+            self.next_empty = dry;
+            self.next = self.guess();
+            return;
+        }
         match (bytes, &mut self.next) {
             (Some(b), Some(n)) => {
                 n.bytes = Some(b);
@@ -77,19 +98,37 @@ impl App {
 
     fn ai_fix(&mut self) -> Option<Next> {
         let broken = self.q().is_some_and(|q| matches!(q.dry, Dry::Err(..)) && matches!(q.state, RunState::Failed(_)));
-        (broken && self.ask_ready).then(|| Next { label: "Fix this with the local model".into(), what: Do::Act(Action::Fix), bytes: None, ready: true })
+        (broken && self.ask_ready).then(|| Next { label: "Fix this with the local model".into(), what: Do::Act(Action::Fix), bytes: None, ready: true, kind: "ai", since: Instant::now() })
+    }
+
+    /// Remembers, on this machine only, whether a kind of advice is taken.
+    fn learn(&self, kind: &str, taken: bool) {
+        let (yes, all) = self.taste(kind);
+        self.store.set(&format!("next:{kind}"), &format!("{} {}", yes + u32::from(taken), all + 1));
+    }
+
+    /// How often a kind of advice was taken, out of how often it was shown.
+    fn taste(&self, kind: &str) -> (u32, u32) {
+        let s = self.store.get(&format!("next:{kind}")).unwrap_or_default();
+        s.split_once(' ').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or_default()
+    }
+
+    /// Advice nobody takes stops appearing.
+    fn wanted(&self, kind: &str) -> bool {
+        let (yes, all) = self.taste(kind);
+        yes > 0 || all < 20
     }
 
     fn guess(&mut self) -> Option<Next> {
         let project = self.project.clone();
-        let edit = |label: String, r: Range<usize>, s: String| Some(Next { label, what: Do::Edit(r, s), bytes: None, ready: false });
-        let now = |label: String, what: Do| Some(Next { label, what, bytes: None, ready: true });
+        let edit = |kind, label: String, r: Range<usize>, s: String| Some(Next { label, what: Do::Edit(r, s), bytes: None, ready: false, kind, since: Instant::now() });
+        let now = |kind, label: String, what: Do| Some(Next { label, what, bytes: None, ready: true, kind, since: Instant::now() });
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
         let text = q.ed.text();
         match &q.dry {
             Dry::Idle => {
                 let last = self.history.iter().find(|h| h.error.is_none() && h.project == project)?;
-                now(format!("Reopen {}", util::one_line(crate::sql::skip_comments(&last.sql), 46)), Do::Open(last.sql.clone()))
+                now("reopen", format!("Reopen {}", util::one_line(crate::sql::skip_comments(&last.sql), 46)), Do::Open(last.sql.clone()))
             }
             Dry::Pending => None,
             Dry::Err(m, at) => {
@@ -107,40 +146,45 @@ impl App {
                         from = t.end;
                     }
                     s += &text[from..z];
-                    return edit(format!("Change {} to {fix}", util::fit(bad, 24)), a..z, s);
+                    return edit("typo", format!("Change {} to {fix}", util::fit(bad, 24)), a..z, s);
                 }
                 if m.starts_with("Not found: Table")
                     && let Some(n) = self.near_table()
                 {
-                    return edit(format!("Did you mean {}", n.1), n.0, n.1);
+                    return edit("table", format!("Did you mean {}", n.1), n.0, n.1);
                 }
                 self.ai_fix()
             }
             Dry::Ok(d) => {
                 if d.statement == "SELECT"
+                    && self.next_empty != q.dry_key
+                    && self.wanted("partition")
                     && let Some((label, r, s)) = self.partition_edit(&d.tables)
                 {
-                    return edit(label, r, s);
+                    return edit("partition", label, r, s);
                 }
-                if text.lines().any(|l| l.len() > 160) {
-                    return now("Lay this query out".into(), Do::Act(Action::Format));
+                if text.lines().any(|l| l.len() > 160) && self.wanted("layout") {
+                    return now("layout", "Lay this query out".into(), Do::Act(Action::Format));
                 }
                 let g = q.grid.as_ref().filter(|g| g.sheets.len() == 1 && !g.loading && q.sql == q.statement_text())?;
-                if let Some(f) = &q.follow {
-                    return now(format!("You then ran {}", util::one_line(crate::sql::skip_comments(f), 46)), Do::Open(f.clone()));
-                }
+                let follow = q.follow.as_ref().filter(|_| self.wanted("follow")).and_then(|f| now("follow", format!("You then ran {}", util::one_line(crate::sql::skip_comments(f), 46)), Do::Open(f.clone())));
                 // A low-cardinality text column is what people break down by.
                 let s = &g.sheets[0];
                 let rows = &s.rows[..s.rows.len().min(1000)];
-                if rows.len() < 20 {
-                    return None;
-                }
-                let c = (0..s.frame.fields.len()).find(|&c| {
-                    let f = &s.frame.fields[c];
-                    matches!(f.ty, Ty::String | Ty::Bool) && !f.repeated && (2..=20).contains(&ops::profile(&s.frame, c, rows).distinct)
-                })?;
-                let n = s.frame.fields[c].name.clone();
-                now(format!("Count rows by {n}"), Do::Freq(n))
+                let few = |c: &usize| {
+                    let f = &s.frame.fields[*c];
+                    matches!(f.ty, Ty::String | Ty::Bool) && !f.repeated && (2..=20).contains(&ops::profile(&s.frame, *c, rows).distinct)
+                };
+                let count = (0..s.frame.fields.len()).filter(|_| rows.len() >= 20 && self.wanted("count")).find(few).and_then(|c| {
+                    let n = s.frame.fields[c].name.clone();
+                    now("count", format!("Count rows by {n}"), Do::Freq(n))
+                });
+                // The kind that is taken more often goes first.
+                let score = |k| {
+                    let (yes, all) = self.taste(k);
+                    f64::from(yes + 1) / f64::from(all + 2)
+                };
+                if score("follow") > score("count") { follow.or(count) } else { count.or(follow) }
             }
         }
     }
@@ -172,7 +216,8 @@ impl App {
             }
             let (cond, days) = recent(i)?;
             let (r, s) = add_where(&c, t, &cond)?;
-            Some((format!("Only the last {days} days of {}", t.table), r, s))
+            let which = if stale(i, days) { "newest" } else { "last" };
+            Some((format!("Only the {which} {days} days of {}", t.table), r, s))
         })
     }
 
@@ -180,6 +225,7 @@ impl App {
         let Some(n) = self.next.take().filter(|n| n.ready) else {
             return self.toast(Tone::Info, "No suggestion right now");
         };
+        self.learn(n.kind, true);
         match n.what {
             Do::Edit(r, s) => {
                 if let Some(q) = self.q() {
@@ -210,7 +256,14 @@ impl App {
     }
 }
 
+/// Whether nothing was written for longer than `days`, so that a filter
+/// counting back from today would find nothing.
+fn stale(i: &TableInfo, days: u32) -> bool {
+    i.modified > 0 && util::now_ms() - i.modified > i64::from(days) * 86_400_000
+}
+
 /// `column >= <recent>` for a time-partitioned table, and the days it covers.
+/// Counts back from the last change when the table is no longer written to.
 pub fn recent(i: &TableInfo) -> Option<(String, u32)> {
     let (c, g) = i.partition.as_ref()?;
     let ty = i.fields.iter().find(|f| f.name == *c).map_or(Ty::Timestamp, |f| f.ty);
@@ -221,6 +274,10 @@ pub fn recent(i: &TableInfo) -> Option<(String, u32)> {
         Ty::Timestamp => ("TIMESTAMP", "TIMESTAMP"),
         _ => return None,
     };
+    if stale(i, days) {
+        let day = chrono::DateTime::from_timestamp_millis(i.modified - i64::from(days) * 86_400_000)?.format("%Y-%m-%d");
+        return Some((format!("{c} >= {f} '{day}'"), days));
+    }
     Some((format!("{c} >= {f}_SUB(CURRENT_{now}(), INTERVAL {days} DAY)"), days))
 }
 
@@ -290,6 +347,14 @@ mod tests {
         let c = Ctx::new(sql, &toks, (0, sql.len()), "p");
         let (r, s) = add_where(&c, &TableRef::new("p", "d", "t"), "day >= X()")?;
         Some(format!("{}{s}{}", &sql[..r.start], &sql[r.end..]))
+    }
+
+    #[test]
+    fn recent_counts_from_the_last_change_of_an_idle_table() {
+        let mut i = TableInfo { partition: Some(("day".into(), "DAY".into())), fields: vec![Field::new("day", Ty::Date)], modified: util::now_ms(), ..Default::default() };
+        assert_eq!(recent(&i).unwrap().0, "day >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)");
+        i.modified = 1_700_000_000_000;
+        assert_eq!(recent(&i).unwrap().0, "day >= DATE '2023-11-07'");
     }
 
     #[test]

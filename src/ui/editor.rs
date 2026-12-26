@@ -47,19 +47,32 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let mut y = body.y;
     let mut caret = None;
     let mut n = ed.top;
+    let mut rows: Vec<std::ops::Range<usize>> = vec![];
     while y < body.bottom() && n < ed.line_count() {
-        let l = ed.line(n);
-        let on = n == cur_line;
-        if on && focused {
+        let line = ed.line(n);
+        let segs = ed.segments(n);
+        let first = if n == ed.top { ed.skip } else { 0 };
+        for (i, l) in segs.iter().enumerate().skip(first) {
+        if y >= body.bottom() {
+            break;
+        }
+        let last = i + 1 == segs.len();
+        // The caret's own row, and all rows of its line.
+        let on = n == cur_line && l.start <= ed.cur && (ed.cur < l.end || last);
+        let lit = n == cur_line;
+        rows.push(l.clone());
+        if lit && focused {
             tint(b, Rect { x: r.x, y, width: r.width, height: 1 }, t.line);
         }
-        put_right(b, r.x + 1, r.x + gw - 2, y, &(n + 1).to_string(), t.s(if on { t.text } else { t.faint }));
+        if i == 0 {
+            put_right(b, r.x + 1, r.x + gw - 2, y, &(n + 1).to_string(), t.s(if lit { t.text } else { t.faint }));
+        }
         // Marks the statement that would run.
         if multi && l.end > stmt.0 && l.start < stmt.1 {
             put(b, r.x + gw - 2, y, 1, "▎", t.s(t.accent));
         }
-        sql_line(b, body.x, y, body.width, &t, ed.text(), ed.toks(), l.start, l.end, ed.left);
-        let xs = |p: usize| (body.x as usize + ed.col_of(p).saturating_sub(ed.left)).min(body.right() as usize) as u16;
+        sql_line(b, body.x, y, body.width, &t, ed.text(), ed.toks(), l.start, l.end, 0);
+        let xs = |p: usize| (body.x as usize + width(&ed.text()[l.start..p.max(l.start)])).min(body.right() as usize) as u16;
         let mark = |b: &mut Buffer, a: usize, z: usize, st: Style| {
             let (x0, x1) = (xs(a.max(l.start)), xs(z.min(l.end)));
             b.set_style(Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }, st);
@@ -75,7 +88,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             && s.end >= l.start
         {
             mark(b, s.start, s.end, Style::new().bg(t.sel));
-            if s.end > l.end && l.is_empty() {
+            if s.end > l.end && line.is_empty() {
                 tint(b, Rect { x: body.x, y, width: 1, height: 1 }, t.sel);
             }
         }
@@ -94,7 +107,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         if let Some((m, Some(at))) = err
             && l.start <= at
-            && at <= l.end
+            && (at < l.end || last && at <= l.end)
         {
             let w = ed.toks().iter().find(|k| k.start <= at && at < k.end).map_or(at + 1, |k| k.end);
             mark(b, at, w.min(l.end), Style::new().fg(t.bad).add_modifier(Modifier::UNDERLINED));
@@ -113,9 +126,11 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
                 if y >= body.bottom() {
                     break;
                 }
+                rows.push(l.clone());
                 put(b, body.x, y, body.width, g, t.s(t.faint).add_modifier(Modifier::ITALIC));
                 y += 1;
             }
+        }
         }
         n += 1;
     }
@@ -124,6 +139,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     }
     scrollbar(b, Rect { y: body.y, height: body.height, ..r }, &t, ed.top, ed.line_count());
     let long = ed.line_count() > body.height as usize;
+    if let Some(q) = app.q() {
+        q.ed.rows = rows;
+    }
     app.hits.push(run_btn);
     if long {
         app.hits.push((Rect { x: r.right() - 1, width: 1, ..body }, Hit::Bar(Pane::Editor)));
@@ -231,8 +249,10 @@ pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
     let ed = &q.ed;
     let Some(p) = &mut q.popup else { return };
     let start = p.c.range.0.min(ed.cur);
-    let x = body.x + ed.col_of(start).saturating_sub(ed.left) as u16;
-    let y = body.y + (ed.line_of(ed.cur) - ed.top) as u16;
+    let row = ed.rows.iter().position(|r| r.start <= ed.cur && (ed.cur < r.end || ed.cur == r.end && r.end == ed.line(ed.line_of(ed.cur)).end)).unwrap_or(0);
+    let from = ed.rows.get(row).map_or(0, |r| r.start);
+    let x = body.x + width(&ed.text()[from.min(start)..start]) as u16;
+    let y = body.y + row as u16;
     let n = p.c.items.len().min(9);
     let lw = p.c.items.iter().take(60).map(|i| width(&i.label)).max().unwrap_or(0).min(56);
     let dw = p.c.items.iter().take(60).map(|i| width(&i.detail)).max().unwrap_or(0).min(40);

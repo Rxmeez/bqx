@@ -272,6 +272,7 @@ impl App {
         items.extend(self.tab_items().into_iter().filter(|i| i.id != self.active));
         items.extend(self.project_items());
         items.extend(self.table_items());
+        items.extend(self.field_items());
         items.extend(self.history_items());
         self.pick(PickKind::Anything, items);
         if let Some(Overlay::Picker(p)) = &mut self.overlay {
@@ -326,6 +327,20 @@ impl App {
                 let label = if own { format!("{}.{}", r.dataset, r.table) } else { r.full() };
                 PickItem { label, detail: r.full(), right: right.join(" · "), icon: if t.kind.contains("VIEW") { "◫" } else { "▦" }, id, kind: PickKind::Tables }
             })
+            .collect()
+    }
+
+    /// Columns of every table whose schema is known, those of the current
+    /// query first.
+    fn field_items(&mut self) -> Vec<PickItem> {
+        let scope = self.scope_tables();
+        let mut infos: Vec<_> = self.cat.infos.values().collect();
+        infos.sort_by_cached_key(|i| (!scope.contains(&i.r), std::cmp::Reverse(self.cat.usage.get(&i.r).copied().unwrap_or(0)), i.r.full()));
+        infos
+            .into_iter()
+            .flat_map(|i| i.fields.iter().map(move |f| (i, f)))
+            .take(20_000)
+            .map(|(i, f)| PickItem { label: f.name.clone(), detail: i.r.full(), right: format!("{} · {}", f.type_label().to_lowercase(), i.r.table), icon: "│", id: 0, kind: PickKind::Fields })
             .collect()
     }
 
@@ -534,7 +549,7 @@ impl App {
             A::CopyJson => self.copy_rows("json"),
             A::CopyIn => self.copy_rows("in"),
             A::Freq | A::Group | A::Describe => self.aggregate(a),
-            A::Profile => self.show_profile = !self.show_profile,
+            A::Profile => self.show_profile = Some(!self.profiling),
             A::GotoColumn => {
                 let Some(g) = self.grid() else { return };
                 let f = g.top().frame.clone();
@@ -542,6 +557,10 @@ impl App {
                 self.pick(PickKind::Columns, items);
             }
             A::Browse => self.browse(),
+            A::Columns => {
+                self.show_columns = !self.show_columns;
+                self.store.set("columns", if self.show_columns { "1" } else { "0" });
+            }
             A::Next => self.do_next(),
             A::WebConsole => self.open_web(),
             A::Menu => self.open_menu(None),
@@ -712,6 +731,10 @@ impl App {
             }
             if matches!(&o, Overlay::Cell { title, .. } if title == "Explain") {
                 self.ai_busy = None;
+            }
+            if matches!(&o, Overlay::Scope(_)) {
+                let tab = self.tab().id;
+                self.undrill(tab);
             }
             return;
         }
@@ -957,6 +980,17 @@ impl App {
                     self.focus = Focus::Results;
                 }
             }
+            PickKind::Fields => {
+                let Some(r) = crate::sql::scope::parse_path(&i.detail, &self.project) else { return };
+                if self.scope_tables().contains(&r) {
+                    if let Some(q) = self.q() {
+                        q.ed.insert(&i.label);
+                    }
+                    self.focus = Focus::Editor;
+                } else {
+                    self.open_table(r, TablePage::Schema);
+                }
+            }
             PickKind::Tables => {
                 let Some(r) = crate::sql::scope::parse_path(&i.detail, &self.project) else { return };
                 if alt { self.insert_name(&r) } else { self.open_table(r, TablePage::Schema) }
@@ -1137,7 +1171,17 @@ impl App {
         let Some(q) = self.q() else { return };
         let (a, z) = q.ed.statement();
         let cur = q.ed.cur;
-        let at: Vec<usize> = q.ed.toks().iter().filter(|t| t.start >= a && t.end <= z && matches!(t.kind, crate::sql::Kind::Str | crate::sql::Kind::Number)).map(|t| t.start).collect();
+        // Positions such as `group by 1, 2` are not values.
+        let mut by = false;
+        let mut at = vec![];
+        for t in q.ed.toks().iter().filter(|t| t.start >= a && t.end <= z) {
+            use crate::sql::Kind::{Number, Str};
+            let w = t.text(q.ed.text());
+            if t.kind == Str || (t.kind == Number && !by) {
+                at.push(t.start);
+            }
+            by = w.eq_ignore_ascii_case("by") || (by && (t.kind == Number || ["," , "asc", "desc"].iter().any(|k| w.eq_ignore_ascii_case(k))));
+        }
         let to = if back { at.iter().rev().find(|p| **p < cur).or(at.last()) } else { at.iter().find(|p| **p > cur).or(at.first()) };
         if let Some(&p) = to {
             q.ed.go(p, false);
@@ -1245,8 +1289,8 @@ impl App {
             K::Char('b') if alt => q.ed.go(q.ed.word_left(q.ed.cur), shift),
             K::Left => q.ed.left(shift),
             K::Right => q.ed.right(shift),
-            K::Up => q.ed.vertical(-1, shift),
-            K::Down => q.ed.vertical(1, shift),
+            K::Up => q.ed.vertical_row(-1, shift),
+            K::Down => q.ed.vertical_row(1, shift),
             K::PageUp => q.ed.vertical(-page, shift),
             K::PageDown => q.ed.vertical(page, shift),
             K::Home if ctrl => q.ed.go(0, shift),
@@ -1551,6 +1595,10 @@ impl App {
                 };
                 j.refilter();
             }
+            K::Char('b') => {
+                j.internal = !j.internal;
+                j.refilter();
+            }
             K::Char('r') => return self.reload_jobs(),
             K::Char('q') => return self.close_tab(),
             K::Esc if !j.filter.is_empty() => {
@@ -1790,10 +1838,7 @@ impl App {
                 Filter { col, op: if null { Op::Null } else { Op::Eq }, val: f.text(i, r) }
             });
             let picked = picked.collect();
-            if self.grid_back() {
-                self.slice(Slice::Filter(picked));
-            }
-            return;
+            return self.drill(picked);
         }
         let c = if s.kind == Kind::Record { Some(2) } else { s.src() };
         let Some(c) = c else { return };

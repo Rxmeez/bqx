@@ -62,6 +62,8 @@ pub enum Action {
     Peek,
     /// Every table as a sheet.
     Browse,
+    /// Schema next to the query on wide screens.
+    Columns,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -88,6 +90,7 @@ pub const SPECS: &[Spec] = &[
     s(A::WebConsole, "Open in the Google Cloud console", "gx", "o", "Navigate"),
     s(A::Peek, "Peek at the table under the cursor", "K", "k", "Query"),
     s(A::Browse, "Browse all tables: size, age, use", "", "b", "Navigate"),
+    s(A::Columns, "Show columns beside the query", "", "us", "View"),
     s(A::Menu, "Actions for the item under the cursor", "right click", "m", "App"),
     s(A::History, "Search query history", "Ctrl+R", "fh", "Query"),
     s(A::Ask, "Ask local AI to write a query", "Ctrl+L", "aa", "Query"),

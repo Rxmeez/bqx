@@ -181,6 +181,14 @@ impl App {
             Hit::NewTab => return self.act(Action::NewTab),
             Hit::Project => return self.act(Action::Projects),
             Hit::Do(a) => return self.act(a),
+            Hit::Insert(s) => {
+                if let Some(q) = self.q() {
+                    q.ed.insert(&s);
+                    q.popup = None;
+                    q.ghost = None;
+                }
+                return self.focus = Focus::Editor;
+            }
             Hit::Recent(i) => return self.open_history(i, false),
             Hit::Press(k, mods) => return self.key(KeyEvent::new(k, mods)),
             Hit::Explorer(i) => {
@@ -326,8 +334,7 @@ impl App {
 
     fn place_cursor(&mut self, r: Rect, m: MouseEvent, select: bool) {
         let Some(q) = self.q() else { return };
-        let line = (q.ed.top + (m.row - r.y) as usize).min(q.ed.line_count() - 1);
-        let p = q.ed.at_col(line, q.ed.left + (m.column - r.x) as usize);
+        let p = q.ed.at_cell((m.row - r.y) as usize, (m.column - r.x) as usize);
         q.ed.go(p, select);
         q.popup = None;
         q.ghost = None;

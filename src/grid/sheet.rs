@@ -175,6 +175,9 @@ impl Sheet {
         let mut buf = String::new();
         let body = self.rows.iter().take(sample).map(|&r| {
             buf.clear();
+            if let Some(t) = f.cols[src].num(r as usize).and_then(|n| f.fields[src].unit.write(n)) {
+                return crate::util::width(&t);
+            }
             f.cols[src].write(r as usize, &mut buf);
             width(buf.lines().next().unwrap_or(""))
         });

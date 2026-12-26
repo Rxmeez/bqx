@@ -267,13 +267,13 @@ fn json_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, l: &str) {
 
 fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) -> Option<(u16, u16)> {
     let (name, hint) = match p.kind {
-        PickKind::Anything => ("Find anything", "> commands   @ tables   # past queries"),
+        PickKind::Anything => ("Find anything", "> commands   @ tables   . columns   # past queries"),
         PickKind::Commands | PickKind::Next => ("Commands", ""),
         PickKind::Projects => ("Switch project", "The active project is billed for queries"),
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
         PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
         PickKind::Tabs => ("Switch tab", "Press a number to jump"),
-        PickKind::Columns => ("Go to column", ""),
+        PickKind::Columns | PickKind::Fields => ("Go to column", ""),
         PickKind::Themes => ("Theme", ""),
     };
     let hist = p.kind == PickKind::History;

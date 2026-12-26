@@ -199,7 +199,7 @@ fn draws_at_every_size() {
         r.app.run(true);
         r.screen();
         r.answer(50, 50);
-        r.app.show_profile = true;
+        r.app.show_profile = Some(true);
         r.app.focus = Focus::Results;
         for c in "jlsFq A(vq DqiPx_eXz".chars() {
             r.typed(&c.to_string());
@@ -481,6 +481,18 @@ fn suggestions_are_proven_before_they_show() {
     assert!(s.contains("Only the last 7 days") && s.contains("$0.061 → <$0.001"), "{s}");
     r.ctrl('n');
     assert_eq!(r.text(), "select * from shop.orders\nwhere day >= timestamp_sub(current_timestamp(), interval 7 day)");
+    // Filters that find nothing, or save nothing, never show.
+    for (was, then) in [(10 << 30, 0), (10 << 30, 10 << 30), (5 << 20, 1 << 20)] {
+        r.ctrl('u');
+        r.app.q().unwrap().ed.set("");
+        r.typed("select * from shop.orders");
+        r.app.next_empty = 0;
+        r.dry(was, vec![]);
+        r.screen();
+        let k = key(&mut r);
+        r.app.update(Msg::NextProof { key: k, bytes: Some(then) });
+        assert!(!r.screen().contains("Only the last"), "{was} to {then}");
+    }
 }
 
 #[test]
@@ -566,7 +578,8 @@ fn huge_results_are_sliced_in_bigquery() {
     r.typed("\n");
     assert_eq!(r.scope().total, 700_000_000, "the drill-in filters the parent");
     r.key(KeyCode::Esc, KeyModifiers::NONE);
-    r.typed("q");
+    assert!(r.screen().contains("› city = Oslo › freq city"), "cancelling keeps the count");
+    r.typed("qq");
     assert_eq!(r.app.grid().unwrap().total, 2_000_000_000);
 }
 
@@ -675,4 +688,105 @@ fn a_misspelt_name_is_fixed_everywhere() {
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     r.ctrl('n');
     assert_eq!(r.text(), "select city, count(*) from shop.orders group by city");
+}
+
+#[test]
+fn a_cancelled_drill_down_returns_to_the_count() {
+    let mut r = Rig::huge();
+    r.typed("lF\n");
+    r.price("select 1", 5);
+    let mut f = Frame::new(vec![Field::new("city", Ty::String), Field::new("count", Ty::Int)]);
+    f.cols[0].push_str("Oslo");
+    f.cols[1].push_int(9);
+    f.len = 1;
+    r.sliced(f, 1);
+    r.typed("\n");
+    r.scope();
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.screen().contains("› freq city"), "{}", r.screen());
+    // The same when BigQuery refuses the slice.
+    r.typed("\n\n");
+    r.price("select 2", 5);
+    let (tab, key) = (r.app.tab().id, r.app.grid().unwrap().slicing.as_ref().unwrap().key);
+    r.app.update(Msg::Sliced { tab, key, res: Err(anyhow::anyhow!("no")) });
+    assert!(r.screen().contains("› freq city"));
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().total, 2_000_000_000);
+}
+
+#[test]
+fn a_stored_answer_is_named_when_edited_as_a_query() {
+    let mut r = Rig::huge();
+    r.typed("lF");
+    r.price("select `city`, count(*) as `count`\nfrom `p.d.anon1`\ngroup by 1", 5);
+    r.typed("e");
+    let s = r.text();
+    assert!(s.contains("with result as") && s.contains("\nfrom result\n") && s.matches("anon1").count() == 1, "{s}");
+}
+
+#[test]
+fn predictions_never_appear_in_normal_mode_or_inside_code() {
+    let mut r = Rig::vim();
+    r.app.q().unwrap().ed.vim.mode = crate::editor::vim::Mode::Insert;
+    r.typed("select 1");
+    let q = r.app.q().unwrap();
+    q.ghost = None;
+    let (version, cur) = (q.ed.version, q.ed.cur);
+    let tab = r.app.tab().id;
+    let ghost = |r: &mut Rig, cur| {
+        r.app.update(Msg::Ghost { tab, version, cur, text: " as one".into() });
+        r.app.q().unwrap().ghost.take().is_some()
+    };
+    assert!(ghost(&mut r, cur));
+    r.app.q().unwrap().ed.cur = 7;
+    assert!(!ghost(&mut r, 7), "text follows the cursor");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.q().unwrap().ed.cur = cur;
+    assert!(!ghost(&mut r, cur), "normal mode");
+}
+
+#[test]
+fn tab_skips_positions_in_group_by() {
+    let mut r = Rig::vim();
+    r.app.q().unwrap().ed.vim.mode = crate::editor::vim::Mode::Insert;
+    r.typed("select a, 5 from t where b = 'x' group by 1, 2 limit 9");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    let mut seen = vec![];
+    for _ in 0..3 {
+        r.key(KeyCode::Tab, KeyModifiers::NONE);
+        let q = r.app.q().unwrap();
+        seen.push(q.ed.text()[q.ed.cur..].chars().next().unwrap());
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, ['\'', '5', '9']);
+}
+
+#[test]
+fn jobs_of_bqx_itself_are_hidden() {
+    let mut r = Rig::new(140, 30);
+    r.app.act(Action::Jobs);
+    if let TabKind::Jobs(j) = &mut r.app.tab().kind {
+        let job = |slice, sql: &str| crate::bq::types::Job { slice, sql: sql.into(), ..Default::default() };
+        j.jobs = vec![job(true, "select sizes"), job(false, "select mine")];
+        j.refilter();
+    }
+    let s = r.screen();
+    assert!(s.contains("select mine") && !s.contains("select sizes") && s.contains("1 by bqx hidden"), "{s}");
+    r.app.focus = Focus::Results;
+    r.typed("b");
+    assert!(r.screen().contains("select sizes"));
+}
+
+#[test]
+fn a_long_line_wraps_and_a_click_lands_in_it() {
+    let mut r = Rig::new(100, 30);
+    let cols: Vec<String> = (0..30).map(|i| format!("column_{i:02}")).collect();
+    r.app.q().unwrap().ed.set(&format!("select {} from t", cols.join(", ")));
+    let s = r.screen();
+    assert!(s.contains("select column_00") && s.contains("column_29 from t"), "{s}");
+    let row = s.lines().position(|l| l.contains("column_29")).unwrap();
+    let col = s.lines().nth(row).unwrap().split("column_29").next().unwrap().chars().count();
+    r.mouse(MouseEventKind::Down(MouseButton::Left), col as u16, row as u16);
+    let q = r.app.q().unwrap();
+    assert!(q.ed.text()[q.ed.cur..].starts_with("column_29"));
 }

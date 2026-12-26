@@ -26,7 +26,7 @@ Everything else works without it. Queries and schemas are never sent to a hosted
 Three things are enough to start:
 
 - `Ctrl+K` (or `Ctrl+Shift+P`, or `:`) opens one box that finds everything: commands,
-  tables, projects, tabs and past queries. `>`, `@` and `#` narrow it down.
+  tables, columns, projects, tabs and past queries. `>`, `@`, `.` and `#` narrow it down.
 - `Space`, outside text entry, shows a menu of every command, one key at a time.
 - Right-click anything to see what it can do. Tabs, dividers, columns, scrollbars,
   filters and the hints at the bottom all respond to the mouse.
@@ -37,7 +37,7 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 | Key | Does |
 |---|---|
 | `Ctrl+Enter` / `F5` | run the statement under the cursor, or the selection |
-| `Ctrl+N` | take the suggested next step, shown under the query |
+| `Ctrl+N` | take the suggested next step, shown under the query; bqx learns locally which ones you use |
 | `Ctrl+R` | search past queries, including those run in the web UI |
 | `Tab` in normal mode | hop between the values in a query, then `ciw` or `ci'` |
 | `Ctrl+O` / `Ctrl+P` | jump to a table / switch project |
@@ -45,12 +45,15 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 | `K` / `gd` | peek at / open the table under the cursor |
 | `gx` | open the job, query or table in the Google Cloud console |
 | `gt` `gT` / `Ctrl+W hjkl` | switch tab / move between panes |
-| `F3` | job history, yours or everyone's (`m`) |
+| `F3` | job history, yours or everyone's (`m`); `b` adds the jobs bqx runs itself |
 | `Ctrl+L` | describe a query or a change in plain words |
 
 In results: `s`/`S` sort, `f` filter, `=`/`-` keep or drop a value, `F` frequency,
 `A` group, `D` describe, `i` column profile, `P` pin, `V` select rows, `Enter` inspect
 or drill in, `q` back, `p` query plan, `e` export to CSV, Parquet or JSON lines.
+
+Wide windows show the columns of the tables in your query beside it: click one to
+insert it, `Space u s` hides them. Long lines wrap; `gj` and `gk` move by screen row.
 
 ## Results of any size
 

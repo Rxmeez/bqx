@@ -24,7 +24,12 @@ pub struct Editor {
     pub anchor: Option<usize>,
     goal: Option<usize>,
     pub top: usize,
-    pub left: usize,
+    /// Rows of the top line scrolled away, for a line taller than the view.
+    pub skip: usize,
+    /// Width at which long lines wrap; 0 before the first frame.
+    pub wrap: usize,
+    /// What each row on screen shows, from the last frame.
+    pub rows: Vec<Range<usize>>,
     /// Bumped on every change; debounced work keys off it.
     pub version: u64,
     undo: Vec<Edit>,
@@ -52,7 +57,9 @@ impl Editor {
             anchor: None,
             goal: None,
             top: 0,
-            left: 0,
+            skip: 0,
+            wrap: 0,
+            rows: vec![],
             version: 1,
             undo: vec![],
             redo: vec![],
@@ -95,8 +102,91 @@ impl Editor {
     pub fn col_of(&self, pos: usize) -> usize {
         width(&self.text[self.lines[self.line_of(pos)]..pos])
     }
+    /// The screen rows of a line. Long lines break after a space when they can.
+    pub fn segments(&self, line: usize) -> Vec<Range<usize>> {
+        let l = self.line(line);
+        let w = self.wrap;
+        if w < 8 || l.len() <= w {
+            return vec![l];
+        }
+        let mut out = vec![];
+        let (mut a, mut used, mut space) = (l.start, 0, None);
+        for (i, c) in self.text[l.clone()].char_indices().map(|(i, c)| (l.start + i, c)) {
+            let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if used + cw > w {
+                let cut = space.filter(|&s| s > a).unwrap_or(i);
+                out.push(a..cut);
+                a = cut;
+                used = width(&self.text[a..i]);
+                space = None;
+            }
+            used += cw;
+            if c == ' ' {
+                space = Some(i + 1);
+            }
+        }
+        out.push(a..l.end);
+        out
+    }
+
+    /// Index of the segment holding `p`.
+    fn seg_of(segs: &[Range<usize>], p: usize) -> usize {
+        segs.iter().position(|s| p < s.end).unwrap_or(segs.len() - 1)
+    }
+
+    /// Screen rows the whole text takes, counting at most `max`.
+    pub fn height(&self, max: usize) -> usize {
+        let mut n = 0;
+        for l in 0..self.line_count() {
+            n += self.segments(l).len();
+            if n >= max {
+                return max;
+            }
+        }
+        n
+    }
+
+    /// Moves by screen rows, so a long wrapped line can be walked through.
+    pub fn vertical_row(&mut self, d: isize, select: bool) {
+        let l = self.line_of(self.cur);
+        let segs = self.segments(l);
+        let i = Self::seg_of(&segs, self.cur);
+        let col = self.goal.unwrap_or_else(|| width(&self.text[segs[i].start..self.cur]));
+        let p = match i.checked_add_signed(d) {
+            Some(j) if j < segs.len() => self.at_width(segs[j].clone(), col, j + 1 < segs.len()),
+            _ => {
+                let n = l.saturating_add_signed(d);
+                if (n == l && d < 0) || n >= self.line_count() {
+                    return self.vertical(d, select);
+                }
+                let next = self.segments(n);
+                let j = if d < 0 { next.len() - 1 } else { 0 };
+                self.at_width(next[j].clone(), col, j + 1 < next.len())
+            }
+        };
+        self.go(p, select);
+        self.goal = Some(col);
+    }
+
+    /// The position `col` cells into a row. `inner` rows continue on the next
+    /// one, so their end belongs to it.
+    fn at_width(&self, r: Range<usize>, col: usize, inner: bool) -> usize {
+        let p = self.at_range(r.clone(), col);
+        if inner && p == r.end { self.prev(p) } else { p }
+    }
+
+    /// The position under a cell of the last frame.
+    pub fn at_cell(&self, row: usize, col: usize) -> usize {
+        match self.rows.get(row) {
+            Some(r) => self.at_width(r.clone(), col, r.end < self.line(self.line_of(r.start)).end),
+            None => self.at_col(self.line_count() - 1, col),
+        }
+    }
+
     pub fn at_col(&self, line: usize, col: usize) -> usize {
-        let r = self.line(line);
+        self.at_range(self.line(line), col)
+    }
+    fn at_range(&self, r: Range<usize>, col: usize) -> usize {
         let mut w = 0;
         for (i, c) in self.text[r.clone()].char_indices() {
             let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
@@ -518,16 +608,22 @@ impl Editor {
         }
     }
 
+    /// Keeps the cursor inside a viewport of `h` rows and `w` columns.
     pub fn scroll(&mut self, h: usize, w: usize) {
         self.page = h.max(1);
+        self.wrap = w;
         let l = self.line_of(self.cur);
         self.top = self.top.clamp((l + 1).saturating_sub(h), l).min(self.lines.len().saturating_sub(1));
-        let c = self.col_of(self.cur);
-        if c < self.left {
-            self.left = c.saturating_sub(4);
-        } else if w > 0 && c >= self.left + w {
-            self.left = c + 5 - w.min(c + 5);
+        let row = Self::seg_of(&self.segments(l), self.cur);
+        // Wrapped lines take more rows, so the top may have to move further.
+        let mut above: Vec<usize> = (self.top..l).map(|n| self.segments(n).len()).collect();
+        let mut sum: usize = above.iter().sum();
+        above.reverse();
+        while sum + row >= h && self.top < l {
+            sum -= above.pop().unwrap_or(0);
+            self.top += 1;
         }
+        self.skip = if self.top == l { (row + 1).saturating_sub(h) } else { 0 };
     }
 }
 
@@ -631,6 +727,23 @@ mod tests {
         let e = at("|f(')', (x))");
         assert_eq!(e.matching(1), Some((1, 10)));
         assert_eq!(e.matching(10), Some((10, 1)));
+    }
+
+    #[test]
+    fn long_lines_wrap() {
+        let mut e = at("|aaaa bbbb cccc\ndd");
+        e.scroll(5, 10);
+        assert_eq!(e.segments(0), [0..10, 10..14]);
+        e.vertical_row(1, false);
+        assert_eq!(e.cur, 10);
+        e.vertical_row(1, false);
+        assert_eq!(show(&e), "aaaa bbbb cccc\n|dd");
+        e.vertical_row(-1, false);
+        assert_eq!(e.cur, 10);
+        e.scroll(1, 10);
+        assert_eq!((e.top, e.skip), (0, 1), "a line taller than the view scrolls inside itself");
+        let long = Editor { wrap: 10, ..Editor::new(&"é".repeat(25)) };
+        assert_eq!(long.segments(0).len(), 3);
     }
 
     #[test]

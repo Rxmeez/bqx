@@ -72,9 +72,8 @@ pub fn group(s: &Sheet) -> Option<Sheet> {
         fields.push(Field::new(&format!("sum_{n}"), Ty::Float));
         fields.push(Field::new(&format!("avg_{n}"), Ty::Float));
         // Sizes stay readable as sizes.
-        if s.frame.fields[c].description == "bytes" {
-            fields.iter_mut().rev().take(2).for_each(|f| f.description = "bytes".into());
-        }
+        let unit = s.frame.fields[c].unit;
+        fields.iter_mut().rev().take(2).for_each(|f| f.unit = unit);
     }
     let mut f = Frame::new(fields);
     for (first, rows) in groups(s, &by) {

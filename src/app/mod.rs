@@ -95,7 +95,13 @@ pub struct App {
     pub focus: Focus,
     pub zoom: bool,
     pub show_explorer: bool,
-    pub show_profile: bool,
+    /// `None` shows the profile whenever the grid leaves room for it.
+    pub show_profile: Option<bool>,
+    /// Whether the last frame had a profile.
+    pub profiling: bool,
+    pub show_columns: bool,
+    /// Statement for which a partition filter turned out to be useless.
+    next_empty: u64,
     /// Share of the height given to the editor, in percent.
     pub split: u16,
     /// The user dragged the divider, so automatic sizing stays out of the way.
@@ -129,6 +135,8 @@ pub struct App {
     pub spend_today: i64,
     pub hist_all: bool,
     requested: HashSet<TableRef>,
+    /// Projects whose most used schemas were asked for.
+    learned: HashSet<String>,
     imported: HashSet<String>,
     dry_at: Option<Instant>,
     ghost_at: Option<Instant>,
@@ -173,7 +181,10 @@ impl App {
             focus: Focus::Editor,
             zoom: false,
             show_explorer: true,
-            show_profile: false,
+            show_profile: None,
+            profiling: false,
+            show_columns: true,
+            next_empty: 0,
             split: 45,
             split_set: false,
             explorer_w: None,
@@ -201,6 +212,7 @@ impl App {
             spend_today: 0,
             hist_all: false,
             requested: HashSet::new(),
+            learned: HashSet::new(),
             imported: HashSet::new(),
             dry_at: None,
             ghost_at: None,
@@ -211,6 +223,7 @@ impl App {
             quit: false,
             cfg,
         };
+        app.show_columns = app.store.get("columns").is_none_or(|v| v == "1");
         if let Some(v) = app.store.get("vim") {
             app.cfg.vim = v == "1";
         }
@@ -400,6 +413,7 @@ impl App {
             let id = self.id();
             let j = JobsTab {
                 project: self.project.clone(),
+                internal: false,
                 everyone: false,
                 only: JobFilter::All,
                 jobs: vec![],
@@ -502,7 +516,10 @@ impl App {
         let i = self.history.iter().take(3000).position(|h| crate::store::fingerprint(&h.sql) == print)?;
         let next = &self.history[i.checked_sub(1)?];
         let near = next.at - self.history[i].at < 30 * 60_000 && next.error.is_none() && next.project == self.history[i].project;
-        near.then(|| next.sql.clone())
+        // Only a step in the same work, not whatever happened to come next.
+        let tables = |s: &str| sql::scope::Ctx::new(s, &sql::lex(s), (0, s.len()), &self.project).tables();
+        let mine = tables(sql);
+        (near && next.sql != sql && tables(&next.sql).iter().any(|t| mine.contains(t))).then(|| next.sql.clone())
     }
 
     /// Instant prediction from past queries: first the whole query, then the line.
@@ -807,7 +824,9 @@ impl App {
                     let _ = self.store.add_spend(&job.id.id, job.created, job.billed);
                     self.spend_today = self.store.spend_since(util::midnight_ms());
                 }
-                if let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) {
+                if let Some(g) = self.grid_by(tab, run).filter(|g| g.parent.is_some()) {
+                    g.bill = Some((job.billed, job.cache_hit));
+                } else if let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) {
                     q.job = Some(job);
                 }
             }
@@ -865,7 +884,12 @@ impl App {
                         j.next = next;
                         j.error = None;
                         j.refilter();
+                        // A page of nothing but hidden jobs is no answer.
+                        let short = j.view.len() < 20 && j.hidden() > 0 && j.next.is_some() && j.jobs.len() < 2000;
                         self.detail_at = Some(Instant::now());
+                        if short && self.tab().id == tab {
+                            self.jobs_page(true);
+                        }
                     }
                     Err(e) => j.error = Some(e.to_string()),
                 }
@@ -886,6 +910,8 @@ impl App {
                     && q.ed.version == version
                     && q.ed.cur == cur
                     && q.ghost.is_none()
+                    && q.ed.vim.typing()
+                    && q.at_line_end()
                     && !text.trim().is_empty()
                     && plausible(&q.ed, &text, &q.project, &self.cat)
                 {
@@ -1026,11 +1052,30 @@ impl App {
 
     /// Listings arrive by the hundred, so the views catch up in batches.
     fn catalog_changed(&mut self) {
+        self.learn_schemas();
         let at = Instant::now() + Duration::from_millis(if self.explorer.nodes.len() < 200 && !self.browsing() { 0 } else { 150 });
         self.catalog_at.get_or_insert(at);
         if at <= Instant::now() {
             self.catalog_at = None;
             self.rebuild_nodes();
+        }
+    }
+
+    /// Fetches the columns of the tables used most, once per project, so that
+    /// completion and column search know them from the start.
+    fn learn_schemas(&mut self) {
+        let p = &self.project;
+        if self.learned.contains(p) || !self.cat.tables.keys().any(|k| k.0 == *p) {
+            return;
+        }
+        self.learned.insert(p.clone());
+        let mut top: Vec<_> = self.cat.usage.iter().filter(|(r, _)| r.project == self.project && !r.table.ends_with('*')).map(|(r, n)| (std::cmp::Reverse(*n), r.full(), r.clone())).collect();
+        top.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        for (_, _, r) in top.into_iter().take(24) {
+            // Queries may name tables that no longer exist.
+            if self.cat.tables.get(&(r.project.clone(), r.dataset.clone())).is_some_and(|v| v.iter().any(|t| t.id == r.table)) {
+                self.fetch_table(&r, false);
+            }
         }
     }
 
@@ -1152,9 +1197,7 @@ impl App {
             let id = self.id();
             let f = self.catalog_frame();
             let total = f.len as u64;
-            let mut s = Sheet::new("tables", Kind::Data, Arc::new(f));
-            // The table is what people look for; start there.
-            s.goto_src(2);
+            let s = Sheet::new("tables", Kind::Data, Arc::new(f));
             self.tabs.push(Tab { id, title: "tables".into(), kind: TabKind::Catalog(Box::new(Grid::new(s, None, total, id))) });
             self.tabs.len() - 1
         });
@@ -1167,28 +1210,28 @@ impl App {
     }
 
     fn catalog_frame(&self) -> crate::grid::frame::Frame {
-        let tys = [("project", Ty::String), ("dataset", Ty::String), ("table", Ty::String), ("type", Ty::String), ("partition", Ty::String), ("rows", Ty::Int), ("size", Ty::Int), ("modified", Ty::Timestamp), ("queries", Ty::Int)];
-        let mut f = crate::grid::frame::Frame::new(tys.map(|(n, t)| Field::new(n, t)).into());
-        f.fields[6].description = "bytes".into();
+        // What people ask first comes first: how big, how fresh, how used.
+        let tys = [("table", Ty::String, Unit::Plain), ("dataset", Ty::String, Unit::Plain), ("size", Ty::Int, Unit::Bytes), ("rows", Ty::Int, Unit::Count), ("modified", Ty::Timestamp, Unit::Ago), ("used", Ty::Int, Unit::Count), ("project", Ty::String, Unit::Plain), ("type", Ty::String, Unit::Plain), ("partition", Ty::String, Unit::Plain)];
+        let mut f = crate::grid::frame::Frame::new(tys.map(|(n, t, unit)| Field { unit, ..Field::new(n, t) }).into());
         let mut all: Vec<_> = self.cat.each_listed().filter(|(r, _)| r.project != "bigquery-public-data").map(|(r, t)| (self.cat.usage.get(&r).copied().unwrap_or(0), r, t)).collect();
         all.sort_by(|a, b| (b.1.project == self.project).cmp(&(a.1.project == self.project)).then(b.0.cmp(&a.0)).then_with(|| (&a.1.project, &a.1.dataset, &a.1.table).cmp(&(&b.1.project, &b.1.dataset, &b.1.table))));
         for (used, r, t) in all {
-            f.cols[0].push_str(&r.project);
+            f.cols[0].push_str(&r.table);
             f.cols[1].push_str(&r.dataset);
-            f.cols[2].push_str(&r.table);
-            f.cols[3].push_str(&t.kind.to_lowercase().replace('_', " "));
-            match &t.partition {
-                Some(p) => f.cols[4].push_str(&p.to_lowercase()),
-                None => f.cols[4].push_null(),
-            }
-            if t.modified == 0 || t.kind.contains("VIEW") {
-                (5..8).for_each(|c| f.cols[c].push_null());
+            if t.modified == 0 {
+                (2..5).for_each(|c| f.cols[c].push_null());
             } else {
-                f.cols[5].push_int(t.rows);
-                f.cols[6].push_int(t.bytes);
-                f.cols[7].push_int(t.modified / 1000 * 1_000_000);
+                f.cols[2].push_int(t.bytes);
+                f.cols[3].push_int(t.rows);
+                f.cols[4].push_int(t.modified * 1000);
             }
-            f.cols[8].push_int(i64::from(used));
+            f.cols[5].push_int(i64::from(used));
+            f.cols[6].push_str(&r.project);
+            f.cols[7].push_str(&t.kind.to_lowercase().replace('_', " "));
+            match &t.partition {
+                Some(p) => f.cols[8].push_str(&p.to_lowercase()),
+                None => f.cols[8].push_null(),
+            }
             f.len += 1;
         }
         f
@@ -1204,17 +1247,29 @@ impl App {
             if let TabKind::Catalog(g) = &mut t.kind {
                 g.total = f.len as u64;
                 let s = &mut g.sheets[0];
-                let row = s.cur().map(|r| (s.frame.text(0, r), s.frame.text(1, r), s.frame.text(2, r)));
+                let row = s.cur().map(|r| (s.frame.text(6, r), s.frame.text(1, r), s.frame.text(0, r)));
                 s.selected.clear();
                 s.frame = f.clone();
                 s.rebuild();
                 s.refit();
                 if let Some(k) = row {
-                    let same = |r: &u32| (f.text(0, *r as usize), f.text(1, *r as usize), f.text(2, *r as usize)) == k;
+                    let same = |r: &u32| (f.text(6, *r as usize), f.text(1, *r as usize), f.text(0, *r as usize)) == k;
                     s.row = s.rows.iter().position(same).unwrap_or(0);
                 }
             }
         }
+    }
+
+    /// Tables with known columns in the statement under the cursor.
+    pub fn scope_tables(&mut self) -> Vec<TableRef> {
+        let project = self.project.clone();
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return vec![] };
+        let mut v = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project).tables();
+        v.retain(|t| self.cat.infos.contains_key(&self.cat.concrete(t)));
+        let mut seen = HashSet::new();
+        v.retain(|t| seen.insert(t.clone()));
+        v.truncate(3);
+        v
     }
 
     /// The table on the current row of the browse sheet.
@@ -1222,7 +1277,7 @@ impl App {
         let TabKind::Catalog(g) = &mut self.tabs[self.active].kind else { return None };
         let s = g.top();
         let r = s.cur().filter(|_| s.kind == Kind::Data)?;
-        Some(TableRef::new(&s.frame.text(0, r), &s.frame.text(1, r), &s.frame.text(2, r)))
+        Some(TableRef::new(&s.frame.text(6, r), &s.frame.text(1, r), &s.frame.text(0, r)))
     }
 
     pub fn toggle_node(&mut self, open: Option<bool>) {

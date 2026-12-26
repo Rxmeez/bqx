@@ -59,6 +59,8 @@ pub struct Grid {
     pub pending: Option<Slice>,
     /// The rows this one was cut from; `q` returns to them.
     pub parent: Option<Box<Grid>>,
+    /// What a drill-down left, until its slice has arrived.
+    pub drilled: Option<Drilled>,
     /// How to reach the complete data when it differs from `source`.
     pub remote: Option<Remote>,
     /// The source itself was limited, so even all its rows are not everything.
@@ -66,13 +68,22 @@ pub struct Grid {
     /// The user chose to work with the loaded rows only.
     pub loaded_only: bool,
     pub slicing: Option<Slicing>,
+    /// For a slice: milliseconds taken, then bytes billed and cache use.
+    pub took: i64,
+    pub bill: Option<(i64, bool)>,
 }
+/// The count or group a drill-down started from.
+pub enum Drilled {
+    Sheet(Box<Sheet>),
+    Grid(Box<Grid>),
+}
+
 /// Sheet depth, version, source column and selection size.
 pub type ProfileKey = (usize, u64, usize, usize);
 
 impl Grid {
     pub fn new(sheet: Sheet, source: Option<Source>, total: u64, gen_id: u64) -> Self {
-        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None, parent: None, remote: None, truncated: false, loaded_only: false, slicing: None }
+        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None, parent: None, drilled: None, remote: None, truncated: false, loaded_only: false, slicing: None, took: 0, bill: None }
     }
     pub fn top(&mut self) -> &mut Sheet {
         self.sheets.last_mut().expect("the root sheet is never popped")
@@ -156,6 +167,8 @@ pub enum JobFilter {
 }
 
 pub struct JobsTab {
+    /// Also list the jobs bqx runs for sizes and slices.
+    pub internal: bool,
     pub project: String,
     pub everyone: bool,
     pub only: JobFilter,
@@ -176,6 +189,10 @@ pub struct JobsTab {
 }
 
 impl JobsTab {
+    /// Jobs left out because bqx ran them for itself.
+    pub fn hidden(&self) -> usize {
+        if self.internal { 0 } else { self.jobs.iter().filter(|j| j.slice).count() }
+    }
     pub fn refilter(&mut self) {
         let f = self.filter.to_lowercase();
         let hit = |j: &Job| {
@@ -184,7 +201,7 @@ impl JobsTab {
                 JobFilter::Failed => j.error.is_some(),
                 JobFilter::Running => j.running(),
             };
-            ok && (f.is_empty() || [&j.sql, &j.user, &j.id.id].iter().any(|s| crate::util::contains_ci(s, &f)))
+            (self.internal || !j.slice) && ok && (f.is_empty() || [&j.sql, &j.user, &j.id.id].iter().any(|s| crate::util::contains_ci(s, &f)))
         };
         self.view = (0..self.jobs.len()).filter(|&i| hit(&self.jobs[i])).collect();
         self.sel = self.sel.min(self.view.len().saturating_sub(1));
@@ -273,6 +290,8 @@ pub enum Hit {
     Recent(usize),
     /// A key in the leader guide.
     Leader(char),
+    /// A name to insert at the cursor.
+    Insert(String),
     /// Runs a command.
     Do(super::Action),
     /// Acts like a key press.

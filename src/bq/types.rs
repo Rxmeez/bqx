@@ -74,6 +74,28 @@ impl Ty {
     }
 }
 
+/// How a number of bqx's own sheets is written. Query columns have none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unit {
+    #[default]
+    Plain,
+    Bytes,
+    Count,
+    Ago,
+}
+
+impl Unit {
+    pub fn write(self, n: f64) -> Option<String> {
+        Some(match self {
+            Self::Plain => return None,
+            Self::Bytes | Self::Count if n == 0.0 => "–".into(),
+            Self::Bytes => crate::util::bytes(n as u64),
+            Self::Count => crate::util::count(n as u64),
+            Self::Ago => crate::util::ago(n as i64 / 1000),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Field {
     pub name: String,
@@ -82,11 +104,13 @@ pub struct Field {
     pub required: bool,
     pub description: String,
     pub fields: Vec<Field>,
+    #[serde(skip)]
+    pub unit: Unit,
 }
 
 impl Field {
     pub fn new(name: &str, ty: Ty) -> Self {
-        Self { name: name.into(), ty, repeated: false, required: false, description: String::new(), fields: vec![] }
+        Self { name: name.into(), ty, repeated: false, required: false, description: String::new(), fields: vec![], unit: Unit::Plain }
     }
 
     pub fn from_api(v: &Value) -> Vec<Self> {
@@ -99,6 +123,7 @@ impl Field {
                     required: f["mode"] == "REQUIRED",
                     description: str_of(&f["description"]),
                     fields: Self::from_api(f),
+                    unit: Unit::Plain,
                 })
                 .collect()
         })
