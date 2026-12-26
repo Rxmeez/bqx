@@ -876,7 +876,7 @@ impl App {
                 }
             }
             Msg::Imported(project, jobs) => self.import(&project, jobs),
-            Msg::ImportDone(project, newest) => _ = self.store.set(&format!("imported:{project}"), &newest.to_string()),
+            Msg::ImportDone(project, newest) => self.store.set(&format!("imported:{project}"), &newest.to_string()),
             Msg::Ghost { tab, version, cur, text } => {
                 let q = self.tabs.iter_mut().find(|t| t.id == tab).and_then(|t| match &mut t.kind {
                     TabKind::Query(q) => Some(q),

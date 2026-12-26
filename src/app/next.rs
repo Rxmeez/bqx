@@ -96,7 +96,18 @@ impl App {
                 if let (Some(fix), Some(at)) = (m.split("Did you mean ").nth(1).and_then(|s| s.split('?').next()), at)
                     && let Some(k) = q.ed.toks().iter().find(|k| k.start <= *at && *at < k.end)
                 {
-                    return edit(format!("Change {} to {fix}", util::fit(k.text(text), 24)), k.start..k.end, fix.trim().into());
+                    // The same slip is usually repeated, say in GROUP BY.
+                    let (bad, fix) = (k.text(text), fix.trim());
+                    let (a, z) = q.ed.statement();
+                    let mut s = String::new();
+                    let mut from = a;
+                    for t in q.ed.toks().iter().filter(|t| t.start >= a && t.end <= z && t.text(text) == bad) {
+                        s += &text[from..t.start];
+                        s += fix;
+                        from = t.end;
+                    }
+                    s += &text[from..z];
+                    return edit(format!("Change {} to {fix}", util::fit(bad, 24)), a..z, s);
                 }
                 if m.starts_with("Not found: Table")
                     && let Some(n) = self.near_table()

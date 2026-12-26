@@ -271,7 +271,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Commands | PickKind::Next => ("Commands", ""),
         PickKind::Projects => ("Switch project", "The active project is billed for queries"),
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
-        PickKind::History => ("Query history", "Enter: open   Alt+Enter: new tab   Ctrl+Y: copy   Ctrl+S: star   Ctrl+D: forget   Tab: all projects"),
+        PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
         PickKind::Tabs => ("Switch tab", "Press a number to jump"),
         PickKind::Columns => ("Go to column", ""),
         PickKind::Themes => ("Theme", ""),

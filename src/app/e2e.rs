@@ -663,3 +663,16 @@ fn history_shows_variants_by_what_differs() {
     let line = |w: &str| s.lines().position(|l| l.contains(w)).unwrap_or(99);
     assert_eq!(line("↳ city = 'Rome'"), line("Oslo") + 1, "{s}");
 }
+
+#[test]
+fn a_misspelt_name_is_fixed_everywhere() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select citty, count(*) from shop.orders group by citty");
+    let (tab, key) = (r.app.tab().id, r.app.q().unwrap().dry_key);
+    r.app.update(Msg::Dry { tab, key, offset: 0, res: Err(anyhow::anyhow!("Unrecognized name: citty; Did you mean city? at [1:8]")) });
+    let k = r.app.next_key;
+    r.app.update(Msg::NextProof { key: k, bytes: Some(5) });
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.ctrl('n');
+    assert_eq!(r.text(), "select city, count(*) from shop.orders group by city");
+}

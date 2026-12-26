@@ -188,7 +188,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     toast(b, area, app);
     hover(b, app);
-    if let Some(p) = caret {
+    if let Some(p) = caret.filter(|_| app.prefix.is_none()) {
         f.set_cursor_position(p);
     }
 }
@@ -238,8 +238,8 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
         }
     }
     v.sort_by_key(|x| (!x.2, x.0.to_ascii_lowercase()));
-    let cw = 44;
-    let cols = (area.width.saturating_sub(4) / cw).max(1);
+    let cols = (area.width.saturating_sub(4) / 38).clamp(1, 4);
+    let cw = (area.width.saturating_sub(4) / cols).min(50);
     let rows = (v.len() as u16).div_ceil(cols);
     let h = rows + 3;
     let r = Rect { x: area.x, y: area.bottom().saturating_sub(h), width: area.width, height: h };

@@ -155,7 +155,7 @@ impl App {
 
     pub(super) fn opts(&self, params: Vec<Param>) -> RunOpts {
         let gb = self.cfg.max_gb_billed;
-        RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then(|| (gb * (1u64 << 30) as f64) as u64), slice: false }
+        RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64), slice: false }
     }
 
     pub(super) fn start_dry(&mut self) {

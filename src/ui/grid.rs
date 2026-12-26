@@ -121,7 +121,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         }
         put(b, r.x + 2, y, 1, if h.starred { "★" } else { "·" }, t.s(if h.starred { t.warn } else { t.faint }));
         let cost = if h.bytes > 0 { util::usd(util::cost(h.bytes as u64, usd)) } else { String::new() };
-        let e = put_right(b, r.x + 4, r.right() - 2, y, &format!("{cost:>8} {:>8}", util::ago(h.at)), t.s(t.dim));
+        let e = put_right(b, r.x + 4, r.right() - 2, y, &format!("{cost}  {:>8}", util::ago(h.at)), t.s(t.dim));
         let room = e.saturating_sub(r.x + 5);
         let s = util::one_line(crate::sql::skip_comments(&h.sql), room as usize);
         let toks = crate::sql::lex(&s);

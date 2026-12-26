@@ -1198,11 +1198,10 @@ impl App {
         let mut retrigger = false;
         match k.code {
             K::Esc => {
-                if q.ghost.take().is_none() {
-                    if q.ed.anchor.take().is_none() {
+                if q.ghost.take().is_none()
+                    && q.ed.anchor.take().is_none() {
                         self.focus = Focus::Results;
                     }
-                }
                 return;
             }
             K::Char(' ') if ctrl => return self.suggest(true),

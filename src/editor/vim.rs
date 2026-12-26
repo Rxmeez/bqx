@@ -495,7 +495,7 @@ impl Editor {
             '\'' | '"' | '`' => {
                 let l = self.line(self.line_of(cur));
                 let q: Vec<usize> = (l.start..l.end).filter(|&i| b[i] == c as u8).collect();
-                let p = q.chunks_exact(2).find(|p| p[1] >= cur)?;
+                let p = q.as_chunks::<2>().0.iter().find(|p| p[1] >= cur)?;
                 Some(if around { p[0]..p[1] + 1 } else { p[0] + 1..p[1] })
             }
             'p' => {
