@@ -323,11 +323,25 @@ fn perf() {
         r.typed("j");
         _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
     });
-    time("sort 1M integers", 1, || r.typed("s"));
-    r.typed("s");
+    time("sort 1M integers, on the UI thread", 1, || r.typed("s"));
+    time("  until the rows are there (aside)", 1, || r.settle());
     r.typed("l");
-    time("sort 1M strings", 1, || r.typed("S"));
-    r.typed("S");
+    time("sort 1M strings, on the UI thread", 1, || r.typed("S"));
+    time("  until the rows are there (aside)", 1, || r.settle());
+    let page = |i: i64| {
+        let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("city", Ty::String)]);
+        for n in 0..5000 {
+            f.cols[0].push_int(n);
+            f.cols[1].push_str(&format!("city {}", (n * 7919 + i) % 500_000));
+        }
+        f.len = 5000;
+        f
+    };
+    let mut s = r.app.grid().unwrap().top().clone();
+    s.append(page(0));
+    time("a page of 5,000 rows into 1M sorted ones", 10, || s.append(page(1)));
+    drop(s);
+    time("undo both sorts", 1, || r.typed("u"));
     time("start a count of 1M rows (runs aside)", 3, || r.typed("Fq"));
     let f = sales(1_000_000);
     let s = crate::grid::sheet::Sheet::new("s", crate::grid::sheet::Kind::Data, Arc::new(f));
@@ -1330,7 +1344,7 @@ fn every_pane_key_can_be_pressed_from_the_finder() {
     assert_eq!(r.app.grid().unwrap().top().row, 49);
     r.ctrl('k');
     r.typed("settings\n");
-    assert!(r.screen().contains("confirm_above_usd"));
+    assert!(r.screen().contains("Ask before runs above"));
 }
 
 #[test]
@@ -1675,4 +1689,187 @@ fn compares_two_queries_by_their_dimensions() {
     r.app.run(true);
     send(&mut r, empty, 0);
     assert!(r.app.toast.as_ref().unwrap().text.contains("No differences"));
+}
+
+impl Rig {
+    /// Lets the work on another thread finish.
+    fn settle(&mut self) {
+        while self.app.grid().is_some_and(|g| g.counting.is_some()) {
+            let m = self._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+            self.app.update(m);
+        }
+    }
+    fn order(&mut self) -> Vec<u32> {
+        self.app.grid().unwrap().top().rows.iter().take(3).copied().collect()
+    }
+}
+
+#[test]
+fn big_sorts_leave_the_screen_alone() {
+    let n = 120_000u32;
+    let mut r = Rig::with_rows(i64::from(n));
+    // Keys pressed too early are meant for the sorted rows.
+    r.typed("Sj");
+    assert_eq!((r.order(), r.app.grid().unwrap().top().row), (vec![0, 1, 2], 0));
+    assert!(r.screen().contains("sorting 120,000 rows"));
+    r.settle();
+    assert_eq!((r.order(), r.app.grid().unwrap().top().row), (vec![n - 1, n - 2, n - 3], 1));
+    // Two sorts in a row, the second one waiting for the first.
+    r.typed("sS");
+    r.settle();
+    assert_eq!(r.order(), [n - 1, n - 2, n - 3]);
+    // Going back cancels, and drops what was typed for the new order.
+    r.typed("sjjq");
+    r.settle();
+    assert_eq!((r.order(), r.app.grid().unwrap().top().row), (vec![n - 1, n - 2, n - 3], 0));
+    // A filter on sorted rows, undone at once: nothing is sorted again.
+    r.typed("-");
+    r.settle();
+    assert_eq!(r.order(), [n - 2, n - 3, n - 4]);
+    r.typed("u");
+    assert!(r.app.grid().unwrap().counting.is_none());
+    assert_eq!(r.order(), [n - 1, n - 2, n - 3]);
+    r.typed("u");
+    assert_eq!(r.order(), [0, 1, 2]);
+}
+
+#[test]
+fn a_sort_survives_rows_that_arrive_meanwhile() {
+    let mut r = Rig::with_rows(120_000);
+    r.typed("S");
+    r.app.grid().unwrap().top().append(rows(120_000, 10));
+    r.settle();
+    assert_eq!(r.order(), [120_009, 120_008, 120_007]);
+}
+
+#[test]
+fn drilling_into_sorted_rows_and_back() {
+    let mut r = Rig::with_rows(120_000);
+    r.typed("lS");
+    r.settle();
+    r.typed("F");
+    r.settle();
+    let count = r.app.grid().unwrap().top().title.clone();
+    r.typed("\n");
+    // Leaving before the filter is in goes straight back to the count.
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().top().title, count);
+    r.typed("\n");
+    r.settle();
+    assert_eq!(r.app.grid().unwrap().top().filters.len(), 1);
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().top().title, count);
+    r.typed("q");
+    let s = r.app.grid().unwrap().top();
+    assert_eq!((s.filters.len(), s.rows.len()), (0, 120_000));
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("bqx-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d.join("config.toml")
+}
+
+#[test]
+fn settings_are_changed_in_the_app_and_kept_in_the_file() {
+    let mut r = Rig::new(140, 40);
+    let p = scratch("dialog");
+    std::fs::write(&p, "# mine\nvim = false # for now\n").unwrap();
+    r.app.config_file = Some(p.clone());
+    r.app.act(Action::Config);
+    let s = r.screen();
+    assert!(s.contains("Theme") && s.contains("midnight") && s.contains("Model for drafts"), "{s}");
+    // The next theme, vim keys on, and a price limit typed in.
+    r.typed("lj ");
+    assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.vim), ("mocha", true));
+    assert!(r.app.q().unwrap().ed.vim.on);
+    r.typed("jj\n");
+    r.ctrl('u');
+    r.typed("abc\n");
+    assert!(r.screen().contains("A number, 0 or more"));
+    r.ctrl('u');
+    r.typed("$2.50\n");
+    assert_eq!(r.app.cfg.confirm_above_usd, 2.5);
+    assert!(r.screen().contains("$2.50"));
+    let t = std::fs::read_to_string(&p).unwrap();
+    assert!(t.contains("# mine\nvim = true # for now\n") && t.contains("theme = \"mocha\"") && t.contains("confirm_above_usd = 2.5"), "{t}");
+    // Back to the default, then Esc leaves the field first, the dialog second.
+    r.typed("r\n");
+    assert_eq!(r.app.cfg.confirm_above_usd, 0.5);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_some());
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_none());
+    // Commands write to the same place.
+    r.app.act(Action::ToggleVim);
+    assert!(std::fs::read_to_string(&p).unwrap().contains("vim = false # for now"));
+    std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn settings_follow_the_file() {
+    let mut r = Rig::new(140, 40);
+    let p = scratch("reload");
+    r.app.config_file = Some(p.clone());
+    std::fs::write(&p, "theme = \"ember\"\nconfirm_above_usd = 0.1\n").unwrap();
+    r.app.update(Msg::ConfigChanged);
+    assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.confirm_above_usd), ("ember", 0.1));
+    assert!(r.screen().contains("Settings applied"));
+    // A mistake changes nothing and says where it is.
+    std::fs::write(&p, "theme = \"ember\"\nconfirm_above_usd = ten\n").unwrap();
+    r.app.update(Msg::ConfigChanged);
+    assert_eq!(r.app.cfg.confirm_above_usd, 0.1);
+    assert!(r.screen().contains("line 2"), "{}", r.screen());
+    // Nor is a broken file written over.
+    r.app.act(Action::ToggleVim);
+    assert!(std::fs::read_to_string(&p).unwrap().contains("ten"));
+    std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn choices_of_older_versions_move_into_the_file() {
+    let mut r = Rig::new(140, 40);
+    let p = scratch("move");
+    r.app.store.set("theme", "tokyo");
+    r.app.store.set("vim", "1");
+    r.app.use_config_file(p.clone());
+    assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.vim), ("tokyo", true));
+    let c = Config::parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    assert_eq!((c.theme.as_str(), c.vim), ("tokyo", true));
+    // Once only: from now on the file decides.
+    r.app.set_setting("theme", "forest").unwrap();
+    r.app.use_config_file(p.clone());
+    assert_eq!(r.app.cfg.theme, "forest");
+    std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_draft_shows_what_it_is_doing() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    let (id, tab) = (77, r.app.tab().id);
+    let stop = r._rt.spawn(async {}).abort_handle();
+    r.app.ai_work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version: r.app.q().unwrap().ed.version, stop });
+    assert!(r.screen().contains("reading tables"));
+    let step = |s: &str, why: Option<&str>| Msg::AiStep { id, step: s.into(), why: why.map(Into::into) };
+    let text = |s: &str| Msg::AiText { id, text: s.into() };
+    r.app.update(step("writing", None));
+    assert!(r.screen().contains("Waiting for"));
+    r.app.update(text("```sql"));
+    assert!(!r.screen().contains("```"));
+    r.app.update(text("\nselect city from"));
+    let s = r.screen();
+    assert!(s.contains("select city from") && s.contains("select 1") && !s.contains("```"), "{s}");
+    // The draft stays while its error is being repaired.
+    r.app.update(step("repairing, attempt 2", Some("Unrecognized name: city")));
+    let s = r.screen();
+    assert!(s.contains("select city from") && s.contains("repairing, attempt 2") && s.contains("Unrecognized name"), "{s}");
+    r.app.update(text("```sql\nselect town"));
+    let s = r.screen();
+    assert!(s.contains("select town") && !s.contains("select city"), "{s}");
+    // Cancelled: what still arrives is dropped and the text is untouched.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.update(Msg::AiDone { id, res: Ok("select town".into()), sql: true, bad: false, note: Default::default() });
+    assert!(r.app.ai_work.is_none());
+    assert_eq!(r.text(), "select 1");
 }

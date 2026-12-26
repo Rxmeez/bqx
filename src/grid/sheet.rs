@@ -125,8 +125,25 @@ pub enum Kind {
     Record,
 }
 
+/// How two rows compare under a list of sorts.
+fn order<'a>(f: &'a Frame, sorts: &[(usize, bool)]) -> impl Fn(&u32, &u32) -> std::cmp::Ordering + Sync + use<'a> {
+    let keys: Vec<_> = sorts.iter().map(|&(c, d)| (&f.cols[c], d, f.numeric_text(c))).collect();
+    move |&a, &b| {
+        keys.iter()
+            .map(|(c, desc, nt)| {
+                let o = c.cmp(a as usize, b as usize, *nt);
+                if *desc { o.reverse() } else { o }
+            })
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct View {
+    /// The rows as they were, when sorting them again would take a while, and
+    /// how many the frame had then.
+    rows: Option<(Vec<u32>, usize)>,
     filters: Vec<Filter>,
     sorts: Vec<(usize, bool)>,
     row: usize,
@@ -277,11 +294,11 @@ impl Sheet {
         }
         self.version += 1;
         super::join::scan(self, start);
-        if self.sorts.is_empty() {
-            let new = self.matching(start);
+        let new = self.matching(start);
+        if self.sorts.is_empty() || new.is_empty() {
             self.rows.extend(new);
         } else {
-            self.rebuild();
+            self.insert(new);
         }
         if first {
             self.autosize();
@@ -294,6 +311,34 @@ impl Sheet {
         (from..f.len).filter(|&r| preds.iter().all(|p| p(r))).map(|r| r as u32).collect()
     }
 
+    /// Puts new rows where the sort wants them, keeping the cursor on its row.
+    fn insert(&mut self, mut new: Vec<u32>) {
+        let f = self.frame.clone();
+        let cmp = order(&f, &self.sorts);
+        super::par_sort(&mut new, &cmp);
+        let old = std::mem::take(&mut self.rows);
+        let mut out = Vec::with_capacity(old.len() + new.len());
+        let (mut from, mut shift) = (0, 0);
+        for r in new {
+            let at = from + old[from..].partition_point(|o| cmp(o, &r).is_le());
+            out.extend_from_slice(&old[from..at]);
+            out.push(r);
+            shift += usize::from(at <= self.row && !old.is_empty());
+            from = at;
+        }
+        out.extend_from_slice(&old[from..]);
+        self.rows = out;
+        self.row += shift;
+        self.visual = None;
+    }
+
+    /// Takes over the filters, sorts and rows of a copy that was rearranged.
+    pub fn adopt(&mut self, s: Self) {
+        (self.filters, self.sorts, self.back) = (s.filters, s.sorts, s.back);
+        (self.rows, self.row, self.top, self.visual) = (s.rows, s.row, s.top, None);
+        self.version += 1;
+    }
+
     /// Recomputes rows from filters and sorts, keeping the cursor on its row.
     pub fn rebuild(&mut self) {
         let keep = self.cur();
@@ -301,16 +346,7 @@ impl Sheet {
         self.visual = None;
         let f = self.frame.clone();
         if !self.sorts.is_empty() {
-            let keys: Vec<_> = self.sorts.iter().map(|&(c, d)| (&f.cols[c], d, f.numeric_text(c))).collect();
-            super::par_sort(&mut self.rows, &|&a, &b| {
-                keys.iter()
-                    .map(|(c, desc, nt)| {
-                        let o = c.cmp(a as usize, b as usize, *nt);
-                        if *desc { o.reverse() } else { o }
-                    })
-                    .find(|o| o.is_ne())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            super::par_sort(&mut self.rows, &order(&f, &self.sorts));
         }
         self.row = keep.and_then(|k| self.rows.iter().position(|&r| r as usize == k)).unwrap_or(0);
         self.version += 1;
@@ -335,7 +371,8 @@ impl Sheet {
     /// Remembers the view before a step. Sorts in a row count as one.
     pub fn mark(&mut self, sort: bool) {
         if !(sort && self.back.last().is_some_and(|v| v.sort)) {
-            self.back.push(View { filters: self.filters.clone(), sorts: self.sorts.clone(), row: self.row, top: self.top, sort });
+            let rows = (!self.sorts.is_empty() && self.frame.len >= super::BIG).then(|| (self.rows.clone(), self.frame.len));
+            self.back.push(View { rows, filters: self.filters.clone(), sorts: self.sorts.clone(), row: self.row, top: self.top, sort });
         }
     }
 
@@ -347,7 +384,14 @@ impl Sheet {
     pub fn undo(&mut self) -> bool {
         let Some(v) = self.back.pop() else { return false };
         (self.filters, self.sorts) = (v.filters, v.sorts);
-        self.rebuild();
+        match v.rows.filter(|r| r.1 == self.frame.len) {
+            Some((rows, _)) => {
+                self.rows = rows;
+                self.visual = None;
+                self.version += 1;
+            }
+            None => self.rebuild(),
+        }
         self.row = v.row.min(self.rows.len().saturating_sub(1));
         self.top = v.top;
         true

@@ -30,7 +30,7 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql]
   -p, --project <id>   start in this project
       --config         write a default config file and print its path
   -h, --help           show this help
-  -V, --version        show the version
+  -V, --version        show the version and the commit it was built from
 
 Credentials come from: gcloud auth application-default login
 Press F1 inside the app for keyboard shortcuts.";
@@ -50,7 +50,7 @@ fn args() -> Result<Option<Args>> {
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("bqx {}", env!("CARGO_PKG_VERSION"));
+                println!("bqx {}", env!("BQX_VERSION"));
                 return Ok(None);
             }
             "--config" => {
@@ -68,11 +68,11 @@ fn args() -> Result<Option<Args>> {
 fn main() -> Result<()> {
     let Some(args) = args()? else { return Ok(()) };
     let cfg = config::Config::load()?;
-    let mouse = cfg.mouse;
     let store = store::Store::open(&config::data_dir())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(cfg, store, rt.handle().clone(), tx.clone())?;
+    app.use_config_file(config::config_path());
     if let Some(p) = &args.project {
         app.set_project(p);
         app.toast = None;
@@ -86,7 +86,7 @@ fn main() -> Result<()> {
         }
     }
     let mut term = ratatui::init();
-    enter(mouse)?;
+    enter(app.cfg.mouse)?;
     let res = run(&mut term, &mut app, rx, tx);
     leave();
     ratatui::restore();
@@ -116,9 +116,36 @@ fn leave() {
     let _ = execute!(stdout(), event::PopKeyboardEnhancementFlags, event::DisableMouseCapture, event::DisableBracketedPaste);
 }
 
+/// Says so when the config file changed. Looking twice a second is cheap, needs
+/// no system service, and works however an editor replaces the file.
+fn watch(path: std::path::PathBuf, tx: mpsc::Sender<Msg>) {
+    let look = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+    let mut seen = look(&path);
+    let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    std::thread::spawn(move || {
+        loop {
+            nap(500);
+            let now = look(&path);
+            if now == seen {
+                continue;
+            }
+            // Half a file is worse than a moment's wait.
+            nap(100);
+            if look(&path) == now {
+                seen = now;
+                if seen.is_some() && tx.send(Msg::ConfigChanged).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+}
+
 fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>) -> Result<()> {
     draw(term, app)?;
     app.boot();
+    watch(config::config_path(), tx.clone());
+    let mut mouse = app.cfg.mouse;
     std::thread::spawn(move || {
         while let Ok(e) = event::read() {
             if tx.send(app::keys::wrap(e)).is_err() {
@@ -139,6 +166,10 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             app.update(m);
         }
         app.tick();
+        if mouse != app.cfg.mouse {
+            mouse = app.cfg.mouse;
+            if mouse { execute!(stdout(), event::EnableMouseCapture)? } else { execute!(stdout(), event::DisableMouseCapture)? }
+        }
         if app.redraw {
             draw(term, app)?;
             app.redraw = false;

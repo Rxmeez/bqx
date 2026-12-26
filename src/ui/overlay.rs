@@ -97,6 +97,83 @@ fn cheaper(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, sel: &mut usize
     app.hits.extend(hits);
 }
 
+/// Every setting with its value, and what the chosen one does.
+fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate::app::settings::Dialog) -> Option<(u16, u16)> {
+    use crate::config::{Kind, SETTINGS};
+    let r = card(b, area, t, 92, SETTINGS.len() as u16 + 8);
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let mut hits = vec![(r, Hit::Card)];
+    let e = put(b, x, r.y + 1, r.width - 4, "Settings", t.bold(t.text));
+    let path = crate::config::config_path();
+    let path = path.strip_prefix(dirs::home_dir().unwrap_or_default()).map_or_else(|_| path.display().to_string(), |p| format!("~/{}", p.display()));
+    put_right(b, e + 2, right, r.y + 1, &util::fit_mid(&path, right.saturating_sub(e + 2) as usize), t.s(t.faint));
+    let page = (r.height.saturating_sub(8) as usize).max(1);
+    d.top = d.top.clamp((d.sel + 1).saturating_sub(page), d.sel);
+    let defaults = crate::config::Config::default();
+    let mut caret = None;
+    for (n, s) in SETTINGS.iter().enumerate().skip(d.top).take(page) {
+        let y = r.y + 3 + (n - d.top) as u16;
+        let line = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+        let on = n == d.sel;
+        if on {
+            fill(b, line, t.sel);
+        }
+        hits.push((line, Hit::PickItem(n)));
+        put(b, x, y, 25, s.name, t.s(t.text));
+        let vx = x + 26;
+        let room = right.saturating_sub(vx);
+        if let Some(i) = d.edit.as_ref().filter(|_| on) {
+            caret = Some(field(b, Rect { x: vx, y, width: room, height: 1 }, t, i, true));
+            continue;
+        }
+        let v = app.cfg.get(s.key);
+        let own = v != defaults.get(s.key);
+        let (text, note) = match s.kind {
+            Kind::Bool => (if v == "true" { "● on".into() } else { "○ off".into() }, ""),
+            Kind::Number(..) if s.key == "max_gb_billed" && v == "0" => ("no limit".into(), ""),
+            // Money has cents, unless it is finer than that.
+            Kind::Number("$", _) => (v.parse::<f64>().ok().filter(|_| v.split_once('.').is_none_or(|x| x.1.len() < 2)).map_or(format!("${v}"), |n| format!("${n:.2}")), ""),
+            Kind::Number(a, z) => (format!("{a}{v}{z}"), ""),
+            Kind::Count => (util::count(v.parse().unwrap_or(0)), ""),
+            Kind::Model if !app.models.is_empty() && !app.models.contains(&v) && !app.models.iter().any(|m| m.split(':').next() == Some(v.as_str())) => (v, "not installed"),
+            _ if v.is_empty() => ("automatic".into(), ""),
+            _ => (v, ""),
+        };
+        let st = if own { t.bold(t.accent) } else { t.s(t.text) };
+        let e = put(b, vx, y, room, &util::fit(&text, room as usize), st);
+        put(b, e + 2, y, right.saturating_sub(e + 2), note, t.s(t.warn));
+    }
+    let s = &SETTINGS[d.sel];
+    let y = r.bottom() - 4;
+    let (l, st) = match &d.error {
+        Some(e) => (e.clone(), t.s(t.bad)),
+        None => {
+            let v = defaults.get(s.key);
+            (if v.is_empty() || matches!(s.kind, Kind::Model | Kind::Url) { s.help.into() } else { format!("{}. Default: {}", s.help, match v.as_str() { "true" => "on", "false" => "off", v => v }) }, t.s(t.dim))
+        }
+    };
+    for (i, l) in wrap(&l, r.width as usize - 4).iter().take(2).enumerate() {
+        put(b, x, y + i as u16, r.width - 4, l, st);
+    }
+    let keys: &[(&str, &str)] = match (d.edit.is_some(), s.kind) {
+        (true, _) => &[("Enter", "apply"), ("Esc", "cancel")],
+        (_, Kind::Bool | Kind::Choice(_)) => &[("Enter", "change"), ("r", "default"), ("y", "copy path"), ("Esc", "close")],
+        (_, Kind::Model) => &[("Enter", "type a name"), ("l", "next installed"), ("r", "default"), ("Esc", "close")],
+        _ => &[("Enter", "edit"), ("r", "default"), ("y", "copy path"), ("Esc", "close")],
+    };
+    let mut cx = x;
+    for (k, l) in keys {
+        let from = cx;
+        cx = runs(b, cx, r.bottom() - 2, right, &[(k, t.s(t.accent)), (" ", Style::new()), (l, t.s(t.dim))]);
+        if let Some((c, m)) = key_of(k) {
+            hits.push((Rect { x: from, y: r.bottom() - 2, width: cx - from, height: 1 }, Hit::Press(c, m)));
+        }
+        cx += 3;
+    }
+    app.hits.extend(hits);
+    caret
+}
+
 /// Which columns name a row and which are compared, with the price of it all.
 fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::app::versus::Versus) {
     use crate::grid::join::Role;
@@ -173,7 +250,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
     let mut o = app.overlay.take()?;
     let small = matches!(&o, Overlay::Prompt { kind: PromptKind::Find | PromptKind::Replace | PromptKind::SearchGrid | PromptKind::Filter, .. });
     // Live search and theme preview need the page behind them in full colour.
-    let live = small || matches!(&o, Overlay::Menu { .. }) || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
+    let live = small || matches!(&o, Overlay::Settings(d) if d.sel == 0) || matches!(&o, Overlay::Menu { .. }) || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
     if !live {
         shade(b, &t);
     }
@@ -335,6 +412,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
             None
         }
+        Overlay::Settings(d) => settings(b, area, app, &t, d),
         Overlay::Cheaper { sel } => {
             cheaper(b, area, app, &t, sel);
             None
@@ -377,7 +455,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                     if json { json_line(b, inner.x, inner.y + i as u16, inner.width, &t, l) } else { _ = put(b, inner.x, inner.y + i as u16, inner.width, l, t.s(t.text)) }
                 }
             }
-            if text.is_empty() {
+            if text.is_empty() && app.ai_work.is_some() {
                 put(b, inner.x, inner.y, inner.width, &format!("{} thinking", spin()), t.s(t.dim));
             }
             scrollbar(b, Rect { width: r.width, x: r.x, ..inner }, &t, *top, n);
@@ -572,5 +650,5 @@ fn help(b: &mut Buffer, area: Rect, t: &Theme, top: &mut usize) {
         }
     }
     scrollbar(b, Rect { y: r.y + 3, height: h as u16, ..r }, t, *top, longest);
-    put(b, r.x + 2, r.bottom() - 1, r.width - 4, "j/k: scroll   Esc: close   Ctrl+K finds any command by name", t.s(t.dim));
+    put(b, r.x + 2, r.bottom() - 1, r.width - 4, concat!("j/k: scroll   Esc: close   Ctrl+K finds any command by name   bqx ", env!("BQX_VERSION")), t.s(t.dim));
 }

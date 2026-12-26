@@ -1,6 +1,7 @@
 //! Charts of the grid: what a key press draws, and the keys that change it.
 //! A chart is a sheet on top of the rows it shows, so `q` leads back.
-use super::slice::{BIG, Slice};
+use super::slice::Slice;
+use crate::grid::BIG;
 use super::state::*;
 use super::{Action, App, Focus, Msg, Tone};
 use crate::grid::chart::{self, Agg, GRAINS, Spec};
@@ -79,7 +80,7 @@ impl App {
             return;
         }
         let what = format!("drawing {} rows", util::count(from.rows.len() as u64));
-        g.counting = Some(Aside { id, depth: n, version: Some(g.top().version), what });
+        g.counting = Some(Aside { id, depth: n, version: Some(g.top().version), what, step: None });
         self.spawn(|tx| async move {
             if let Ok(s) = tokio::task::spawn_blocking(move || chart::build(&from, &spec)).await {
                 _ = tx.send(Msg::Derived { tab, id, sheet: s.map(Box::new) });

@@ -165,7 +165,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
 fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let usd = app.cfg.usd_per_tib;
     let lint = app.lint();
-    let ai_busy = app.ai_busy == Some(app.tabs[app.active].id);
+    let tab = app.tabs[app.active].id;
+    let work = app.ai_work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| (w.step.clone(), w.since.elapsed().as_secs()));
+    let ai_busy = work.is_some();
     let mut right = r.right() - 1;
     let mut lint = lint;
     let scanned = match app.q().map(|q| q.dry.clone()) {
@@ -194,8 +196,10 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     }
     let Some(q) = app.q() else { return };
     let x = r.x + 2;
-    if ai_busy {
-        runs(b, x, r.y, right, &[(spin(), t.s(t.accent2)), (" writing with the local model", t.s(t.dim))]);
+    if let Some((step, secs)) = work {
+        let e = runs(b, x, r.y, right, &[(spin(), t.s(t.accent2)), (" local model: ", t.s(t.dim)), (&step, t.s(t.text)), (&format!(" · {secs}s"), t.s(t.dim))]);
+        let end = runs(b, e + 3, r.y, right, &[("Esc", t.s(t.accent)), (" cancels", t.s(t.dim))]);
+        app.hits.push((Rect { x: e + 3, y: r.y, width: end.saturating_sub(e + 3), height: 1 }, Hit::Do(Action::Cancel)));
         return;
     }
     let sig = signature_at(q.ed.text(), q.ed.toks(), q.ed.cur);

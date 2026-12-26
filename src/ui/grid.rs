@@ -7,6 +7,12 @@ use crate::grid::sheet::Kind as SheetKind;
 /// The lower pane of a query tab: results, progress, error or plan.
 pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme.clone();
+    let tab = app.tabs[app.active].id;
+    if app.focus == Focus::Editor
+        && let Some(w) = app.ai_work.as_ref().filter(|w| w.sql && w.tab == tab)
+    {
+        return draft(b, r, &t, w, &app.cfg.ai.ask_model);
+    }
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
     let Some(q) = app.q() else { return };
@@ -95,6 +101,33 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
         }
         RunState::Done => draw(b, r, app, "RESULTS", false),
     }
+}
+
+/// The query a model is writing. Results come back once it is done, or as soon
+/// as they have the focus.
+fn draft(b: &mut Buffer, r: Rect, t: &Theme, w: &crate::app::state::AiWork, model: &str) {
+    let x = title(b, r, t, "DRAFT", false);
+    put(b, x + 2, r.y, r.right().saturating_sub(x + 4), &w.step, t.s(t.accent2));
+    let (x, room) = (r.x + 2, r.width.saturating_sub(4));
+    let mut y = r.y + 2;
+    if let Some(e) = &w.why {
+        for l in wrap(&util::one_line(e, 400), room.saturating_sub(2) as usize).iter().take(2) {
+            put(b, x, y, 1, "▌", t.s(t.bad));
+            put(b, x + 2, y, room - 2, l, t.s(t.dim));
+            y += 1;
+        }
+        y += 1;
+    }
+    let sql = crate::ai::partial_sql(&w.draft);
+    if sql.is_empty() && y < r.bottom() {
+        let what = if w.step.starts_with("reading") { "Finding the tables and values this is about".into() } else { format!("Waiting for {model}") };
+        put(b, x, y, room, &what, t.s(t.dim));
+        return;
+    }
+    // The end is where it is being written.
+    let h = r.bottom().saturating_sub(y);
+    let top = sql.lines().count().saturating_sub(h as usize);
+    sql_block(b, Rect { x, y, width: room, height: h }, t, &sql, top);
 }
 
 /// Before anything has run: past queries one key away.

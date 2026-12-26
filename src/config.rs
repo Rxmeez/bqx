@@ -1,8 +1,10 @@
 //! User configuration: `~/.config/bqx/config.toml`. Every field has a default.
+//! The file is the only place settings live: the app writes changes into it and
+//! follows it when something else does.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Project used on first launch. Later launches reopen the last one used.
@@ -28,10 +30,13 @@ pub struct Config {
     pub ai: Ai,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ai {
+    /// Nothing talks to a model when this is off.
     pub enabled: bool,
+    /// Suggestions while typing.
+    pub ghost: bool,
     pub url: String,
     /// Fill-in-the-middle model for ghost text. Smaller is better here.
     pub complete_model: String,
@@ -44,6 +49,7 @@ impl Default for Ai {
     fn default() -> Self {
         Self {
             enabled: true,
+            ghost: true,
             url: "http://localhost:11434".into(),
             complete_model: "qwen2.5-coder:1.5b".into(),
             ask_model: "qwen2.5-coder:7b".into(),
@@ -87,25 +93,196 @@ pub fn data_dir() -> PathBuf {
     home("data", dirs::home_dir().map(|h| h.join(".local/share")))
 }
 
+/// How a setting is entered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Bool,
+    Choice(&'static [&'static str]),
+    /// An amount, with what is written before and after it.
+    Number(&'static str, &'static str),
+    Count,
+    Text,
+    Url,
+    List,
+    /// A model of the local server.
+    Model,
+}
+
+pub struct Setting {
+    /// Place in the file; `ai.url` is `url` below `[ai]`.
+    pub key: &'static str,
+    pub name: &'static str,
+    pub help: &'static str,
+    pub kind: Kind,
+}
+
+const fn s(key: &'static str, name: &'static str, kind: Kind, help: &'static str) -> Setting {
+    Setting { key, name, help, kind }
+}
+
+/// Everything the settings dialog offers. `project` is left out: it only
+/// matters on the very first start.
+pub const SETTINGS: &[Setting] = &[
+    s("theme", "Theme", Kind::Choice(crate::ui::theme::NAMES), "Colours of the whole app"),
+    s("vim", "Vim keys", Kind::Bool, "Modal editing. New tabs start in insert mode either way"),
+    s("mouse", "Mouse", Kind::Bool, "Off leaves the pointer to the terminal, for selecting text"),
+    s("confirm_above_usd", "Ask before runs above", Kind::Number("$", ""), "Queries estimated to cost more than this need a confirmation"),
+    s("max_gb_billed", "Hard limit per query", Kind::Number("", " GB"), "BigQuery refuses anything that would bill more. 0 means no limit"),
+    s("usd_per_tib", "Price per TiB", Kind::Number("$", ""), "Used for every estimate. On-demand price of your region"),
+    s("location", "Job location", Kind::Text, "Such as EU. Empty lets BigQuery take it from the tables"),
+    s("extra_projects", "Extra projects", Kind::List, "Projects to browse that your account does not list, separated by commas"),
+    s("autoload_rows", "Rows loaded at once", Kind::Count, "Scrolling or L loads more"),
+    s("export_dir", "Export folder", Kind::Text, "Where exports are written"),
+    s("ai.enabled", "Local AI", Kind::Bool, "Off: nothing talks to a model"),
+    s("ai.ghost", "AI ghost text", Kind::Bool, "Suggestions from the model while you type"),
+    s("ai.url", "Ollama address", Kind::Url, "Queries and schemas are sent here and nowhere else"),
+    s("ai.complete_model", "Model for ghost text", Kind::Model, "Small and fast is better here"),
+    s("ai.ask_model", "Model for drafts", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
+    s("ai.debounce_ms", "Pause before ghost text", Kind::Count, "Milliseconds without typing before the model is asked"),
+];
+
+impl Setting {
+    /// The entered text as a value of the file; nothing for "the default".
+    fn read(&self, s: &str) -> Result<Option<toml_edit::Value>, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Ok(None);
+        }
+        let bare = |a: &str, z: &str| s.trim_start_matches(a).trim_end_matches(z.trim()).trim().replace([',', '_'], "");
+        Ok(Some(match self.kind {
+            Kind::Bool => s.parse::<bool>().map_err(|_| "true or false")?.into(),
+            Kind::Choice(v) => v.iter().find(|x| **x == s).copied().ok_or_else(|| format!("One of: {}", v.join(", ")))?.into(),
+            Kind::Number(a, z) => bare(a, z).parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).ok_or("A number, 0 or more")?.into(),
+            Kind::Count => i64::from(bare("", "").parse::<u32>().map_err(|_| "A whole number, 0 or more")?).into(),
+            Kind::Url => reqwest::Url::parse(s).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host()).map(|_| s).ok_or("An address such as http://localhost:11434")?.into(),
+            Kind::Text | Kind::Model => s.into(),
+            Kind::List => s.split([',', ' ']).filter(|x| !x.is_empty()).collect::<toml_edit::Array>().into(),
+        }))
+    }
+}
+
+/// Changes one setting in the text of a file and leaves the rest of it alone,
+/// comments included. An empty value goes back to the default.
+pub fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
+    let set = SETTINGS.iter().find(|s| s.key == key).ok_or("No such setting")?;
+    let v = set.read(value)?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| format!("The file has an error: {}", e.message()))?;
+    let (table, name) = match key.split_once('.') {
+        Some((t, n)) => {
+            let t = doc.entry(t).or_insert_with(toml_edit::table).as_table_like_mut().ok_or("The file has a value where a section belongs")?;
+            (t, n)
+        }
+        None => (doc.as_table_mut() as &mut dyn toml_edit::TableLike, key),
+    };
+    match (v, table.get_mut(name).and_then(|i| i.as_value_mut())) {
+        (None, _) => _ = table.remove(name),
+        (Some(mut v), Some(old)) => {
+            *v.decor_mut() = old.decor().clone();
+            *old = v;
+        }
+        (Some(v), None) => _ = table.insert(name, toml_edit::Item::Value(v)),
+    }
+    Ok(doc.to_string())
+}
+
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
         match std::fs::read_to_string(config_path()) {
-            Ok(s) => toml::from_str(&s).map_err(|e| anyhow::anyhow!("{}: {e}", config_path().display())),
+            Ok(s) => Self::parse(&s).map_err(|e| anyhow::anyhow!("{}: {e}", config_path().display())),
             Err(_) => Ok(Self::default()),
         }
     }
 
-    /// The settings in effect, as the file would hold them.
-    pub fn text(&self) -> String {
-        toml::to_string_pretty(self).unwrap_or_default()
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let c: Self = toml::from_str(s).map_err(|e| {
+            let line = e.span().map(|r| s[..r.start.min(s.len())].matches('\n').count() + 1);
+            format!("{}{}", line.map_or(String::new(), |n| format!("line {n}: ")), e.message())
+        })?;
+        // `nan` compares as false with everything, which would switch the cost guard off.
+        for (n, v) in [("usd_per_tib", c.usd_per_tib), ("confirm_above_usd", c.confirm_above_usd), ("max_gb_billed", c.max_gb_billed)] {
+            if v.is_nan() || v < 0.0 {
+                return Err(format!("{n} has to be 0 or more"));
+            }
+        }
+        Ok(c)
+    }
+
+    /// A setting as the dialog shows and edits it.
+    pub fn get(&self, key: &str) -> String {
+        let v = toml::Value::try_from(self).ok();
+        let v = key.split('.').try_fold(v.as_ref(), |v, k| Some(v?.get(k))).flatten();
+        match v {
+            None => String::new(),
+            Some(toml::Value::String(s)) => s.clone(),
+            Some(toml::Value::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "),
+            Some(v) => v.to_string().trim_end_matches(".0").to_string(),
+        }
+    }
+
+    /// Every default with what it does, to start a file from.
+    fn template() -> String {
+        let (d, mut out, mut section) = (Self::default(), String::from("# bqx follows this file: changes apply as soon as it is saved.\n"), "");
+        for s in SETTINGS {
+            let (t, k) = s.key.split_once('.').unwrap_or(("", s.key));
+            if t != section {
+                out += &format!("\n[{t}]\n");
+                section = t;
+            }
+            let v = s.read(&d.get(s.key)).ok().flatten();
+            let line = v.map_or_else(|| format!("# {k} = \"\""), |v| format!("{k} = {}", v.to_string().trim()));
+            out += &format!("\n# {}\n{line}\n", s.help);
+        }
+        out
     }
 
     pub fn write_default() -> anyhow::Result<PathBuf> {
         let p = config_path();
         if !p.exists() {
             std::fs::create_dir_all(p.parent().unwrap())?;
-            std::fs::write(&p, toml::to_string_pretty(&Self::default())?)?;
+            std::fs::write(&p, Self::template())?;
         }
         Ok(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_leaves_the_rest_of_the_file_alone() {
+        let file = "# mine\ntheme = \"ember\" # warm\n\n[ai]\n# local\nurl = \"http://box:11434\"\n";
+        let t = edit(file, "theme", "tokyo").unwrap();
+        assert_eq!(t, file.replace("ember", "tokyo"));
+        let t = edit(&t, "confirm_above_usd", "$1,000.50").unwrap();
+        let t = edit(&t, "ai.ghost", "false").unwrap();
+        let c = Config::parse(&t).unwrap();
+        assert_eq!((c.confirm_above_usd, c.ai.ghost, c.ai.url.as_str(), c.theme.as_str()), (1000.5, false, "http://box:11434", "tokyo"));
+        assert!(t.contains("# mine") && t.contains("# warm") && t.contains("# local"));
+        // Empty means the default, and an empty file is fine.
+        assert_eq!(Config::parse(&edit(&t, "ai.url", "").unwrap()).unwrap().ai.url, "http://localhost:11434");
+        let t = edit("", "extra_projects", "a, b c").unwrap();
+        assert_eq!(Config::parse(&t).unwrap().extra_projects, ["a", "b", "c"]);
+        let t = edit("", "ai.enabled", "false").unwrap();
+        assert!(!Config::parse(&edit(&t, "vim", "false").unwrap()).unwrap().ai.enabled);
+    }
+
+    #[test]
+    fn wrong_values_are_refused() {
+        for (k, v) in [("confirm_above_usd", "nan"), ("confirm_above_usd", "-1"), ("confirm_above_usd", "inf"), ("usd_per_tib", "x"), ("theme", "pink"), ("ai.url", "localhost"), ("autoload_rows", "1.5")] {
+            assert!(edit("", k, v).is_err(), "{k} = {v}");
+        }
+        // The guard must not be switched off by hand either.
+        assert!(Config::parse("confirm_above_usd = nan").is_err());
+        assert!(Config::parse("theme = \"a\"\nvim = 3").unwrap_err().starts_with("line 2"));
+    }
+
+    #[test]
+    fn the_written_defaults_are_the_defaults() {
+        assert_eq!(Config::parse(&Config::template()).unwrap(), Config::default(), "{}", Config::template());
+        for s in SETTINGS {
+            let v = Config::default().get(s.key);
+            assert!(!v.is_empty() || s.key == "location", "{} is not in the config", s.key);
+        }
     }
 }

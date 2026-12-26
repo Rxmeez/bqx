@@ -12,6 +12,9 @@ fn threads(n: usize) -> usize {
     if n < 50_000 { 1 } else { std::thread::available_parallelism().map_or(1, |p| p.get().min(8)) }
 }
 
+/// Work on more rows than this happens on another thread.
+pub const BIG: usize = 100_000;
+
 /// A stable sort on several threads: sorted runs, then merges in pairs.
 fn par_sort(v: &mut Vec<u32>, cmp: &(dyn Fn(&u32, &u32) -> std::cmp::Ordering + Sync)) {
     let n = threads(v.len());

@@ -225,6 +225,8 @@ pub enum Overlay {
     Peek(TableRef),
     /// Work on every row in BigQuery, or on the loaded ones.
     Scope(Box<super::slice::Scope>),
+    /// Every setting, with the one being changed.
+    Settings(super::settings::Dialog),
     /// Proven ways to make the query cheaper.
     Cheaper { sel: usize },
     /// What to match and what to compare in two queries.

@@ -80,6 +80,27 @@ pub struct Grid {
     pub took: i64,
     pub bill: Option<(i64, bool)>,
 }
+/// What the local model is doing for the user.
+pub struct AiWork {
+    pub id: u64,
+    pub tab: u64,
+    /// Writes a query, rather than an explanation.
+    pub sql: bool,
+    pub since: std::time::Instant,
+    pub step: String,
+    /// The error being repaired.
+    pub why: Option<String>,
+    pub draft: String,
+    /// `draft` is from the step before.
+    pub waiting: bool,
+    /// Text version at the start. Whoever typed since needs Esc for vim.
+    pub version: u64,
+    pub stop: tokio::task::AbortHandle,
+}
+
+/// A change to the order or the filters of a sheet.
+pub type Step = std::sync::Arc<dyn Fn(&mut Sheet) + Send + Sync>;
+
 /// Work on the rows that another thread does.
 pub struct Aside {
     pub id: u64,
@@ -88,6 +109,9 @@ pub struct Aside {
     pub depth: usize,
     pub version: Option<u64>,
     pub what: String,
+    /// Set when the answer rearranges the sheet: the change, and the keys
+    /// pressed since, which are meant for the new order.
+    pub step: Option<(Step, Vec<ratatui::crossterm::event::KeyEvent>)>,
 }
 /// The count or group a drill-down started from.
 pub enum Drilled {

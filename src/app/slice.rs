@@ -6,12 +6,14 @@ use super::state::*;
 use super::{Action, App, FIRST_PAGE, Msg, Tone};
 use crate::bq::client::{FirstPage, Source};
 use crate::bq::types::*;
+use crate::grid::BIG;
 use crate::grid::chart::{self, Spec};
 use crate::grid::ops;
 use crate::grid::remote::{self, Remote};
 use crate::grid::sheet::{Filter, Kind, Sheet};
 use crate::util;
 use anyhow::Result;
+use ratatui::crossterm::event::KeyEvent;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -59,8 +61,6 @@ pub struct Slicing {
 /// Loading this many rows takes a moment and is free, so nobody is asked.
 const QUICK_ROWS: u64 = 300_000;
 const QUICK_BYTES: u64 = 150 << 20;
-/// Work on more rows than this happens on another thread.
-pub(super) const BIG: usize = 100_000;
 
 pub fn quick(per_row: u64, total: u64) -> bool {
     total <= QUICK_ROWS && per_row * total <= QUICK_BYTES
@@ -95,19 +95,56 @@ impl App {
         match op {
             Slice::Filter(v) if v.iter().all(|f| s.filters.contains(f)) => {}
             Slice::Filter(v) => {
-                s.mark(false);
-                v.into_iter().for_each(|f| s.add_filter(f));
+                let sorted = !s.sorts.is_empty();
+                self.arrange(sorted, move |s| {
+                    s.mark(false);
+                    v.iter().for_each(|f| s.add_filter(f.clone()));
+                });
             }
-            Slice::Sort(desc, add) => {
+            Slice::Sort(desc, add) => self.arrange(true, move |s| {
                 s.mark(true);
                 s.sort(desc, add);
-            }
+            }),
             Slice::Freq => self.derive_big(ops::freq),
             Slice::Group => self.derive_big(ops::group),
             Slice::Describe => self.derive_big(|s| Some(ops::describe(s))),
             Slice::Chart(p) => self.derive_big(move |s| chart::build(s, &p)),
-            Slice::Again => s.rebuild(),
+            Slice::Again => {
+                let sorted = !s.sorts.is_empty();
+                self.arrange(sorted, Sheet::rebuild);
+            }
         }
+    }
+
+    /// Changes the order or filters of the sheet on screen, on another thread
+    /// when that means sorting many rows. The old view stays until then.
+    pub(super) fn arrange(&mut self, sorts: bool, f: impl Fn(&mut Sheet) + Send + Sync + 'static) {
+        let (id, tab) = (self.id(), self.tab().id);
+        let Some(g) = self.grid() else { return };
+        // Arriving pages would outdate the answer over and over.
+        if !sorts || g.loading || g.top().frame.len < BIG {
+            return f(g.top());
+        }
+        let step: Step = Arc::new(f);
+        let what = format!("sorting {} rows", util::count(g.top().frame.len as u64));
+        g.counting = Some(Aside { id, depth: g.sheets.len(), version: Some(g.top().version), what, step: Some((step.clone(), vec![])) });
+        let mut s = g.top().clone();
+        self.spawn(|tx| async move {
+            let done = tokio::task::spawn_blocking(move || {
+                step(&mut s);
+                s
+            });
+            if let Ok(s) = done.await {
+                _ = tx.send(Msg::Derived { tab, id, sheet: Some(Box::new(s)) });
+            }
+        });
+    }
+
+    /// Keeps a key for when the rows are in their new order.
+    pub(super) fn hold(&mut self, k: KeyEvent) -> bool {
+        let Some((_, keys)) = self.grid().and_then(|g| g.counting.as_mut()?.step.as_mut()) else { return false };
+        keys.push(k);
+        true
     }
 
     /// Derives a sheet, on another thread when there are many rows. Any step
@@ -120,7 +157,7 @@ impl App {
             return self.derive(f);
         }
         let what = format!("counting {} rows", util::count(g.top().rows.len() as u64));
-        g.counting = Some(Aside { id, depth: g.sheets.len(), version: Some(g.top().version), what });
+        g.counting = Some(Aside { id, depth: g.sheets.len(), version: Some(g.top().version), what, step: None });
         let s = g.top().clone();
         self.spawn(|tx| async move {
             if let Ok(s) = tokio::task::spawn_blocking(move || f(&s)).await {
@@ -132,6 +169,20 @@ impl App {
     pub(super) fn derived(&mut self, tab: u64, id: u64, sheet: Option<Box<Sheet>>) {
         let Some(g) = self.tab_grid(tab) else { return };
         let Some(a) = g.counting.take_if(|a| a.id == id) else { return };
+        if let Some((step, keys)) = a.step {
+            if g.sheets.len() != a.depth {
+                return;
+            }
+            match sheet.filter(|_| Some(g.top().version) == a.version) {
+                Some(s) => g.top().adopt(*s),
+                // Rows arrived meanwhile.
+                None => step(g.top()),
+            }
+            if self.tab().id == tab && self.focus == Focus::Results {
+                keys.into_iter().for_each(|k| self.grid_key(k));
+            }
+            return;
+        }
         if let Some(s) = sheet.filter(|_| g.sheets.len() == a.depth && Some(g.top().version) == a.version) {
             if g.top().chart.is_some() && s.chart.is_some() { super::chart::swap(g.top(), *s) } else { g.sheets.push(*s) }
         }
@@ -389,13 +440,13 @@ impl App {
     /// Undoes the last step: a filter, a sort, a drill-down, or the sheet
     /// itself. False when nothing is left to undo.
     pub(super) fn grid_back(&mut self) -> bool {
-        if let Some(g) = self.grid()
-            && g.counting.take().is_some()
-        {
-            return true;
-        }
         let Some(g) = self.grid() else { return false };
         let steps = g.top().steps();
+        // The filter of a drill-down that is not in yet: go back to the count.
+        let drilling = g.trail.last().is_some_and(|t| t.2 == g.sheets.len() && steps <= t.1);
+        if g.counting.take().is_some_and(|a| a.step.is_none() || !drilling) {
+            return true;
+        }
         if g.trail.last().is_some_and(|t| t.2 == g.sheets.len() && steps <= t.1 + 1) {
             let Some((from, at, _)) = g.trail.pop() else { return false };
             g.pending = None;

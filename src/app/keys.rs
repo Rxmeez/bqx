@@ -33,6 +33,11 @@ impl App {
             }
             Some(Overlay::Prompt { input, .. } | Overlay::Export { path: input, .. }) => input.paste(s),
             Some(Overlay::Params { items, sel }) => items[*sel].1.paste(s),
+            Some(Overlay::Settings(d)) => {
+                if let Some(i) = &mut d.edit {
+                    i.paste(s);
+                }
+            }
             Some(_) => {}
             None => {
                 if let (Focus::Editor, Some(q)) = (self.focus, self.q()) {
@@ -439,7 +444,10 @@ impl App {
             A::ForceRun => self.run(true),
             A::Cancel => {
                 let tab = self.tab().id;
-                if !self.cancel_slice(tab) {
+                if self.ai_work.as_ref().is_some_and(|w| w.tab == tab) {
+                    self.stop_ai();
+                    self.toast(Tone::Info, "Draft cancelled");
+                } else if !self.cancel_slice(tab) {
                     self.do_cancel();
                 }
             }
@@ -502,11 +510,7 @@ impl App {
             A::CompareWith => self.compare_menu(),
             A::Versus => self.versus(),
             A::Cheaper => self.cheaper(),
-            A::Config => {
-                let title = crate::config::config_path().display().to_string();
-                let text = format!("# In effect now. `bqx --config` writes the file; a restart applies changes.\n\n{}", self.cfg.text());
-                self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
-            }
+            A::Config => self.settings(),
             A::FocusEditor => self.focus_main(),
             A::FocusResults => self.focus = Focus::Results,
             A::CycleFocus => {
@@ -578,20 +582,12 @@ impl App {
             }
             A::Explain => self.explain(),
             A::ToggleGhost => {
-                self.cfg.ai.enabled = !self.cfg.ai.enabled;
-                self.toast(Tone::Info, if self.cfg.ai.enabled { "AI ghost text on" } else { "AI ghost text off" });
+                let on = !self.cfg.ai.ghost;
+                self.change("ai.ghost", if on { "true" } else { "false" }, if on { "AI ghost text on" } else { "AI ghost text off" });
             }
             A::ToggleVim => {
-                self.cfg.vim = !self.cfg.vim;
-                let on = self.cfg.vim;
-                self.store.set("vim", if on { "1" } else { "0" });
-                for t in &mut self.tabs {
-                    if let TabKind::Query(q) = &mut t.kind {
-                        q.ed.vim.on = on;
-                        q.ed.vim.mode = if on { vim::Mode::Normal } else { vim::Mode::Insert };
-                    }
-                }
-                self.toast(Tone::Info, if on { "Vim keys on" } else { "Vim keys off" });
+                let on = !self.cfg.vim;
+                self.change("vim", if on { "true" } else { "false" }, if on { "Vim keys on" } else { "Vim keys off" });
             }
             A::Theme => {
                 let items = theme::NAMES.iter().enumerate().map(|(id, n)| PickItem { also: "", label: (*n).into(), icon: "◐", id, ..Default::default() }).collect();
@@ -793,14 +789,21 @@ impl App {
             return;
         }
         let Some(mut o) = self.overlay.take() else { return };
+        if let Overlay::Settings(d) = &mut o
+            && k.code == K::Esc
+            && d.edit.take().is_some()
+        {
+            d.error = None;
+            return self.overlay = Some(o);
+        }
         if k.code == K::Esc || (k.code == K::Char('c') && ctrl) {
             if let Overlay::Picker(p) = &o
                 && p.kind == PickKind::Themes
             {
-                self.theme = theme::Theme::named(&self.store.get("theme").unwrap_or(self.cfg.theme.clone()));
+                self.theme = theme::Theme::named(&self.cfg.theme);
             }
             if matches!(&o, Overlay::Cell { title, .. } if title == "Explain") {
-                self.ai_busy = None;
+                self.stop_ai();
             }
             if matches!(&o, Overlay::Scope(_)) {
                 let tab = self.tab().id;
@@ -963,6 +966,8 @@ impl App {
                 K::Char('c') if *yes == Action::ForceRun && self.best_saving().is_some() => return self.cheaper(),
                 _ => {}
             },
+            Overlay::Settings(d) if d.edit.is_none() && k.code == K::Char('q') => return,
+            Overlay::Settings(d) => self.settings_key(k, d),
             Overlay::Cheaper { sel } => {
                 let n = self.found().and_then(|f| f.list.as_ref()).map_or(0, |l| l.len());
                 match k.code {
@@ -1112,7 +1117,7 @@ impl App {
             PickKind::Versus => self.versus_with(i.id),
             PickKind::Themes => {
                 self.theme = theme::Theme::named(&i.label);
-                self.store.set("theme", &i.label);
+                self.change("theme", &i.label, &format!("Theme {}", i.label));
             }
             PickKind::Columns => {
                 if let Some(g) = self.grid() {
@@ -1339,6 +1344,14 @@ impl App {
             return;
         };
         let page = q.ed.page as isize;
+        if k.code == K::Esc && q.popup.is_none() {
+            let (version, insert) = (q.ed.version, q.ed.vim.on && q.ed.vim.typing());
+            let tab = self.tab().id;
+            if self.ai_work.as_ref().is_some_and(|w| w.tab == tab && w.sql && (w.version == version || !insert)) {
+                return self.act(Action::Cancel);
+            }
+        }
+        let Some(q) = self.q() else { return };
         if let Some(p) = &mut q.popup {
             let n = p.c.items.len();
             match k.code {
@@ -1834,7 +1847,7 @@ impl App {
 
     // ---- grid ----------------------------------------------------------
 
-    fn grid_key(&mut self, k: KeyEvent) {
+    pub(super) fn grid_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(M::CONTROL);
         let alt = k.modifiers.contains(M::ALT);
         if ctrl && matches!(k.code, K::Char('x' | 'c')) {
@@ -1843,7 +1856,7 @@ impl App {
         if k.code == K::Char('p') && self.q().is_some() {
             return self.act(Action::Plan);
         }
-        let Some(g) = self.grid() else {
+        if self.grid().is_none() {
             match k.code {
                 K::Down | K::Char('j') => self.start_sel.1 += 1,
                 K::Up | K::Char('k') => self.start_sel.1 = self.start_sel.1.saturating_sub(1),
@@ -1870,7 +1883,13 @@ impl App {
                 _ => {}
             }
             return;
-        };
+        }
+        // Going back cancels; anything else is meant for the rows to come.
+        let back = matches!(k.code, K::Esc | K::Backspace | K::Char('q' | 'u')) && k.modifiers.is_empty();
+        if !back && self.hold(k) {
+            return;
+        }
+        let Some(g) = self.grid() else { return };
         let s = g.top();
         if s.chart.is_some() {
             return self.chart_key(k);
@@ -1928,7 +1947,10 @@ impl App {
             K::Char('d') if s.diff.as_ref().is_some_and(|d| d.sql) => {
                 self.toast(Tone::Info, "Equal rows stay in BigQuery. Remove the line \"where change != 'same'\" from the query to see them");
             }
-            K::Char('d') if s.diff.is_some() => s.toggle_same(),
+            K::Char('d') if s.diff.is_some() => {
+                let sorted = !s.sorts.is_empty();
+                self.arrange(sorted, crate::grid::sheet::Sheet::toggle_same);
+            }
             K::Char('(') => {
                 if s.diff.is_some() {
                     self.toast(Tone::Info, "Not in a comparison. Enter shows both values");
@@ -1998,9 +2020,12 @@ impl App {
         if let Some(g) = self.grid() {
             let s = g.top();
             if i < s.filters.len() {
-                s.mark(false);
-                s.filters.remove(i);
-                s.rebuild();
+                let sorted = !s.sorts.is_empty();
+                self.arrange(sorted, move |s| {
+                    s.mark(false);
+                    s.filters.remove(i);
+                    s.rebuild();
+                });
             }
         }
     }

@@ -115,6 +115,12 @@ pub fn extract_sql(s: &str) -> String {
     body.trim().to_string()
 }
 
+/// The query in an answer that is still being written.
+pub fn partial_sql(s: &str) -> String {
+    // Until its line ends, what follows the fence is the name of the language.
+    if s.split_once("```").is_some_and(|(_, r)| !r.contains('\n')) { String::new() } else { extract_sql(s) }
+}
+
 pub const SYSTEM: &str = "You write GoogleSQL for BigQuery. Use only the tables and columns given. \
 Quote table names with backticks exactly as given. Filter on the partition column when there is one. \
 Reply with one SQL query in a ```sql block and nothing else.

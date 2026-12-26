@@ -34,6 +34,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/versus.rs`, `src/grid/join.rs` | comparing two queries inside BigQuery: dialog, SQL, reading the answer |
 | `src/app/saver.rs` | ways to make a query cheaper, each proven by a dry run; feeds `Ctrl+N`, the cost chip and the confirm dialog |
 | `src/app/chart.rs`, `src/grid/chart.rs`, `src/ui/chart.rs` | charts: keys, the maths, the drawing |
+| `src/config.rs`, `src/app/settings.rs` | settings: the file, the dialog, applying changes while running |
 | `src/app/web.rs` | links to the Google Cloud console |
 | `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
 | `src/app/state.rs`, `overlay.rs` | tabs, result grids, pickers, dialogs |
@@ -77,6 +78,10 @@ and leave the code simpler than you found it. Keep this file true.
 - Never press run on an expensive query in a test script, not even to see the confirmation; `e2e.rs` covers that dialog.
 - Take a result off the screen with `QueryTab::retire`, never `grid = None`, so that it can be compared later.
 - Counts, groups and describe of 100,000 rows or more run aside (`derive_big`); the answer is dropped if the sheet changed.
+- Settings live in the config file only, never in the store. A new one goes in `Config` and `SETTINGS`, and in `App::apply` if something is built from it. Write through `config::edit`, which keeps the user's comments.
+- Sorting 100,000 rows or more goes through `App::arrange`: the old view stays, and keys pressed meanwhile are held and replayed. Undo restores the rows kept in `View`, it does not sort again.
+- AI work is one `App::ai_work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model.
+- `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
 
 ## Working on it

@@ -16,11 +16,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl App {
-    pub(super) fn spawn<F>(&self, f: impl FnOnce(std::sync::mpsc::Sender<Msg>) -> F)
+    pub(super) fn spawn<F>(&self, f: impl FnOnce(std::sync::mpsc::Sender<Msg>) -> F) -> tokio::task::AbortHandle
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.rt.spawn(f(self.tx.clone()));
+        self.rt.spawn(f(self.tx.clone())).abort_handle()
     }
 
     pub(super) fn fetch_projects(&mut self) {
@@ -473,10 +473,10 @@ impl App {
     // ---- local AI ------------------------------------------------------
 
     pub(super) fn fetch_models(&self) {
-        let ai = self.ai.clone();
+        let (ai, url) = (self.ai.clone(), self.cfg.ai.url.clone());
         self.spawn(|tx| async move {
             if let Ok(m) = ai.models().await {
-                _ = tx.send(Msg::Models(m));
+                _ = tx.send(Msg::Models(url, m));
             }
         });
     }
@@ -556,13 +556,16 @@ impl App {
         ranked.truncate(24);
         let mut infos: HashMap<TableRef, Arc<TableInfo>> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone()))).collect();
         let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
-        self.ai_busy = Some(tab);
+        let id = self.id();
         let (ai, bq, m, o) = (self.ai.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
         let request = request.to_string();
         // Answers follow the keyword case of the query, or of the last one written.
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
         let lower = crate::sql::writes_lower(&sample);
-        self.spawn(|tx| async move {
+        let version = self.q().map_or(0, |q| q.ed.version);
+        let stop = self.spawn(|tx| async move {
+            let step = |s: &str, why: Option<String>| _ = tx.send(Msg::AiStep { id, step: s.into(), why });
+            let write = |s: &str| _ = tx.send(Msg::AiText { id, text: s.into() });
             let missing: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| !infos.contains_key(t)).cloned().collect();
             let mut found = futures::stream::iter(missing.into_iter().map(|t| { let bq = bq.clone(); async move { (bq.table(&t).await, t) } })).buffer_unordered(8);
             while let Some((i, t)) = found.next().await {
@@ -619,10 +622,12 @@ impl App {
             let mut note = Default::default();
             let mut bad = false;
             let res = async {
-                let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, 0.1, |_| {}).await?);
+                step("writing", None);
+                let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, 0.1, write).await?);
+                step("checking", None);
                 let mut wrong = bq.dry_run(&project, &sql, &o).await.err();
                 // Repair, start afresh, repair: small models repeat their mistakes.
-                for step in 0..3 {
+                for n in 0..3 {
                     if wrong.as_ref().is_some_and(|e| e.to_string().contains("STRUCT<")) {
                         let other = ai::rename_ctes(&sql);
                         if bq.dry_run(&project, &other, &o).await.is_ok() {
@@ -630,8 +635,10 @@ impl App {
                         }
                     }
                     let Some(e) = &wrong else { break };
-                    let (ask, heat) = if step == 1 { (user.clone(), 0.7) } else { (ai::repair(&user, &sql, &e.to_string()), 0.1) };
-                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ask, heat, |_| {}).await?);
+                    let (ask, heat) = if n == 1 { (user.clone(), 0.7) } else { (ai::repair(&user, &sql, &e.to_string()), 0.1) };
+                    step(&format!("{}, attempt {}", if n == 1 { "starting over" } else { "repairing" }, n + 2), Some(e.to_string()));
+                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ask, heat, write).await?);
+                    step("checking", None);
                     wrong = bq.dry_run(&project, &sql, &o).await.err();
                 }
                 bad = wrong.is_some();
@@ -639,7 +646,9 @@ impl App {
                     // A value that no row has gives an empty answer, not an error.
                     sql = crate::values::correct(&sql, &values);
                     if let Some(e) = crate::values::complaint(&asked, &sql, &values) {
-                        let other = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ai::revise(&user, &sql, &e), 0.1, |_| {}).await?);
+                        step("correcting a value", Some(e.clone()));
+                        let other = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ai::revise(&user, &sql, &e), 0.1, write).await?);
+                        step("checking", None);
                         let other = crate::values::correct(&other, &values);
                         if crate::values::faithful(&asked, &sql, &other) && bq.dry_run(&project, &other, &o).await.is_ok() {
                             sql = other;
@@ -652,12 +661,13 @@ impl App {
                 anyhow::Ok(crate::sql::format::format(&sql).trim_end().to_string())
             }
             .await;
-            _ = tx.send(Msg::AiDone { tab, res, sql: true, bad, note });
+            _ = tx.send(Msg::AiDone { id, res, sql: true, bad, note });
         });
+        self.ai_work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version, stop });
     }
 
     fn need_ai(&mut self) -> bool {
-        if self.ai_busy.is_some() {
+        if self.ai_work.is_some() {
             self.toast(Tone::Info, "The local model is still working");
             return false;
         }
@@ -668,6 +678,14 @@ impl App {
         self.ask_ready
     }
 
+    /// Stops the model, which also frees the machine. False without work.
+    pub(super) fn stop_ai(&mut self) -> bool {
+        self.ai_work.take().is_some_and(|w| {
+            w.stop.abort();
+            true
+        })
+    }
+
     pub fn explain(&mut self) {
         if !self.need_ai() {
             return;
@@ -676,13 +694,14 @@ impl App {
         let Some(q) = self.q() else { return };
         let user = format!("Explain what this BigQuery query does in at most 6 short, plain lines. Only describe it: no advice, warnings or risks.\n\n{}", q.statement_text());
         self.overlay = Some(Overlay::Cell { title: "Explain".into(), text: String::new(), sql: false, top: 0 });
-        self.ai_busy = Some(tab);
+        let id = self.id();
         let (ai, m) = (self.ai.clone(), self.cfg.ai.ask_model.clone());
-        self.spawn(|tx| async move {
+        let stop = self.spawn(|tx| async move {
             let t = tx.clone();
-            let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { tab, text: s.into() })).await;
-            _ = tx.send(Msg::AiDone { tab, res, sql: false, bad: false, note: Default::default() });
+            let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { id, text: s.into() })).await;
+            _ = tx.send(Msg::AiDone { id, res, sql: false, bad: false, note: Default::default() });
         });
+        self.ai_work = Some(AiWork { id, tab, sql: false, since: Instant::now(), step: "reading the query".into(), why: None, draft: String::new(), waiting: true, version: 0, stop });
     }
 }
 

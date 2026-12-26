@@ -78,6 +78,7 @@ impl App {
                     let n = p.view.len();
                     slide(&mut p.top, &mut p.sel, p.page, n);
                 }
+                Overlay::Settings(s) if s.edit.is_none() => s.sel = s.sel.saturating_add_signed(d.signum()).min(crate::config::SETTINGS.len() - 1),
                 Overlay::Cell { top, .. } | Overlay::Help { top } => *top = top.saturating_add_signed(d),
                 _ => {}
             }
@@ -130,6 +131,8 @@ impl App {
                     match &mut self.overlay {
                         Some(Overlay::Picker(p)) => p.sel = i,
                         Some(Overlay::Menu { sel, .. } | Overlay::Cheaper { sel }) => *sel = i,
+                        // A click elsewhere drops what was being typed.
+                        Some(Overlay::Settings(d)) => (d.sel, d.edit) = (i, None),
                         _ => {}
                     }
                     self.overlay_key(KeyEvent::from(K::Enter));
@@ -272,9 +275,8 @@ impl App {
             Hit::Filter(i) => return self.drop_filter(i),
             Hit::Changes(w) => {
                 self.focus = Focus::Results;
-                if let Some(g) = self.grid() {
-                    g.top().only_change(w);
-                }
+                let sorted = self.grid().is_some_and(|g| !g.top().sorts.is_empty());
+                self.arrange(sorted, move |s| s.only_change(w));
                 return;
             }
             Hit::Filters => return self.filter_menu(Some((m.column, m.row + 1))),

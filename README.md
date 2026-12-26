@@ -139,7 +139,10 @@ in `usd_per_tib`.
 
 ## Configuration
 
-`bqx --config` writes `~/.config/bqx/config.toml` with all defaults: themes
-(midnight, mocha, tokyo, ember, forest, daylight), vim mode, extra projects, models.
+`Space ,` opens the settings: theme, vim keys, mouse, cost limits, models and the rest. Changes
+apply at once and are written to `~/.config/bqx/config.toml`, next to your own comments. Editing
+that file works too: bqx follows it while it runs. A mistake in it is reported and changes nothing.
+`bqx --config` writes the file with every default and what it does. `bqx --version` names the
+commit it was built from.
 History and open tabs live in `~/.local/share/bqx`. Search covers the
 latest 100,000 queries and every starred one.

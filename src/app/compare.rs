@@ -155,7 +155,7 @@ impl App {
             if quick { r.total } else { r.total.min(most) }
         };
         let (a, b) = (upto(&old), upto(&new));
-        g.counting = Some(Aside { id, depth: g.sheets.len(), version: None, what: format!("comparing {} rows with {}", util::count(b), util::count(a)) });
+        g.counting = Some(Aside { id, depth: g.sheets.len(), version: None, what: format!("comparing {} rows with {}", util::count(b), util::count(a)), step: None });
         self.focus = Focus::Results;
         self.spawn(|tx| async move {
             let (totals, bq2) = ((old.total, new.total), bq.clone());

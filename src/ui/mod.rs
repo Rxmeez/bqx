@@ -478,7 +478,7 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let s = if app.spend_today > 0 { format!("today {} · {}", util::bytes(app.spend_today as u64), util::usd(spend)) } else { "today $0".into() };
     right = put_right(b, x, right, r.y, &s, t.s(t.dim)).saturating_sub(2);
     if app.ai_ready {
-        let (m, c) = if app.ai_busy.is_some() { (format!("{} AI", spin()), t.warn) } else { ("✦ AI".into(), if app.cfg.ai.enabled { t.accent2 } else { t.faint }) };
+        let (m, c) = if app.ai_work.is_some() { (format!("{} AI", spin()), t.warn) } else { ("✦ AI".into(), if app.cfg.ai.enabled { t.accent2 } else { t.faint }) };
         right = put_right(b, x, right, r.y, &m, t.s(c)).saturating_sub(2);
     }
     if let Some((a, z)) = app.exporting {

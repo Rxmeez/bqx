@@ -8,6 +8,7 @@ pub mod mouse;
 pub mod next;
 pub mod overlay;
 pub mod saver;
+pub mod settings;
 pub mod slice;
 pub mod state;
 pub mod versus;
@@ -58,8 +59,14 @@ pub enum Msg {
     Imported(String, Vec<Job>),
     ImportDone(String, i64),
     Ghost { tab: u64, version: u64, cur: usize, text: String },
-    Models(Vec<String>),
-    AiText { tab: u64, text: String },
+    /// Names of the models at an address.
+    Models(String, Vec<String>),
+    /// The config file was saved.
+    ConfigChanged,
+    /// The next piece of what the model is writing.
+    AiText { id: u64, text: String },
+    /// What a draft has got to, with the error it is about.
+    AiStep { id: u64, step: String, why: Option<String> },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
     /// Ideas for a cheaper query that dry runs confirmed.
     Savings { of: (u64, usize), list: Vec<saver::Saving>, sizes: HashMap<TableRef, Vec<(String, u64)>> },
@@ -68,7 +75,7 @@ pub enum Msg {
     /// Two results compared, and whether loading the rest of one failed.
     Compared { tab: u64, id: u64, res: Result<Box<crate::grid::sheet::Sheet>, String>, failed: bool },
     /// `note` says what a draft assumes about the data.
-    AiDone { tab: u64, res: Result<String>, sql: bool, bad: bool, note: (String, bool) },
+    AiDone { id: u64, res: Result<String>, sql: bool, bad: bool, note: (String, bool) },
     /// Values that short text columns hold, from the free preview.
     Samples(TableRef, Vec<crate::values::Column>),
     Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
@@ -91,6 +98,8 @@ pub const PAGE: u64 = 5_000;
 
 pub struct App {
     pub cfg: Config,
+    /// Where changed settings are written. Tests have none.
+    config_file: Option<std::path::PathBuf>,
     pub theme: Theme,
     pub store: Store,
     pub cat: Catalog,
@@ -98,7 +107,9 @@ pub struct App {
     pub ai: Ai,
     pub ai_ready: bool,
     pub ask_ready: bool,
-    pub ai_busy: Option<u64>,
+    /// Models the local server has.
+    pub models: Vec<String>,
+    pub ai_work: Option<AiWork>,
     rt: tokio::runtime::Handle,
     tx: Sender<Msg>,
     pub project: String,
@@ -172,7 +183,7 @@ pub struct App {
 impl App {
     pub fn new(cfg: Config, store: Store, rt: tokio::runtime::Handle, tx: Sender<Msg>) -> Result<Self> {
         let project = store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default();
-        let theme = Theme::named(&store.get("theme").unwrap_or(cfg.theme.clone()));
+        let theme = Theme::named(&cfg.theme);
         let ai = Ai::new(&cfg.ai.url);
         let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), extra: cfg.extra_projects.clone(), ..Default::default() };
         for (p, d) in store.cache_prefix::<(String, Vec<Dataset>)>("ds/") {
@@ -192,7 +203,9 @@ impl App {
             ai,
             ai_ready: false,
             ask_ready: false,
-            ai_busy: None,
+            models: vec![],
+            config_file: None,
+            ai_work: None,
             rt,
             tx,
             project,
@@ -250,9 +263,6 @@ impl App {
         };
         app.show_explorer = app.store.get("explorer_pinned").is_some_and(|v| v == "1");
         app.show_columns = app.store.get("columns").is_none_or(|v| v == "1");
-        if let Some(v) = app.store.get("vim") {
-            app.cfg.vim = v == "1";
-        }
         let (saved, active) = app.store.tabs().unwrap_or_default();
         for t in saved {
             app.restore(t);
@@ -612,7 +622,7 @@ impl App {
         let text = q.ed.text().to_string();
         if let Some(g) = self.history_ghost(&text, stmt.0.min(cur), cur) {
             self.q().unwrap().ghost = Some((g, true));
-        } else if self.ai_ready && self.cfg.ai.enabled && text[..cur].trim().len() > 5 && starts_sane(&text[stmt.0.min(cur)..cur]) {
+        } else if self.ai_ready && self.cfg.ai.enabled && self.cfg.ai.ghost && text[..cur].trim().len() > 5 && starts_sane(&text[stmt.0.min(cur)..cur]) {
             self.ghost_at = Some(Instant::now() + Duration::from_millis(self.cfg.ai.debounce_ms));
         }
     }
@@ -672,7 +682,7 @@ impl App {
             Some(overlay::Overlay::Cheaper { .. }) => self.savings.list.is_none(),
             _ => false,
         };
-        let busy = pricing || self.ai_busy.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
+        let busy = pricing || self.ai_work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let anim = busy.then(|| Instant::now() + Duration::from_millis(80));
         [self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
@@ -712,7 +722,8 @@ impl App {
 
     pub fn update(&mut self, m: Msg) {
         // Pointer movement decides for itself; it arrives in floods.
-        self.redraw |= !matches!(&m, Msg::Input(Event::Mouse(e)) if e.kind == ratatui::crossterm::event::MouseEventKind::Moved);
+        // The pieces of a draft come with the frames of its spinner.
+        self.redraw |= !matches!(&m, Msg::AiText { .. }) && !matches!(&m, Msg::Input(Event::Mouse(e)) if e.kind == ratatui::crossterm::event::MouseEventKind::Moved);
         self.handle(m);
         self.think();
     }
@@ -970,24 +981,39 @@ impl App {
                     q.ghost = Some((text, false));
                 }
             }
-            Msg::Models(m) => {
+            Msg::ConfigChanged => self.reload_config(),
+            // An answer of the server used before says nothing about this one.
+            Msg::Models(url, _) if url != self.cfg.ai.url || !self.cfg.ai.enabled => {}
+            Msg::Models(_, m) => {
                 let has = |n: &str| m.iter().any(|x| x == n || x.split(':').next() == Some(n));
                 self.ai_ready = has(&self.cfg.ai.complete_model);
                 self.ask_ready = has(&self.cfg.ai.ask_model);
-                if self.ai_ready {
+                if self.ai_ready && self.cfg.ai.ghost {
                     self.warm_model();
                 }
+                self.models = m;
             }
-            Msg::AiText { tab, text } => {
-                if let Some(Overlay::Cell { text: t, .. }) = &mut self.overlay
-                    && self.ai_busy == Some(tab)
-                {
+            Msg::AiText { id, text } => {
+                let Some(w) = self.ai_work.as_mut().filter(|w| w.id == id) else { return };
+                if w.sql {
+                    if std::mem::take(&mut w.waiting) {
+                        w.draft.clear();
+                    }
+                    w.draft.push_str(&text);
+                } else if let Some(Overlay::Cell { text: t, .. }) = &mut self.overlay {
                     t.push_str(&text);
                 }
             }
+            Msg::AiStep { id, step, why } => {
+                if let Some(w) = self.ai_work.as_mut().filter(|w| w.id == id) {
+                    // The last draft stays up until the next one starts.
+                    (w.step, w.why, w.waiting) = (step, why, true);
+                }
+            }
             Msg::Samples(t, s) => _ = self.cat.samples.insert(t, s),
-            Msg::AiDone { tab, res, sql, bad, note } => {
-                self.ai_busy = None;
+            Msg::AiDone { id, res, sql, bad, note } => {
+                let Some(w) = self.ai_work.take_if(|w| w.id == id) else { return };
+                let tab = w.tab;
                 match res {
                     Ok(s) if sql => {
                         if let Some(q) = self.q_by(tab) {

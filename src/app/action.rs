@@ -96,7 +96,7 @@ const fn s(action: Action, name: &'static str, key: &'static str, leader: &'stat
 use Action as A;
 pub const SPECS: &[Spec] = &[
     s(A::Run, "Run statement or selection", "Ctrl+Enter / F5", "r", "Query"),
-    s(A::Cancel, "Cancel running query", "Ctrl+X in results", "x", "Query"),
+    s(A::Cancel, "Cancel running query or draft", "Ctrl+X in results", "x", "Query"),
     s(A::Next, "Take the suggested next move", "Ctrl+N", "n", "Query"),
     s(A::WebConsole, "Open in the Google Cloud console", "gx", "o", "Navigate"),
     s(A::Peek, "Peek at the table under the cursor", "K", "k", "Query"),
@@ -155,7 +155,7 @@ pub const SPECS: &[Spec] = &[
     s(A::CopyJson, "Copy rows as JSON", "", "yj", "Results"),
     s(A::CopyIn, "Copy column as SQL IN (…) list", "", "yi", "Results"),
     s(A::Palette, "Find anything", "Ctrl+K / Ctrl+Shift+P / :", " ", "App"),
-    s(A::Config, "Show settings and where they are kept", "", ",", "App"),
+    s(A::Config, "Settings", "", ",", "App"),
     s(A::Help, "Keyboard shortcuts", "F1 / ?", "?", "App"),
     s(A::Quit, "Quit", "Ctrl+Q", "Q", "App"),
 ];
@@ -186,7 +186,7 @@ impl Action {
             A::Zoom => "fullscreen maximise maximize",
             A::Filters => "clear remove last filter where drop",
             A::Plan => "execution stages slots explain",
-            A::Config => "config configuration options preferences toml limit",
+            A::Config => "config configuration options preferences toml limit model price url location",
             A::Theme => "colour color dark light",
             A::Refresh => "reload",
             _ => "",
