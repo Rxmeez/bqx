@@ -120,7 +120,7 @@ impl App {
         });
     }
 
-    fn bill_to(&mut self) -> String {
+    pub(super) fn bill_to(&mut self) -> String {
         let p = self.project.clone();
         self.q().map_or(p, |q| q.project.clone())
     }
@@ -153,7 +153,10 @@ impl App {
             self.overlay = None;
             if let Some(g) = self.grid() {
                 g.loaded_only = true;
-                g.drilled = None;
+                if let Some(d) = g.drilled.take() {
+                    let before = g.sheets[0].filters.clone();
+                    g.trail.push((d, before));
+                }
             }
             return self.slice_here(op);
         }
@@ -267,8 +270,10 @@ impl App {
                 child.took = s.since.elapsed().as_millis() as i64;
                 child.truncated = truncated;
                 child.remote = Some(remote);
-                let mut parent = std::mem::replace(g, child);
-                parent.drilled = None;
+                // After a drill-down, `q` leads back to the count.
+                self.undrill(tab);
+                let Some(g) = self.tab_grid(tab) else { return };
+                let parent = std::mem::replace(g, child);
                 g.parent = Some(Box::new(parent));
                 self.fetch_job_info(tab, key, job);
                 self.load_rows(tab, auto);
@@ -292,10 +297,15 @@ impl App {
         if left.is_none() {
             return;
         }
+        let before = self.grid().map(|g| g.sheets[0].filters.clone()).unwrap_or_default();
         self.slice(Slice::Filter(picked));
         let asking = matches!(self.overlay, Some(Overlay::Scope(_)));
-        if let Some(g) = self.grid().filter(|_| asking) {
-            g.drilled = left;
+        if let Some(g) = self.grid() {
+            match left {
+                left if asking => g.drilled = left,
+                Some(l) => g.trail.push((l, before)),
+                None => {}
+            }
         }
     }
 
@@ -317,6 +327,13 @@ impl App {
         let Some(g) = self.grid() else { return false };
         if g.sheets.len() > 1 {
             g.sheets.pop();
+        } else if let Some((from, before)) = g.trail.pop() {
+            g.pending = None;
+            g.sheets[0].filters = before;
+            g.sheets[0].rebuild();
+            g.drilled = Some(from);
+            let tab = self.tab().id;
+            self.undrill(tab);
         } else if let Some(p) = g.parent.take() {
             *g = *p;
         } else {

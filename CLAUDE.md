@@ -55,6 +55,8 @@ and leave the code simpler than you found it. Keep this file true.
 - Ollama switches to its chat template when `suffix` is empty, so FIM prompts are sent raw.
 - Tables that are no longer written to: a filter counting back from today finds nothing. `next::recent` handles it.
 - Columns of bqx's own sheets carry a `Unit`; never key formatting on names or descriptions.
+- Model predictions are dry-run before they show; history and rules must be valid by construction.
+- `Grid::trail` and `Grid::parent` are the way back: every step in the grid must be undone by `q`.
 - Editor rows are wrapped: map cells with `Editor::at_cell`, never `top + row`.
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
 

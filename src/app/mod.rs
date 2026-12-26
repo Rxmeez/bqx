@@ -1230,7 +1230,7 @@ impl App {
             f.cols[7].push_str(&t.kind.to_lowercase().replace('_', " "));
             match &t.partition {
                 Some(p) => f.cols[8].push_str(&p.to_lowercase()),
-                None => f.cols[8].push_null(),
+                None => f.cols[8].push_str("–"),
             }
             f.len += 1;
         }
@@ -1328,6 +1328,10 @@ impl App {
         if d.statement != "SELECT" {
             return None;
         }
+        // Scans this small are billed the same with or without a filter.
+        if d.bytes <= next::MIN_BILL {
+            return None;
+        }
         let sql = q.statement_text().to_lowercase();
         d.tables.iter().find_map(|t| {
             let i = self.cat.infos.get(t)?;
@@ -1353,9 +1357,9 @@ impl QueryTab {
         let l = self.ed.line(self.ed.line_of(self.ed.cur));
         self.ed.text()[self.ed.cur..l.end].chars().all(|c| ")]'\"` ".contains(c))
     }
-    /// Selection if any, else the statement under the cursor.
+    /// The selection if it can run by itself, else the statement under the cursor.
     pub fn target(&self) -> (usize, usize) {
-        self.ed.selection().map_or_else(|| self.ed.statement(), |r| (r.start, r.end))
+        self.ed.selection().filter(|r| sql::runnable(&self.ed.text()[r.clone()])).map_or_else(|| self.ed.statement(), |r| (r.start, r.end))
     }
     pub fn statement_text(&self) -> &str {
         let (a, b) = self.target();

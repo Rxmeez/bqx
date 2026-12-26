@@ -67,6 +67,8 @@ impl App {
         let cmd = k.modifiers.contains(M::SUPER);
         if ctrl && self.focus == Focus::Editor && self.q().is_some_and(|q| q.popup.is_some()) {
             match k.code {
+                // The suggestion on screen promises this key, unless the list is in use.
+                K::Char('n') if self.next.as_ref().is_some_and(|n| n.ready) && self.q().is_some_and(|q| q.popup.as_ref().is_some_and(|p| !p.touched)) => return self.act(Action::Next),
                 K::Char('n') => return self.editor_key(KeyEvent::from(K::Down)),
                 K::Char('p') if !shift => return self.editor_key(KeyEvent::from(K::Up)),
                 _ => {}
@@ -334,13 +336,14 @@ impl App {
     /// query first.
     fn field_items(&mut self) -> Vec<PickItem> {
         let scope = self.scope_tables();
+        let own = &self.project;
         let mut infos: Vec<_> = self.cat.infos.values().collect();
         infos.sort_by_cached_key(|i| (!scope.contains(&i.r), std::cmp::Reverse(self.cat.usage.get(&i.r).copied().unwrap_or(0)), i.r.full()));
         infos
             .into_iter()
             .flat_map(|i| i.fields.iter().map(move |f| (i, f)))
             .take(20_000)
-            .map(|(i, f)| PickItem { label: f.name.clone(), detail: i.r.full(), right: format!("{} · {}", f.type_label().to_lowercase(), i.r.table), icon: "│", id: 0, kind: PickKind::Fields })
+            .map(|(i, f)| PickItem { label: f.name.clone(), detail: if i.r.project == *own { format!("{}.{}", i.r.dataset, i.r.table) } else { i.r.full() }, right: f.type_label().to_lowercase(), icon: "│", id: 0, kind: PickKind::Fields })
             .collect()
     }
 
@@ -984,7 +987,9 @@ impl App {
                 let Some(r) = crate::sql::scope::parse_path(&i.detail, &self.project) else { return };
                 if self.scope_tables().contains(&r) {
                     if let Some(q) = self.q() {
-                        q.ed.insert(&i.label);
+                        q.ed.insert_name(&i.label);
+                        q.popup = None;
+                        q.ghost = None;
                     }
                     self.focus = Focus::Editor;
                 } else {

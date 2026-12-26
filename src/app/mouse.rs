@@ -183,7 +183,7 @@ impl App {
             Hit::Do(a) => return self.act(a),
             Hit::Insert(s) => {
                 if let Some(q) = self.q() {
-                    q.ed.insert(&s);
+                    q.ed.insert_name(&s);
                     q.popup = None;
                     q.ghost = None;
                 }

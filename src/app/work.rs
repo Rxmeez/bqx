@@ -505,9 +505,19 @@ impl App {
         }
         prefix += &text[a..cur];
         let suffix = text[cur..b].to_string();
+        let typed = text[a..cur].to_string();
         let (ai, m) = (self.ai.clone(), self.cfg.ai.complete_model.clone());
+        let (bq, billing) = (self.bq.clone(), self.bill_to());
+        let params = self.q().map(|q| q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect()).unwrap_or_default();
+        let o = self.opts(params);
         self.spawn(|tx| async move {
-            if let Ok(text) = ai.complete(&m, &prefix, &suffix).await {
+            let Ok(text) = ai.complete(&m, &prefix, &suffix).await else { return };
+            // Only show what BigQuery accepts, or what is merely unfinished.
+            let fine = match bq.dry_run(&billing, &format!("{typed}{text}{suffix}"), &o).await {
+                Ok(_) => true,
+                Err(e) => e.to_string().contains("Unexpected end of"),
+            };
+            if fine {
                 _ = tx.send(Msg::Ghost { tab, version, cur, text });
             }
         });
@@ -550,6 +560,9 @@ impl App {
         self.ai_busy = Some(tab);
         let (ai, bq, m, o) = (self.ai.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
         let request = request.to_string();
+        // Answers follow the keyword case of the query, or of the last one written.
+        let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
+        let lower = crate::sql::writes_lower(&sample);
         self.spawn(|tx| async move {
             let mut notes = known;
             for t in missing {
@@ -566,6 +579,8 @@ impl App {
                     let retry = format!("{user}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {e}\nReply with the corrected query.");
                     sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &retry, |_| {}).await?);
                 }
+                let sql = sql.trim().trim_end_matches(';').trim_end();
+                let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
                 anyhow::Ok(crate::sql::format::format(&sql).trim_end().to_string())
             }
             .await;
@@ -591,7 +606,7 @@ impl App {
         }
         let tab = self.tab().id;
         let Some(q) = self.q() else { return };
-        let user = format!("Explain what this BigQuery query does in at most 6 short, plain lines. If you see a definite bug in it, add one line that starts with 'Watch out:'. Do not mention general or hypothetical risks.\n\n{}", q.statement_text());
+        let user = format!("Explain what this BigQuery query does in at most 6 short, plain lines. Only describe it: no advice, warnings or risks.\n\n{}", q.statement_text());
         self.overlay = Some(Overlay::Cell { title: "Explain".into(), text: String::new(), sql: false, top: 0 });
         self.ai_busy = Some(tab);
         let (ai, m) = (self.ai.clone(), self.cfg.ai.ask_model.clone());

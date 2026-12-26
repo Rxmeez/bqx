@@ -75,12 +75,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
                     _ => ("▦ ", t.func),
                 };
                 let tag = if item.bytes > 0 { util::bytes(item.bytes as u64) } else { item.partition.as_deref().map(str::to_lowercase).unwrap_or_default() };
-                let nx = put_right(b, r.x, right, yy, &tag, t.s(t.faint));
+                let nx = put_right(b, r.x, right, yy, &tag, t.s(if sel { t.dim } else { t.faint }));
                 let x = if !flat { r.x + 7 } else if e.filter.is_empty() { r.x + 3 } else { r.x + 1 };
                 // The table comes first, so narrow panes cut the dataset instead.
                 let ds = format!("  {}", tr.dataset);
                 let nst = if sel { t.bold(t.text) } else { t.s(t.text) };
-                runs(b, x, yy, nx.saturating_sub(1), &[(icon, t.s(c)), (&tr.table, nst), (if flat { &ds } else { "" }, t.s(t.faint))]);
+                runs(b, x, yy, nx.saturating_sub(1), &[(icon, t.s(c)), (&tr.table, nst), (if flat { &ds } else { "" }, t.s(if sel { t.dim } else { t.faint }))]);
             }
             Node::Note(m) => _ = put(b, r.x + 5, yy, r.width.saturating_sub(6), &util::fit(m, r.width as usize - 6), t.s(t.faint)),
         }

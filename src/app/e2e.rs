@@ -790,3 +790,105 @@ fn a_long_line_wraps_and_a_click_lands_in_it() {
     let q = r.app.q().unwrap();
     assert!(q.ed.text()[q.ed.cur..].starts_with("column_29"));
 }
+
+#[test]
+fn every_grid_step_can_be_undone() {
+    let mut r = Rig::with_rows(500);
+    let kinds = |r: &mut Rig| {
+        let g = r.app.grid().unwrap();
+        (g.sheets.len(), g.sheets[0].filters.len(), g.top().rows.len())
+    };
+    assert_eq!(kinds(&mut r), (1, 0, 500));
+    r.typed("lF");
+    let (_, _, groups) = kinds(&mut r);
+    r.typed("j\n");
+    let (sheets, filters, some) = kinds(&mut r);
+    assert!(sheets == 1 && filters == 1 && some < 500);
+    // A second count on the filtered rows, and into it.
+    r.typed("hF\n");
+    assert_eq!(kinds(&mut r).1, 2);
+    r.typed("q");
+    assert_eq!(kinds(&mut r), (2, 1, some), "back at the second count");
+    r.typed("q");
+    assert_eq!(kinds(&mut r), (1, 1, some));
+    r.typed("q");
+    assert_eq!(kinds(&mut r), (2, 0, groups), "back at the first count");
+    assert_eq!(r.app.grid().unwrap().top().row, 1, "on the value it was left from");
+    r.typed("q");
+    assert_eq!(kinds(&mut r), (1, 0, 500));
+}
+
+#[test]
+fn a_slice_from_a_count_returns_to_the_count() {
+    let mut r = Rig::huge();
+    r.typed("lF\n");
+    r.price("select 1", 5);
+    let mut f = Frame::new(vec![Field::new("city", Ty::String), Field::new("count", Ty::Int)]);
+    f.cols[0].push_str("Oslo");
+    f.cols[1].push_int(9);
+    f.len = 1;
+    r.sliced(f, 1);
+    r.typed("\n\n");
+    r.price("select 2", 5);
+    r.sliced(rows(0, 3), 3);
+    assert!(r.screen().contains("› city = Oslo"));
+    r.typed("q");
+    assert!(r.screen().contains("› freq city"), "{}", r.screen());
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().total, 2_000_000_000);
+}
+
+#[test]
+fn filters_stay_visible_when_space_is_short() {
+    for w in [80, 100, 120, 200] {
+        let mut r = Rig::huge();
+        r.app.show_profile = Some(true);
+        r.typed("l=j\nh=");
+        let g = r.app.grid().unwrap();
+        assert!(g.loaded_only && !g.top().filters.is_empty());
+        r.term = Terminal::new(TestBackend::new(w, 30)).unwrap();
+        let s = r.screen();
+        assert!(s.contains("city = Oslo") && s.contains("loaded"), "{w}: {s}");
+    }
+}
+
+#[test]
+fn the_suggestion_key_works_over_the_completion_list() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select * from shop.orders where am");
+    assert!(r.app.q().unwrap().popup.is_some());
+    let (tab, key) = (r.app.tab().id, r.app.q().unwrap().dry_key);
+    r.app.update(Msg::Dry { tab, key, offset: 0, res: Err(anyhow::anyhow!("Unrecognized name: am; Did you mean amount? at [1:33]")) });
+    let k = r.app.next_key;
+    r.app.update(Msg::NextProof { key: k, bytes: Some(5) });
+    r.ctrl('n');
+    assert_eq!(r.text(), "select * from shop.orders where amount");
+}
+
+#[test]
+fn selecting_a_word_keeps_the_cost_of_the_statement() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select city from shop.orders");
+    let q = r.app.q().unwrap();
+    (q.ed.anchor, q.ed.cur) = (Some(7), 11);
+    assert_eq!(q.statement_text(), "select city from shop.orders");
+    (q.ed.anchor, q.ed.cur) = (Some(0), 11);
+    assert_eq!(q.statement_text(), "select city");
+}
+
+#[test]
+fn advice_nobody_takes_stops() {
+    let mut r = Rig::with_rows(500);
+    let next = |r: &mut Rig| {
+        r.app.next_key = 0;
+        r.screen();
+        r.app.think();
+        r.app.next.as_ref().map(|n| n.kind)
+    };
+    let first = next(&mut r).expect("a low-cardinality column invites a count");
+    assert_eq!(first, "count");
+    r.app.store.set("next:count", "0 20");
+    assert_ne!(next(&mut r), Some("count"));
+    r.app.store.set("next:count", "1 40");
+    assert_eq!(next(&mut r), Some("count"), "taken once, it stays");
+}

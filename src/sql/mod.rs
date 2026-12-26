@@ -27,6 +27,44 @@ pub fn statement_at(sql: &str, toks: &[Token], pos: usize) -> (usize, usize) {
     (hit.0 + lead, hit.0 + sql[hit.0..hit.1].trim_end().len().max(lead))
 }
 
+/// Whether someone types keywords in lower case.
+pub fn writes_lower(sql: &str) -> bool {
+    lex(sql).iter().find(|t| t.kind == Kind::Keyword).is_some_and(|t| sql.as_bytes()[t.start].is_ascii_lowercase())
+}
+
+/// Lowers keywords and functions; names, strings and comments stay as they are.
+pub fn lower_keywords(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    // The names of a user's own functions are case-sensitive.
+    let plain = |t: &&Token| matches!(t.kind, Kind::Keyword | Kind::Type) || (t.kind == Kind::Function && dict::is_function(t.text(sql)));
+    for t in lex(sql).iter().filter(plain) {
+        out += &sql[at..t.start];
+        out += &t.text(sql).to_lowercase();
+        at = t.end;
+    }
+    out + &sql[at..]
+}
+
+#[cfg(test)]
+#[test]
+fn cases_and_selections() {
+    assert_eq!(lower_keywords("SELECT COUNT(*) AS N, d.MyFn(X) FROM T WHERE A = 'SELECT'"), "select count(*) as N, d.MyFn(X) from T where A = 'SELECT'");
+    for (s, yes) in [("select 1", true), ("(select 1) union all (select 2)", true), ("with a as (select 1) select * from a", true), ("city", false), ("select", false), ("from t", false), ("from t |> limit 5", true), ("(a, b)", false), ("if(a, b, c)", false)] {
+        assert_eq!(runnable(s), yes, "{s}");
+    }
+}
+
+/// Whether a selection is meant to run by itself. Selecting a word or part of
+/// an expression is just selecting.
+pub fn runnable(sql: &str) -> bool {
+    let toks: Vec<Token> = lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.text(sql).eq_ignore_ascii_case(w));
+    let first = (0..toks.len()).find(|&i| !is(i, "(")).unwrap_or(0);
+    const START: [&str; 28] = ["select", "with", "insert", "update", "delete", "merge", "create", "drop", "alter", "truncate", "declare", "begin", "set", "call", "export", "load", "grant", "revoke", "execute", "assert", "if", "loop", "while", "for", "repeat", "analyze", "commit", "undrop"];
+    toks.len() > 1 && (START[..if first > 0 { 2 } else { START.len() }].iter().any(|w| is(first, w)) && !(is(0, "if") && is(1, "(")) || is(0, "from") && sql.contains("|>"))
+}
+
 pub fn is_script(sql: &str, toks: &[Token]) -> bool {
     let mut prev_create = false;
     let mut start = true;

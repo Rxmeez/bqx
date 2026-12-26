@@ -3,7 +3,7 @@ use crate::bq::client::Source;
 use crate::bq::types::*;
 use crate::editor::Editor;
 use crate::grid::ops::Profile;
-use crate::grid::sheet::Sheet;
+use crate::grid::sheet::{Filter, Sheet};
 use crate::sql::complete::Completion;
 use super::slice::{Slice, Slicing};
 use crate::grid::remote::Remote;
@@ -61,6 +61,9 @@ pub struct Grid {
     pub parent: Option<Box<Grid>>,
     /// What a drill-down left, until its slice has arrived.
     pub drilled: Option<Drilled>,
+    /// Counts that led to the filters on screen, with the filters before
+    /// each; `q` walks back through them.
+    pub trail: Vec<(Drilled, Vec<Filter>)>,
     /// How to reach the complete data when it differs from `source`.
     pub remote: Option<Remote>,
     /// The source itself was limited, so even all its rows are not everything.
@@ -83,7 +86,7 @@ pub type ProfileKey = (usize, u64, usize, usize);
 
 impl Grid {
     pub fn new(sheet: Sheet, source: Option<Source>, total: u64, gen_id: u64) -> Self {
-        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None, parent: None, drilled: None, remote: None, truncated: false, loaded_only: false, slicing: None, took: 0, bill: None }
+        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None, parent: None, drilled: None, trail: vec![], remote: None, truncated: false, loaded_only: false, slicing: None, took: 0, bill: None }
     }
     pub fn top(&mut self) -> &mut Sheet {
         self.sheets.last_mut().expect("the root sheet is never popped")

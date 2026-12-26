@@ -222,7 +222,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             let r = card(b, area, &t, w, (n as u16).saturating_add(4).min(area.height * 8 / 10));
             let inner = Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: r.height.saturating_sub(4) };
             put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.accent));
-            put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} characters", util::count(text.chars().count() as u64)), t.s(t.faint));
+            put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} character{}", util::count(text.chars().count() as u64), if text.chars().count() == 1 { "" } else { "s" }), t.s(t.faint));
             *top = (*top).min(n.saturating_sub(inner.height as usize));
             if *sql {
                 sql_block(b, inner, &t, text, *top);
@@ -344,7 +344,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         } else {
             let e = put(b, line.x + 4, y, room, &util::fit(&it.label, room as usize), if on { t.bold(t.text) } else { t.s(t.text) });
             if it.kind != PickKind::Tables && e + 4 < rx {
-                put(b, e + 2, y, rx - e - 4, &util::fit(&it.detail, (rx - e - 4) as usize), t.s(t.faint));
+                put(b, e + 2, y, rx - e - 4, &util::fit(&it.detail, (rx - e - 4) as usize), t.s(if on || it.kind == PickKind::Fields { t.dim } else { t.faint }));
             }
         }
     }

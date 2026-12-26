@@ -189,28 +189,52 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if let Some(s) = &g.slicing {
         facts = if s.cancel { "Cancelling".into() } else { format!("{} {} over every row {} · Ctrl+X cancels", spin(), s.what, util::duration(s.since.elapsed().as_millis() as i64)) };
     }
-    let mut right = put_right(b, x, r.right() - 1, r.y, &facts, t.s(t.dim));
-    right = right.saturating_sub(2);
-    let mut cx = x;
     let mut path = g.remote.as_ref().map(|r| r.steps.clone()).unwrap_or_default();
     path.extend(g.sheets.iter().skip(1).map(|s| s.title.clone()));
+    let partial = g.loaded_only && !g.whole() && g.sheets.len() == 1;
+    let busy = g.slicing.is_some();
+    let s = g.top();
+    let partial = partial && (!s.filters.is_empty() || !s.sorts.is_empty());
+    // What narrows the rows must stay visible, so the facts give way first:
+    // bill, then time, then how much is loaded.
+    let crumbs = if path.is_empty() { 0 } else { width(&path.join(" › ")) + 4 };
+    let labels = |cap: usize| s.filters.iter().map(|f| format!(" {} × ", util::fit(&f.label(&s.frame), cap))).collect::<Vec<_>>();
+    let need = |v: &[String]| crumbs + v.iter().map(|l| width(l) + 1).sum::<usize>() + if partial { 14 } else { 0 };
+    let room = (r.right() - 1).saturating_sub(x) as usize;
+    let mut names = labels(30);
+    while !busy && need(&names) + width(&facts) + 2 > room {
+        let Some(i) = facts.rfind(" · ") else { break };
+        facts.truncate(i);
+    }
+    for cap in [20, 12] {
+        if need(&names) + width(&facts) + 2 > room {
+            names = labels(cap);
+        }
+    }
+    if !busy && !s.filters.is_empty() && need(&names) + width(&facts) + 2 > room {
+        facts = util::count(shown) + " rows";
+    }
+    let right = put_right(b, x, r.right() - 1, r.y, &facts, t.s(t.dim)).saturating_sub(2);
+    let mut cx = x;
     if !path.is_empty() {
         cx = runs(b, cx, r.y, right, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
     }
-    let s = g.top();
     let mut chips = vec![];
-    for (i, f) in s.filters.iter().enumerate() {
-        let l = format!(" {} × ", util::fit(&f.label(&s.frame), 30));
-        if cx + (width(&l) as u16) < right {
-            chips.push((Rect { x: cx, y: r.y, width: width(&l) as u16, height: 1 }, Hit::Filter(i)));
-            cx = put(b, cx, r.y, right - cx, &l, t.s(t.warn).bg(t.raised)) + 1;
+    for (i, l) in names.iter().enumerate() {
+        let left = names.len() - i;
+        let w = width(l) as u16;
+        // Keep room to say how many filters did not fit.
+        if cx + w + if left > 1 { 6 } else { 0 } > right {
+            put(b, cx, r.y, right.saturating_sub(cx), &format!(" +{left} ▼ "), t.s(t.bg).bg(t.warn));
+            cx += 7;
+            break;
         }
+        chips.push((Rect { x: cx, y: r.y, width: w, height: 1 }, Hit::Filter(i)));
+        cx = put(b, cx, r.y, w, l, t.s(t.warn).bg(t.raised)) + 1;
     }
-    let narrow = !s.filters.is_empty() || !s.sorts.is_empty();
-    if narrow && g.loaded_only && !g.whole() && g.sheets.len() == 1 {
-        let l = " loaded rows only · R uses all ";
+    if partial && let Some(l) = [" loaded rows only · R uses all ", " loaded only ", " part "].into_iter().find(|l| cx + width(l) as u16 <= right) {
         chips.push((Rect { x: cx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Press(KeyCode::Char('R'), KeyModifiers::NONE)));
-        cx = put(b, cx, r.y, right.saturating_sub(cx), l, t.s(t.bg).bg(t.warn)) + 1;
+        cx = put(b, cx, r.y, right - cx, l, t.s(t.bg).bg(t.warn)) + 1;
     }
     let s = g.top();
     if !s.selected.is_empty() {

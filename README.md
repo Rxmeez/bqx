@@ -50,7 +50,7 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 
 In results: `s`/`S` sort, `f` filter, `=`/`-` keep or drop a value, `F` frequency,
 `A` group, `D` describe, `i` column profile, `P` pin, `V` select rows, `Enter` inspect
-or drill in, `q` back, `p` query plan, `e` export to CSV, Parquet or JSON lines.
+or drill in, `q` one step back, `p` query plan, `e` export to CSV, Parquet or JSON lines.
 
 Wide windows show the columns of the tables in your query beside it: click one to
 insert it, `Space u s` hides them. Long lines wrap; `gj` and `gk` move by screen row.

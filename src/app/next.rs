@@ -11,7 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-const MIN_BILL: u64 = 10 << 20;
+/// BigQuery's smallest charge for reading a table.
+pub const MIN_BILL: u64 = 10 << 20;
 
 pub struct Next {
     pub label: String,
@@ -78,10 +79,9 @@ impl App {
             return;
         }
         // A filter that matches nothing, or saves nothing, is no advice.
-        // BigQuery bills at least 10 MB for a table, so less cannot be saved.
         let before = self.q().and_then(|q| if let Dry::Ok(d) = &q.dry { Some((d.bytes, q.dry_key)) } else { None });
         if let (Some(b), Some((was, dry))) = (bytes, before)
-            && (b == 0 || b >= was || was <= MIN_BILL)
+            && (b == 0 || b >= was)
         {
             self.next_empty = dry;
             self.next = self.guess();
@@ -157,6 +157,7 @@ impl App {
             }
             Dry::Ok(d) => {
                 if d.statement == "SELECT"
+                    && d.bytes > MIN_BILL
                     && self.next_empty != q.dry_key
                     && self.wanted("partition")
                     && let Some((label, r, s)) = self.partition_edit(&d.tables)

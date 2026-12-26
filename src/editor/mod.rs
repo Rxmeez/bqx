@@ -289,6 +289,62 @@ impl Editor {
         self.last = Instant::now() - std::time::Duration::from_secs(5);
     }
 
+    /// Puts a column name where it makes sense near the cursor: after the word
+    /// being typed is replaced, never glued to a neighbour, with a comma where
+    /// the clause is a list.
+    pub fn insert_name(&mut self, name: &str) {
+        use crate::sql::Kind as K;
+        if self.selection().is_some() {
+            return self.insert(name);
+        }
+        let toks: Vec<Token> = self.toks.iter().filter(|t| t.kind != K::Comment).copied().collect();
+        let word = |t: &Token| matches!(t.kind, K::Keyword | K::Function | K::Type | K::Ident | K::Quoted | K::Str | K::Number | K::Param);
+        let typing = self.vim.typing();
+        let mut at = self.cur;
+        let mut from = at;
+        if let Some(t) = toks.iter().find(|t| t.start < at && at < t.end || !typing && t.start == at) {
+            // Never inside a token; `(` and `,` in normal mode are passed too.
+            at = t.end;
+            from = at;
+        } else if let Some(t) = toks.iter().find(|t| t.end == at && t.kind == K::Ident) {
+            let typed = t.text(&self.text);
+            if name.len() > typed.len() && name.get(..typed.len()).is_some_and(|p| p.eq_ignore_ascii_case(typed)) {
+                from = t.start;
+            }
+        }
+        let is = |t: &Token, w: &str| t.text(&self.text).eq_ignore_ascii_case(w);
+        let before: Vec<&Token> = toks.iter().take_while(|t| t.end <= from).collect();
+        let clause = before.iter().rev().find(|t| ["select", "by", "from", "where", "on", "having", "limit", "qualify"].iter().any(|w| is(t, w)));
+        let list = clause.is_some_and(|t| is(t, "select") || is(t, "by"));
+        let operand = |t: &Token| (word(t) && t.kind != K::Keyword) || is(t, ")") || (t.kind == K::Keyword && ["end", "null", "true", "false"].iter().any(|w| is(t, w)));
+        let (mut pre, mut post) = ("", "");
+        if let Some(p) = before.last() {
+            let glued = p.end == from;
+            let open = is(p, "(") || is(p, ".") || is(p, "[");
+            pre = match (list && operand(p) && !self.text[p.end..from].contains(';'), glued) {
+                (true, true) => ", ",
+                // `by 1 |` keeps the space that is there and adds the comma.
+                (true, false) => {
+                    from = p.end;
+                    ", "
+                }
+                (false, true) if !open => " ",
+                _ => "",
+            };
+        }
+        if let Some(n) = toks.iter().find(|t| t.start >= at) {
+            let begins = (word(n) && n.kind != K::Keyword) || is(n, "(");
+            post = match (list && begins, n.start == at) {
+                (true, _) if n.start == at => ", ",
+                (true, _) => ",",
+                (false, true) if word(n) => " ",
+                _ => "",
+            };
+        }
+        self.replace(from..at, &format!("{pre}{name}{post}"));
+        self.cur -= post.len();
+    }
+
     pub fn insert(&mut self, s: &str) {
         let r = self.selection().unwrap_or(self.cur..self.cur);
         self.replace(r, s);
@@ -727,6 +783,27 @@ mod tests {
         let e = at("|f(')', (x))");
         assert_eq!(e.matching(1), Some((1, 10)));
         assert_eq!(e.matching(10), Some((10, 1)));
+    }
+
+    #[test]
+    fn names_are_inserted_at_token_boundaries() {
+        let put = |s: &str| {
+            let mut e = at(s);
+            e.insert_name("city");
+            show(&e)
+        };
+        assert_eq!(put("select a from t group by |1"), "select a from t group by city|, 1");
+        assert_eq!(put("select a from t group by 1|"), "select a from t group by 1, city|");
+        assert_eq!(put("select a from t group| by 1"), "select a from t group city| by 1");
+        assert_eq!(put("select | from t"), "select city| from t");
+        assert_eq!(put("select |from t"), "select city| from t");
+        assert_eq!(put("select a| from t"), "select a, city| from t");
+        assert_eq!(put("select a | from t"), "select a, city| from t");
+        assert_eq!(put("select ci| from t"), "select city| from t");
+        assert_eq!(put("select sum(|) from t"), "select sum(city|) from t");
+        assert_eq!(put("select 1 from t where | = 'x'"), "select 1 from t where city| = 'x'");
+        assert_eq!(put("select 1 from t where a > |'2026'"), "select 1 from t where a > city| '2026'");
+        assert_eq!(put("|"), "city|");
     }
 
     #[test]
