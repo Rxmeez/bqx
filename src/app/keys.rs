@@ -312,6 +312,7 @@ impl App {
             TabKind::Jobs(_) => "Jobs",
             TabKind::Table(t) if t.page != TablePage::Preview => "Table",
             TabKind::Query(q) if q.grid.is_none() || q.show_plan => "",
+            k if k.grid().is_some_and(|g| g.sheets.last().is_some_and(|s| s.chart.is_some())) => "Chart",
             _ => "Grid",
         };
         PANE_KEYS.iter().enumerate().filter(|(_, c)| c.0 == pane || (edits && c.0 == "Editor")).map(|(id, c)| PickItem { label: c.2.into(), also: c.3, detail: c.0.into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys }).chain(all).collect()
@@ -500,6 +501,7 @@ impl App {
             A::Compare => self.compare(),
             A::CompareWith => self.compare_menu(),
             A::Versus => self.versus(),
+            A::Cheaper => self.cheaper(),
             A::Config => {
                 let title = crate::config::config_path().display().to_string();
                 let text = format!("# In effect now. `bqx --config` writes the file; a restart applies changes.\n\n{}", self.cfg.text());
@@ -616,6 +618,7 @@ impl App {
             A::CopyJson => self.copy_rows("json"),
             A::CopyIn => self.copy_rows("in"),
             A::Freq | A::Group | A::Describe => self.aggregate(a),
+            A::Chart => self.chart(),
             A::Profile => self.show_profile = Some(!self.profiling),
             A::GotoColumn => {
                 let Some(g) = self.grid() else { return };
@@ -957,8 +960,22 @@ impl App {
                     return self.act(a);
                 }
                 K::Char('n' | 'q') => return,
+                K::Char('c') if *yes == Action::ForceRun && self.best_saving().is_some() => return self.cheaper(),
                 _ => {}
             },
+            Overlay::Cheaper { sel } => {
+                let n = self.found().and_then(|f| f.list.as_ref()).map_or(0, |l| l.len());
+                match k.code {
+                    K::Down | K::Char('j') | K::Tab => *sel = (*sel + 1).min(n.saturating_sub(1)),
+                    K::Up | K::Char('k') => *sel = sel.saturating_sub(1),
+                    K::Char('q') => return,
+                    K::Enter if n > 0 => {
+                        let i = *sel;
+                        return self.use_saving(i);
+                    }
+                    _ => {}
+                }
+            }
             Overlay::Cell { text, top, .. } => match k.code {
                 K::Down | K::Char('j') => *top += 1,
                 K::Up | K::Char('k') => *top = top.saturating_sub(1),
@@ -1855,6 +1872,9 @@ impl App {
             return;
         };
         let s = g.top();
+        if s.chart.is_some() {
+            return self.chart_key(k);
+        }
         let page = s.page as isize;
         match k.code {
             K::Down | K::Char('j') => s.move_row(1),
@@ -1937,6 +1957,7 @@ impl App {
                 self.prompt(PromptKind::SearchGrid, "Search rows", "Enter, then n / N for next and previous", t);
             }
             K::Char('v') => self.derive(ops::record),
+            K::Char('t') => self.chart(),
             K::Char('F') => self.act(Action::Freq),
             K::Char('A') => self.act(Action::Group),
             K::Char('D') => self.act(Action::Describe),
@@ -1992,6 +2013,9 @@ impl App {
         let Some(g) = self.grid() else { return };
         let s = g.top();
         let Some(r) = s.cur() else { return };
+        if s.chart.is_some() {
+            return self.chart_enter();
+        }
         let by = match &s.kind {
             Kind::Freq(c) => vec![*c],
             Kind::Group(c) => c.clone(),

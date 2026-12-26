@@ -329,6 +329,20 @@ fn perf() {
     time("sort 1M strings", 1, || r.typed("S"));
     r.typed("S");
     time("start a count of 1M rows (runs aside)", 3, || r.typed("Fq"));
+    let f = sales(1_000_000);
+    let s = crate::grid::sheet::Sheet::new("s", crate::grid::sheet::Kind::Data, Arc::new(f));
+    let mut p = crate::grid::chart::suggest(&s).unwrap();
+    time("what to draw of 1M rows", 20, || p = crate::grid::chart::suggest(&s).unwrap());
+    let mut c = None;
+    time("chart of 1M rows (aside)", 3, || c = crate::grid::chart::build(&s, &p));
+    p.split = Some(2);
+    time("chart of 1M rows, split (aside)", 3, || c = crate::grid::chart::build(&s, &p));
+    r.app.grid().unwrap().sheets.push(c.unwrap());
+    time("frame, chart", 200, || {
+        r.typed("h");
+        _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    });
+    r.app.grid().unwrap().sheets.pop();
     time("filter 1M rows and undo", 3, || r.typed("=u"));
 }
 
@@ -487,35 +501,68 @@ fn mouse_reaches_everything() {
     assert_eq!(r.text(), "");
 }
 
+impl Rig {
+    /// Answers the dry runs that try ideas for a cheaper query.
+    fn proven(&mut self, list: Vec<super::saver::Saving>) {
+        let of = self.app.savings.of;
+        self.app.update(Msg::Savings { of, list, sizes: Default::default() });
+    }
+}
+
 #[test]
-fn suggestions_are_proven_before_they_show() {
-    let mut r = Rig::new(140, 40);
+fn cheaper_queries_are_proven_before_they_show() {
+    use super::saver::{Saving, Way};
+    let mut r = Rig::new(200, 40);
     r.typed("select * from shop.orders where day > 1");
     r.dry(10 << 30, vec![]);
     assert!(r.app.next.is_none(), "already filtered");
     r.ctrl('u');
-    r.typed("select * from shop.orders");
+    r.typed("select 1; select * from shop.orders");
     r.dry(10 << 30, vec![]);
-    let key = |r: &mut Rig| r.app.next_key;
     assert!(!r.screen().contains("Ctrl+N "), "hidden until a dry run accepts it");
-    let k = key(&mut r);
-    r.app.update(Msg::NextProof { key: k, bytes: Some(1 << 20) });
-    let s = r.screen();
-    assert!(s.contains("Only the last 7 days") && s.contains("$0.061 → <$0.001"), "{s}");
-    r.ctrl('n');
-    assert_eq!(r.text(), "select * from shop.orders\nwhere day >= timestamp_sub(current_timestamp(), interval 7 day)");
-    // Filters that find nothing, or save nothing, never show.
-    for (was, then) in [(10 << 30, 0), (10 << 30, 10 << 30), (5 << 20, 1 << 20)] {
-        r.ctrl('u');
-        r.app.q().unwrap().ed.set("");
-        r.typed("select * from shop.orders");
-        r.app.next_empty = 0;
-        r.dry(was, vec![]);
-        r.screen();
-        let k = key(&mut r);
-        r.app.update(Msg::NextProof { key: k, bytes: Some(then) });
-        assert!(!r.screen().contains("Only the last"), "{was} to {then}");
+    let s = |days, bytes| Saving { label: format!("Only the last {days} days of orders"), kind: "partition", what: Way::Edit(25..25, format!("\nwhere day >= {days}")), bytes };
+    r.proven(vec![s(30, 400 << 20), s(7, 100 << 20)]);
+    let text = r.screen();
+    assert!(text.contains("Only the last 30 days") && text.contains("10.0 GB → 400 MB") && text.contains("$0.061 → $0.002"), "{text}");
+    // All ideas are a click on the cost away.
+    r.click(MouseButton::Left, &Hit::Do(Action::Cheaper));
+    let text = r.screen();
+    for want in ["Make this query cheaper", "Only the last 7 days", "−96%", "−99%"] {
+        assert!(text.contains(want), "{want}\n{text}");
     }
+    // Text added in front does not move the edit to the wrong place.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    let ed = &mut r.app.q().unwrap().ed;
+    ed.replace(0..0, "-- x\n");
+    ed.go(ed.text().len(), false);
+    r.ctrl('n');
+    assert_eq!(r.text(), "-- x\nselect 1; select * from shop.orders\nwhere day >= 30");
+    // An answer for an older text is dropped, and an empty one shows nothing.
+    r.typed(" ");
+    r.dry(9 << 30, vec![]);
+    let old = (1, 1);
+    r.app.update(Msg::Savings { of: old, list: vec![s(30, 5)], sizes: Default::default() });
+    r.proven(vec![]);
+    assert!(!r.screen().contains("Only the last"));
+    r.app.act(Action::Cheaper);
+    assert!(r.screen().contains("Nothing found that scans less"));
+}
+
+#[test]
+fn an_expensive_query_offers_a_cheaper_one() {
+    use super::saver::{Saving, Way};
+    let mut r = Rig::new(120, 40);
+    r.typed("select * from shop.orders limit 10");
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    r.dry(1 << 40, vec![]);
+    assert!(r.screen().contains("Run this query?"));
+    let t = TableRef::new("p", "shop", "orders");
+    r.proven(vec![Saving { label: "Preview orders instead, for free".into(), kind: "preview", what: Way::Preview(t.clone()), bytes: 0 }]);
+    assert!(r.screen().contains("make it cheaper"));
+    r.typed("c");
+    assert!(r.screen().contains("free"));
+    r.typed("\n");
+    assert!(matches!(&r.app.tab().kind, TabKind::Table(x) if x.r == t && x.page == TablePage::Preview));
 }
 
 #[test]
@@ -621,6 +668,144 @@ fn expensive_slices_ask_twice_and_loaded_rows_are_labelled() {
     assert_eq!(r.app.grid().unwrap().sheets.len(), 2);
     r.typed("qR");
     assert!(r.scope().all);
+}
+
+/// Sales by day and channel, in no particular order.
+fn sales(n: i64) -> Frame {
+    let mut f = Frame::new([("id", Ty::Int), ("day", Ty::Date), ("channel", Ty::String), ("revenue", Ty::Float)].map(|(n, t)| Field::new(n, t)).to_vec());
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+    for k in 0..n {
+        let i = k * 7919 % n;
+        f.cols[0].push_int(i);
+        f.cols[1].push_str(&(start + chrono::Days::new((i % 90) as u64)).to_string());
+        f.cols[2].push_str(["web", "app", "store"][(i % 3) as usize]);
+        f.cols[3].push_float((i % 90) as f64);
+    }
+    f.len = n as usize;
+    f
+}
+
+impl Rig {
+    fn with_sales(w: u16, h: u16) -> Self {
+        let mut r = Self::new(w, h);
+        r.typed("select * from shop.orders");
+        r.dry(10, vec![]);
+        r.key(KeyCode::F(5), KeyModifiers::NONE);
+        let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+        r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: sales(900), total: 900, affected: None }) });
+        r.key(KeyCode::Esc, KeyModifiers::NONE);
+        r
+    }
+}
+
+#[test]
+fn one_key_draws_a_chart_and_every_change_leads_back() {
+    let mut r = Rig::with_sales(130, 40);
+    r.typed("t");
+    let s = r.screen();
+    // The last day holds 10 rows of 89.
+    for want in ["revenue by day", "90 points", "Sat 4 Apr 2026", "890", "Jan", "Mar"] {
+        assert!(s.contains(want), "{want}\n{s}");
+    }
+    r.typed("0");
+    assert!(r.screen().contains("Mon 5 Jan 2026"));
+    r.typed(">");
+    assert!(r.screen().contains("week of 5 Jan 2026  210"), "{}", r.screen());
+    r.typed("s");
+    let s = r.screen();
+    assert!(["● web", "● app", "● store", "split by channel"].iter().all(|w| s.contains(w)), "{s}");
+    // Bars, then other columns.
+    r.typed("t");
+    assert!(r.screen().contains("as a line"));
+    r.typed("a");
+    let s = r.screen();
+    assert!(s.contains("average") && s.contains("as bars"), "averages cannot be stacked\n{s}");
+    r.typed("ssx");
+    let s = r.screen();
+    assert!(s.contains("by channel") && s.contains("store"), "{s}");
+    // The numbers, and back; then the rows behind a bar.
+    r.typed("v");
+    assert!(r.app.grid().unwrap().top().chart.is_none());
+    r.typed("q\n");
+    let g = r.app.grid().unwrap();
+    assert_eq!((g.sheets.len(), g.top().rows.len(), g.top().filters.len()), (1, 300, 1));
+    r.typed("q");
+    assert!(r.app.grid().unwrap().top().chart.is_some(), "back to the chart");
+    r.typed("q");
+    let g = r.app.grid().unwrap();
+    assert_eq!((g.sheets.len(), g.top().rows.len(), g.top().filters.len()), (1, 900, 0));
+    // Another grouping keeps the place, except at the end.
+    r.typed("t");
+    let day = |r: &mut Rig| {
+        let s = r.app.grid().unwrap().top();
+        s.chart.as_ref().unwrap().times[s.row]
+    };
+    r.typed("0llllllllll");
+    let was = day(&mut r);
+    r.typed(">");
+    assert_eq!(day(&mut r), crate::grid::chart::Grain::Week.floor(was));
+    r.typed("q");
+    // On a date, Enter keeps the whole period.
+    r.typed("t0>\n");
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 70);
+}
+
+#[test]
+fn a_chart_works_with_the_mouse_and_in_small_windows() {
+    let mut r = Rig::with_sales(80, 24);
+    r.typed("t");
+    let s = r.screen();
+    assert!(s.contains("m revenue") && s.contains("890"), "{s}");
+    let at = r.app.hits.iter().find(|h| h.1 == Hit::Point(0)).unwrap().0;
+    r.mouse(MouseEventKind::Moved, at.x, at.y + 1);
+    assert!(r.screen().contains("Mon 5 Jan 2026"), "the pointer reads a point");
+    assert_eq!(r.app.grid().unwrap().top().row, 89, "without moving the cursor");
+    r.click(MouseButton::Left, &Hit::Point(0));
+    assert_eq!(r.app.grid().unwrap().top().row, 0);
+    r.screen();
+    r.click(MouseButton::Left, &Hit::Press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(r.screen().contains("revenue by channel"));
+    r.ctrl('k');
+    r.typed("line or bars\n");
+    assert!(r.screen().contains("Lines need a date"));
+    for h in 3..14 {
+        r.term.backend_mut().resize(40, h);
+        r.screen();
+    }
+}
+
+#[test]
+fn a_chart_of_everything_is_added_up_in_bigquery() {
+    let mut r = Rig::with_sales(130, 40);
+    let g = r.app.grid().unwrap();
+    (g.total, g.source) = (9_000_000_000, Some(crate::bq::client::Source::Table(TableRef::new("p", "shop", "orders"))));
+    r.typed("t");
+    assert_eq!(r.scope().title, "revenue by day");
+    r.typed("\n");
+    r.price("select 1", 10);
+    let key = r.app.grid().unwrap().slicing.as_ref().unwrap().key;
+    let mut f = Frame::new([("x_", Ty::Date), ("n_", Ty::Int), ("total_", Ty::Float), ("vals_", Ty::Int), ("low_", Ty::Float), ("high_", Ty::Float)].map(|(n, t)| Field::new(n, t)).to_vec());
+    for (d, n, v) in [("2026-01-05", "10", "100"), ("2026-01-06", "30", "900")] {
+        for (c, v) in f.cols.iter_mut().zip([d, n, v, n, "1", "70"]) {
+            c.push_str(v);
+        }
+        f.len += 1;
+    }
+    let tab = r.app.tab().id;
+    r.app.update(Msg::Sliced { tab, key, res: Ok((JobId::default(), FirstPage { frame: f, total: 2, affected: None })) });
+    r.typed(">");
+    assert!(r.screen().contains("1,000"), "days fold into a week without another query");
+    r.typed("a");
+    assert!(r.screen().contains("25"), "the average of all rows");
+    r.typed("m");
+    assert!(r.screen().contains("added up only these columns"));
+    r.typed("\n");
+    let Some(Overlay::Scope(o)) = &r.app.overlay else { panic!("{}", r.screen()) };
+    assert!(matches!(&o.op, crate::app::slice::Slice::Filter(v) if v[0].col == 1 && v[0].val == "2026-01-05" && v[1].val == "2026-01-12"));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.grid().unwrap().top().chart.is_some());
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().total, 9_000_000_000);
 }
 
 #[test]

@@ -175,9 +175,11 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     if let Some(n) = app.next.as_ref().filter(|n| n.ready && !ai_busy) {
         // The saving is the argument, so it is part of the suggestion.
         let save = match (scanned, n.bytes) {
+            (Some(_), Some(0)) if matches!(n.what, crate::app::next::Do::Save(_)) => String::new(),
             (Some(a), Some(z)) if z < a => {
-                let (a, z) = (util::cost(a, usd), util::cost(z, usd));
-                if util::usd(a) == util::usd(z) { format!("  {} → {}", util::bytes(scanned.unwrap()), util::bytes(n.bytes.unwrap())) } else { format!("  {} → {}", util::usd(a), util::usd(z)) }
+                let (from, to) = (util::usd(util::cost(a, usd)), util::usd(util::cost(z, usd)));
+                let money = if from == to || r.width < 150 { String::new() } else { format!(" · {from} → {to}") };
+                format!("  {} → {}{money}", util::bytes(a), util::bytes(z))
             }
             _ => String::new(),
         };
@@ -227,7 +229,9 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
             let approx = if d.precise { "" } else { "~" };
             let cost = format!(" {approx}{} ", util::usd(c));
             let size = format!(" {approx}{}", util::bytes(d.bytes));
+            let from = x;
             let mut x = runs(b, x, r.y, right, &[(&cost, t.bold(t.bg).bg(col)), (&size, t.s(t.text))]);
+            let chip = Rect { x: from, y: r.y, width: x - from, height: 1 };
             let st = d.statement.to_lowercase().replace('_', " ");
             if d.statement != "SELECT" && !st.is_empty() {
                 x = runs(b, x, r.y, right, &[("  ", Style::new()), (&st, t.bold(t.warn))]);
@@ -250,6 +254,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
                     put_right(b, x + 2, right, r.y, &s, t.s(t.dim));
                 }
             }
+            app.hits.push((chip, Hit::Do(Action::Cheaper)));
             return;
         }
     }

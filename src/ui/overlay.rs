@@ -39,6 +39,64 @@ fn field(b: &mut Buffer, r: Rect, t: &Theme, i: &Input, on: bool) -> (u16, u16) 
     (r.x + (before - skip.min(before)) as u16, r.y)
 }
 
+/// The ideas that lower the cost, with what each of them would scan.
+fn cheaper(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, sel: &mut usize) {
+    let usd = app.cfg.usd_per_tib;
+    let was = app.q().and_then(|q| if let crate::app::state::Dry::Ok(d) = &q.dry { Some(d.bytes) } else { None }).unwrap_or(0);
+    let Some(f) = app.found() else { return };
+    let w = 92.min(area.width.saturating_sub(4));
+    let inner = w.saturating_sub(4);
+    let list = f.list.as_deref();
+    let notes: Vec<String> = f.notes.iter().flat_map(|n| wrap(n, inner as usize)).collect();
+    let n = list.map_or(1, |l| l.len().max(1)) as u16;
+    let r = card(b, area, t, w, 6 + n + if notes.is_empty() { 0 } else { notes.len() as u16 + 1 });
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let mut hits = vec![(r, Hit::Card)];
+    let e = put(b, x, r.y + 1, inner, "Make this query cheaper", t.bold(t.text));
+    put_right(b, e, right, r.y + 1, &format!("now {} · {}", util::bytes(was), util::usd(util::cost(was, usd))), t.s(t.warn));
+    let y = r.y + 3;
+    match list {
+        None => _ = runs(b, x, y, right, &[(spin(), t.s(t.accent)), (" trying ideas with free dry runs", t.s(t.dim))]),
+        Some([]) => _ = put(b, x, y, inner, "Nothing found that scans less", t.s(t.dim)),
+        Some(l) => {
+            *sel = (*sel).min(l.len() - 1);
+            for (i, s) in l.iter().enumerate() {
+                let line = Rect { x: r.x + 1, y: y + i as u16, width: r.width - 2, height: 1 };
+                if i == *sel {
+                    fill(b, line, t.sel);
+                }
+                let less = if was > 0 { 100.0 - s.bytes as f64 / was as f64 * 100.0 } else { 0.0 };
+                let size = if s.bytes == 0 { "free".to_string() } else { format!("{} · {}", util::bytes(s.bytes), util::usd(util::cost(s.bytes, usd))) };
+                // Never "100%" while something is still read.
+                let gain = format!("−{:.0}%", less.floor());
+                let from = right.saturating_sub(width(&gain) as u16);
+                put(b, from, line.y, right - from, &gain, t.bold(t.good));
+                let end = right.saturating_sub(6);
+                let at = end.saturating_sub(width(&size) as u16);
+                put(b, at, line.y, end - at, &size, t.s(t.text));
+                let room = at.saturating_sub(x + 2);
+                put(b, x, line.y, room, &util::fit(&s.label, room as usize), t.s(t.text));
+                hits.push((line, Hit::PickItem(i)));
+            }
+        }
+    }
+    for (i, l) in notes.iter().enumerate() {
+        put(b, x, y + n + 1 + i as u16, inner, l, t.s(t.dim));
+    }
+    let some = list.is_some_and(|l| !l.is_empty());
+    let foot = r.bottom() - 2;
+    let mut cx = x;
+    if some {
+        hits.push((Rect { x, y: foot, width: 9, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+        cx = runs(b, x, foot, right, &[("Enter", t.s(t.accent)), (" use it   ", t.s(t.dim))]);
+    }
+    cx = runs(b, cx, foot, right, &[("Esc", t.s(t.accent)), (" close", t.s(t.dim))]);
+    if some && inner > 70 {
+        put_right(b, cx + 2, right, foot, "each confirmed by a free dry run", t.s(t.faint));
+    }
+    app.hits.extend(hits);
+}
+
 /// Which columns name a row and which are compared, with the price of it all.
 fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::app::versus::Versus) {
     use crate::grid::join::Role;
@@ -277,14 +335,26 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
             None
         }
-        Overlay::Confirm { title, body, .. } => {
-            let lines: Vec<String> = body.iter().flat_map(|l| wrap(l, 56)).collect();
+        Overlay::Cheaper { sel } => {
+            cheaper(b, area, app, &t, sel);
+            None
+        }
+        Overlay::Confirm { title, body, yes } => {
+            let mut lines: Vec<String> = body.iter().flat_map(|l| wrap(l, 56)).collect();
+            // The answer to "is it worth that much" may be that it need not be.
+            let tip = app.best_saving().filter(|_| *yes == crate::app::action::Action::ForceRun).and_then(|i| app.found()?.list.as_ref()?.get(i)).map(|s| if s.bytes == 0 { s.label.clone() } else { format!("{}: {}", s.label, util::bytes(s.bytes)) });
+            let tips = lines.len()..lines.len() + tip.as_ref().map_or(0, |t| 1 + wrap(t, 56).len());
+            lines.extend(tip.iter().flat_map(|t| [String::new()].into_iter().chain(wrap(t, 56))));
             let r = card(b, area, &t, 62, lines.len() as u16 + 5);
             put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.warn));
             for (i, l) in lines.iter().enumerate() {
-                put(b, r.x + 2, r.y + 2 + i as u16, r.width - 4, l, t.s(t.text));
+                put(b, r.x + 2, r.y + 2 + i as u16, r.width - 4, l, t.s(if tips.contains(&i) { t.good } else { t.text }));
             }
             app.hits.push((r, Hit::Card));
+            if tip.is_some() {
+                app.hits.push((Rect { x: r.x + 32, y: r.bottom() - 2, width: 20, height: 1 }, Hit::Press(KeyCode::Char('c'), KeyModifiers::NONE)));
+                runs(b, r.x + 32, r.bottom() - 2, r.right(), &[(" c ", t.bold(t.bg).bg(t.good)), (" make it cheaper", t.s(t.dim))]);
+            }
             app.hits.push((Rect { x: r.x + 2, y: r.bottom() - 2, width: 14, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             app.hits.push((Rect { x: r.x + 18, y: r.bottom() - 2, width: 12, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
             runs(b, r.x + 2, r.bottom() - 2, r.right(), &[(" Enter ", t.bold(t.bg).bg(t.warn)), (" run it   ", t.s(t.dim)), (" Esc ", t.s(t.text).bg(t.panel)), (" cancel", t.s(t.dim))]);

@@ -179,6 +179,8 @@ impl App {
             let real = self.cat.tables.get(&(t.project.clone(), t.dataset.clone())).is_some_and(|v| v.iter().any(|x| x.id == t.table));
             if real {
                 self.fetch_table(&t, false);
+            } else if t.table.ends_with('*') && !self.cat.tables.contains_key(&(t.project.clone(), t.dataset.clone())) {
+                self.fetch_tables(&t.project, &t.dataset);
             }
         }
     }

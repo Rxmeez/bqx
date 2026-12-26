@@ -32,11 +32,14 @@ pub enum Do {
     /// Opens a past query.
     Open(String),
     Freq(String),
+    /// One of `App::savings`.
+    Save(usize),
 }
 
 impl App {
     /// Recomputes the suggestion when the situation changed.
     pub(super) fn think(&mut self) {
+        self.save_money();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let id = self.tab().id;
         if let Some(q) = self.q() {
@@ -45,6 +48,8 @@ impl App {
         } else {
             id.hash(&mut h);
         }
+        // The ideas for a lower cost arrive after the cost.
+        self.found().map(|s| (s.of, s.list.is_some())).hash(&mut h);
         // History may arrive after the start screen is up.
         self.history.first().map(|x| x.at).hash(&mut h);
         let key = h.finish();
@@ -78,15 +83,6 @@ impl App {
         if key != self.next_key {
             return;
         }
-        // A filter that matches nothing, or saves nothing, is no advice.
-        let before = self.q().and_then(|q| if let Dry::Ok(d) = &q.dry { Some((d.bytes, q.dry_key)) } else { None });
-        if let (Some(b), Some((was, dry))) = (bytes, before)
-            && (b == 0 || b >= was)
-        {
-            self.next_empty = dry;
-            self.next = self.guess();
-            return;
-        }
         match (bytes, &mut self.next) {
             (Some(b), Some(n)) => {
                 n.bytes = Some(b);
@@ -102,7 +98,7 @@ impl App {
     }
 
     /// Remembers, on this machine only, whether a kind of advice is taken.
-    fn learn(&self, kind: &str, taken: bool) {
+    pub(super) fn learn(&self, kind: &str, taken: bool) {
         let (yes, all) = self.taste(kind);
         self.store.set(&format!("next:{kind}"), &format!("{} {}", yes + u32::from(taken), all + 1));
     }
@@ -114,7 +110,7 @@ impl App {
     }
 
     /// Advice nobody takes stops appearing.
-    fn wanted(&self, kind: &str) -> bool {
+    pub(super) fn wanted(&self, kind: &str) -> bool {
         let (yes, all) = self.taste(kind);
         yes > 0 || all < 20
     }
@@ -153,16 +149,21 @@ impl App {
                 {
                     return edit("table", format!("Did you mean {}", n.1), n.0, n.1);
                 }
-                self.ai_fix()
-            }
-            Dry::Ok(d) => {
-                if d.statement == "SELECT"
-                    && d.bytes > MIN_BILL
-                    && self.next_empty != q.dry_key
-                    && self.wanted("partition")
-                    && let Some((label, r, s)) = self.partition_edit(&d.tables)
+                // Some tables refuse to be read without a filter on their partitions.
+                if m.contains("without a filter over column")
+                    && let Some((label, r, s)) = self.required_filter()
                 {
                     return edit("partition", label, r, s);
+                }
+                self.ai_fix()
+            }
+            Dry::Ok(_) => {
+                if let Some(s) = self.found() {
+                    // Another suggestion now would only be replaced in a moment.
+                    let list = s.list.as_ref()?;
+                    if let Some(i) = self.best_saving() {
+                        return Some(Next { label: list[i].label.clone(), what: Do::Save(i), bytes: Some(list[i].bytes), ready: true, kind: list[i].kind, since: Instant::now() });
+                    }
                 }
                 if text.lines().any(|l| l.len() > 160) && self.wanted("layout") {
                     return now("layout", "Lay this query out".into(), Do::Act(Action::Format));
@@ -202,23 +203,15 @@ impl App {
         (best.0 <= 1 + bad.table.len() / 4).then(|| (k.start..k.end, word.replace(&bad.table, best.1)))
     }
 
-    /// Adds a filter on the newest partitions to a table read in full.
-    fn partition_edit(&self, tables: &[TableRef]) -> Option<(String, Range<usize>, String)> {
+    /// Adds the filter that a table insists on.
+    fn required_filter(&self) -> Option<(String, Range<usize>, String)> {
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
-        let text = q.ed.text();
-        let low = q.statement_text().to_lowercase();
-        let after = low.split_once("where").map_or("", |x| x.1);
-        let c = Ctx::new(text, q.ed.toks(), q.ed.statement(), &self.project);
-        tables.iter().find_map(|t| {
-            let i = self.cat.infos.get(t)?;
-            let (col, _) = i.partition.as_ref()?;
-            if after.contains(&col.to_lowercase()) || i.bytes == 0 {
-                return None;
-            }
+        let c = Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &self.project);
+        c.tables().iter().find_map(|t| {
+            let i = self.cat.infos.get(t).filter(|i| i.require_filter)?;
             let (cond, days) = recent(i)?;
             let (r, s) = add_where(&c, t, &cond)?;
-            let which = if stale(i, days) { "newest" } else { "last" };
-            Some((format!("Only the {which} {days} days of {}", t.table), r, s))
+            Some((format!("{} needs a filter: the {} {days} days", t.table, if stale(i, days) { "newest" } else { "last" }), r, s))
         })
     }
 
@@ -226,7 +219,9 @@ impl App {
         let Some(n) = self.next.take().filter(|n| n.ready) else {
             return self.toast(Tone::Info, "No suggestion right now");
         };
-        self.learn(n.kind, true);
+        if !matches!(n.what, Do::Save(_)) {
+            self.learn(n.kind, true);
+        }
         match n.what {
             Do::Edit(r, s) => {
                 if let Some(q) = self.q() {
@@ -237,6 +232,7 @@ impl App {
                 }
             }
             Do::Act(a) => self.act(a),
+            Do::Save(i) => self.use_saving(i),
             Do::Open(sql) => {
                 if self.q().is_some_and(|q| q.ed.text().trim().is_empty()) {
                     self.q().unwrap().ed.set(&sql);
@@ -259,16 +255,22 @@ impl App {
 
 /// Whether nothing was written for longer than `days`, so that a filter
 /// counting back from today would find nothing.
-fn stale(i: &TableInfo, days: u32) -> bool {
+pub(super) fn stale(i: &TableInfo, days: u32) -> bool {
     i.modified > 0 && util::now_ms() - i.modified > i64::from(days) * 86_400_000
 }
 
 /// `column >= <recent>` for a time-partitioned table, and the days it covers.
 /// Counts back from the last change when the table is no longer written to.
 pub fn recent(i: &TableInfo) -> Option<(String, u32)> {
-    let (c, g) = i.partition.as_ref()?;
-    let ty = i.fields.iter().find(|f| f.name == *c).map_or(Ty::Timestamp, |f| f.ty);
+    let (_, g) = i.partition.as_ref()?;
     let days = if g == "MONTH" || g == "YEAR" { 90 } else { 7 };
+    recent_days(i, days).map(|c| (c, days))
+}
+
+/// The same for a given number of days.
+pub(super) fn recent_days(i: &TableInfo, days: u32) -> Option<String> {
+    let (c, _) = i.partition.as_ref()?;
+    let ty = i.fields.iter().find(|f| f.name == *c).map_or(Ty::Timestamp, |f| f.ty);
     let (f, now) = match ty {
         Ty::Date => ("DATE", "DATE"),
         Ty::Datetime => ("DATETIME", "DATETIME"),
@@ -277,13 +279,13 @@ pub fn recent(i: &TableInfo) -> Option<(String, u32)> {
     };
     if stale(i, days) {
         let day = chrono::DateTime::from_timestamp_millis(i.modified - i64::from(days) * 86_400_000)?.format("%Y-%m-%d");
-        return Some((format!("{c} >= {f} '{day}'"), days));
+        return Some(format!("{c} >= {f} '{day}'"));
     }
-    Some((format!("{c} >= {f}_SUB(CURRENT_{now}(), INTERVAL {days} DAY)"), days))
+    Some(format!("{c} >= {f}_SUB(CURRENT_{now}(), INTERVAL {days} DAY)"))
 }
 
 /// ANDs `cond` into the query block that reads `t`, creating WHERE if needed.
-fn add_where(c: &Ctx, t: &TableRef, cond: &str) -> Option<(Range<usize>, String)> {
+pub(super) fn add_where(c: &Ctx, t: &TableRef, cond: &str) -> Option<(Range<usize>, String)> {
     let n = c.toks.len();
     let mut blocks = vec![0..n];
     blocks.extend((0..n).filter(|&i| c.is(i, "(")).map(|i| i + 1..c.close(i)));

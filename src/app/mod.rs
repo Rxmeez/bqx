@@ -1,11 +1,13 @@
 //! Application state and the single-threaded update loop. Background tasks run
 //! on tokio and report back through `Msg`; nothing here ever blocks on I/O.
 pub mod action;
+pub mod chart;
 pub mod compare;
 pub mod keys;
 pub mod mouse;
 pub mod next;
 pub mod overlay;
+pub mod saver;
 pub mod slice;
 pub mod state;
 pub mod versus;
@@ -59,6 +61,8 @@ pub enum Msg {
     Models(Vec<String>),
     AiText { tab: u64, text: String },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
+    /// Ideas for a cheaper query that dry runs confirmed.
+    Savings { of: (u64, usize), list: Vec<saver::Saving>, sizes: HashMap<TableRef, Vec<(String, u64)>> },
     /// Columns or price of a comparison made by BigQuery.
     Versus { key: u64, res: versus::VersusMsg },
     /// Two results compared, and whether loading the rest of one failed.
@@ -112,7 +116,9 @@ pub struct App {
     pub profiling: bool,
     pub show_columns: bool,
     /// Statement for which a partition filter turned out to be useless.
-    next_empty: u64,
+    /// Ways to make the current query cheaper, and what single columns weigh.
+    pub savings: saver::Savings,
+    col_bytes: HashMap<TableRef, Vec<(String, u64)>>,
     /// Share of the height given to the editor, in percent.
     pub split: u16,
     /// The user dragged the divider, so automatic sizing stays out of the way.
@@ -200,7 +206,8 @@ impl App {
             show_profile: None,
             profiling: false,
             show_columns: true,
-            next_empty: 0,
+            savings: Default::default(),
+            col_bytes: HashMap::new(),
             split: 45,
             split_set: false,
             explorer_w: None,
@@ -662,6 +669,7 @@ impl App {
         let pricing = match &self.overlay {
             Some(overlay::Overlay::Scope(s)) => s.price.is_none(),
             Some(overlay::Overlay::Versus(v)) => v.price.is_none(),
+            Some(overlay::Overlay::Cheaper { .. }) => self.savings.list.is_none(),
             _ => false,
         };
         let busy = pricing || self.ai_busy.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
@@ -812,6 +820,12 @@ impl App {
                 }
             }
             Msg::Dry { tab, key, offset, res } => {
+                // Behind a view lie tables whose partitions matter for the cost.
+                if let Ok(d) = &res
+                    && d.bytes > next::MIN_BILL
+                {
+                    d.tables.iter().take(10).for_each(|t| self.fetch_table(t, false));
+                }
                 let Some(q) = self.q_by(tab).filter(|q| q.dry_key == key) else { return };
                 q.dry = match res {
                     Ok(d) => {
@@ -1012,6 +1026,7 @@ impl App {
             Msg::SliceJob { tab, key, job } => self.slice_job(tab, key, job),
             Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
             Msg::Derived { tab, id, sheet } => self.derived(tab, id, sheet),
+            Msg::Savings { of, list, sizes } => self.saved(of, list, sizes),
             Msg::Versus { key, res } => self.versus_answer(key, res),
             Msg::Compared { tab, id, res, failed } => self.compared(tab, id, res, failed),
             Msg::NextProof { key, bytes } => self.next_proof(key, bytes),

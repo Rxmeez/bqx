@@ -32,6 +32,8 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/slice.rs`, `src/grid/remote.rs` | grid operations on data that stays in BigQuery |
 | `src/app/compare.rs`, `src/grid/diff.rs` | comparing two results; earlier results of a tab (`QueryTab::past`) |
 | `src/app/versus.rs`, `src/grid/join.rs` | comparing two queries inside BigQuery: dialog, SQL, reading the answer |
+| `src/app/saver.rs` | ways to make a query cheaper, each proven by a dry run; feeds `Ctrl+N`, the cost chip and the confirm dialog |
+| `src/app/chart.rs`, `src/grid/chart.rs`, `src/ui/chart.rs` | charts: keys, the maths, the drawing |
 | `src/app/web.rs` | links to the Google Cloud console |
 | `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
 | `src/app/state.rs`, `overlay.rs` | tabs, result grids, pickers, dialogs |
@@ -68,6 +70,11 @@ and leave the code simpler than you found it. Keep this file true.
 - Visual block has no single range: use `Editor::block`, not `selection`.
 - A comparison is one sheet with every column twice (`Diff::twin`); switching sides swaps `ColView::src`. Filters and sorts keep the copy they were made on. Loop over `Sheet::cols`, not `frame.fields`, or both copies show.
 - `join::adopt` recognises a comparison by its first three comment lines and its column order; change `join::sql` and `adopt` together. Both queries reading one table cost one scan, and so does using the CTE twice (checked with dry runs).
+- A chart is a sheet with `Sheet::chart` set, one row for each point, built from the sheet below it, or from `Chart::data` when BigQuery added up the rows (`Remote::chart`, `Spec::rows`). Never sort or filter it: drawing relies on the order of `Chart::times`.
+- `Theme::series` was checked for colour blindness against every theme. Do not change a colour or the order by eye.
+- `Savings::of` decides when ideas are tried again. It must not change while unrelated datasets load, or the dry runs start over forever. Dry runs over hundreds of daily tables take seconds each.
+- In `order by`, BigQuery reads a name as the output column first: `sum(x)` of a column called `x` that is itself a sum fails.
+- Never press run on an expensive query in a test script, not even to see the confirmation; `e2e.rs` covers that dialog.
 - Take a result off the screen with `QueryTab::retire`, never `grid = None`, so that it can be compared later.
 - Counts, groups and describe of 100,000 rows or more run aside (`derive_big`); the answer is dropped if the sheet changed.
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.

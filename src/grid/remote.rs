@@ -161,6 +161,35 @@ impl Remote {
         format!("select\n  {}\n{}\ngroup by {}\norder by {} desc\nlimit {TOP}", out.join(",\n  "), self.filtered(table), keys.join(", "), by.len() + 1)
     }
 
+    /// Rows, sum, count, lowest and highest value for each point of a chart.
+    /// Fine enough to be grouped further here, without asking again.
+    pub fn chart(&self, table: &str, x: &Field, y: Option<&Field>, split: Option<&Field>, time: bool) -> String {
+        let p = path(x);
+        let at = match x.ty {
+            Ty::Timestamp => format!("timestamp_trunc({p}, hour)"),
+            Ty::Datetime => format!("datetime_trunc({p}, hour)"),
+            _ if scalar(x) => p,
+            _ => text(x),
+        };
+        let v = y.map_or("1".into(), path);
+        let part = split.map_or(String::new(), |s| format!("ifnull({}, 'null') as part_,\n  ", text(s)));
+        let points = format!(
+            "select {at} as x_,\n  {part}count(*) as n_, cast(sum({v}) as float64) as total_, count({v}) as vals_,\n  cast(min({v}) as float64) as low_, cast(max({v}) as float64) as high_\n{}\ngroup by {}",
+            self.filtered(table),
+            if split.is_some() { "1, 2" } else { "1" }
+        );
+        if split.is_none() {
+            return format!("{points}\norder by {}\nlimit {TOP}", if time { "1" } else { "abs(total_) desc" });
+        }
+        // Without its table, `total_` in the order means the sum above it.
+        // Only the five largest parts get a colour, so the others are added up.
+        let order = if time { "1" } else { "sum(abs(sum(ranked.total_))) over (partition by x_) desc" };
+        format!(
+            "with points as (\n  {}\n), sized as (\n  select *, sum(abs(total_)) over (partition by part_) as size_\n  from points\n), ranked as (\n  select *, dense_rank() over (order by size_ desc, part_) as rank_\n  from sized\n)\nselect x_, if(rank_ <= 5, part_, 'other') as part_,\n  sum(n_) as n_, sum(total_) as total_, sum(vals_) as vals_, min(low_) as low_, max(high_) as high_\nfrom ranked\ngroup by 1, 2\norder by {order}\nlimit {TOP}",
+            points.replace('\n', "\n  ")
+        )
+    }
+
     /// One pass over the table, then one row per column.
     pub fn describe(&self, table: &str, cols: &[&Field]) -> String {
         let (mut agg, mut out) = (vec!["count(*) as n".to_string()], vec![]);
@@ -219,5 +248,10 @@ mod tests {
         assert!(r.rows("t", None, false).ends_with("order by `a` desc\nlimit 100000"));
         assert!(r.group("t", &[&b], &[&a]).contains("group by 1\norder by 2 desc"));
         assert!(r.freq("t", &Field::new("count", Ty::Int)).contains("`count` as `count_`"));
+        let (d, n) = (Field::new("ts", Ty::Timestamp), Field::new("n", Ty::Numeric));
+        let q = r.chart("t", &d, Some(&n), None, true);
+        assert!(q.contains("timestamp_trunc(`ts`, hour) as x_") && q.contains("where `a` > 1") && q.contains("order by 1"));
+        let q = r.chart("t", &b, None, Some(&a), false);
+        assert!(q.contains("sum(1)") && q.contains("ifnull(cast(`a` as string), 'null') as part_") && q.contains("rank_ <= 5") && q.contains("sum(ranked.total_)"));
     }
 }

@@ -163,6 +163,8 @@ pub struct Sheet {
     expanded: Vec<(usize, usize, usize)>,
     /// Two results lined up, with one of them on screen.
     pub diff: Option<super::diff::Diff>,
+    /// Drawn as a chart, one row for each point.
+    pub chart: Option<Box<super::chart::Chart>>,
 }
 
 const MAX_W: u16 = 40;
@@ -189,6 +191,7 @@ impl Sheet {
             page: 20,
             expanded: vec![],
             diff: None,
+            chart: None,
         };
         s.autosize();
         s

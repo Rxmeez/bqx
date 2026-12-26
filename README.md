@@ -52,11 +52,42 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 | `Ctrl+L` | describe a query or a change in plain words |
 
 In results: `s`/`S` sort, `f` filter, `=`/`-` keep or drop a value, `F` frequency,
-`A` group, `D` describe, `i` column profile, `P` pin, `V` select rows, `C` compare with the last run, `Enter` inspect
+`A` group, `D` describe, `t` chart, `i` column profile, `P` pin, `V` select rows, `C` compare with the last run, `Enter` inspect
 or drill in, `q` undoes the last step, `p` query plan, `e` export to CSV, Parquet or JSON lines.
 
 Wide windows show the columns of the tables in your query beside it: click one to
 insert it, `Space u s` hides them. Long lines wrap; `gj` and `gk` move by screen row.
+
+## Cheaper queries
+
+The cost of a query is under it as you type. When there is a way to scan less, it is there too:
+`Only the last 30 days of orders  12.0 GB → 400 MB`, and `Ctrl+N` applies it. Every idea has been
+tried with a free dry run, so the saving is real. A click on the cost, or `Space q $`, lists all
+of them:
+
+- only the newest partitions or daily tables, also behind a view;
+- leaving out the columns that make up most of the table;
+- the free preview, for a plain look at a table.
+
+These change what the query returns, so nothing is applied unasked. The question before an
+expensive query shows the best idea as well: `c` opens the list.
+
+## Charts
+
+`t` in a result draws it: a line over time, or bars by category. The cursor and the pinned columns
+decide what is drawn; without them it is the first date and the first number. The pointer or `h`
+and `l` read the values.
+
+| Key | Does |
+|---|---|
+| `m` / `a` | next measure / sum, average, lowest, highest |
+| `x` / `s` | another column along the axis / split into colours |
+| `<` / `>` | finer / coarser time, from minutes to years |
+| `t` / `v` | line or bars / the numbers as a table |
+| `Enter` / `q` | the rows behind a point / back |
+
+Averages and rates are averaged rather than added up. A first or last period that the data only
+partly covers is faint. Rows that are not all loaded are added up in BigQuery, after showing the price.
 
 ## What changed?
 

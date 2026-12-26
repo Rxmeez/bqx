@@ -304,6 +304,8 @@ pub enum Hit {
     ResultsPane,
     GridCell(usize, usize),
     GridHead(usize),
+    /// A point of a chart.
+    Point(usize),
     /// Right edge of a column heading.
     HeadEdge(usize),
     /// Shows only the rows that were added, removed or changed.
@@ -344,6 +346,14 @@ pub enum Pane {
 }
 
 impl TabKind {
+    pub fn grid(&self) -> Option<&Grid> {
+        match self {
+            Self::Query(q) => q.grid.as_ref(),
+            Self::Table(t) => t.grid.as_ref(),
+            Self::File(g) | Self::Catalog(g) => Some(g),
+            Self::Jobs(_) => None,
+        }
+    }
     #[cfg(test)]
     pub fn query(&self) -> Option<&QueryTab> {
         match self {

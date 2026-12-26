@@ -236,6 +236,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if g.sheets.len() > 1 && g.top().diff.is_some() {
         path.pop();
     }
+    if g.top().chart.is_some() && !g.busy() {
+        let n = g.top().frame.len;
+        facts = facts.replacen(&format!("{} row", util::count(n as u64)), &format!("{} point", util::count(n as u64)), 1);
+    }
     let partial = g.loaded_only && !g.whole() && g.sheets.len() == 1;
     let busy = g.slicing.is_some();
     let s = g.top();
@@ -306,6 +310,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         put(b, cx, r.y, right.saturating_sub(cx), &format!("{} selected", util::count(s.selected.len() as u64)), t.s(t.good));
     }
     let mut body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
+    if g.top().chart.is_some() {
+        app.hits.extend(chips);
+        return super::chart::draw(b, body, app, focused);
+    }
     let s = g.top();
     // Unasked, the profile only takes space nothing else uses.
     let taken: usize = s.visible().iter().map(|&i| s.cols[i].width as usize + 2).sum();

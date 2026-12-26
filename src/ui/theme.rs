@@ -26,7 +26,13 @@ pub struct Theme {
     pub string: Color,
     pub num: Color,
     pub comment: Color,
+    /// Lines and bars of a chart, always in this order. Neighbours can be told
+    /// apart with any kind of colour vision (checked, so do not adjust by eye).
+    pub series: [Color; 6],
 }
+
+const DARK: [u32; 6] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23];
+const LIGHT: [u32; 6] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17];
 
 pub const NAMES: &[&str] = &["midnight", "mocha", "tokyo", "ember", "forest", "daylight"];
 
@@ -56,6 +62,7 @@ const fn t(s: [u32; 6], x: [u32; 3], a: [u32; 2], g: [u32; 3], y: [u32; 6]) -> T
         string: c(y[3]),
         num: c(y[4]),
         comment: c(y[5]),
+        series: [c(DARK[0]), c(DARK[1]), c(DARK[2]), c(DARK[3]), c(DARK[4]), c(DARK[5])],
     }
 }
 
@@ -105,6 +112,9 @@ impl Theme {
                 [0xa78bfa, 0x67b7ff, 0x5eead4, 0x8fdca0, 0xffab70, 0x5c6684],
             ),
         };
+        if n == "daylight" {
+            th.series = LIGHT.map(c);
+        }
         if !truecolor() {
             th.each(|c| *c = to_256(*c));
         }
@@ -119,6 +129,7 @@ impl Theme {
         ] {
             f(c);
         }
+        self.series.iter_mut().for_each(f);
     }
 
     pub fn s(&self, fg: Color) -> Style {

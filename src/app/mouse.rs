@@ -129,7 +129,7 @@ impl App {
                 Some((_, Hit::PickItem(i))) => {
                     match &mut self.overlay {
                         Some(Overlay::Picker(p)) => p.sel = i,
-                        Some(Overlay::Menu { sel, .. }) => *sel = i,
+                        Some(Overlay::Menu { sel, .. } | Overlay::Cheaper { sel }) => *sel = i,
                         _ => {}
                     }
                     self.overlay_key(KeyEvent::from(K::Enter));
@@ -232,6 +232,15 @@ impl App {
                     }
                     (s.row, s.col) = (row, col);
                     s.extend_visual();
+                    if twice {
+                        return self.grid_enter();
+                    }
+                }
+            }
+            Hit::Point(i) => {
+                self.focus = Focus::Results;
+                if let Some(g) = self.grid() {
+                    g.top().row = i;
                     if twice {
                         return self.grid_enter();
                     }
@@ -388,7 +397,22 @@ impl App {
                 if self.browsed().is_some() {
                     v.extend([("Open table", 'l', MenuDo::Key('\n')), ("Open in web console", 'o', Act(Action::WebConsole))]);
                 }
-                if let Some(g) = self.grid() {
+                if self.grid().is_some_and(|g| g.top().chart.is_some()) {
+                    let row = self.grid().map_or(0, |g| g.top().row);
+                    want = Some(Hit::Point(row));
+                    v.extend([
+                        ("Rows behind this point", 'l', MenuDo::Key('\n')),
+                        ("Next measure", 'm', Key('m')),
+                        ("Sum, average, lowest, highest", 'a', Key('a')),
+                        ("Along another column", 'x', Key('x')),
+                        ("Split by a column", 's', Key('s')),
+                        ("Line or bars", 't', Key('t')),
+                        ("Show the numbers", 'v', Key('v')),
+                        ("Copy value", 'y', Key('y')),
+                        ("Export…", 'e', Key('e')),
+                        ("Back", 'q', Key('q')),
+                    ]);
+                } else if let Some(g) = self.grid() {
                     let s = g.top();
                     want = Some(Hit::GridCell(s.row, s.col));
                     v.extend([
@@ -399,6 +423,7 @@ impl App {
                         ("Sort descending", 'S', Key('S')),
                         ("Count values", 'F', Key('F')),
                         ("Group by this column", 'A', Key('A')),
+                        ("Draw a chart", 't', Key('t')),
                         ("Pin column", 'P', Key('P')),
                         ("Hide column", 'x', Key('x')),
                         ("View row", 'v', Key('v')),

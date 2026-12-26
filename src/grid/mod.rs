@@ -1,4 +1,5 @@
 //! Columnar result data and the VisiData-style sheets built on top of it.
+pub mod chart;
 pub mod diff;
 pub mod frame;
 pub mod join;

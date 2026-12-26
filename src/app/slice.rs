@@ -6,6 +6,7 @@ use super::state::*;
 use super::{Action, App, FIRST_PAGE, Msg, Tone};
 use crate::bq::client::{FirstPage, Source};
 use crate::bq::types::*;
+use crate::grid::chart::{self, Spec};
 use crate::grid::ops;
 use crate::grid::remote::{self, Remote};
 use crate::grid::sheet::{Filter, Kind, Sheet};
@@ -22,6 +23,7 @@ pub enum Slice {
     Freq,
     Group,
     Describe,
+    Chart(Box<Spec>),
     /// Repeats the filters and sorts already on screen over every row.
     Again,
 }
@@ -51,11 +53,14 @@ pub struct Slicing {
     pub cancel: bool,
     pub what: String,
     child: (Remote, String, Kind, bool),
+    chart: Option<Box<Spec>>,
 }
 
 /// Loading this many rows takes a moment and is free, so nobody is asked.
 const QUICK_ROWS: u64 = 300_000;
 const QUICK_BYTES: u64 = 150 << 20;
+/// Work on more rows than this happens on another thread.
+pub(super) const BIG: usize = 100_000;
 
 pub fn quick(per_row: u64, total: u64) -> bool {
     total <= QUICK_ROWS && per_row * total <= QUICK_BYTES
@@ -100,14 +105,14 @@ impl App {
             Slice::Freq => self.derive_big(ops::freq),
             Slice::Group => self.derive_big(ops::group),
             Slice::Describe => self.derive_big(|s| Some(ops::describe(s))),
+            Slice::Chart(p) => self.derive_big(move |s| chart::build(s, &p)),
             Slice::Again => s.rebuild(),
         }
     }
 
     /// Derives a sheet, on another thread when there are many rows. Any step
     /// taken in the meantime makes the answer stale.
-    fn derive_big(&mut self, f: fn(&Sheet) -> Option<Sheet>) {
-        const BIG: usize = 100_000;
+    fn derive_big(&mut self, f: impl Fn(&Sheet) -> Option<Sheet> + Send + 'static) {
         let id = self.id();
         let tab = self.tab().id;
         let Some(g) = self.grid() else { return };
@@ -128,7 +133,7 @@ impl App {
         let Some(g) = self.tab_grid(tab) else { return };
         let Some(a) = g.counting.take_if(|a| a.id == id) else { return };
         if let Some(s) = sheet.filter(|_| g.sheets.len() == a.depth && Some(g.top().version) == a.version) {
-            g.sheets.push(*s);
+            if g.top().chart.is_some() && s.chart.is_some() { super::chart::swap(g.top(), *s) } else { g.sheets.push(*s) }
         }
     }
 
@@ -232,20 +237,27 @@ impl App {
         let Some(g) = self.grid() else { return };
         let (remote, title, kind) = plan(g, op);
         let cut = kind == Kind::Data && sql.ends_with(&format!("\nlimit {}", remote::TOP));
-        g.slicing = Some(Slicing { key, since: Instant::now(), job: None, cancel: false, what: title.clone(), child: (remote, title, kind, cut) });
+        g.slicing = Some(Slicing { key, since: Instant::now(), job: None, cancel: false, what: title.clone(), child: (remote, title, kind, cut), chart: if let Slice::Chart(p) = op { Some(p.clone()) } else { None } });
+        let whole = matches!(op, Slice::Chart(_));
         self.focus = Focus::Results;
         let (bq, mut o) = (self.bq.clone(), self.opts(vec![]));
         o.slice = true;
         self.spawn(|tx| async move {
             let res = async {
                 let s = bq.start(&project, &sql, &o, FIRST_PAGE).await?;
-                let p = match s.first {
+                let mut p = match s.first {
                     Some(p) => p,
                     None => {
                         _ = tx.send(Msg::SliceJob { tab, key, job: s.job.clone() });
                         bq.wait(&s.job, FIRST_PAGE).await?
                     }
                 };
+                // A chart needs every point.
+                let have = p.frame.len as u64;
+                if whole && have < p.total {
+                    let fields = Arc::new(p.frame.fields.clone());
+                    p.frame.append(bq.rows(&Source::Job(s.job.clone()), &fields, have, p.total - have).await?.0);
+                }
                 anyhow::Ok((s.job, p))
             }
             .await;
@@ -286,6 +298,19 @@ impl App {
         match res {
             Ok((job, p)) => {
                 let (mut remote, title, kind, cut) = s.child;
+                if let Some(spec) = s.chart {
+                    let took = s.since.elapsed().as_millis() as i64;
+                    let Some(sheet) = super::chart::from_sums(p.frame, &spec, &g.sheets[0]) else {
+                        self.undrill(tab);
+                        return self.toast(Tone::Info, "There is nothing to draw in these columns");
+                    };
+                    let n = sheet.frame.len as u64;
+                    let mut child = Grid::new(sheet, None, n, key);
+                    (child.took, child.truncated, child.remote) = (took, cut && p.total >= remote::TOP, Some(remote));
+                    let parent = std::mem::replace(g, child);
+                    g.parent = Some(Box::new(parent));
+                    return self.fetch_job_info(tab, key, job);
+                }
                 let aggregate = kind != Kind::Data;
                 let truncated = cut && p.total >= remote::TOP;
                 if aggregate || (!truncated && remote.order.is_empty()) {
@@ -415,6 +440,7 @@ fn describe(op: &Slice, s: &Sheet) -> String {
         Slice::Freq => format!("freq {col}"),
         Slice::Group => format!("group {}", group_by(s).iter().map(|&c| s.frame.fields[c].name.as_str()).collect::<Vec<_>>().join(", ")),
         Slice::Describe => "describe".into(),
+        Slice::Chart(p) => format!("{} by {}", p.y.map_or("rows", |y| &s.frame.fields[y].name), s.frame.fields[p.x].name),
         Slice::Again => "filters and sort".into(),
     }
 }
@@ -451,7 +477,7 @@ fn plan(g: &Grid, op: &Slice) -> (Remote, String, Kind) {
             r.order.extend(s.src().map(|c| remote::order(&fields[c], *desc)));
             Kind::Data
         }
-        Slice::Again => Kind::Data,
+        Slice::Again | Slice::Chart(_) => Kind::Data,
         Slice::Freq => Kind::Freq(s.src().unwrap_or(0)),
         Slice::Group => Kind::Group(group_by(s)),
         Slice::Describe => Kind::Describe,
@@ -469,11 +495,13 @@ fn writer(g: &Grid, op: &Slice, r: Remote) -> impl Fn(&str, bool) -> String + Se
     let fields = s.frame.fields.clone();
     let (vis, cur, by, op) = (s.visible_src(), s.src().unwrap_or(0), group_by(s), op.clone());
     let narrowed = s.cols.iter().any(|c| c.hidden);
+    let time = matches!(&op, Slice::Chart(p) if chart::temporal(&s.frame, p.x));
     move |table, limit| {
         let cols: Vec<&Field> = vis.iter().map(|&c| &fields[c]).collect();
         match op {
             Slice::Freq => r.freq(table, &fields[cur]),
             Slice::Describe => r.describe(table, &cols),
+            Slice::Chart(ref p) => r.chart(table, &fields[p.x], p.y.map(|y| &fields[y]), p.split.map(|c| &fields[c]), time),
             Slice::Group => {
                 let nums: Vec<&Field> = vis.iter().filter(|c| !by.contains(c) && fields[**c].ty.numeric() && !fields[**c].repeated).map(|&c| &fields[c]).collect();
                 r.group(table, &by.iter().map(|&c| &fields[c]).collect::<Vec<_>>(), &nums)
