@@ -228,3 +228,6 @@ w<C-v>jI--<Esc>jj.
 <C-v>jcxyz<Esc>
 w<C-v>j$cxyz<Esc>
 w<C-v>jsxy<Esc>w.
+dkx
+Gdjx
+ykp

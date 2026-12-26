@@ -556,6 +556,7 @@ fn toast(b: &mut Buffer, area: Rect, app: &App) {
     let (icon, c) = match m.tone {
         Tone::Info => ("●", t.accent),
         Tone::Good => ("✓", t.good),
+        Tone::Warn => ("!", t.warn),
         Tone::Bad => ("✗", t.bad),
     };
     let max = (area.width as usize).saturating_sub(8).min(90);

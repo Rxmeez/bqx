@@ -13,7 +13,7 @@ pub struct Catalog {
     pub datasets: HashMap<String, Vec<Dataset>>,
     /// Keyed by `(project, dataset)`.
     pub tables: HashMap<(String, String), Vec<TableItem>>,
-    pub samples: std::collections::HashMap<TableRef, crate::ai::Samples>,
+    pub samples: std::collections::HashMap<TableRef, Vec<crate::values::Column>>,
     pub infos: HashMap<TableRef, Arc<TableInfo>>,
     /// How often each table appears in the query history.
     pub usage: HashMap<TableRef, u32>,

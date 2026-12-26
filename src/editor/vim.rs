@@ -935,6 +935,11 @@ impl Editor {
             'l' | ' ' => ranged(rep(&|p| self.next(p)).min(l.end)),
             'j' | 'k' => {
                 let t = if c == 'j' { (line + n).min(last) } else { line.saturating_sub(n) };
+                if self.vim.op.is_some() && t == line {
+                    // There is no such line, so nothing happens.
+                    self.vim.reset();
+                    return Some((self.cur..self.cur, false));
+                }
                 if self.vim.op.is_none() {
                     self.vertical(t as isize - line as isize, self.vim.visual());
                     self.vim.count = None;

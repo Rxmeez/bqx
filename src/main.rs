@@ -11,6 +11,7 @@ mod sql;
 mod store;
 mod ui;
 mod util;
+mod values;
 
 use anyhow::Result;
 use app::{App, Msg};

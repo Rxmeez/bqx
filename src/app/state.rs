@@ -262,6 +262,7 @@ pub struct Explorer {
 pub enum Tone {
     Info,
     Good,
+    Warn,
     Bad,
 }
 

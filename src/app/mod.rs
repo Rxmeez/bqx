@@ -58,9 +58,9 @@ pub enum Msg {
     AiText { tab: u64, text: String },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
     /// `note` says what a draft assumes about the data.
-    AiDone { tab: u64, res: Result<String>, sql: bool, bad: bool, note: String },
+    AiDone { tab: u64, res: Result<String>, sql: bool, bad: bool, note: (String, bool) },
     /// Values that short text columns hold, from the free preview.
-    Samples(TableRef, crate::ai::Samples),
+    Samples(TableRef, Vec<crate::values::Column>),
     Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
     ExportProgress(u64, u64),
     Toast(Tone, String),
@@ -477,8 +477,10 @@ impl App {
     }
 
     pub fn toast(&mut self, tone: Tone, text: impl Into<String>) {
-        let secs = if tone == Tone::Bad { 7 } else { 3 };
-        self.toast = Some(Toast { text: text.into(), tone, until: Instant::now() + Duration::from_secs(secs) });
+        // Long enough to read, about 15 characters a second.
+        let text = text.into();
+        let secs = (text.chars().count() as u64 / 15).clamp(if matches!(tone, Tone::Bad | Tone::Warn) { 7 } else { 3 }, 20);
+        self.toast = Some(Toast { text, tone, until: Instant::now() + Duration::from_secs(secs) });
     }
 
     // ---- history -------------------------------------------------------
@@ -972,7 +974,7 @@ impl App {
                         if bad {
                             self.toast(Tone::Bad, "The model's draft still has an error, shown below it. Ctrl+Z restores yours");
                         } else {
-                            self.toast(if note.is_empty() { Tone::Good } else { Tone::Info }, format!("BigQuery accepts this draft. {note}Check that it answers your question"));
+                            self.toast(if note.1 { Tone::Warn } else { Tone::Good }, format!("BigQuery accepts this draft. {}Check that it answers your question", note.0));
                         }
                     }
                     Ok(_) => {}

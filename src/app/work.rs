@@ -8,7 +8,9 @@ use crate::bq::client::{RunOpts, Source};
 use crate::bq::types::*;
 use crate::export::{Format, Writer};
 use crate::util;
+use crate::values::Column;
 use futures::StreamExt;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -484,18 +486,7 @@ impl App {
 
     /// Schemas of the given tables as compact comments for the model.
     fn schema_notes(&self, tables: &[TableRef]) -> String {
-        let mut s = String::new();
-        for t in tables.iter().take(8) {
-            if let Some(i) = self.cat.infos.get(t) {
-                let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
-                s += &format!("-- {} ({})", t.sql(&self.project), cols.join(", "));
-                if let Some((c, _)) = &i.partition {
-                    s += &format!(" partitioned by {c}");
-                }
-                s.push('\n');
-            }
-        }
-        s
+        tables.iter().take(8).filter_map(|t| Some(schema_note(t, self.cat.infos.get(t)?, &self.project))).collect()
     }
 
     pub(super) fn start_ghost(&mut self) {
@@ -559,15 +550,10 @@ impl App {
             })
             .collect();
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
-        tables.extend(ranked.into_iter().take(6).map(|x| x.1));
-        let mut user = String::from("Tables:\n");
-        let mut infos: Vec<_> = tables.iter().filter_map(|t| self.cat.infos.get(t).cloned()).collect();
-        let mut samples: Vec<(TableRef, ai::Samples)> = tables.iter().filter_map(|t| Some((t.clone(), self.cat.samples.get(t)?.clone()))).collect();
-        let missing: Vec<TableRef> = tables.iter().filter(|t| !self.cat.infos.contains_key(t)).cloned().collect();
-        let known = self.schema_notes(&tables);
-        if !current.is_empty() {
-            user = format!("Current query:\n```sql\n{current}\n```\n\n{user}");
-        }
+        // Names alone miss much: the columns of the best ones decide.
+        ranked.truncate(24);
+        let mut infos: HashMap<TableRef, Arc<TableInfo>> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone()))).collect();
+        let sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         self.ai_busy = Some(tab);
         let (ai, bq, m, o) = (self.ai.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
         let request = request.to_string();
@@ -575,36 +561,52 @@ impl App {
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
         let lower = crate::sql::writes_lower(&sample);
         self.spawn(|tx| async move {
-            let mut notes = known;
-            for t in missing {
-                if let Ok(i) = bq.table(&t).await {
-                    let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
-                    notes += &format!("-- {} ({})\n", t.sql(&project), cols.join(", "));
-                    infos.push(Arc::new(i.clone()));
+            let missing: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| !infos.contains_key(t)).cloned().collect();
+            let mut found = futures::stream::iter(missing.into_iter().map(|t| { let bq = bq.clone(); async move { (bq.table(&t).await, t) } })).buffer_unordered(8);
+            while let Some((i, t)) = found.next().await {
+                if let Ok(i) = i {
+                    infos.insert(t.clone(), Arc::new(i.clone()));
                     _ = tx.send(Msg::Table(t, Ok(i)));
                 }
             }
-            // The first rows are free to read and show how values are spelled.
-            let mut jobs = tokio::task::JoinSet::new();
-            for i in infos.into_iter().filter(|i| i.view_sql.is_none() && !samples.iter().any(|s| s.0 == i.r)) {
-                let bq = bq.clone();
-                jobs.spawn(async move {
-                    let f = Arc::new(i.fields.clone());
-                    let rows = tokio::time::timeout(Duration::from_secs(4), bq.rows(&Source::Table(i.r.clone()), &f, 0, 500)).await.ok()?.ok()?;
-                    Some((i.r.clone(), ai::samples(&rows.0)))
-                });
+            for (score, t) in &mut ranked {
+                let cols: Vec<String> = infos.get(t).map_or(vec![], |i| i.fields.iter().map(|f| f.name.to_lowercase()).collect());
+                let vals = sampled.get(t).map_or(vec![], |s| s.iter().flat_map(|c| c.values.iter().map(|v| v.to_lowercase())).collect());
+                *score += 30 * words.iter().filter(|w| cols.iter().chain(&vals).any(|c| c.contains(w.as_str()))).count() as u32;
             }
-            while let Some(r) = jobs.join_next().await {
-                if let Ok(Some((t, s))) = r {
-                    samples.push((t.clone(), s.clone()));
-                    _ = tx.send(Msg::Samples(t, s));
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+            tables.extend(ranked.into_iter().take(6).map(|x| x.1));
+            tables.retain(|t| infos.contains_key(t));
+            // Rows are free to read and show how values are spelled.
+            let reads = tables.iter().filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none()).map(|t| {
+                let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
+                async move {
+                    let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
+                    let parts = futures::future::join_all(crate::values::places(i.rows).into_iter().map(|(at, n)| bq.rows(&src, &fields, at, n)));
+                    let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
+                    Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
                 }
+            });
+            let mut values: Vec<Column> = sampled.values().flatten().cloned().collect();
+            for (t, c) in futures::future::join_all(reads).await.into_iter().flatten() {
+                values.extend(c.iter().cloned());
+                _ = tx.send(Msg::Samples(t, c));
             }
-            samples.sort_by_key(|s| s.0.full());
-            let samples: Vec<(String, ai::Samples)> = samples.into_iter().map(|(t, s)| (t.sql(&project), s)).collect();
-            let user = format!("{user}{notes}{}\nRequest: {request}", ai::sample_notes(&samples));
+            values.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+            let used: Vec<String> = tables.iter().map(|t| t.sql(&project)).collect();
+            let mut notes = String::new();
+            for t in &tables {
+                notes += &schema_note(t, &infos[t], &project);
+            }
+            let mut user = format!("Tables:\n{notes}{}\nRequest: {request}", crate::values::notes(&values, &used));
+            // What the query at hand already says counts as asked for.
+            let mut asked = request.clone();
+            if !current.is_empty() {
+                user = format!("Current query:\n```sql\n{current}\n```\n\n{user}");
+                asked += &format!("\n{current}");
+            }
+            let mut note = Default::default();
             let mut bad = false;
-            let mut note = String::new();
             let res = async {
                 let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, 0.1, |_| {}).await?);
                 let mut wrong = bq.dry_run(&project, &sql, &o).await.err();
@@ -624,13 +626,15 @@ impl App {
                 bad = wrong.is_some();
                 if !bad {
                     // A value that no row has gives an empty answer, not an error.
-                    if let Some(e) = ai::unseen(&sql, &samples) {
-                        let other = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ai::repair(&user, &sql, &e), 0.1, |_| {}).await?);
-                        if bq.dry_run(&project, &other, &o).await.is_ok() {
+                    sql = crate::values::correct(&asked, &sql, &values);
+                    if let Some(e) = crate::values::complaint(&asked, &sql, &values) {
+                        let other = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ai::revise(&user, &sql, &e), 0.1, |_| {}).await?);
+                        let other = crate::values::correct(&asked, &other, &values);
+                        if crate::values::faithful(&asked, &sql, &other) && bq.dry_run(&project, &other, &o).await.is_ok() {
                             sql = other;
                         }
                     }
-                    note = ai::assumes(&sql, &samples);
+                    note = crate::values::assumes(&asked, &sql, &values);
                 }
                 let sql = sql.trim().trim_end_matches(';').trim_end();
                 let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
@@ -666,7 +670,7 @@ impl App {
         self.spawn(|tx| async move {
             let t = tx.clone();
             let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { tab, text: s.into() })).await;
-            _ = tx.send(Msg::AiDone { tab, res, sql: false, bad: false, note: String::new() });
+            _ = tx.send(Msg::AiDone { tab, res, sql: false, bad: false, note: Default::default() });
         });
     }
 }
@@ -683,4 +687,11 @@ fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64,
         })
         .buffered(4)
         .boxed()
+}
+
+/// One line for a model: the table, its columns and its partition.
+fn schema_note(t: &TableRef, i: &TableInfo, project: &str) -> String {
+    let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
+    let by = i.partition.as_ref().map_or(String::new(), |(c, _)| format!(" partitioned by {c}"));
+    format!("-- {} ({}){by}\n", t.sql(project), cols.join(", "))
 }
