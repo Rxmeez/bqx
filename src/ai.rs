@@ -135,6 +135,7 @@ Rules that are easy to get wrong in BigQuery:
 /// What usually helps against an error, in words a small model follows.
 const HINTS: &[(&str, &str)] = &[
     ("DATEDIFF", "BigQuery has date_diff(later, earlier, day), with an underscore and the unit last."),
+    ("Function not found", "BigQuery has extract(year from d), date_trunc(d, month), date_diff(later, earlier, day) and format_date('%Y-%m', d)."),
     ("neither grouped nor aggregated", "Add the column to the group by of that select, or compute it in a CTE before."),
     ("not allowed in GROUP BY", "Aggregate in one CTE and group by its result in the next."),
     ("STRUCT<", "That name is a CTE as well as a column. Rename the CTE."),

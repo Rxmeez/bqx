@@ -635,10 +635,10 @@ impl App {
                 bad = wrong.is_some();
                 if !bad {
                     // A value that no row has gives an empty answer, not an error.
-                    sql = crate::values::correct(&asked, &sql, &values);
+                    sql = crate::values::correct(&sql, &values);
                     if let Some(e) = crate::values::complaint(&asked, &sql, &values) {
                         let other = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ai::revise(&user, &sql, &e), 0.1, |_| {}).await?);
-                        let other = crate::values::correct(&asked, &other, &values);
+                        let other = crate::values::correct(&other, &values);
                         if crate::values::faithful(&asked, &sql, &other) && bq.dry_run(&project, &other, &o).await.is_ok() {
                             sql = other;
                         }

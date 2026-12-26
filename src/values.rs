@@ -94,58 +94,171 @@ pub fn notes(cols: &[Column], used: &[String]) -> String {
     if out.is_empty() { out } else { format!("Some values of columns, spelled exactly like this. There may be others:\n{out}") }
 }
 
-/// A `column = 'text'`, `!=` or part of `in (…)`, and where the text is.
+/// The same, but only from the tables a query reads, when they were sampled.
+/// Raw and cleaned tables often spell a value differently.
+fn own<'a>(cols: &'a [Column], sql: &str, name: &str) -> Vec<&'a String> {
+    cols.iter().filter(|c| c.name.eq_ignore_ascii_case(name) && sql.contains(&*c.table)).flat_map(|c| &c.values).collect()
+}
+
+/// A text that a query compares a column with, and where the text is.
 struct Test {
     col: String,
     val: String,
     at: std::ops::Range<usize>,
+    /// Compared by pattern or in another case, so spelling says nothing.
+    loose: bool,
+}
+
+impl Test {
+    fn holds(&self, v: &str) -> bool {
+        if self.loose { !plain(&self.val).is_empty() && plain(v).contains(&plain(&self.val)) } else { v == self.val }
+    }
 }
 
 fn tests(sql: &str) -> Vec<Test> {
     let toks: Vec<_> = lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
-    let text = |i: usize| toks[i].text(sql);
+    let text = |i: usize| toks.get(i).map_or("", |t| t.text(sql));
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is(sql, w));
+    // `day` and `type` are fine names for a column.
+    let name = |i: usize| toks.get(i).is_some_and(|t| matches!(t.kind, Kind::Ident | Kind::Quoted | Kind::Keyword | Kind::Type | Kind::Function)) && !is(i, "end") && !is(i, "then") && !is(i, "else");
+    // The column that ends at a token, which may be the `)` of `lower(col)`.
+    let column = |i: usize| match text(i) {
+        ")" => (0..i).rev().find(|&k| name(k)).map(|k| (k, true)),
+        _ => name(i).then_some((i, false)),
+    };
     let mut out = vec![];
-    for i in 2..toks.len() {
-        if toks[i].kind != Kind::Str {
+    for i in 0..toks.len() {
+        // Output columns and results of `case` compare nothing.
+        if toks[i].kind != Kind::Str || i == 0 || is(i - 1, "then") || is(i - 1, "else") || is(i + 1, "as") {
             continue;
         }
         let mut k = i - 1;
-        if matches!(text(k), "(" | ",") {
-            while k > 1 && (text(k) == "," || toks[k].kind == Kind::Str) {
-                k -= 1;
-            }
-            if text(k) != "(" || !toks[k - 1].is(sql, "in") {
-                continue;
-            }
-            k -= if k > 2 && toks[k - 2].is(sql, "not") { 2 } else { 1 };
-        } else if !matches!(text(k), "=" | "!=" | "<>") {
-            continue;
+        while k > 0 && (text(k) == "," || toks[k].kind == Kind::Str) {
+            k -= 1;
         }
-        // `day` and `type` are fine names for a column.
-        if k > 0 && matches!(toks[k - 1].kind, Kind::Ident | Kind::Quoted | Kind::Keyword | Kind::Type | Kind::Function) && !toks[k - 1].is(sql, "end") {
-            let val = text(i).trim_matches(['\'', '"']).to_string();
-            out.push(Test { col: text(k - 1).trim_matches('`').to_string(), val, at: toks[i].start..toks[i].end });
+        let list = matches!(text(k), "(" | "[");
+        while list && k > 0 && (matches!(text(k), "(" | "[") || is(k, "unnest")) {
+            k -= 1;
+        }
+        let back = |k: usize| k.checked_sub(if k > 0 && is(k - 1, "not") { 2 } else { 1 });
+        let found = if list && is(k, "in") {
+            back(k).and_then(column)
+        } else if matches!(text(i - 1), "=" | "!=" | "<>") {
+            i.checked_sub(2).and_then(column)
+        } else if is(i - 1, "like") {
+            back(i - 1).and_then(column).map(|c| (c.0, true))
+        } else if is(i - 1, "when") {
+            (0..i).rev().find(|&k| is(k, "case")).and_then(|k| column(k + 1).filter(|_| !is(k + 1, "when")))
+        } else if matches!(text(i + 1), "=" | "!=" | "<>") {
+            (i + 2..toks.len()).take(3).find(|&k| name(k) && text(k + 1) != "." && text(k + 1) != "(").map(|k| (k, false))
+        } else if text(i - 1) == "," && i > 1 && ["starts_with", "ends_with", "contains_substr", "regexp_contains", "strpos", "instr"].iter().any(|f| (0..i).rev().find(|&k| text(k) == "(").is_some_and(|k| k > 0 && is(k - 1, f))) {
+            column(i - 2).map(|c| (c.0, true))
+        } else {
+            None
+        };
+        let val = text(i).trim_start_matches(['r', 'R']).trim_matches(['\'', '"']).to_string();
+        if let Some((k, loose)) = found {
+            out.push(Test { col: text(k).trim_matches('`').to_string(), val, at: toks[i].start..toks[i].end, loose });
         }
     }
     out
 }
 
-/// Corrects what needs no model: the spelling of a value, and a value that
-/// stands where the request names another one of the same column.
-pub fn correct(request: &str, sql: &str, cols: &[Column]) -> String {
-    let all = tests(sql);
+/// Corrects the spelling of a value to that of the table read. Nothing else is
+/// ever changed here: a word of the request may be a value by chance, as the
+/// `new` in New Orleans.
+pub fn correct(sql: &str, cols: &[Column]) -> String {
     let mut out = sql.to_string();
-    for t in all.iter().rev() {
-        let known = known(cols, &t.col);
-        let alike = known.iter().find(|v| ***v != t.val && plain(v) == plain(&t.val)).filter(|_| !known.contains(&&t.val));
-        let meant: Vec<_> = known.iter().filter(|v| asked(request, v)).collect();
-        let lone = all.iter().filter(|x| x.col.eq_ignore_ascii_case(&t.col)).count() == 1;
-        let new = match (alike, &meant[..]) {
-            (Some(v), _) => v,
-            (None, [v]) if lone && !asked(request, &t.val) => *v,
-            _ => continue,
+    for t in tests(sql).iter().rev().filter(|t| !t.loose) {
+        let (own, known) = (own(cols, sql, &t.col), known(cols, &t.col));
+        if own.contains(&&t.val) {
+            continue;
+        }
+        let alike = |v: &&&String| plain(v) == plain(&t.val);
+        if let Some(v) = own.iter().find(alike).or_else(|| known.iter().find(alike).filter(|_| !known.contains(&&t.val))) {
+            out.replace_range(t.at.clone(), &format!("'{v}'"));
+        }
+    }
+    out
+}
+
+/// Conditions on numbers, dates and yes/no columns that the request says
+/// nothing about.
+fn unasked(request: &str, sql: &str) -> Vec<String> {
+    const WORDS: [&str; 13] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+    let toks: Vec<_> = lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let text = |i: usize| toks.get(i).map_or("", |t| t.text(sql));
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.is(sql, w));
+    let low = request.to_lowercase();
+    let numbers: Vec<&str> = low.split(|c: char| !c.is_ascii_digit() && c != '.').map(|w| w.trim_matches('.')).collect();
+    let said = |v: &str| numbers.contains(&v) || v.parse::<usize>().ok().and_then(|n| WORDS.get(n)).is_some_and(|w| low.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w));
+    let named = |col: &str| col.to_lowercase().split('_').any(|w| w.len() > 3 && low.contains(w));
+    let mut out = vec![];
+    for i in 1..toks.len() {
+        let word = matches!(toks[i].kind, Kind::Ident | Kind::Quoted);
+        let (op, v) = (text(i + 1), text(i + 2));
+        let flag = |i: usize| is(i, "true") || is(i, "false");
+        let s = if word && matches!(op, "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=") {
+            let (day, at) = if is(i + 2, "date") || is(i + 2, "timestamp") { (text(i + 3), i + 3) } else { (v, i + 2) };
+            let year = day.trim_matches(['\'', '"']).get(..4).filter(|y| y.bytes().all(|b| b.is_ascii_digit()));
+            let odd = match toks.get(at).map(|t| t.kind) {
+                // First and second place come from words such as `best`.
+                Some(Kind::Number) => !matches!(day, "0" | "1" | "2") && !said(day),
+                Some(Kind::Str) => year.is_some_and(|y| !low.contains(y)),
+                _ => flag(at) && !named(text(i)),
+            };
+            odd.then(|| format!("{} {op} {day}", text(i)))
+        } else if word && is(i + 1, "is") && (flag(i + 2) || is(i + 2, "not") && flag(i + 3)) {
+            (!named(text(i))).then(|| format!("{} is {}{}", text(i), v, if flag(i + 2) { String::new() } else { format!(" {}", text(i + 3)) }))
+        } else if word && ["is_", "has_"].iter().any(|p| text(i).to_lowercase().starts_with(p)) && !matches!(op, "." | "(" | "," | "=" | "!=" | "<>") {
+            let k = if text(i - 1) == "." && i > 2 { i - 3 } else { i - 1 };
+            let lead = ["where", "and", "or", "not"].iter().any(|w| is(k, w));
+            (lead && !is(i + 1, "is") && !named(text(i))).then(|| text(i).to_string())
+        } else {
+            None
         };
-        out.replace_range(t.at.clone(), &format!("'{new}'"));
+        out.extend(s);
+    }
+    out
+}
+
+/// Names and values of the request that the draft does nothing with.
+fn unused(request: &str, sql: &str, cols: &[Column]) -> Vec<String> {
+    let tests = tests(sql);
+    let text = plain(sql);
+    let mut out: Vec<String> = vec![];
+    // Names stand out by their capitals; the first word of a sentence does not.
+    let words: Vec<&str> = request.split_whitespace().collect();
+    let name = |w: &str| w.chars().next().is_some_and(char::is_uppercase) && w.chars().any(char::is_lowercase);
+    let mut i = 1;
+    while i < words.len() {
+        let from = i;
+        while i < words.len() && name(words[i]) && !words[i - 1].ends_with(['.', '?', '!', ':']) {
+            i += 1;
+            if words[i - 1].ends_with([',', '.']) {
+                break;
+            }
+        }
+        let n = words[from..i].join(" ");
+        let n = n.trim_matches(|c: char| !c.is_alphanumeric()).trim_end_matches("'s");
+        let month = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().any(|m| n.to_lowercase().starts_with(m)) && crate::util::width(n) < 10;
+        if !n.is_empty() && !month && !text.contains(&plain(n)) {
+            out.push(format!("'{n}'"));
+        }
+        i = i.max(from + 1);
+    }
+    let by = clause(sql, "group").unwrap_or_default().to_lowercase();
+    for c in cols.iter().filter(|c| sql.contains(&*c.table)) {
+        // A column that is compared or grouped by was thought of.
+        if tests.iter().any(|t| t.col.eq_ignore_ascii_case(&c.name)) || by.contains(&c.name.to_lowercase()) {
+            continue;
+        }
+        for v in known(cols, &c.name).into_iter().filter(|v| v.len() > 3 && asked(request, v) && !text.contains(&plain(v))) {
+            let seen = out.iter().any(|o| plain(o).contains(&plain(v)));
+            if !seen {
+                out.push(format!("{} '{v}'", c.name));
+            }
+        }
     }
     out
 }
@@ -156,7 +269,7 @@ pub fn complaint(request: &str, sql: &str, cols: &[Column]) -> Option<String> {
     let mut out = String::new();
     for t in tests(sql) {
         let here = known(cols, &t.col);
-        if here.is_empty() || here.contains(&&t.val) {
+        if here.is_empty() || here.iter().any(|v| t.holds(v)) {
             continue;
         }
         let other = cols.iter().filter(|c| !c.name.eq_ignore_ascii_case(&t.col)).find_map(|c| Some((c, c.values.iter().find(|v| plain(v) == plain(&t.val))?)));
@@ -169,12 +282,12 @@ pub fn complaint(request: &str, sql: &str, cols: &[Column]) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Whether a second draft kept to the request: no new value that nobody named.
+/// Whether a second draft only moved or removed conditions.
 pub fn faithful(request: &str, before: &str, after: &str) -> bool {
     let old = tests(before);
     let new = tests(after);
     // A value the request names must not vanish either.
-    new.iter().all(|t| asked(request, &t.val) || old.iter().any(|o| o.val == t.val)) && old.iter().filter(|o| asked(request, &o.val)).all(|o| new.iter().any(|t| plain(&t.val) == plain(&o.val)))
+    new.iter().all(|t| old.iter().any(|o| plain(&o.val) == plain(&t.val))) && old.iter().filter(|o| asked(request, &o.val)).all(|o| new.iter().any(|t| plain(&t.val) == plain(&o.val)))
 }
 
 /// What a draft takes for granted, for the user to check, and whether any of
@@ -184,7 +297,7 @@ pub fn assumes(request: &str, sql: &str, cols: &[Column]) -> (String, bool) {
     for t in tests(sql) {
         let here = known(cols, &t.col);
         let s = format!("{} '{}'", t.col, t.val);
-        if here.is_empty() || here.contains(&&t.val) {
+        if here.is_empty() || here.iter().any(|v| t.holds(v)) {
             let list = if here.is_empty() || asked(request, &t.val) { &mut fine } else { &mut extra };
             // The other values show a near miss, such as `card` for a gift card.
             let s = if (2..=6).contains(&here.len()) { format!("{s} (of {})", here.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ")) } else { s };
@@ -200,8 +313,15 @@ pub fn assumes(request: &str, sql: &str, cols: &[Column]) -> (String, bool) {
             }
         }
     }
+    for s in unasked(request, sql) {
+        if !extra.contains(&s) {
+            extra.push(s);
+        }
+    }
+    let idle = unused(request, sql, cols);
+    let doubt = !extra.is_empty() || !missing.is_empty() || !idle.is_empty();
     let mut out = String::new();
-    for (lead, mut v) in [("It relies on", fine), ("You did not ask for", extra), ("Careful:", missing.clone())] {
+    for (lead, mut v) in [("It relies on", fine), ("Not in your words:", extra), ("It does not use", idle), ("Careful:", missing)] {
         v.truncate(3);
         if !v.is_empty() {
             out += &format!("{lead} {}. ", v.join(", "));
@@ -213,7 +333,7 @@ pub fn assumes(request: &str, sql: &str, cols: &[Column]) -> (String, bool) {
     if let Some(g) = clause(sql, "partition") {
         out += &format!("Ranks or compares within {g}. ");
     }
-    (out.clone(), !missing.is_empty() || out.contains("You did not"))
+    (out, doubt)
 }
 
 /// The columns of the last `group by` or `partition by`, unless they are only numbers.
@@ -247,16 +367,59 @@ mod tests_ {
     fn the_place_asked_for_stays() {
         let c = cols();
         let r = "yearly revenue in Brooklyn";
-        assert_eq!(correct(r, "select 1 from `d.big` where store = 'chicago'", &c), "select 1 from `d.big` where store = 'brooklyn'");
-        assert_eq!(correct(r, "select 1 from `d.big` where store = 'Brooklyn'", &c), "select 1 from `d.big` where store = 'brooklyn'");
+        assert_eq!(correct("select 1 from `d.big` where store = 'Brooklyn'", &c), "select 1 from `d.big` where store = 'brooklyn'");
+        // Another value is never swapped in, only pointed out.
+        let q = "select 1 from `d.big` where store = 'chicago'";
+        assert_eq!(correct(q, &c), q);
+        assert_eq!(assumes(r, q, &c), ("Not in your words: store 'chicago' (of brooklyn, chicago). It does not use 'Brooklyn'. ".into(), true));
+        assert_eq!(assumes("orders in brooklyn", "select 1 from `d.o`", &c), ("It does not use store 'brooklyn'. ".into(), true));
         // Unknown everywhere: kept, and pointed out.
         let q = "select 1 from `d.big` where store = 'Paris'";
-        assert_eq!(correct("revenue in Paris", q, &c), q);
+        assert_eq!(correct(q, &c), q);
         assert!(complaint("revenue in Paris", q, &c).is_none());
         let (s, doubt) = assumes("revenue in Paris", q, &c);
         assert!(doubt && s == "Careful: store 'Paris' is not in the rows sampled (store has brooklyn, chicago). ", "{s}");
         assert!(!faithful("revenue in Paris", q, "select 1 from `d.big` where store = 'chicago'"));
         assert!(!faithful("revenue in Paris", q, "select 1 from `d.big`"));
+        let q = "select 1 from t where city = 'New Orleans' and kind = 'x'";
+        assert!(!faithful("repeat customers in New Orleans", q, "select 1 from t where city = 'New Orleans' and kind = 'new'"));
+        assert!(faithful("repeat customers in New Orleans", q, "select 1 from t where store = 'new-orleans'"));
+    }
+
+    #[test]
+    fn a_word_that_is_a_value_by_chance_changes_nothing() {
+        let c = vec![col("`d.c`", "kind", &["new", "returning"], true), col("`d.c`", "pay", &["card", "cash", "voucher"], true)];
+        for q in ["select 1 from `d.c` where kind = 'returning'", "select 1 from `d.c` where pay = 'voucher'"] {
+            assert_eq!(correct(q, &c), q);
+        }
+        // Each table has its own spelling.
+        let c = vec![col("`d.raw`", "status", &["RETURNED"], true), col("`d.clean`", "status", &["returned"], true)];
+        assert_eq!(correct("select 1 from `d.raw` where status = 'returned'", &c), "select 1 from `d.raw` where status = 'RETURNED'");
+        assert_eq!(correct("select 1 from `d.clean` where status = 'returned'", &c), "select 1 from `d.clean` where status = 'returned'");
+    }
+
+    #[test]
+    fn every_way_to_compare_is_seen() {
+        let c = vec![col("`d.c`", "city", &["Leeds", "London"], true)];
+        for w in ["lower(city) = 'london'", "upper(c.city) = 'LONDON'", "city like 'London%'", "city not like 'Lon%'", "starts_with(city, 'Lon')", "'London' = city", "'London' = c.city", "city in unnest(['London'])", "city not in ('London', 'Leeds')", "case city when 'London' then 'a' else 'b' end = 'a'"] {
+            let (s, doubt) = assumes("all orders", &format!("select 1 from `d.c` c where {w}"), &c);
+            assert!(doubt && s.contains("Not in your words: city 'L") || s.contains("city 'london'"), "{w}: {s}");
+        }
+        assert_eq!(tests("select 'x' as city, if(a, 'b', 'c'), format_date('%Y', d) from t").len(), 0);
+    }
+
+    #[test]
+    fn numbers_dates_and_flags_nobody_asked_for() {
+        let f = |r: &str, w: &str| assumes(r, &format!("select 1 from t where {w}"), &[]).0;
+        assert_eq!(f("sessions per day", "built_at >= '2023-01-01'"), "Not in your words: built_at >= '2023-01-01'. ");
+        assert_eq!(f("sessions per day", "is_paid = true and total > 20"), "Not in your words: is_paid = true, total > 20. ");
+        assert_eq!(f("sessions per day", "o.is_paid and rn = 1"), "Not in your words: is_paid. ");
+        for (r, w) in [("orders above 50", "total > 50"), ("more than five events", "n > 5"), ("unpaid orders", "is_paid = false"), ("the top 3", "rn <= 3"), ("best month", "rn = 1")] {
+            assert_eq!(f(r, w), "", "{r}");
+        }
+        assert!(!f("orders in 2025", "d >= '2025-01-01' and d < date '2025-12-31'").contains("did not"));
+        assert_eq!(f("average total in New Orleans", "x"), "It does not use 'New Orleans'. ");
+        assert_eq!(f("Orders in March for ROI", "x"), "");
     }
 
     #[test]
@@ -264,7 +427,7 @@ mod tests_ {
         let c = cols();
         let q = "select 1 from `d.o` where channel in ('social') and status = 'placed' and day = '2026-01-01'";
         let (s, doubt) = assumes("social orders", q, &c);
-        assert!(doubt && s == "It relies on channel 'social' (of social, web), day '2026-01-01'. You did not ask for status 'placed'. ", "{s}");
+        assert!(doubt && s == "It relies on channel 'social' (of social, web), day '2026-01-01'. Not in your words: status 'placed'. ", "{s}");
         assert!(complaint("all orders", "select 1 from `d.o` where status = 'Shipped'", &c).unwrap().contains("does not mention"));
         assert!(complaint("web orders", "select 1 from `d.o` where store = 'Web'", &c).unwrap().contains("'web' is a value of channel"));
         assert_eq!(assumes("x", "select 'web' as channel, count(*) from t group by week, store order by 1", &c), ("Groups by week, store. ".into(), false));
