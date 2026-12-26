@@ -85,6 +85,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             caret
         }
         Overlay::Export { format, all, can_all, path, view_rows, total } => {
+            let part = app.grid().is_some_and(|g| !g.whole());
+            let size = app.grid().map_or(0, |g| g.sheets[0].frame.bytes() as u64 / g.loaded().max(1) * *total);
             let r = card(b, area, &t, 78, if *can_all { 10 } else { 8 });
             app.hits.push((r, Hit::Card));
             put(b, r.x + 2, r.y + 1, r.width - 4, "Export", t.bold(t.text));
@@ -100,7 +102,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             if *can_all {
                 app.hits.push((Rect { y, height: 1, ..r }, Hit::Rows(true)));
                 app.hits.push((Rect { y: y + 1, height: 1, ..r }, Hit::Rows(false)));
-                for (on, l) in [(*all, format!("All {} rows, streamed from BigQuery (free)", util::count(*total))), (!*all, format!("Current view, {} rows as filtered and sorted", util::count(*view_rows as u64)))] {
+                for (on, l) in [(*all, format!("All {} rows, streamed from BigQuery (free, about {})", util::count(*total), util::bytes(size))), (!*all, format!("Current view, {} rows{}", util::count(*view_rows as u64), if part { ". Only covers the rows loaded so far" } else { " as filtered and sorted" }))] {
                     put(b, r.x + 2, y, r.width - 4, &format!("{} {l}", if on { "●" } else { "○" }), t.s(if on { t.text } else { t.dim }));
                     y += 1;
                 }
@@ -121,6 +123,63 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
             put(b, r.x + 2, r.bottom() - 1, r.width - 4, "Enter: open   p: preview   s: query it   Esc: close", t.s(t.dim));
             app.hits.push((r, Hit::Card));
+            None
+        }
+        Overlay::Scope(s) => {
+            // The stored result has a long internal name nobody needs to read.
+            let shown = match s.sql.find("._").and_then(|i| Some((s.sql[..i].rfind('`')?, i + s.sql[i..].find('`')?))) {
+                Some((a, z)) if s.sql[a..z].contains(".anon") => s.sql.replace(&s.sql[a..=z], "`this result`"),
+                _ => s.sql.clone(),
+            };
+            let toks = crate::sql::lex(&shown);
+            let lines: Vec<(usize, usize)> = shown
+                .split_inclusive('\n')
+                .scan(0, |a, l| {
+                    let r = (*a, *a + l.trim_end_matches('\n').len());
+                    *a += l.len();
+                    Some(r)
+                })
+                .take(9)
+                .collect();
+            let r = card(b, area, &t, 84, 9 + lines.len().max(3) as u16);
+            app.hits.push((r, Hit::Card));
+            let w = r.width - 4;
+            let e = put(b, r.x + 2, r.y + 1, w, &s.title, t.bold(t.accent2));
+            put_right(b, e, r.right() - 2, r.y + 1, &format!("{} rows, {} loaded", util::count(s.total), util::count(s.loaded)), t.s(t.dim));
+            let usd = app.cfg.usd_per_tib;
+            let price = match &s.price {
+                None => (format!("{} pricing", spin()), t.s(t.dim)),
+                Some(Err(_)) => ("not possible".into(), t.s(t.bad)),
+                Some(Ok(0)) => ("free".into(), t.bold(t.good)),
+                Some(Ok(n)) => {
+                    let c = util::cost(*n, usd);
+                    let dear = c > app.cfg.confirm_above_usd;
+                    // The smallest charge for reading a table is 10 MB.
+                    (format!("scans {} · {}", util::bytes((*n).max(10 << 20)), util::usd(util::cost((*n).max(10 << 20), usd))), t.bold(if dear { t.warn } else { t.good }))
+                }
+            };
+            for (y, all, l, (v, st)) in [(r.y + 3, true, "Every row, computed in BigQuery".to_string(), price), (r.y + 4, false, format!("Only the {} loaded rows", util::count(s.loaded)), ("free".into(), t.s(t.good)))] {
+                let line = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+                if s.all == all {
+                    fill(b, line, t.sel);
+                }
+                put(b, r.x + 2, y, w, &format!("{} {l}", if s.all == all { "●" } else { "○" }), t.s(if s.all == all { t.text } else { t.dim }));
+                put_right(b, r.x + 40, r.right() - 2, y, &v, st);
+                app.hits.push((line, Hit::Rows(all)));
+            }
+            let y = r.y + 6;
+            match &s.price {
+                Some(Err(m)) => wrap(m, w as usize).iter().take(3).enumerate().for_each(|(i, l)| _ = put(b, r.x + 2, y + i as u16, w, l, t.s(t.bad))),
+                _ => lines.iter().enumerate().for_each(|(i, &(a, z))| sql_line(b, r.x + 2, y + i as u16, w, &t, &shown, &toks, a, z, 0)),
+            }
+            let foot = r.bottom() - 2;
+            if s.armed {
+                put(b, r.x + 2, foot, w, "Above your cost limit. Press Enter again to run it", t.bold(t.warn));
+            } else {
+                put(b, r.x + 2, foot, w, "Enter: go   ↑↓: choose   e: edit as a query   Esc: cancel", t.s(t.dim));
+                app.hits.push((Rect { x: r.x + 30, y: foot, width: 18, height: 1 }, Hit::Press(KeyCode::Char('e'), KeyModifiers::NONE)));
+            }
+            app.hits.push((Rect { x: r.x + 2, y: foot, width: 9, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             None
         }
         Overlay::Menu { x, y, items, sel } => {
@@ -270,6 +329,15 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         let rx = put_right(b, line.x + 4, line.right() - 2, y, &it.right, t.s(if matches!(it.kind, PickKind::Commands | PickKind::Next) { t.accent } else { t.dim }));
         let room = rx.saturating_sub(line.x + 6);
         if it.kind == PickKind::History {
+            let above = (p.top + row).checked_sub(1).map(|i| &p.items[p.view[i]]).filter(|a| a.kind == PickKind::History);
+            let same = above.filter(|a| crate::sql::shape(&a.label) == crate::sql::shape(&it.label));
+            // The same query with other values shows just those values.
+            if let Some(v) = same.and_then(|a| crate::sql::variation(&a.label, &it.label)) {
+                put(b, line.x + 4, y, 2, "↳", t.s(t.faint));
+                let s = util::fit(&v, room.saturating_sub(2) as usize);
+                sql_line(b, line.x + 6, y, room.saturating_sub(2), t, &s, &crate::sql::lex(&s), 0, s.len(), 0);
+                continue;
+            }
             let s = util::fit(&it.label, room as usize);
             let toks = crate::sql::lex(&s);
             sql_line(b, line.x + 4, y, room, t, &s, &toks, 0, s.len(), 0);

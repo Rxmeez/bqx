@@ -5,6 +5,8 @@ use crate::editor::Editor;
 use crate::grid::ops::Profile;
 use crate::grid::sheet::Sheet;
 use crate::sql::complete::Completion;
+use super::slice::{Slice, Slicing};
+use crate::grid::remote::Remote;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -54,20 +56,36 @@ pub struct Grid {
     pub gen_id: u64,
     pub profile: Option<(ProfileKey, Profile)>,
     /// Aggregation asked for while rows were still arriving.
-    pub pending: Option<super::Action>,
+    pub pending: Option<Slice>,
+    /// The rows this one was cut from; `q` returns to them.
+    pub parent: Option<Box<Grid>>,
+    /// How to reach the complete data when it differs from `source`.
+    pub remote: Option<Remote>,
+    /// The source itself was limited, so even all its rows are not everything.
+    pub truncated: bool,
+    /// The user chose to work with the loaded rows only.
+    pub loaded_only: bool,
+    pub slicing: Option<Slicing>,
 }
 /// Sheet depth, version, source column and selection size.
 pub type ProfileKey = (usize, u64, usize, usize);
 
 impl Grid {
     pub fn new(sheet: Sheet, source: Option<Source>, total: u64, gen_id: u64) -> Self {
-        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None }
+        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None, parent: None, remote: None, truncated: false, loaded_only: false, slicing: None }
     }
     pub fn top(&mut self) -> &mut Sheet {
         self.sheets.last_mut().expect("the root sheet is never popped")
     }
     pub fn loaded(&self) -> u64 {
         self.sheets[0].frame.len as u64
+    }
+    pub fn busy(&self) -> bool {
+        self.loading || self.slicing.is_some()
+    }
+    /// Every row of the data in question is here.
+    pub fn whole(&self) -> bool {
+        self.complete() && !self.truncated
     }
     pub fn complete(&self) -> bool {
         self.loaded() >= self.total
@@ -181,6 +199,8 @@ pub enum TabKind {
     Table(Box<TableTab>),
     Jobs(Box<JobsTab>),
     File(Box<Grid>),
+    /// Every table of every project, as a sheet.
+    Catalog(Box<Grid>),
 }
 
 pub struct Tab {
@@ -193,7 +213,10 @@ pub struct Tab {
 pub enum Node {
     Project(String),
     Dataset(String, String),
-    Table(TableRef, String, Option<String>),
+    /// The flag marks an entry outside its dataset, which shows the full name.
+    Table(TableRef, TableItem, bool),
+    /// A foldable heading: key, label, members.
+    Group(String, String, usize),
     Note(String),
 }
 
@@ -274,6 +297,28 @@ impl TabKind {
         match self {
             Self::Query(q) => Some(q),
             _ => None,
+        }
+    }
+}
+
+impl Tab {
+    pub fn grid(&mut self) -> Option<&mut Grid> {
+        match &mut self.kind {
+            TabKind::Query(q) => q.grid.as_mut(),
+            TabKind::Table(t) => t.grid.as_mut(),
+            TabKind::File(g) | TabKind::Catalog(g) => Some(g),
+            TabKind::Jobs(_) => None,
+        }
+    }
+}
+
+impl Node {
+    /// The same entry, even if its size or age has changed since.
+    pub fn same(&self, o: &Node) -> bool {
+        match (self, o) {
+            (Node::Table(a, _, x), Node::Table(b, _, y)) => (a, x) == (b, y),
+            (Node::Group(a, ..), Node::Group(b, ..)) => a == b,
+            _ => self == o,
         }
     }
 }

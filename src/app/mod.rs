@@ -5,6 +5,7 @@ pub mod keys;
 pub mod mouse;
 pub mod next;
 pub mod overlay;
+pub mod slice;
 pub mod state;
 mod web;
 mod work;
@@ -15,7 +16,7 @@ use crate::ai::Ai;
 use crate::bq::client::{FirstPage, Source};
 use crate::bq::Client;
 use crate::bq::types::*;
-use crate::catalog::Catalog;
+use crate::catalog::{self, Catalog};
 use crate::config::Config;
 use crate::editor::{Editor, vim};
 use crate::grid::frame::Frame;
@@ -30,7 +31,7 @@ use overlay::Overlay;
 use ratatui::crossterm::event::Event;
 use ratatui::layout::Rect;
 use state::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -61,6 +62,12 @@ pub enum Msg {
     Toast(Tone, String),
     /// Bytes the suggested edit would scan, or `None` when it is invalid.
     NextProof { key: u64, bytes: Option<u64> },
+    /// The statement for a grid operation and the bytes it would scan.
+    Priced { tab: u64, key: u64, res: Result<(String, u64)> },
+    SliceJob { tab: u64, key: u64, job: JobId },
+    Sliced { tab: u64, key: u64, res: Result<(JobId, FirstPage)> },
+    /// Sizes of a project's tables, and its datasets when they were unknown.
+    Sizes { project: String, datasets: Option<Vec<Dataset>>, rows: Vec<(String, TableItem)> },
     ExportDone(Result<(std::path::PathBuf, u64)>),
 }
 
@@ -99,6 +106,12 @@ pub struct App {
     click: Option<(Instant, u16, u16)>,
     /// Keys typed so far of a sequence such as `Space f`.
     pub prefix: Option<String>,
+    /// Vim macros by letter, and the one being recorded.
+    macros: HashMap<char, Vec<ratatui::crossterm::event::KeyEvent>>,
+    pub recording: Option<(char, Vec<ratatui::crossterm::event::KeyEvent>)>,
+    last_macro: char,
+    playing: bool,
+    catalog_at: Option<Instant>,
     pub recent_sel: usize,
     pub next: Option<next::Next>,
     next_key: u64,
@@ -168,6 +181,11 @@ impl App {
             drag: None,
             click: None,
             prefix: None,
+            macros: HashMap::new(),
+            recording: None,
+            last_macro: '@',
+            playing: false,
+            catalog_at: None,
             recent_sel: 0,
             next: None,
             next_key: 0,
@@ -253,7 +271,7 @@ impl App {
         match &mut self.tabs[self.active].kind {
             TabKind::Query(q) if !q.show_plan => q.grid.as_mut(),
             TabKind::Table(t) if t.page == TablePage::Preview => t.grid.as_mut(),
-            TabKind::File(g) => Some(g),
+            TabKind::File(g) | TabKind::Catalog(g) => Some(g),
             _ => None,
         }
     }
@@ -352,6 +370,7 @@ impl App {
     }
 
     pub fn open_table(&mut self, r: TableRef, page: TablePage) {
+        let r = self.cat.concrete(&r);
         let found = self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Table(x) if x.r == r));
         let i = found.unwrap_or_else(|| {
             let id = self.id();
@@ -591,7 +610,8 @@ impl App {
     // ---- timers --------------------------------------------------------
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        let busy = self.ai_busy.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
+        let pricing = matches!(&self.overlay, Some(overlay::Overlay::Scope(s)) if s.price.is_none());
+        let busy = pricing || self.ai_busy.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let anim = busy.then(|| Instant::now() + Duration::from_millis(80));
         [self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
@@ -609,7 +629,12 @@ impl App {
         if due(&mut self.peek_at)
             && let Some(Node::Table(r, ..)) = self.explorer.nodes.get(self.explorer.sel).cloned()
         {
+            let r = self.cat.concrete(&r);
             self.fetch_table(&r, false);
+        }
+        if due(&mut self.catalog_at) {
+            self.rebuild_nodes();
+            self.refresh_browse();
         }
         if due(&mut self.save_at) {
             self.save_tabs();
@@ -663,6 +688,9 @@ impl App {
                         let ids: Vec<String> = v.iter().map(|d| d.id.clone()).collect();
                         self.cat.tables.retain(|(tp, td), _| *tp != p || ids.contains(td));
                         self.cat.datasets.insert(p.clone(), v);
+                        if p == self.project {
+                            self.index(vec![p.clone()], false);
+                        }
                         for d in ids {
                             if eager || self.explorer.open.contains(&format!("{p}.{d}")) {
                                 self.fetch_tables(&p, &d);
@@ -681,12 +709,33 @@ impl App {
                 self.explorer.loading.remove(&key);
                 match res {
                     Ok(v) => {
-                        self.store.cache_put(&format!("tb/{key}"), &(&p, &d, &v));
-                        self.cat.tables.insert((p, d), v);
+                        self.cat.put_tables(&p, &d, v);
+                        let v = &self.cat.tables[&(p.clone(), d.clone())];
+                        self.store.cache_put(&format!("tb/{key}"), &(&p, &d, v));
                     }
                     Err(e) => _ = self.explorer.errors.insert(key, e.to_string()),
                 }
-                self.rebuild_nodes();
+                self.catalog_changed();
+            }
+            Msg::Sizes { project, datasets, rows } => {
+                self.explorer.loading.remove(&format!("sizes/{project}"));
+                if let Some(d) = datasets {
+                    self.store.cache_put(&format!("ds/{project}"), &(&project, &d));
+                    self.cat.datasets.entry(project.clone()).or_insert(d);
+                }
+                let read = !rows.is_empty();
+                let mut by: HashMap<String, Vec<TableItem>> = HashMap::new();
+                rows.into_iter().for_each(|(d, t)| by.entry(d).or_default().push(t));
+                for (d, v) in by {
+                    self.cat.put_tables(&project, &d, v);
+                    let v = &self.cat.tables[&(project.clone(), d.clone())];
+                    self.store.cache_put(&format!("tb/{project}.{d}"), &(&project, &d, v));
+                }
+                // An empty answer may be a failure, so ask again next time.
+                if read {
+                    self.store.set(&format!("sized:{project}"), &util::now_ms().to_string());
+                }
+                self.catalog_changed();
             }
             Msg::Table(r, res) => {
                 self.requested.remove(&r);
@@ -771,13 +820,18 @@ impl App {
                             g.sheets[0].append(f);
                         }
                         g.loading = !last;
+                        if last && g.pending.is_some() && !g.complete() {
+                            // An earlier, smaller load just ended; get the rest.
+                            return self.load_rows(tab, u64::MAX);
+                        }
                         let pending = if last { g.pending.take() } else { None };
                         if let Some(a) = pending.filter(|_| self.tab().id == tab) {
-                            self.act(a);
+                            self.slice_here(a);
                         }
                     }
                     Err(e) => {
                         g.loading = false;
+                        g.pending = None;
                         self.toast(Tone::Bad, format!("Loading rows failed: {e}"));
                     }
                 }
@@ -884,18 +938,25 @@ impl App {
                 }
             }
             Msg::Toast(t, s) => self.toast(t, s),
+            Msg::Priced { tab, key, res } if self.tab().id == tab => self.priced(key, res),
+            Msg::Priced { .. } => {}
+            Msg::SliceJob { tab, key, job } => self.slice_job(tab, key, job),
+            Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
             Msg::NextProof { key, bytes } => self.next_proof(key, bytes),
         }
     }
 
+    pub(super) fn tab_grid(&mut self, tab: u64) -> Option<&mut Grid> {
+        self.tabs.iter_mut().find(|t| t.id == tab)?.grid()
+    }
+
+    /// The grid with this id, which may be waiting under a slice of it.
     fn grid_by(&mut self, tab: u64, gen_id: u64) -> Option<&mut Grid> {
-        let g = match &mut self.tabs.iter_mut().find(|t| t.id == tab)?.kind {
-            TabKind::Query(q) => q.grid.as_mut()?,
-            TabKind::Table(t) => t.grid.as_mut()?,
-            TabKind::File(g) => g,
-            TabKind::Jobs(_) => return None,
-        };
-        (g.gen_id == gen_id).then_some(g)
+        let mut g = self.tab_grid(tab)?;
+        while g.gen_id != gen_id {
+            g = g.parent.as_deref_mut()?;
+        }
+        Some(g)
     }
 
     fn finish_run(&mut self, tab: u64, run: u64, job: JobId, res: Result<FirstPage>) {
@@ -963,59 +1024,217 @@ impl App {
 
     // ---- explorer ------------------------------------------------------
 
+    /// Listings arrive by the hundred, so the views catch up in batches.
+    fn catalog_changed(&mut self) {
+        let at = Instant::now() + Duration::from_millis(if self.explorer.nodes.len() < 200 && !self.browsing() { 0 } else { 150 });
+        self.catalog_at.get_or_insert(at);
+        if at <= Instant::now() {
+            self.catalog_at = None;
+            self.rebuild_nodes();
+        }
+    }
+
+    fn browsing(&self) -> bool {
+        self.tabs.iter().any(|t| matches!(t.kind, TabKind::Catalog(_)))
+    }
+
+    /// The current project, then those used most, then by name. Many projects
+    /// sharing a first word fold into one entry.
+    fn project_nodes(&self) -> Vec<Node> {
+        let mut used: HashMap<&str, u32> = HashMap::new();
+        self.cat.usage.iter().for_each(|(r, n)| *used.entry(&r.project).or_default() += n);
+        let mut all: Vec<&String> = self.cat.projects.iter().chain(&self.cfg.extra_projects).filter(|p| **p != self.project && !p.is_empty()).collect();
+        all.sort_by_key(|p| (std::cmp::Reverse(used.get(p.as_str()).copied().unwrap_or(0)), p.as_str() == "bigquery-public-data", p.as_str()));
+        all.dedup();
+        let word = |p: &str| p.split(['-', '_']).next().unwrap_or(p).to_string();
+        let mut sizes: HashMap<String, usize> = HashMap::new();
+        let fold = all.len() > 15;
+        // Projects in use stay in plain sight.
+        let loose = |p: &str| used.contains_key(p) || self.explorer.open.contains(p);
+        all.iter().filter(|p| fold && !loose(p)).for_each(|p| *sizes.entry(word(p)).or_default() += 1);
+        let mut out: Vec<Node> = Some(self.project.clone()).filter(|p| !p.is_empty()).map(Node::Project).into_iter().collect();
+        let mut done = HashSet::new();
+        for p in &all {
+            let w = word(p);
+            let n = sizes.get(&w).copied().unwrap_or(0);
+            if n < 3 || loose(p) {
+                out.push(Node::Project((*p).clone()));
+            } else if done.insert(w.clone()) {
+                let key = format!("group/{w}");
+                let open = self.explorer.open.contains(&key);
+                out.push(Node::Group(key, format!("{w}-*"), n));
+                if open {
+                    out.extend(all.iter().filter(|p| !loose(p) && word(p) == w).map(|p| Node::Project((*p).clone())));
+                }
+            }
+        }
+        out
+    }
+
+    /// Tables the user actually queries in this project.
+    fn favourites(&self) -> Vec<(TableRef, TableItem)> {
+        let mut v: Vec<_> = self.cat.usage.iter().filter(|(r, n)| r.project == self.project && **n > 1).collect();
+        v.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.full().cmp(&b.0.full())));
+        v.into_iter()
+            .filter_map(|(r, _)| {
+                let ts = self.cat.tables.get(&(r.project.clone(), r.dataset.clone()))?;
+                let t = catalog::fold_shards(ts).into_iter().find(|t| t.id == r.table)?;
+                Some((r.clone(), t.into_owned()))
+            })
+            .take(6)
+            .collect()
+    }
+
     pub fn rebuild_nodes(&mut self) {
         let keep = self.explorer.nodes.get(self.explorer.sel).cloned();
-        let e = &mut self.explorer;
         let mut out = vec![];
-        let mut projects = vec![self.project.clone()];
-        projects.extend(self.cat.projects.iter().chain(&self.cfg.extra_projects).filter(|p| **p != self.project).cloned());
-        projects.dedup();
+        let e = &self.explorer;
         if e.filter.is_empty() {
-            for p in projects.into_iter().filter(|p| !p.is_empty()) {
-                let open = e.open.contains(&p);
-                out.push(Node::Project(p.clone()));
-                if !open {
+            let top = self.favourites();
+            if !top.is_empty() {
+                out.push(Node::Group("used".into(), "most used".into(), top.len()));
+                if !e.open.contains("used") {
+                    out.extend(top.into_iter().map(|(r, t)| Node::Table(r, t, true)));
+                }
+            }
+            for n in self.project_nodes() {
+                let Node::Project(p) = &n else {
+                    out.push(n);
+                    continue;
+                };
+                let p = p.clone();
+                out.push(n);
+                if !e.open.contains(&p) {
                     continue;
                 }
                 if let Some(m) = e.errors.get(&p) {
                     out.push(Node::Note(m.clone()));
                 }
-                match self.cat.datasets.get(&p) {
-                    Some(v) if v.is_empty() => out.push(Node::Note("no datasets".into())),
-                    Some(v) => {
-                        for d in v {
-                            out.push(Node::Dataset(p.clone(), d.id.clone()));
-                            if !e.open.contains(&format!("{p}.{}", d.id)) {
-                                continue;
-                            }
-                            match self.cat.tables.get(&(p.clone(), d.id.clone())) {
-                                Some(t) if t.is_empty() => out.push(Node::Note("empty".into())),
-                                Some(t) => out.extend(t.iter().map(|t| Node::Table(TableRef::new(&p, &d.id, &t.id), t.kind.clone(), t.partition.clone()))),
-                                None => {}
-                            }
-                        }
+                let Some(v) = self.cat.datasets.get(&p) else { continue };
+                if v.is_empty() {
+                    out.push(Node::Note("no datasets".into()));
+                }
+                for d in v {
+                    out.push(Node::Dataset(p.clone(), d.id.clone()));
+                    if !e.open.contains(&format!("{p}.{}", d.id)) {
+                        continue;
                     }
-                    None => {}
+                    match self.cat.tables.get(&(p.clone(), d.id.clone())) {
+                        Some(t) if t.is_empty() => out.push(Node::Note("empty".into())),
+                        Some(t) => out.extend(catalog::fold_shards(t).into_iter().map(|t| Node::Table(TableRef::new(&p, &d.id, &t.id), t.into_owned(), false))),
+                        None => {}
+                    }
                 }
             }
         } else {
-            let mut all: Vec<(TableRef, &TableItem)> = self.cat.each_table().collect();
+            let lower = e.filter.to_lowercase();
+            out.extend(self.cat.projects.iter().chain(&self.cfg.extra_projects).filter(|p| util::contains_ci(p, &lower)).take(20).map(|p| Node::Project(p.clone())));
+            let mut all: Vec<_> = self.cat.each_listed().collect();
             // The current project first, then the tables used most.
             all.sort_by_cached_key(|(r, _)| (r.project != self.project, std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.full()));
             let names: Vec<String> = all.iter().map(|(r, _)| format!("{}.{}", r.dataset, r.table)).collect();
             for i in util::Fuzzy::default().rank(&e.filter, names.iter().map(String::as_str)).into_iter().take(500) {
                 let (r, t) = &all[i];
-                out.push(Node::Table(r.clone(), t.kind.clone(), t.partition.clone()));
+                out.push(Node::Table(r.clone(), t.clone().into_owned(), true));
             }
         }
+        let e = &mut self.explorer;
         e.nodes = out;
-        e.sel = keep.and_then(|k| e.nodes.iter().position(|n| *n == k)).unwrap_or(e.sel).min(e.nodes.len().saturating_sub(1));
+        e.sel = keep.and_then(|k| e.nodes.iter().position(|n| n.same(&k))).unwrap_or(e.sel).min(e.nodes.len().saturating_sub(1));
+    }
+
+    // ---- browse --------------------------------------------------------
+
+    /// Opens every known table as a sheet, and fills in what is missing.
+    pub(super) fn browse(&mut self) {
+        let at = self.tabs.iter().position(|t| matches!(t.kind, TabKind::Catalog(_)));
+        let i = at.unwrap_or_else(|| {
+            let id = self.id();
+            let f = self.catalog_frame();
+            let total = f.len as u64;
+            let mut s = Sheet::new("tables", Kind::Data, Arc::new(f));
+            // The table is what people look for; start there.
+            s.goto_src(2);
+            self.tabs.push(Tab { id, title: "tables".into(), kind: TabKind::Catalog(Box::new(Grid::new(s, None, total, id))) });
+            self.tabs.len() - 1
+        });
+        self.switch(i);
+        self.focus = Focus::Results;
+        self.refresh_browse();
+        let mut all = vec![self.project.clone()];
+        all.extend(self.cat.projects.iter().chain(&self.cfg.extra_projects).filter(|p| **p != self.project && *p != "bigquery-public-data").cloned());
+        self.index(all, false);
+    }
+
+    fn catalog_frame(&self) -> crate::grid::frame::Frame {
+        let tys = [("project", Ty::String), ("dataset", Ty::String), ("table", Ty::String), ("type", Ty::String), ("partition", Ty::String), ("rows", Ty::Int), ("size", Ty::Int), ("modified", Ty::Timestamp), ("queries", Ty::Int)];
+        let mut f = crate::grid::frame::Frame::new(tys.map(|(n, t)| Field::new(n, t)).into());
+        f.fields[6].description = "bytes".into();
+        let mut all: Vec<_> = self.cat.each_listed().filter(|(r, _)| r.project != "bigquery-public-data").map(|(r, t)| (self.cat.usage.get(&r).copied().unwrap_or(0), r, t)).collect();
+        all.sort_by(|a, b| (b.1.project == self.project).cmp(&(a.1.project == self.project)).then(b.0.cmp(&a.0)).then_with(|| (&a.1.project, &a.1.dataset, &a.1.table).cmp(&(&b.1.project, &b.1.dataset, &b.1.table))));
+        for (used, r, t) in all {
+            f.cols[0].push_str(&r.project);
+            f.cols[1].push_str(&r.dataset);
+            f.cols[2].push_str(&r.table);
+            f.cols[3].push_str(&t.kind.to_lowercase().replace('_', " "));
+            match &t.partition {
+                Some(p) => f.cols[4].push_str(&p.to_lowercase()),
+                None => f.cols[4].push_null(),
+            }
+            if t.modified == 0 || t.kind.contains("VIEW") {
+                (5..8).for_each(|c| f.cols[c].push_null());
+            } else {
+                f.cols[5].push_int(t.rows);
+                f.cols[6].push_int(t.bytes);
+                f.cols[7].push_int(t.modified / 1000 * 1_000_000);
+            }
+            f.cols[8].push_int(i64::from(used));
+            f.len += 1;
+        }
+        f
+    }
+
+    /// New listings flow into the open sheet; filters and sorts stay.
+    fn refresh_browse(&mut self) {
+        if !self.browsing() {
+            return;
+        }
+        let f = Arc::new(self.catalog_frame());
+        for t in &mut self.tabs {
+            if let TabKind::Catalog(g) = &mut t.kind {
+                g.total = f.len as u64;
+                let s = &mut g.sheets[0];
+                let row = s.cur().map(|r| (s.frame.text(0, r), s.frame.text(1, r), s.frame.text(2, r)));
+                s.selected.clear();
+                s.frame = f.clone();
+                s.rebuild();
+                s.refit();
+                if let Some(k) = row {
+                    let same = |r: &u32| (f.text(0, *r as usize), f.text(1, *r as usize), f.text(2, *r as usize)) == k;
+                    s.row = s.rows.iter().position(same).unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    /// The table on the current row of the browse sheet.
+    pub(super) fn browsed(&mut self) -> Option<TableRef> {
+        let TabKind::Catalog(g) = &mut self.tabs[self.active].kind else { return None };
+        let s = g.top();
+        let r = s.cur().filter(|_| s.kind == Kind::Data)?;
+        Some(TableRef::new(&s.frame.text(0, r), &s.frame.text(1, r), &s.frame.text(2, r)))
     }
 
     pub fn toggle_node(&mut self, open: Option<bool>) {
         let (key, p, d) = match self.explorer.nodes.get(self.explorer.sel).cloned() {
             Some(Node::Project(p)) => (p.clone(), p, None),
             Some(Node::Dataset(p, d)) => (format!("{p}.{d}"), p, Some(d)),
+            Some(Node::Group(key, ..)) => {
+                if !self.explorer.open.remove(&key) {
+                    self.explorer.open.insert(key);
+                }
+                return self.rebuild_nodes();
+            }
             _ => return,
         };
         let want = open.unwrap_or(!self.explorer.open.contains(&key));
@@ -1066,10 +1285,10 @@ impl App {
 
 fn tab_busy(t: &Tab) -> bool {
     match &t.kind {
-        TabKind::Query(q) => matches!(q.state, RunState::Running { .. }) || matches!(q.dry, Dry::Pending) || q.grid.as_ref().is_some_and(|g| g.loading),
-        TabKind::Table(t) => t.grid.as_ref().map_or(t.page == TablePage::Preview && t.error.is_none(), |g| g.loading),
+        TabKind::Query(q) => matches!(q.state, RunState::Running { .. }) || matches!(q.dry, Dry::Pending) || q.grid.as_ref().is_some_and(Grid::busy),
+        TabKind::Table(t) => t.grid.as_ref().map_or(t.page == TablePage::Preview && t.error.is_none(), Grid::busy),
         TabKind::Jobs(j) => j.loading,
-        TabKind::File(_) => false,
+        TabKind::File(_) | TabKind::Catalog(_) => false,
     }
 }
 

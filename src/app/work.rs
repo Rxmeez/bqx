@@ -71,10 +71,54 @@ impl App {
         }
     }
 
+    /// Reads the size and age of all tables in these projects, a few projects
+    /// at a time. The answer is good for some hours unless `force` is set.
+    pub(super) fn index(&mut self, projects: Vec<String>, force: bool) {
+        const FRESH: i64 = 6 * 3_600_000;
+        let billing = self.project.clone();
+        let due = |p: &String| force || self.store.get(&format!("sized:{p}")).and_then(|v| v.parse::<i64>().ok()).is_none_or(|t| util::now_ms() - t > FRESH);
+        let todo: Vec<(String, Option<Vec<Dataset>>)> = projects.into_iter().filter(|p| !p.is_empty() && due(p)).map(|p| (p.clone(), self.cat.datasets.get(&p).cloned())).collect();
+        let todo: Vec<_> = todo.into_iter().filter(|(p, _)| self.explorer.loading.insert(format!("sizes/{p}"))).collect();
+        if todo.is_empty() {
+            return;
+        }
+        let bq = self.bq.clone();
+        self.spawn(|tx| async move {
+            let one = |(project, known): (String, Option<Vec<Dataset>>)| {
+                let (bq, tx, billing) = (bq.clone(), tx.clone(), billing.clone());
+                async move {
+                    let fresh = if known.is_none() { bq.datasets(&project).await.ok() } else { None };
+                    let mut at: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+                    for d in known.iter().chain(&fresh).flatten() {
+                        at.entry(d.location.clone()).or_default().push(d.id.clone());
+                    }
+                    let mut rows = vec![];
+                    for (loc, ids) in at {
+                        for ids in ids.chunks(50) {
+                            match bq.sizes(&billing, &project, &loc, ids).await {
+                                Ok(v) => rows.extend(v),
+                                // One unreadable dataset fails the whole batch.
+                                Err(_) if ids.len() > 1 => {
+                                    for d in ids {
+                                        rows.extend(bq.sizes(&billing, &project, &loc, std::slice::from_ref(d)).await.unwrap_or_default());
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    _ = tx.send(Msg::Sizes { project, datasets: fresh, rows });
+                }
+            };
+            futures::stream::iter(todo).map(one).buffer_unordered(4).collect::<Vec<_>>().await;
+        });
+    }
+
     pub(super) fn refresh_catalog(&mut self) {
         self.cat.infos.clear();
         let p = self.project.clone();
         self.open_project(&p, false);
+        self.index(vec![p], true);
     }
 
     /// Fetches a schema unless it is cached; `force` refreshes it anyway.
@@ -111,7 +155,7 @@ impl App {
 
     pub(super) fn opts(&self, params: Vec<Param>) -> RunOpts {
         let gb = self.cfg.max_gb_billed;
-        RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then(|| (gb * (1u64 << 30) as f64) as u64) }
+        RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then(|| (gb * (1u64 << 30) as f64) as u64), slice: false }
     }
 
     pub(super) fn start_dry(&mut self) {
@@ -301,12 +345,7 @@ impl App {
     /// several pages at once and delivering them in order.
     pub fn load_rows(&mut self, tab: u64, upto: u64) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
-        let g = match &mut t.kind {
-            TabKind::Query(q) => q.grid.as_mut(),
-            TabKind::Table(t) => t.grid.as_mut(),
-            _ => None,
-        };
-        let Some(g) = g else { return };
+        let Some(g) = t.grid() else { return };
         let (from, to) = (g.loaded(), g.total.min(upto));
         let Some(src) = g.source.clone().filter(|_| !g.loading && from < to) else { return };
         g.loading = true;

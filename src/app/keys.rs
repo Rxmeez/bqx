@@ -2,6 +2,7 @@
 use super::action::{Action, SPECS};
 use super::overlay::*;
 use super::state::*;
+use super::slice::Slice;
 use super::{App, Msg, web};
 use crate::bq::types::*;
 use crate::editor::vim;
@@ -51,6 +52,9 @@ impl App {
     }
 
     pub(super) fn key(&mut self, k: KeyEvent) {
+        if let Some(r) = self.recording.as_mut().filter(|_| !self.playing) {
+            r.1.push(k);
+        }
         if self.overlay.is_some() {
             return self.overlay_key(k);
         }
@@ -302,18 +306,25 @@ impl App {
     }
 
     fn table_items(&self) -> Vec<PickItem> {
-        let mut all: Vec<_> = self.cat.each_table().map(|(r, t)| (r, t.kind.as_str())).collect();
+        let mut all: Vec<_> = self.cat.each_listed().collect();
         all.sort_by_cached_key(|(r, _)| (std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.project != self.project, r.full()));
         all.into_iter()
             .enumerate()
-            .map(|(id, (r, kind))| {
-                let right = match self.cat.infos.get(&r) {
-                    Some(i) if i.previewable() => format!("{} rows · {}", util::short_count(i.rows), util::bytes(i.bytes)),
-                    _ => kind.to_lowercase().replace('_', " "),
-                };
+            .map(|(id, (r, t))| {
+                // Size and freshness tell similar names apart.
+                let mut right = vec![];
+                if t.kind.contains("VIEW") || t.modified == 0 {
+                    right.push(t.kind.to_lowercase().replace('_', " "));
+                } else {
+                    right.push(format!("{} rows · {}", util::short_count(t.rows as u64), util::bytes(t.bytes as u64)));
+                }
+                right.extend(t.partition.as_ref().map(|p| p.to_lowercase()));
+                if t.modified > 0 {
+                    right.push(util::ago(t.modified));
+                }
                 let own = r.project == self.project;
                 let label = if own { format!("{}.{}", r.dataset, r.table) } else { r.full() };
-                PickItem { label, detail: r.full(), right, icon: if kind.contains("VIEW") { "◫" } else { "▦" }, id, kind: PickKind::Tables }
+                PickItem { label, detail: r.full(), right: right.join(" · "), icon: if t.kind.contains("VIEW") { "◫" } else { "▦" }, id, kind: PickKind::Tables }
             })
             .collect()
     }
@@ -361,7 +372,12 @@ impl App {
                 }
             }
             A::ForceRun => self.run(true),
-            A::Cancel => self.do_cancel(),
+            A::Cancel => {
+                let tab = self.tab().id;
+                if !self.cancel_slice(tab) {
+                    self.do_cancel();
+                }
+            }
             A::Quit => self.quit = true,
             A::Palette => self.omni("", false),
             A::Projects => {
@@ -517,16 +533,7 @@ impl App {
             A::CopyMarkdown => self.copy_rows("markdown"),
             A::CopyJson => self.copy_rows("json"),
             A::CopyIn => self.copy_rows("in"),
-            // Counting half-loaded results would give wrong answers.
-            A::Freq | A::Group | A::Describe if self.grid().is_some_and(|g| g.loading && g.sheets.len() == 1) => {
-                if let Some(g) = self.grid() {
-                    g.pending = Some(a);
-                }
-                self.toast(Tone::Info, "Waiting for the remaining rows");
-            }
-            A::Freq => self.derive(ops::freq),
-            A::Group => self.derive(ops::group),
-            A::Describe => self.derive(|s| Some(ops::describe(s))),
+            A::Freq | A::Group | A::Describe => self.aggregate(a),
             A::Profile => self.show_profile = !self.show_profile,
             A::GotoColumn => {
                 let Some(g) = self.grid() else { return };
@@ -534,6 +541,7 @@ impl App {
                 let items = f.fields.iter().enumerate().map(|(id, c)| PickItem { label: c.name.clone(), right: c.type_label(), icon: "│", id, ..Default::default() }).collect();
                 self.pick(PickKind::Columns, items);
             }
+            A::Browse => self.browse(),
             A::Next => self.do_next(),
             A::WebConsole => self.open_web(),
             A::Menu => self.open_menu(None),
@@ -559,8 +567,9 @@ impl App {
         let project = self.project.clone();
         let node = (self.focus == Focus::Explorer).then(|| self.explorer.nodes.get(self.explorer.sel).cloned()).flatten();
         let mut copied = false;
+        let browsed = self.browsed();
         let url = match (node, &self.tabs[self.active].kind) {
-            (Some(Node::Table(r, ..)), _) => web::table(&project, &r),
+            (Some(Node::Table(r, ..)), _) => web::table(&project, &self.cat.concrete(&r)),
             (Some(Node::Dataset(p, d)), _) => web::table(&project, &TableRef::new(&p, &d, "")),
             (Some(Node::Project(p)), _) => web::workspace(&p),
             (_, TabKind::Table(t)) => web::table(&project, &t.r),
@@ -576,7 +585,7 @@ impl App {
                     web::workspace(&q.project)
                 }
             },
-            _ => web::workspace(&project),
+            _ => browsed.map_or_else(|| web::workspace(&project), |r| web::table(&project, &self.cat.concrete(&r))),
         };
         match web::open(&url) {
             Ok(()) if copied => self.toast(Tone::Good, "Opened the console. This query has not run, so its SQL is on your clipboard"),
@@ -650,7 +659,7 @@ impl App {
         }
     }
 
-    fn derive(&mut self, f: impl Fn(&Sheet) -> Option<Sheet>) {
+    pub(super) fn derive(&mut self, f: impl Fn(&Sheet) -> Option<Sheet>) {
         if let Some(g) = self.grid()
             && let Some(s) = f(g.top())
         {
@@ -870,6 +879,19 @@ impl App {
                 K::Char('q') | K::Enter => return,
                 _ => {}
             },
+            Overlay::Scope(s) => {
+                match k.code {
+                    K::Up | K::Down | K::Tab | K::Char('j' | 'k') => (s.all, s.go, s.armed) = (!s.all, false, false),
+                    _ => {}
+                }
+                self.overlay = Some(o);
+                match k.code {
+                    K::Enter => self.accept_scope(),
+                    K::Char('e') => self.scope_as_query(),
+                    _ => {}
+                }
+                return;
+            }
             Overlay::Peek(r) => {
                 let r = r.clone();
                 match k.code {
@@ -982,7 +1004,7 @@ impl App {
                     && let Some(c) = g.top().src()
                     && let Some(f) = Filter::parse(c, text)
                 {
-                    g.top().add_filter(f);
+                    self.slice(Slice::Filter(vec![f]));
                 }
             }
             PromptKind::SearchGrid => {}
@@ -1079,6 +1101,49 @@ impl App {
         }
     }
 
+    /// `q`: stops recording a macro, or starts one under a letter.
+    fn record(&mut self, c: char) {
+        match self.recording.take() {
+            Some((name, mut keys)) => {
+                // The closing `q` itself was recorded too.
+                keys.pop();
+                self.macros.insert(name, keys);
+            }
+            None => self.recording = Some((c, vec![])),
+        }
+        let on = self.recording.is_some();
+        for t in &mut self.tabs {
+            if let TabKind::Query(q) = &mut t.kind {
+                q.ed.vim.recording = on;
+            }
+        }
+    }
+
+    fn play(&mut self, c: char) {
+        let c = if c == '@' { self.last_macro } else { c };
+        let Some(keys) = self.macros.get(&c).cloned() else { return self.toast(Tone::Info, format!("Nothing recorded under {c}")) };
+        self.last_macro = c;
+        // A macro that plays itself would never end.
+        if self.playing {
+            return;
+        }
+        self.playing = true;
+        keys.into_iter().for_each(|k| self.key(k));
+        self.playing = false;
+    }
+
+    /// Moves to the next or previous literal, the values people change.
+    fn next_value(&mut self, back: bool) {
+        let Some(q) = self.q() else { return };
+        let (a, z) = q.ed.statement();
+        let cur = q.ed.cur;
+        let at: Vec<usize> = q.ed.toks().iter().filter(|t| t.start >= a && t.end <= z && matches!(t.kind, crate::sql::Kind::Str | crate::sql::Kind::Number)).map(|t| t.start).collect();
+        let to = if back { at.iter().rev().find(|p| **p < cur).or(at.last()) } else { at.iter().find(|p| **p > cur).or(at.first()) };
+        if let Some(&p) = to {
+            q.ed.go(p, false);
+        }
+    }
+
     fn editor_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(M::CONTROL);
         let alt = k.modifiers.contains(M::ALT);
@@ -1124,6 +1189,8 @@ impl App {
                 vim::Out::Go(':') => return self.omni("", true),
                 vim::Out::Go('K') => return self.act(Action::Peek),
                 vim::Out::Go(c) => return self.go_to(c),
+                vim::Out::Record(c) => return self.record(c),
+                vim::Out::Play(c) => return self.play(c),
             }
         }
         let typing = q.ed.vim.typing();
@@ -1188,6 +1255,7 @@ impl App {
             K::Home => q.ed.home(shift),
             K::End => q.ed.end(shift),
             K::Tab if q.ghost.is_some() && typing => return self.accept_ghost(false),
+            K::Tab | K::BackTab if !typing && q.ed.selection().is_none() => return self.next_value(k.code == K::BackTab),
             K::Tab if q.ed.selection().is_some() => q.ed.indent(),
             K::Tab if typing => q.ed.insert("  "),
             K::BackTab => q.ed.outdent(),
@@ -1292,8 +1360,10 @@ impl App {
                     return self.toggle_node(Some(false));
                 }
                 let depth = |n: &Node| match n {
+                    Node::Group(..) => 0,
                     Node::Project(_) => 0,
                     Node::Dataset(..) => 1,
+                    Node::Table(_, _, true) => 1,
                     _ => 2,
                 };
                 let d = e.nodes.get(e.sel).map_or(0, depth);
@@ -1353,7 +1423,11 @@ impl App {
     /// partitions whenever the table is partitioned.
     pub fn select_from(&mut self, r: &TableRef) {
         let mut sql = format!("SELECT\n  *\nFROM {}", r.sql(&self.project));
-        if let Some((c, _)) = self.cat.infos.get(r).and_then(|i| super::next::recent(i)) {
+        let last = self.cat.concrete(r);
+        if last != *r {
+            // Sharded tables: start with the newest day only.
+            sql += &format!("\nWHERE _TABLE_SUFFIX = '{}'", &last.table[r.table.len() - 1..]);
+        } else if let Some((c, _)) = self.cat.infos.get(r).and_then(|i| super::next::recent(i)) {
             sql += &format!("\nWHERE {c}");
         }
         sql += "\nLIMIT 1000";
@@ -1564,7 +1638,6 @@ impl App {
             }
             return;
         };
-        let depth = g.sheets.len();
         let s = g.top();
         let page = s.page as isize;
         match k.code {
@@ -1580,11 +1653,19 @@ impl App {
             K::Char('G') => s.move_row(isize::MAX / 2),
             K::Home | K::Char('0') => s.col = 0,
             K::End | K::Char('$') => s.move_col(isize::MAX / 2),
-            K::Char('s') => s.sort(false, alt),
-            K::Char('S') => s.sort(true, alt),
-            K::Char('=') => s.filter_cell(true),
-            K::Char('-') => s.filter_cell(false),
-            K::Char('u') => _ = s.pop_filter(),
+            K::Char('s') => self.slice(Slice::Sort(false, alt)),
+            K::Char('S') => self.slice(Slice::Sort(true, alt)),
+            K::Char(c @ ('=' | '-')) => {
+                if let Some(f) = s.cell_filter(c == '=') {
+                    self.slice(Slice::Filter(vec![f]));
+                }
+            }
+            K::Char('u') => {
+                if !s.pop_filter() {
+                    self.grid_back();
+                }
+            }
+            K::Char('R') => self.slice(Slice::Again),
             K::Char('x') => s.hide(),
             K::Char('X') => s.unhide(),
             K::Char('P') => s.pin(),
@@ -1643,14 +1724,12 @@ impl App {
             K::Char('L') => self.act(Action::LoadAll),
             K::Char('Y') => self.act(Action::CopyTsv),
             K::Enter => self.grid_enter(),
-            K::Char('q') | K::Backspace if depth > 1 => _ = g.sheets.pop(),
+            K::Char('q') | K::Backspace => _ = self.grid_back(),
             K::Esc => {
-                if depth > 1 {
-                    g.sheets.pop();
-                } else if !s.selected.is_empty() || s.visual.is_some() {
+                if !s.selected.is_empty() || s.visual.is_some() {
                     s.selected.clear();
                     s.visual = None;
-                } else {
+                } else if !self.grid_back() {
                     self.focus_main();
                 }
             }
@@ -1681,6 +1760,9 @@ impl App {
 
     /// Drills into whatever the cursor is on.
     pub(super) fn grid_enter(&mut self) {
+        if let Some(r) = self.browsed() {
+            return self.open_table(r, TablePage::Schema);
+        }
         let Some(g) = self.grid() else { return };
         let s = g.top();
         let Some(r) = s.cur() else { return };
@@ -1689,7 +1771,8 @@ impl App {
             Kind::Group(c) => c.clone(),
             Kind::Describe => {
                 let name = s.frame.text(0, r);
-                g.sheets.pop();
+                self.grid_back();
+                let Some(g) = self.grid() else { return };
                 let s = g.top();
                 if let Some(c) = s.frame.fields.iter().position(|f| f.name == name) {
                     s.goto_src(c);
@@ -1700,11 +1783,13 @@ impl App {
         };
         if !by.is_empty() {
             let f = s.frame.clone();
-            g.sheets.pop();
-            let parent = g.top();
-            for (i, col) in by.into_iter().enumerate() {
+            let picked = by.into_iter().enumerate().map(|(i, col)| {
                 let null = f.cols[i].is_null(r);
-                parent.add_filter(Filter { col, op: if null { Op::Null } else { Op::Eq }, val: f.text(i, r) });
+                Filter { col, op: if null { Op::Null } else { Op::Eq }, val: f.text(i, r) }
+            });
+            let picked = picked.collect();
+            if self.grid_back() {
+                self.slice(Slice::Filter(picked));
             }
             return;
         }

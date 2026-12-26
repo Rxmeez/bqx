@@ -21,7 +21,7 @@ impl Rig {
         app.q().unwrap().project = "p".into();
         app.cat.projects = vec!["p".into()];
         app.cat.datasets.insert("p".into(), vec![Dataset { id: "shop".into(), location: "EU".into() }]);
-        let items = ["orders", "customers"].map(|t| TableItem { id: t.into(), kind: "TABLE".into(), partition: None });
+        let items = ["orders", "customers"].map(|t| TableItem { id: t.into(), kind: "TABLE".into(), ..Default::default() });
         app.cat.tables.insert(("p".into(), "shop".into()), items.to_vec());
         let r = TableRef::new("p", "shop", "orders");
         let fields = vec![Field::new("id", Ty::Int), Field::new("city", Ty::String)];
@@ -512,4 +512,154 @@ fn a_restored_empty_tab_accepts_typing() {
     r.app.restore(SavedTab { title: "query 1".into(), sql: String::new(), cursor: 0, project: "p".into() });
     r.typed("select 1");
     assert_eq!(r.text(), "select 1");
+}
+
+impl Rig {
+    /// A result far too large to download, with 500 rows loaded.
+    fn huge() -> Self {
+        let mut r = Self::with_rows(500);
+        let g = r.app.grid().unwrap();
+        (g.total, g.loading) = (2_000_000_000, false);
+        r
+    }
+    fn scope(&self) -> &slice::Scope {
+        match &self.app.overlay {
+            Some(overlay::Overlay::Scope(s)) => s,
+            _ => panic!("no choice of engine on screen"),
+        }
+    }
+    fn price(&mut self, sql: &str, bytes: u64) {
+        let (tab, key) = (self.app.tab().id, self.scope().key);
+        self.app.update(Msg::Priced { tab, key, res: Ok((sql.into(), bytes)) });
+    }
+    fn sliced(&mut self, frame: Frame, total: u64) {
+        let (tab, key) = (self.app.tab().id, self.app.grid().unwrap().slicing.as_ref().unwrap().key);
+        let job = JobId { project: "p".into(), id: "child".into(), location: "EU".into() };
+        self.app.update(Msg::Sliced { tab, key, res: Ok((job, FirstPage { frame, total, affected: None })) });
+    }
+}
+
+#[test]
+fn huge_results_are_sliced_in_bigquery() {
+    let mut r = Rig::huge();
+    r.typed("l=");
+    assert!(r.screen().contains("city = Oslo"));
+    r.typed("\n");
+    assert!(r.app.grid().unwrap().slicing.is_none(), "nothing runs before the price is known");
+    r.price("select 1", 1 << 30);
+    assert!(r.app.overlay.is_none(), "Enter was remembered");
+    assert!(r.screen().contains("over every row"));
+    r.sliced(rows(0, 3), 700_000_000);
+    let s = r.screen();
+    assert!(s.contains("› city = Oslo") && s.contains("of 700,000,000"), "{s}");
+    // Counting the slice, then drilling into a count, stays exact.
+    r.typed("F");
+    assert_eq!(r.scope().total, 700_000_000);
+    r.typed("\n");
+    r.price("select 2", 5);
+    let mut f = Frame::new(vec![Field::new("city", Ty::String), Field::new("count", Ty::Int)]);
+    f.cols[0].push_str("Oslo");
+    f.cols[1].push_int(700_000_000);
+    f.len = 1;
+    r.sliced(f, 1);
+    assert!(r.screen().contains("› city = Oslo › freq city"));
+    r.typed("\n");
+    assert_eq!(r.scope().total, 700_000_000, "the drill-in filters the parent");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().total, 2_000_000_000);
+}
+
+#[test]
+fn expensive_slices_ask_twice_and_loaded_rows_are_labelled() {
+    let mut r = Rig::huge();
+    r.typed("s\n");
+    r.price("select 1", 10 << 40);
+    assert!(r.screen().contains("Press Enter again"), "a remembered Enter must not spend $60");
+    r.typed("j\n");
+    let g = r.app.grid().unwrap();
+    assert!(g.slicing.is_none() && g.loaded_only && g.top().sorts.len() == 1);
+    assert!(r.screen().contains("loaded rows only"));
+    // The choice sticks for this result until R asks again.
+    r.typed("F");
+    assert_eq!(r.app.grid().unwrap().sheets.len(), 2);
+    r.typed("qR");
+    assert!(r.scope().all);
+}
+
+#[test]
+fn a_modest_remainder_is_loaded_first() {
+    let mut r = Rig::with_rows(500);
+    let g = r.app.grid().unwrap();
+    (g.total, g.loading) = (600, false);
+    r.typed("lF");
+    assert!(r.app.overlay.is_none() && r.app.grid().unwrap().pending.is_some());
+    let (tab, gen_id) = (r.app.tab().id, r.app.grid().unwrap().gen_id);
+    r.app.update(Msg::Rows { tab, gen_id, start: 500, res: Ok((rows(500, 100), 600)), last: true });
+    let s = r.app.grid().unwrap().top();
+    assert_eq!(s.frame.cols[1].num(0).unwrap() + s.frame.cols[1].num(1).unwrap(), 600.0);
+}
+
+#[test]
+fn the_catalog_scales_and_opens_as_a_sheet() {
+    let mut r = Rig::new(140, 40);
+    let names = ["ads-eu", "ads-us", "ads-apac", "ads-test", "core", "web-a", "web-b", "web-c"];
+    r.app.cat.projects = names.iter().map(|s| s.to_string()).chain((0..12).map(|i| format!("solo{i}"))).chain(["p".into()]).collect();
+    r.app.update(Msg::Sizes {
+        project: "core".into(),
+        datasets: Some(vec![Dataset { id: "ev".into(), location: "EU".into() }]),
+        rows: (1..=9).map(|d| ("ev".into(), TableItem { id: format!("log_2026010{d}"), kind: "TABLE".into(), rows: 10, bytes: 1 << 30, modified: 1_700_000_000_000, ..Default::default() })).collect(),
+    });
+    r.app.rebuild_nodes();
+    let s = r.screen();
+    assert!(s.contains("ads-*") && s.contains("web-*") && !s.contains("ads-eu"), "projects fold by prefix\n{s}");
+    r.ctrl('o');
+    r.typed("log");
+    let s = r.screen();
+    assert!(s.contains("core.ev.log_*") && s.contains("90 rows · 9.0 GB · 9 shards"), "{s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.act(Action::Browse);
+    let s = r.screen();
+    assert!(s.contains("TABLES") && s.contains("9.0 GB"), "{s}");
+    r.typed("/log_\n");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(&r.app.tab().kind, TabKind::Table(t) if t.r.table == "log_20260109"), "opens the newest shard");
+    r.app.select_from(&TableRef::new("core", "ev", "log_*"));
+    assert!(r.text().contains("`core.ev.log_*`\nWHERE _TABLE_SUFFIX = '20260109'"), "{}", r.text());
+}
+
+#[test]
+fn macros_and_value_hopping() {
+    let mut r = Rig::vim();
+    r.typed("ia\nb\nc");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("ggqqI'");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("A',");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("jq");
+    assert!(r.app.recording.is_none());
+    r.typed("@q@@");
+    assert_eq!(r.text(), "'a',\n'b',\n'c',");
+    r.app.new_query("select 1, 'x' from t where a = 25", None);
+    r.typed("gg0");
+    r.key(KeyCode::Tab, KeyModifiers::NONE);
+    r.key(KeyCode::Tab, KeyModifiers::NONE);
+    r.typed("ci'new");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.key(KeyCode::Tab, KeyModifiers::NONE);
+    r.typed("cw30");
+    assert_eq!(r.text(), "select 1, 'new' from t where a = 30");
+}
+
+#[test]
+fn history_shows_variants_by_what_differs() {
+    let mut r = Rig::new(150, 40);
+    let job = |sql: &str, at| Job { kind: "QUERY".into(), sql: sql.into(), created: at, ..Default::default() };
+    let jobs = vec![job("select a from t where city = 'Oslo'", 9), job("select b from u", 8), job("select a from t where city = 'Rome'", 7)];
+    r.app.update(Msg::Imported("p".into(), jobs));
+    r.ctrl('r');
+    let s = r.screen();
+    let line = |w: &str| s.lines().position(|l| l.contains(w)).unwrap_or(99);
+    assert_eq!(line("↳ city = 'Rome'"), line("Oslo") + 1, "{s}");
 }

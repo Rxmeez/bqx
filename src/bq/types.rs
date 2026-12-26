@@ -142,11 +142,19 @@ pub struct Dataset {
     pub location: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TableItem {
     pub id: String,
     pub kind: String,
     pub partition: Option<String>,
+    /// From `__TABLES__`; zero while unknown.
+    #[serde(default)]
+    pub rows: i64,
+    #[serde(default)]
+    pub bytes: i64,
+    /// Epoch milliseconds.
+    #[serde(default)]
+    pub modified: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -252,6 +260,10 @@ pub struct Job {
     pub slot_ms: i64,
     pub cache_hit: bool,
     pub tables: Vec<TableRef>,
+    /// Where the answer is stored.
+    pub dest: Option<TableRef>,
+    /// Run by bqx to filter or summarise a grid, so not worth remembering.
+    pub slice: bool,
     pub stages: Vec<Stage>,
 }
 
@@ -259,7 +271,7 @@ impl Job {
     /// Not worth searching for: dbt and similar tools tag their queries with a
     /// JSON comment, and would drown the ones a person wrote.
     pub fn generated(&self) -> bool {
-        self.kind != "QUERY" || self.sql.trim().is_empty() || self.sql.len() > 60_000 || self.sql.trim_start().starts_with("/* {")
+        self.slice || self.kind != "QUERY" || self.sql.trim().is_empty() || self.sql.len() > 60_000 || self.sql.trim_start().starts_with("/* {")
     }
 
     pub fn from_api(v: &Value) -> Self {
@@ -285,6 +297,8 @@ impl Job {
             slot_ms: num(&q["totalSlotMs"]).max(num(&s["totalSlotMs"])),
             cache_hit: q["cacheHit"] == true,
             tables: q["referencedTables"].as_array().map_or(vec![], |a| a.iter().map(TableRef::from_api).collect()),
+            dest: c["query"]["destinationTable"].is_object().then(|| TableRef::from_api(&c["query"]["destinationTable"])),
+            slice: c["labels"]["bqx"] == "slice",
             stages: q["queryPlan"].as_array().map_or(vec![], |a| a.iter().map(Stage::from_api).collect()),
         }
     }

@@ -111,6 +111,9 @@ impl App {
                 {
                     return edit(label, r, s);
                 }
+                if text.lines().any(|l| l.len() > 160) {
+                    return now("Lay this query out".into(), Do::Act(Action::Format));
+                }
                 let g = q.grid.as_ref().filter(|g| g.sheets.len() == 1 && !g.loading && q.sql == q.statement_text())?;
                 if let Some(f) = &q.follow {
                     return now(format!("You then ran {}", util::one_line(crate::sql::skip_comments(f), 46)), Do::Open(f.clone()));

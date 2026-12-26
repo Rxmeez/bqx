@@ -115,7 +115,7 @@ impl App {
                     }
                     TabKind::Table(t) => t.sel = t.sel.saturating_add_signed(d),
                     TabKind::Query(q) => q.plan_top = q.plan_top.saturating_add_signed(d),
-                    TabKind::File(_) => {}
+                    TabKind::File(_) | TabKind::Catalog(_) => {}
                 }
             }
             None => {}
@@ -143,8 +143,16 @@ impl App {
                     }
                 }
                 Some((_, Hit::Rows(want))) => {
-                    if let Some(Overlay::Export { all, .. }) = &mut self.overlay {
-                        *all = want;
+                    match &mut self.overlay {
+                        Some(Overlay::Export { all, .. }) => *all = want,
+                        Some(Overlay::Scope(s)) => {
+                            // The second click on a choice takes it.
+                            if s.all == want {
+                                return self.accept_scope();
+                            }
+                            (s.all, s.go, s.armed) = (want, false, false);
+                        }
+                        _ => {}
                     }
                 }
                 Some((_, Hit::Card)) => {}
@@ -365,6 +373,9 @@ impl App {
                 }
             }
             _ => {
+                if self.browsed().is_some() {
+                    v.extend([("Open table", 'l', MenuDo::Key('\n')), ("Open in web console", 'o', Act(Action::WebConsole))]);
+                }
                 if let Some(g) = self.grid() {
                     let s = g.top();
                     want = Some(Hit::GridCell(s.row, s.col));

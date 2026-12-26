@@ -31,6 +31,9 @@ pub struct Vim {
     /// Where the current insertion started, when a command began it.
     ins_at: Option<usize>,
     replaying: bool,
+    /// Set by the application while it records a macro.
+    pub recording: bool,
+    marks: std::collections::HashMap<char, usize>,
 }
 
 pub enum Out {
@@ -41,6 +44,9 @@ pub enum Out {
     Search,
     /// A command for the application: `gt`, `gT`, `gd`, `gx`, `K` or `:`.
     Go(char),
+    /// `qa` starts or `q` ends a macro; `@a` plays one.
+    Record(char),
+    Play(char),
 }
 
 impl Vim {
@@ -161,8 +167,15 @@ impl Editor {
             self.vim.count = Some((self.vim.count.unwrap_or(0) * 10 + c as usize - 48).min(9999));
             return Out::Handled;
         }
+        if c == 'q' && self.vim.recording {
+            return Out::Record('q');
+        }
         let n = self.vim.count.unwrap_or(1);
         let cur = self.cur;
+        if matches!(c, 'm' | 'q' | '@' | '\'' | '`') && self.vim.op.is_none() {
+            self.vim.pend = Some(c);
+            return Out::Handled;
+        }
         if matches!(c, 'g' | 'f' | 't' | 'F' | 'T') || (matches!(c, 'i' | 'a') && (self.vim.op.is_some() || self.vim.visual())) || (c == 'r' && self.vim.op.is_none()) {
             self.vim.pend = Some(c);
             return Out::Handled;
@@ -295,6 +308,22 @@ impl Editor {
                 let p = self.line(l).start;
                 return self.apply(p.min(cur)..p.max(cur), true);
             }
+            ('m', _) => _ = self.vim.marks.insert(c, cur),
+            ('\'' | '`', _) => {
+                if let Some(&m) = self.vim.marks.get(&c) {
+                    // Edits above a mark shift it, so stay on a character.
+                    let m = (0..=m.min(self.text.len())).rev().find(|&i| self.text.is_char_boundary(i)).unwrap_or(0);
+                    self.go(if p == '`' { m } else { self.line(self.line_of(m)).start }, self.vim.visual());
+                }
+            }
+            ('q', _) => {
+                self.vim.reset();
+                return Out::Record(c);
+            }
+            ('@', _) => {
+                self.vim.reset();
+                return Out::Play(c);
+            }
             ('g', 'c') => {
                 self.toggle_comment();
                 self.vim.reset();
@@ -372,9 +401,29 @@ impl Editor {
             }
             // `cw` stops at the end of the word instead of eating the space.
             'w' if self.vim.op == Some('c') => ranged(self.word_end(cur, n).max(self.next(cur).min(l.end))),
-            'w' | 'W' => ranged(rep(&|p| self.word_right(p))),
-            'b' | 'B' => ranged(rep(&|p| self.word_left(p))),
-            'e' | 'E' => {
+            'w' => ranged(rep(&|p| self.word_right(p))),
+            'b' => ranged(rep(&|p| self.word_left(p))),
+            // Capital motions move by blank-separated words: `a.b.c` is one.
+            'W' => {
+                let end = |p: usize| self.text[p..].find(char::is_whitespace).map_or(self.text.len(), |i| p + i);
+                let skip = |p: usize| self.text[p..].find(|c: char| !c.is_whitespace()).map_or(self.text.len(), |i| p + i);
+                let to = rep(&|p| skip(end(p)));
+                ranged(if self.vim.op == Some('c') { end(cur) } else { to })
+            }
+            'B' => ranged(rep(&|p| {
+                let t = self.text[..p].trim_end();
+                t.rfind(char::is_whitespace).map_or(0, |i| i + t[i..].chars().next().map_or(1, char::len_utf8))
+            })),
+            'E' => {
+                let far = |p: usize| {
+                    let s = self.next(p);
+                    let a = self.text[s..].find(|c: char| !c.is_whitespace()).map_or(self.text.len(), |i| s + i);
+                    self.text[a..].find(char::is_whitespace).map_or(self.text.len(), |i| a + i)
+                };
+                let e = (1..n).fold(far(cur), |p, _| far(p));
+                if self.vim.op.is_some() { ranged(e) } else { ranged(self.prev(e)) }
+            }
+            'e' => {
                 let e = self.word_end(self.next(cur), n);
                 if self.vim.op.is_some() { ranged(e) } else { ranged(self.prev(e)) }
             }
@@ -556,6 +605,11 @@ mod tests {
         assert_eq!(run("|select a from t", "3w"), "select a from |t");
         assert_eq!(run("|select a", "e"), "selec|t a");
         assert_eq!(run("select |a", "$"), "select |a");
+        assert_eq!(run("|a.b, c", "W"), "a.b, |c");
+        assert_eq!(run("x a.b|, c", "B"), "x |a.b, c");
+        assert_eq!(run("|a.b, c", "E"), "a.b|, c");
+        assert_eq!(run("|a.b, c", "cWz\u{1b}"), "|z c");
+        assert_eq!(run("a\nb|c", "magg`ax"), "a\n|b");
         assert_eq!(run("|a, b, c", "f,"), "a|, b, c");
         assert_eq!(run("|a, b, c", "f,;"), "a, b|, c");
         assert_eq!(run("a\nb\n|c", "gg"), "|a\nb\nc");
@@ -588,7 +642,7 @@ mod tests {
 
     #[test]
     fn survives_random_keys() {
-        let keys: Vec<char> = "hjklwbe0$gGdcyvVpPxXDCoOiaIAu%{}fFtT;rJ~n*()'[]<>3\u{1b}\u{1b}".chars().collect();
+        let keys: Vec<char> = "hjklwbeWBEmq@0$gGdcyvVpPxXDCoOiaIAu%{}fFtT;rJ~n*()'[]<>3\u{1b}\u{1b}".chars().collect();
         let mut seed = 7u64;
         let mut s = String::new();
         for _ in 0..40_000 {

@@ -21,32 +21,49 @@ ollama pull qwen2.5-coder:7b     # ask, fix, explain
 
 Everything else works without it. Queries and schemas are never sent to a hosted model.
 
-## Keys
+## Finding your way
+
+Three things are enough to start:
+
+- `Ctrl+K` (or `Ctrl+Shift+P`, or `:`) opens one box that finds everything: commands,
+  tables, projects, tabs and past queries. `>`, `@` and `#` narrow it down.
+- `Space`, outside text entry, shows a menu of every command, one key at a time.
+- Right-click anything to see what it can do. Tabs, dividers, columns, scrollbars,
+  filters and the hints at the bottom all respond to the mouse.
+
+Editing is vim: motions, operators, text objects, `.`, marks, macros, `:42`, `:%s/a/b`.
+New tabs start in insert mode, so you can also just type. `Space u v` turns vim off.
 
 | Key | Does |
 |---|---|
 | `Ctrl+Enter` / `F5` | run the statement under the cursor, or the selection |
+| `Ctrl+N` | take the suggested next step, shown under the query |
 | `Ctrl+R` | search past queries, including those run in the web UI |
-| `Ctrl+P` | switch project |
-| `Ctrl+O` | jump to a table |
-| `Ctrl+K` | every command |
-| `Ctrl+T` / `Ctrl+W` / `Ctrl+G` | new, close, switch tab |
+| `Tab` in normal mode | hop between the values in a query, then `ciw` or `ci'` |
+| `Ctrl+O` / `Ctrl+P` | jump to a table / switch project |
+| `Space b` | all tables as a sheet: size, age, how often you use them |
+| `K` / `gd` | peek at / open the table under the cursor |
+| `gx` | open the job, query or table in the Google Cloud console |
+| `gt` `gT` / `Ctrl+W hjkl` | switch tab / move between panes |
 | `F3` | job history, yours or everyone's (`m`) |
 | `Ctrl+L` | describe a query or a change in plain words |
-| `Tab` / `→` | accept a completion / ghost text |
-| `F8` / `F9` / `F4` | format, expand `*`, open the table under the cursor |
-| `Esc` | move to the results |
-| `F1` | all shortcuts |
 
 In results: `s`/`S` sort, `f` filter, `=`/`-` keep or drop a value, `F` frequency,
-`A` group, `D` describe, `i` column profile, `P` pin, `Enter` inspect or drill in,
-`q` back, `p` query plan, `e` export to CSV, Parquet or JSON lines.
+`A` group, `D` describe, `i` column profile, `P` pin, `V` select rows, `Enter` inspect
+or drill in, `q` back, `p` query plan, `e` export to CSV, Parquet or JSON lines.
+
+## Results of any size
+
+Large results are never downloaded in full. Filters, sorts, counts and groups on rows
+that are not all here run in BigQuery against the stored result, after showing what
+that scans and costs. You can also keep to the loaded rows for free, or press `e` to
+edit the step as a query. Hidden columns are not read.
 
 ## Cost
 
 Every edit triggers a free dry run. Queries estimated above $0.50 ask first; change
 that with `confirm_above_usd`, or set a hard limit with `max_gb_billed`. Table
-previews, schemas and job history use free APIs. Estimates use the on-demand price
+previews, schemas, table sizes and job history use free APIs. Estimates use the on-demand price
 in `usd_per_tib`.
 
 ## Configuration

@@ -23,7 +23,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
         y += 1;
     }
     let info = match e.nodes.get(e.sel) {
-        Some(Node::Table(tr, ..)) => app.cat.infos.get(tr).cloned(),
+        Some(Node::Table(tr, ..)) => app.cat.infos.get(&app.cat.concrete(tr)).cloned(),
         _ => None,
     };
     let peek = if focused && r.height > 24 { 13 } else { 0 };
@@ -60,19 +60,27 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
                 let nx = put_right(b, r.x, right, yy, &n, t.s(t.faint));
                 runs(b, r.x + 3, yy, nx - 1, &[(arrow(e.open.contains(&k)), t.s(t.faint)), (d, t.s(t.text))]);
             }
-            Node::Table(tr, kind, part) => {
+            Node::Group(k, name, n) => {
+                // "Most used" starts unfolded, so its key means closed.
+                let open = e.open.contains(k) != (k == "used");
+                let nx = put_right(b, r.x, right, yy, &n.to_string(), t.s(t.faint));
+                runs(b, r.x + 1, yy, nx - 1, &[(arrow(open), t.s(t.faint)), (if k == "used" { "★ " } else { "◇ " }, t.s(if k == "used" { t.warn } else { t.faint })), (name, t.s(t.dim))]);
+            }
+            Node::Table(tr, item, flat) => {
+                let (flat, kind) = (*flat, &item.kind);
                 let (icon, c) = match kind.as_str() {
                     k if k.contains("VIEW") => ("◫ ", t.ty),
                     "EXTERNAL" => ("⇱ ", t.warn),
                     "MODEL" => ("✦ ", t.kw),
                     _ => ("▦ ", t.func),
                 };
-                let tag = part.as_deref().map(|p| p.to_lowercase()).unwrap_or_default();
+                let tag = if item.bytes > 0 { util::bytes(item.bytes as u64) } else { item.partition.as_deref().map(str::to_lowercase).unwrap_or_default() };
                 let nx = put_right(b, r.x, right, yy, &tag, t.s(t.faint));
-                let x = if flat { r.x + 1 } else { r.x + 7 };
-                let ds = format!("{}.", tr.dataset);
+                let x = if !flat { r.x + 7 } else if e.filter.is_empty() { r.x + 3 } else { r.x + 1 };
+                // The table comes first, so narrow panes cut the dataset instead.
+                let ds = format!("  {}", tr.dataset);
                 let nst = if sel { t.bold(t.text) } else { t.s(t.text) };
-                runs(b, x, yy, nx.saturating_sub(1), &[(icon, t.s(c)), (if flat { &ds } else { "" }, t.s(t.dim)), (&tr.table, nst)]);
+                runs(b, x, yy, nx.saturating_sub(1), &[(icon, t.s(c)), (&tr.table, nst), (if flat { &ds } else { "" }, t.s(t.faint))]);
             }
             Node::Note(m) => _ = put(b, r.x + 5, yy, r.width.saturating_sub(6), &util::fit(m, r.width as usize - 6), t.s(t.faint)),
         }

@@ -39,6 +39,8 @@ pub struct RunOpts {
     pub params: Vec<Param>,
     pub location: Option<String>,
     pub max_bytes: Option<u64>,
+    /// Marks the job as a step of the grid rather than a query of the user.
+    pub slice: bool,
 }
 
 /// Percent-encodes a path segment. Legacy project ids look like `domain.com:id`.
@@ -154,6 +156,39 @@ impl Client {
                 id: str_of(&t["tableReference"]["tableId"]),
                 kind: str_of(&t["type"]),
                 partition: t["timePartitioning"]["type"].as_str().map(Into::into),
+                ..Default::default()
+            })
+            .collect())
+    }
+
+    /// Rows, bytes and last change of every table in some datasets of one
+    /// location. `__TABLES__` is free, and the cap makes sure of it.
+    pub async fn sizes(&self, billing: &str, project: &str, location: &str, datasets: &[String]) -> Result<Vec<(String, TableItem)>> {
+        let one = |d: &String| format!("select dataset_id, table_id, type, row_count, size_bytes, last_modified_time from `{project}.{d}.__TABLES__`");
+        let sql = datasets.iter().map(one).collect::<Vec<_>>().join("\nunion all\n");
+        let o = RunOpts { params: vec![], location: Some(location.into()), max_bytes: Some(1), slice: true };
+        let s = self.start(billing, &sql, &o, 5000).await?;
+        let mut p = match s.first {
+            Some(p) => p,
+            None => self.wait(&s.job, 5000).await?,
+        };
+        let have = p.frame.len as u64;
+        if have < p.total {
+            let fields = Arc::new(p.frame.fields.clone());
+            p.frame.append(self.rows(&Source::Job(s.job), &fields, have, p.total - have).await?.0);
+        }
+        let f = p.frame;
+        let n = |c: usize, r: usize| f.cols[c].num(r).unwrap_or(0.0) as i64;
+        let kind = |k| match k {
+            2 => "VIEW",
+            3 => "EXTERNAL",
+            4 => "MATERIALIZED_VIEW",
+            _ => "TABLE",
+        };
+        Ok((0..f.len)
+            .map(|r| {
+                let i = TableItem { id: f.text(1, r), kind: kind(n(2, r)).into(), partition: None, rows: n(3, r), bytes: n(4, r), modified: n(5, r) };
+                (f.text(0, r), i)
             })
             .collect())
     }
@@ -196,6 +231,9 @@ impl Client {
             "query": sql, "useLegacySql": false, "maxResults": page, "timeoutMs": 800,
             "requestId": request_id(), "formatOptions": {"useInt64Timestamp": true}, "labels": {"client": "bqx"},
         });
+        if o.slice {
+            body["labels"]["bqx"] = "slice".into();
+        }
         if !o.params.is_empty() {
             body["parameterMode"] = "NAMED".into();
             body["queryParameters"] = params_json(&o.params);
@@ -292,7 +330,7 @@ impl Client {
             // Query plans dominate the payload; they are loaded per job on demand.
             (
                 "fields",
-                "nextPageToken,jobs(jobReference,state,errorResult,user_email,configuration(jobType,query(query)),\
+                "nextPageToken,jobs(jobReference,state,errorResult,user_email,configuration(jobType,labels,query(query)),\
                  statistics(creationTime,startTime,endTime,totalBytesProcessed,totalSlotMs,\
                  query(statementType,totalBytesBilled,totalSlotMs,cacheHit,referencedTables)))"
                     .into(),

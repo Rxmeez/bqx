@@ -143,8 +143,24 @@ impl Picker {
                 self.view = self.fuzzy.rank(text, self.items.iter().map(|i| i.label.as_str()));
             }
         }
+        self.gather();
         self.sel = 0;
         self.top = 0;
+    }
+
+    /// Moves variants of one query next to its newest version. Only the top
+    /// of the list, which is all anyone reads.
+    fn gather(&mut self) {
+        let from = self.view.iter().position(|&i| self.items[i].kind == PickKind::History).unwrap_or(self.view.len());
+        let to = self.view.len().min(from + 300);
+        let mut first: std::collections::HashMap<u64, usize> = Default::default();
+        let mut keyed: Vec<(usize, usize)> = self.view[from..to]
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| (*first.entry(crate::sql::shape(&self.items[i].label)).or_insert(n), i))
+            .collect();
+        keyed.sort_by_key(|k| k.0);
+        self.view.splice(from..to, keyed.into_iter().map(|k| k.1));
     }
     pub fn current(&self) -> Option<&PickItem> {
         self.view.get(self.sel).map(|&i| &self.items[i])
@@ -183,6 +199,8 @@ pub enum Overlay {
     Help { top: usize },
     /// A table's columns, shown over the query.
     Peek(TableRef),
+    /// Work on every row in BigQuery, or on the loaded ones.
+    Scope(Box<super::slice::Scope>),
     /// Actions for the thing under the pointer or cursor.
     Menu { x: u16, y: u16, items: Vec<MenuItem>, sel: usize },
 }

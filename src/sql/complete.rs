@@ -277,7 +277,10 @@ fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, ou
             continue;
         }
         let full = !own || olow.contains('.');
-        for t in ts {
+        // Typing a date asks for one shard; otherwise they are one table.
+        let raw = last.bytes().any(|b| b.is_ascii_digit());
+        let ts = if raw { ts.iter().map(std::borrow::Cow::Borrowed).collect() } else { crate::catalog::fold_shards(ts) };
+        for t in &ts {
             let q = quality(&t.id, last).or_else(|| if owner.is_empty() { quality(d, last).map(|q| q / 3) } else { None });
             let Some(q) = q else { continue };
             let r = TableRef::new(p, d, &t.id);
@@ -437,7 +440,7 @@ mod tests {
         let mut c = Catalog::default();
         c.projects = vec!["p".into(), "other-proj".into()];
         c.datasets.insert("p".into(), vec![Dataset { id: "shop".into(), location: "EU".into() }]);
-        let item = |id: &str| TableItem { id: id.into(), kind: "TABLE".into(), partition: None };
+        let item = |id: &str| TableItem { id: id.into(), kind: "TABLE".into(), ..Default::default() };
         c.tables.insert(("p".into(), "shop".into()), vec![item("orders"), item("customers"), item("order_items")]);
         let mut add = |t: &str, fs: Vec<Field>| {
             let r = TableRef::new("p", "shop", t);

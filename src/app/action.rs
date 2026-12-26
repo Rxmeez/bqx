@@ -60,6 +60,8 @@ pub enum Action {
     /// Actions for the thing under the cursor.
     Menu,
     Peek,
+    /// Every table as a sheet.
+    Browse,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -85,6 +87,7 @@ pub const SPECS: &[Spec] = &[
     s(A::Next, "Take the suggested next move", "Ctrl+N", "n", "Query"),
     s(A::WebConsole, "Open in the Google Cloud console", "gx", "o", "Navigate"),
     s(A::Peek, "Peek at the table under the cursor", "K", "k", "Query"),
+    s(A::Browse, "Browse all tables: size, age, use", "", "b", "Navigate"),
     s(A::Menu, "Actions for the item under the cursor", "right click", "m", "App"),
     s(A::History, "Search query history", "Ctrl+R", "fh", "Query"),
     s(A::Ask, "Ask local AI to write a query", "Ctrl+L", "aa", "Query"),
@@ -164,6 +167,7 @@ pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
     ("Grid", "{ }", "Move column left / right"),
     ("Grid", "(", "Expand STRUCT into columns"),
     ("Grid", "v", "View row vertically"),
+    ("Grid", "R", "Repeat the filters and sort over every row"),
     ("Grid", "V / m / a", "Select a range / one row / all"),
     ("Grid", "o", "Open selected rows as a sheet"),
     ("Grid", "y", "Copy cell"),

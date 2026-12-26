@@ -62,6 +62,34 @@ pub fn error_pos(msg: &str, sql: &str) -> Option<usize> {
     Some(sql.len())
 }
 
+/// Hash of a query with its literals left out: equal for variants of one query.
+pub fn shape(sql: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for t in lex(sql).iter().filter(|t| t.kind != Kind::Comment) {
+        if matches!(t.kind, Kind::Str | Kind::Number) { "?".hash(&mut h) } else { t.text(sql).to_ascii_lowercase().hash(&mut h) }
+    }
+    h.finish()
+}
+
+/// The literals in which `b` differs from `a`, each with the words before it.
+/// Only for queries of the same shape.
+pub fn variation(a: &str, b: &str) -> Option<String> {
+    let of = |s: &str| lex(s).into_iter().filter(|t| t.kind != Kind::Comment).collect::<Vec<_>>();
+    let (x, y) = (of(a), of(b));
+    let mut out: Vec<String> = vec![];
+    let mut done = 0;
+    for i in 0..y.len().min(x.len()) {
+        if matches!(y[i].kind, Kind::Str | Kind::Number) && x[i].text(a) != y[i].text(b) {
+            let word = |t: &Token| !matches!(t.kind, Kind::Str | Kind::Number) && !matches!(t.text(b), "," | "(" | "[");
+            let from = (i.saturating_sub(2).max(done)..i).rev().take_while(|&j| word(&y[j])).last().unwrap_or(i);
+            out.push(b[y[from].start..y[i].end].split_whitespace().collect::<Vec<_>>().join(" "));
+            done = i + 1;
+        }
+    }
+    (!out.is_empty()).then(|| out.join("  "))
+}
+
 /// Drops leading comments and blank lines, for one-line previews.
 pub fn skip_comments(sql: &str) -> &str {
     let mut s = sql.trim_start();

@@ -218,6 +218,19 @@ impl Frame {
         }
     }
 
+    /// Rough size in memory.
+    pub fn bytes(&self) -> usize {
+        self.cols
+            .iter()
+            .map(|c| match &c.data {
+                Data::Text(t) => t.buf.len() + t.ends.len() * 8,
+                Data::Bool(v) => v.len(),
+                Data::Int(v) | Data::Ts(v) => v.len() * 8,
+                Data::Float(v) => v.len() * 8,
+            })
+            .sum()
+    }
+
     pub fn append(&mut self, o: Frame) {
         for (a, b) in self.cols.iter_mut().zip(o.cols) {
             a.append(b);

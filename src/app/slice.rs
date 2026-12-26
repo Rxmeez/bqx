@@ -1,0 +1,368 @@
+//! One grid, two engines. An operation on rows that are not all here either
+//! loads the rest first (when that is quick and free) or runs in BigQuery,
+//! after showing its price. The result opens on top; `q` goes back.
+use super::overlay::Overlay;
+use super::state::*;
+use super::{Action, App, FIRST_PAGE, Msg, Tone};
+use crate::bq::client::{FirstPage, Source};
+use crate::bq::types::*;
+use crate::grid::ops;
+use crate::grid::remote::{self, Remote};
+use crate::grid::sheet::{Filter, Kind, Sheet};
+use crate::util;
+use anyhow::Result;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Slice {
+    Filter(Vec<Filter>),
+    /// Descending, and whether to keep earlier sort keys.
+    Sort(bool, bool),
+    Freq,
+    Group,
+    Describe,
+    /// Repeats the filters and sorts already on screen over every row.
+    Again,
+}
+
+/// The choice between engines, with the price of the exact one.
+pub struct Scope {
+    pub op: Slice,
+    pub title: String,
+    pub key: u64,
+    /// Every row in BigQuery, rather than the loaded ones.
+    pub all: bool,
+    pub price: Option<Result<u64, String>>,
+    pub sql: String,
+    /// Enter was pressed; run as soon as the price is known.
+    pub go: bool,
+    /// A price above the limit was shown and accepted once.
+    pub armed: bool,
+    pub loaded: u64,
+    pub total: u64,
+}
+
+/// A slice being computed by BigQuery.
+pub struct Slicing {
+    pub key: u64,
+    pub since: Instant,
+    pub job: Option<JobId>,
+    pub cancel: bool,
+    pub what: String,
+    child: (Remote, String, Kind, bool),
+}
+
+/// Loading this many rows takes a moment and is free, so nobody is asked.
+const QUICK_ROWS: u64 = 300_000;
+const QUICK_BYTES: u64 = 150 << 20;
+
+impl App {
+    pub(super) fn slice(&mut self, op: Slice) {
+        let tab = self.tab().id;
+        let Some(g) = self.grid() else { return };
+        let root = g.sheets.len() == 1 && g.sheets[0].selected.is_empty();
+        if !root || g.whole() || g.source.is_none() || (g.loaded_only && op != Slice::Again) {
+            return self.slice_here(op);
+        }
+        let per_row = g.sheets[0].frame.bytes() as u64 / g.loaded().max(1);
+        if !g.truncated && g.total <= QUICK_ROWS && per_row * g.total <= QUICK_BYTES {
+            g.pending = Some(op);
+            return self.load_rows(tab, u64::MAX);
+        }
+        let key = self.id();
+        let Some(g) = self.grid() else { return };
+        g.loaded_only = false;
+        let title = describe(&op, g.top());
+        let (loaded, total) = (g.loaded(), g.total);
+        self.overlay = Some(Overlay::Scope(Box::new(Scope { op, title, key, all: true, price: None, sql: String::new(), go: false, armed: false, loaded, total })));
+        self.price(key);
+    }
+
+    /// Runs an operation on the loaded rows.
+    pub(super) fn slice_here(&mut self, op: Slice) {
+        let Some(g) = self.grid() else { return };
+        let s = g.top();
+        match op {
+            Slice::Filter(v) => v.into_iter().for_each(|f| s.add_filter(f)),
+            Slice::Sort(desc, add) => s.sort(desc, add),
+            Slice::Freq => self.derive(ops::freq),
+            Slice::Group => self.derive(ops::group),
+            Slice::Describe => self.derive(|s| Some(ops::describe(s))),
+            Slice::Again => s.rebuild(),
+        }
+    }
+
+    /// Writes the SQL for `op` and asks BigQuery what it would scan.
+    fn price(&mut self, key: u64) {
+        let Some(Overlay::Scope(o)) = &self.overlay else { return };
+        let op = o.op.clone();
+        let tab = self.tab().id;
+        let project = self.bill_to();
+        let Some(g) = self.grid() else { return };
+        let (remote, _, _) = plan(g, &op);
+        let write = writer(g, &op, remote.clone());
+        let (bq, o) = (self.bq.clone(), self.opts(vec![]));
+        self.spawn(|tx| async move {
+            let res = async {
+                let table = match &remote.base {
+                    Source::Table(t) => t.clone(),
+                    // The answer of a finished query is a table for 24 hours.
+                    Source::Job(j) => bq.job(j).await?.dest.ok_or_else(|| anyhow::anyhow!("The stored result has expired. Run the query again"))?,
+                };
+                let sql = write(&format!("`{}`", table.full()), false);
+                let d = bq.dry_run(&project, &sql, &o).await?;
+                let big = d.bytes > remote::MAX_ANSWER;
+                anyhow::Ok((if big { write(&format!("`{}`", table.full()), true) } else { sql }, d.bytes))
+            }
+            .await;
+            _ = tx.send(Msg::Priced { tab, key, res });
+        });
+    }
+
+    fn bill_to(&mut self) -> String {
+        let p = self.project.clone();
+        self.q().map_or(p, |q| q.project.clone())
+    }
+
+    pub(super) fn priced(&mut self, key: u64, res: Result<(String, u64)>) {
+        let Some(Overlay::Scope(o)) = &mut self.overlay else { return };
+        if o.key != key {
+            return;
+        }
+        match res {
+            Ok((sql, n)) => {
+                o.sql = sql;
+                o.price = Some(Ok(n));
+                if o.go {
+                    self.accept_scope();
+                }
+            }
+            Err(e) => {
+                o.go = false;
+                o.price = Some(Err(e.to_string()));
+            }
+        }
+    }
+
+    pub(super) fn accept_scope(&mut self) {
+        let (usd, limit) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd);
+        let Some(Overlay::Scope(o)) = &mut self.overlay else { return };
+        if !o.all {
+            let op = o.op.clone();
+            self.overlay = None;
+            if let Some(g) = self.grid() {
+                g.loaded_only = true;
+            }
+            return self.slice_here(op);
+        }
+        match &o.price {
+            None => o.go = true,
+            Some(Err(_)) => {}
+            Some(Ok(n)) if util::cost(*n, usd) > limit && !o.armed => (o.armed, o.go) = (true, false),
+            Some(Ok(_)) => {
+                let (op, sql) = (o.op.clone(), std::mem::take(&mut o.sql));
+                self.overlay = None;
+                self.slice_there(&op, sql);
+            }
+        }
+    }
+
+    /// Opens the SQL of the pending operation as a query of its own.
+    pub(super) fn scope_as_query(&mut self) {
+        let Some(Overlay::Scope(o)) = &mut self.overlay else { return };
+        if o.sql.is_empty() {
+            return;
+        }
+        let sql = std::mem::take(&mut o.sql);
+        self.overlay = None;
+        self.new_query(&sql, None);
+        self.focus = Focus::Editor;
+    }
+
+    fn slice_there(&mut self, op: &Slice, sql: String) {
+        let (tab, key, project) = (self.tab().id, self.id(), self.bill_to());
+        let Some(g) = self.grid() else { return };
+        let (remote, title, kind) = plan(g, op);
+        let cut = kind == Kind::Data && sql.ends_with(&format!("\nlimit {}", remote::TOP));
+        g.slicing = Some(Slicing { key, since: Instant::now(), job: None, cancel: false, what: title.clone(), child: (remote, title, kind, cut) });
+        self.focus = Focus::Results;
+        let (bq, mut o) = (self.bq.clone(), self.opts(vec![]));
+        o.slice = true;
+        self.spawn(|tx| async move {
+            let res = async {
+                let s = bq.start(&project, &sql, &o, FIRST_PAGE).await?;
+                let p = match s.first {
+                    Some(p) => p,
+                    None => {
+                        _ = tx.send(Msg::SliceJob { tab, key, job: s.job.clone() });
+                        bq.wait(&s.job, FIRST_PAGE).await?
+                    }
+                };
+                anyhow::Ok((s.job, p))
+            }
+            .await;
+            _ = tx.send(Msg::Sliced { tab, key, res });
+        });
+    }
+
+    fn slicing_grid(&mut self, tab: u64, key: u64) -> Option<&mut Grid> {
+        self.tab_grid(tab).filter(|g| g.slicing.as_ref().is_some_and(|s| s.key == key))
+    }
+
+    pub(super) fn slice_job(&mut self, tab: u64, key: u64, job: JobId) {
+        let Some(s) = self.slicing_grid(tab, key).and_then(|g| g.slicing.as_mut()) else { return self.send_cancel(job) };
+        s.job = Some(job.clone());
+        if s.cancel {
+            self.cancel_slice(tab);
+        }
+    }
+
+    /// Returns whether there was anything to cancel.
+    pub(super) fn cancel_slice(&mut self, tab: u64) -> bool {
+        let Some(g) = self.tab_grid(tab) else { return false };
+        let Some(s) = &mut g.slicing else { return false };
+        s.cancel = true;
+        // Without a job id yet, `slice_job` finishes the cancellation.
+        if let Some(j) = s.job.take() {
+            g.slicing = None;
+            self.send_cancel(j);
+        }
+        true
+    }
+
+    pub(super) fn sliced(&mut self, tab: u64, key: u64, res: Result<(JobId, FirstPage)>) {
+        let auto = self.cfg.autoload_rows;
+        let Some(g) = self.slicing_grid(tab, key) else { return };
+        let Some(s) = g.slicing.take() else { return };
+        match res {
+            Ok((job, p)) => {
+                let (mut remote, title, kind, cut) = s.child;
+                let aggregate = kind != Kind::Data;
+                let truncated = cut && p.total >= remote::TOP;
+                if aggregate || (!truncated && remote.order.is_empty()) {
+                    // The whole answer is stored and smaller, so the next step reads that.
+                    remote = Remote { steps: remote.steps, ..Remote::new(Source::Job(job.clone())) };
+                }
+                let mut child = Grid::new(Sheet::new(title, kind, Arc::new(p.frame)), Some(Source::Job(job.clone())), p.total, key);
+                // Stay on the same column, with the same ones pinned.
+                let old = &g.sheets[0];
+                let name = |c: usize| &old.frame.fields[c].name;
+                let at = old.src().map(name);
+                let pins: Vec<_> = old.cols.iter().filter(|c| c.pinned).map(|c| name(c.src)).collect();
+                if !aggregate {
+                    let s = child.top();
+                    let f = s.frame.clone();
+                    s.cols.iter_mut().for_each(|c| c.pinned = pins.contains(&&f.fields[c.src].name));
+                    if let Some(c) = f.fields.iter().position(|x| Some(&x.name) == at) {
+                        s.goto_src(c);
+                    }
+                }
+                child.truncated = truncated;
+                child.remote = Some(remote);
+                let parent = std::mem::replace(g, child);
+                g.parent = Some(Box::new(parent));
+                self.fetch_job_info(tab, key, job);
+                self.load_rows(tab, auto);
+            }
+            Err(e) => self.toast(Tone::Bad, e.to_string()),
+        }
+    }
+
+    /// Leaves the topmost sheet or slice. False at the root.
+    pub(super) fn grid_back(&mut self) -> bool {
+        let Some(g) = self.grid() else { return false };
+        if g.sheets.len() > 1 {
+            g.sheets.pop();
+        } else if let Some(p) = g.parent.take() {
+            *g = *p;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn aggregate(&mut self, a: Action) {
+        self.slice(match a {
+            Action::Freq => Slice::Freq,
+            Action::Group => Slice::Group,
+            _ => Slice::Describe,
+        });
+    }
+}
+
+fn describe(op: &Slice, s: &Sheet) -> String {
+    let col = s.src().map(|c| s.frame.fields[c].name.clone()).unwrap_or_default();
+    match op {
+        Slice::Filter(v) => v.iter().map(|f| f.label(&s.frame)).collect::<Vec<_>>().join(", "),
+        Slice::Sort(desc, _) => format!("{col} {}", if *desc { "↓" } else { "↑" }),
+        Slice::Freq => format!("freq {col}"),
+        Slice::Group => format!("group {}", group_by(s).iter().map(|&c| s.frame.fields[c].name.as_str()).collect::<Vec<_>>().join(", ")),
+        Slice::Describe => "describe".into(),
+        Slice::Again => "filters and sort".into(),
+    }
+}
+
+fn group_by(s: &Sheet) -> Vec<usize> {
+    let by: Vec<usize> = s.visible().iter().filter(|&&i| s.cols[i].pinned).map(|&i| s.cols[i].src).collect();
+    if by.is_empty() { s.src().into_iter().collect() } else { by }
+}
+
+/// The data after `op`, its title and the kind of sheet it makes.
+fn plan(g: &Grid, op: &Slice) -> (Remote, String, Kind) {
+    let s = &g.sheets[0];
+    let fields = &s.frame.fields;
+    let mut r = g.remote.clone().unwrap_or_else(|| Remote::new(g.source.clone().expect("only grids with a source are sliced")));
+    // Whatever is already on screen applies to the full data too.
+    for f in &s.filters {
+        r.filter(f, fields);
+        r.steps.push(f.label(&s.frame));
+    }
+    let keys = |v: &[(usize, bool)]| v.iter().map(|&(c, d)| remote::order(&fields[c], d)).collect::<Vec<_>>();
+    if !s.sorts.is_empty() {
+        r.order = keys(&s.sorts);
+    }
+    let title = describe(op, s);
+    let kind = match op {
+        Slice::Filter(v) => {
+            v.iter().for_each(|f| r.filter(f, fields));
+            Kind::Data
+        }
+        Slice::Sort(desc, add) => {
+            if !add {
+                r.order.clear();
+            }
+            r.order.extend(s.src().map(|c| remote::order(&fields[c], *desc)));
+            Kind::Data
+        }
+        Slice::Again => Kind::Data,
+        Slice::Freq => Kind::Freq(s.src().unwrap_or(0)),
+        Slice::Group => Kind::Group(group_by(s)),
+        Slice::Describe => Kind::Describe,
+    };
+    if *op != Slice::Again {
+        r.steps.push(title.clone());
+    }
+    (r, title, kind)
+}
+
+/// Builds the statement once the table's name is known. The flag asks for a
+/// limit, for answers too large to store.
+fn writer(g: &Grid, op: &Slice, r: Remote) -> impl Fn(&str, bool) -> String + Send + use<> {
+    let s = &g.sheets[0];
+    let fields = s.frame.fields.clone();
+    let (vis, cur, by, op) = (s.visible_src(), s.src().unwrap_or(0), group_by(s), op.clone());
+    let narrowed = s.cols.iter().any(|c| c.hidden);
+    move |table, limit| {
+        let cols: Vec<&Field> = vis.iter().map(|&c| &fields[c]).collect();
+        match op {
+            Slice::Freq => r.freq(table, &fields[cur]),
+            Slice::Describe => r.describe(table, &cols),
+            Slice::Group => {
+                let nums: Vec<&Field> = vis.iter().filter(|c| !by.contains(c) && fields[**c].ty.numeric() && !fields[**c].repeated).map(|&c| &fields[c]).collect();
+                r.group(table, &by.iter().map(|&c| &fields[c]).collect::<Vec<_>>(), &nums)
+            }
+            _ => r.rows(table, narrowed.then_some(&cols[..]), limit),
+        }
+    }
+}

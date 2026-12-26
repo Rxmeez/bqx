@@ -171,10 +171,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             TabKind::Query(_) => caret = query(b, main, app),
             TabKind::Table(_) => table::draw(b, main, app),
             TabKind::Jobs(_) => jobs::draw(b, main, app),
-            TabKind::File(_) => {
+            TabKind::File(_) | TabKind::Catalog(_) => {
                 fill(b, main, app.theme.panel);
+                let name = if matches!(app.tab().kind, TabKind::File(_)) { "FILE" } else { "TABLES" };
                 app.hits.push((main, Hit::ResultsPane));
-                grid::draw(b, main, app, "FILE", true);
+                grid::draw(b, main, app, name, true);
             }
         }
     }
@@ -327,6 +328,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
             TabKind::Table(_) => "▦",
             TabKind::Jobs(_) => "◷",
             TabKind::File(_) => "▤",
+            TabKind::Catalog(_) => "▦",
         };
         let sp = if mark.is_empty() { "" } else { " " };
         format!(" {} {mark}{sp}{} ", i + 1, util::fit(&tab.title, 22))
@@ -387,6 +389,9 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         let m = format!(" {} ", q.ed.vim.label());
         x = put(b, x, r.y, 10, &m, t.bold(t.bg).bg(t.accent2)) + 1;
     }
+    if let Some((c, _)) = &app.recording {
+        x = put(b, x, r.y, 16, &format!(" ● recording {c} "), t.bold(t.bg).bg(t.bad)) + 1;
+    }
     let mut right = r.right() - 1;
     let spend = util::cost(app.spend_today.max(0) as u64, app.cfg.usd_per_tib);
     let s = if app.spend_today > 0 { format!("today {} · {}", util::bytes(app.spend_today as u64), util::usd(spend)) } else { "today $0".into() };
@@ -436,15 +441,16 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     if app.explorer.filtering && app.focus == Focus::Explorer {
         return vec![("Enter", "keep"), ("Esc", "clear")];
     }
-    let depth = app.grid().map_or(0, |g| g.sheets.len());
+    let depth = app.grid().map_or(0, |g| g.sheets.len() + usize::from(g.parent.is_some()));
     match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Space", "menu"), ("?", "keys")],
         (Focus::Editor, TabKind::Query(q)) if !q.ed.vim.typing() => {
-            vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Esc", "results")]
+            vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Tab", "next value"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Esc", "results")]
         }
         (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "find anything"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
+        (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
         _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("s/S", "sort"), ("f", "filter"), ("e", "export"), ("?", "keys")],
         _ if depth == 1 => vec![("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("i", "profile"), ("e", "export"), ("V", "select"), ("Space", "menu"), ("?", "keys")],
         _ => vec![("Esc", "editor"), ("p", "plan"), ("?", "keys")],

@@ -26,7 +26,11 @@ and leave the code simpler than you found it. Keep this file true.
 |---|---|
 | `src/main.rs` | arguments, terminal setup, event loop |
 | `src/app/mod.rs` | `App` state, `Msg` handling, dry-run and run logic |
-| `src/app/keys.rs`, `action.rs` | key and mouse input; `SPECS` feeds the palette and F1 help |
+| `src/app/keys.rs`, `mouse.rs` | input; views register what each region means in `App::hits` |
+| `src/app/action.rs` | `SPECS`: every command with its key and leader sequence; feeds palette, Space menu, F1 |
+| `src/app/next.rs` | the suggested next step (`Ctrl+N`); edits are dry-run before they show |
+| `src/app/slice.rs`, `src/grid/remote.rs` | grid operations on data that stays in BigQuery |
+| `src/app/web.rs` | links to the Google Cloud console |
 | `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
 | `src/app/state.rs`, `overlay.rs` | tabs, result grids, pickers, dialogs |
 | `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
@@ -43,7 +47,10 @@ and leave the code simpler than you found it. Keep this file true.
 - Late answers: every reply carries a tab id plus `dry_key`, `run_id`, `gen_id` or
   `version`. Check it before applying, or a stale answer overwrites a new one.
 - Pickers point into `App` lists by index. Rebuild an open picker when its list changes.
-- Aggregates over half-loaded results are wrong; they wait for the last page.
+- Operations on half-loaded results are wrong. Go through `App::slice`, never straight to `ops`.
+- Generated SQL needs a live check: reserved words and types only fail in BigQuery.
+- `__TABLES__` is free but is a query job; `INFORMATION_SCHEMA` bills at least 10 MB.
+- Date-sharded tables appear as `name_*`; resolve with `Catalog::concrete` before an API call.
 - Dry runs report 0 bytes while parameters have no values.
 - Ollama switches to its chat template when `suffix` is empty, so FIM prompts are sent raw.
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
@@ -62,5 +69,5 @@ in a pseudo terminal and saves PNG and text (needs `pip install pyte pillow`);
 `scripts/shots.sh` runs many scenarios at once; `scripts/sheet.py` tiles the images.
 Set `BQX_HOME` to a scratch directory so real history and config stay untouched.
 
-New command: add it to `Action` and `SPECS`, handle it in `App::act`. Every bug fix
+New command: add it to `Action` and `SPECS` (with a leader key), handle it in `App::act`. Every bug fix
 gets a test, in `e2e.rs` when it involves keys or messages.

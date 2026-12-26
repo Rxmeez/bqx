@@ -181,6 +181,16 @@ impl Sheet {
         body.max().unwrap_or(0).max(head).max(4).min(u16::MAX as usize) as u16
     }
 
+    /// Widens columns for new content, keeping widths the user chose.
+    pub fn refit(&mut self) {
+        for i in 0..self.cols.len() {
+            if self.cols[i].width == self.cols[i].base {
+                let w = self.natural(self.cols[i].src, 200).min(MAX_W).max(self.cols[i].base);
+                (self.cols[i].width, self.cols[i].base) = (w, w);
+            }
+        }
+    }
+
     fn autosize(&mut self) {
         for i in 0..self.cols.len() {
             let w = self.natural(self.cols[i].src, 200).min(MAX_W);
@@ -289,9 +299,9 @@ impl Sheet {
         had
     }
 
-    /// Filter on the current cell: keep equal rows, or drop them.
-    pub fn filter_cell(&mut self, keep: bool) {
-        let (Some(c), Some(r)) = (self.src(), self.cur()) else { return };
+    /// A filter from the current cell: keep equal rows, or drop them.
+    pub fn cell_filter(&self, keep: bool) -> Option<Filter> {
+        let (c, r) = (self.src()?, self.cur()?);
         let null = self.frame.cols[c].is_null(r);
         let op = match (null, keep) {
             (true, true) => Op::Null,
@@ -299,7 +309,7 @@ impl Sheet {
             (false, true) => Op::Eq,
             (false, false) => Op::Ne,
         };
-        self.add_filter(Filter { col: c, op, val: self.frame.text(c, r) });
+        Some(Filter { col: c, op, val: self.frame.text(c, r) })
     }
 
     pub fn move_row(&mut self, d: isize) {

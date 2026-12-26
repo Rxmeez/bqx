@@ -1,4 +1,5 @@
 use super::*;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use crate::bq::types::{Job, Ty};
 use crate::grid::ops::{self, compact};
 use crate::grid::sheet::Kind as SheetKind;
@@ -157,8 +158,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     }
     facts += if g.top().frame.len == 1 { " row" } else { " rows" };
     if g.sheets.len() > 1 && loaded < total {
-        facts += &format!(" from the first {} of {} (L loads all)", util::count(loaded), util::count(total));
-    } else if let (Some((took, info)), false) = (run, plain) {
+        facts += &format!(" from the first {} of {}", util::count(loaded), util::count(total));
+    } else if let (Some((took, info)), false, false) = (run, plain, g.parent.is_some()) {
         facts += &format!(" · {}", util::duration(took));
         match info {
             Some((_, true)) => facts += " · cached, free",
@@ -169,11 +170,18 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if g.loading {
         facts = format!("{} {facts}", spin());
     }
+    if g.truncated {
+        facts = format!("top {facts}");
+    }
+    if let Some(s) = &g.slicing {
+        facts = if s.cancel { "Cancelling".into() } else { format!("{} {} over every row {} · Ctrl+X cancels", spin(), s.what, util::duration(s.since.elapsed().as_millis() as i64)) };
+    }
     let mut right = put_right(b, x, r.right() - 1, r.y, &facts, t.s(t.dim));
     right = right.saturating_sub(2);
     let mut cx = x;
-    if g.sheets.len() > 1 {
-        let path: Vec<_> = g.sheets.iter().skip(1).map(|s| s.title.clone()).collect();
+    let mut path = g.remote.as_ref().map(|r| r.steps.clone()).unwrap_or_default();
+    path.extend(g.sheets.iter().skip(1).map(|s| s.title.clone()));
+    if !path.is_empty() {
         cx = runs(b, cx, r.y, right, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
     }
     let s = g.top();
@@ -185,6 +193,13 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             cx = put(b, cx, r.y, right - cx, &l, t.s(t.warn).bg(t.raised)) + 1;
         }
     }
+    let narrow = !s.filters.is_empty() || !s.sorts.is_empty();
+    if narrow && g.loaded_only && !g.whole() && g.sheets.len() == 1 {
+        let l = " loaded rows only · R uses all ";
+        chips.push((Rect { x: cx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Press(KeyCode::Char('R'), KeyModifiers::NONE)));
+        cx = put(b, cx, r.y, right.saturating_sub(cx), l, t.s(t.bg).bg(t.warn)) + 1;
+    }
+    let s = g.top();
     if !s.selected.is_empty() {
         put(b, cx, r.y, right.saturating_sub(cx), &format!("{} selected", util::count(s.selected.len() as u64)), t.s(t.good));
     }
@@ -284,7 +299,10 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
                 continue;
             }
             buf.clear();
-            col.write(src, &mut buf);
+            match col.num(src) {
+                Some(n) if f.description == "bytes" => buf += &util::bytes(n as u64),
+                _ => col.write(src, &mut buf),
+            }
             if let Some(n) = buf.find('\n') {
                 buf.truncate(n);
                 buf.push('⏎');
@@ -364,6 +382,9 @@ fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid) {
     y += 1;
     let nulls = if p.rows == 0 { 0.0 } else { p.nulls as f64 / p.rows as f64 * 100.0 };
     let mut rows: Vec<(&str, String)> = vec![("distinct", util::count(p.distinct as u64)), ("nulls", format!("{} ({nulls:.1}%)", util::count(p.nulls as u64)))];
+    if !g.whole() {
+        rows.insert(0, ("covers", format!("{} loaded rows", util::count(p.rows as u64))));
+    }
     rows.push(("min", p.min.clone()));
     rows.push(("max", p.max.clone()));
     for (k, v) in [("sum", p.sum), ("mean", p.mean), ("median", p.median), ("stddev", p.stddev)] {
