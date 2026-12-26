@@ -525,6 +525,12 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     let rows = app.grid().is_some_and(|g| matches!(g.top().kind, crate::grid::sheet::Kind::Data));
     match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Ctrl+B", "pin"), ("Space", "menu"), ("Esc", "close")],
+        (Focus::Editor, TabKind::Query(q)) if q.ed.block().is_some() => {
+            vec![("I", "insert before"), ("A", "append after"), ("c", "change"), ("d", "delete"), ("r", "replace"), ("$", "to line ends"), ("o", "other corner"), ("Esc", "leave")]
+        }
+        (Focus::Editor, TabKind::Query(q)) if q.ed.vim.visual() => {
+            vec![("d", "delete"), ("c", "change"), ("y", "copy"), ("Ctrl+Enter", "run selection"), ("=", "format"), ("> <", "indent"), ("Ctrl+V", "block"), ("Esc", "leave")]
+        }
         (Focus::Editor, TabKind::Query(q)) if !q.ed.vim.typing() => {
             vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Ctrl+E", "explore"), ("Tab", "next value"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Ctrl+W j", "results")]
         }

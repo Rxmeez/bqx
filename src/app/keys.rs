@@ -212,6 +212,18 @@ impl App {
 
     /// Vim's `g` commands that leave the text alone.
     fn go_to(&mut self, c: char) {
+        // `=`: half a statement has no layout of its own, so all of it is formatted.
+        if c == '=' {
+            let Some(q) = self.q() else { return };
+            let (cur, (a, b)) = (q.ed.cur, q.ed.statement());
+            q.ed.go(a, false);
+            q.ed.go(b, true);
+            self.act(Action::Format);
+            if let Some(q) = self.q() {
+                q.ed.go(cur, false);
+            }
+            return;
+        }
         self.act(match c {
             't' => Action::NextTab,
             'T' => Action::PrevTab,
@@ -464,6 +476,8 @@ impl App {
                 self.store.set("explorer_pinned", if self.show_explorer { "1" } else { "0" });
                 if self.show_explorer && self.area.width < 100 {
                     self.toast(Tone::Info, "Pinned. The sidebar shows once the window is 100 columns wide");
+                } else if self.area.width < 100 {
+                    self.toast(Tone::Info, "Not pinned. The explorer opens with Ctrl+E");
                 }
                 if !self.show_explorer && self.focus == Focus::Explorer {
                     self.focus_main();
@@ -1034,6 +1048,9 @@ impl App {
                     self.editor_key(k);
                     if let Some(q) = self.q() {
                         q.ed.vim.on = vim;
+                        if vim && label == "Ctrl+A" {
+                            q.ed.vim.mode = vim::Mode::VisualLine;
+                        }
                     }
                     return;
                 }
@@ -1551,6 +1568,16 @@ impl App {
     pub(super) fn explorer_open(&mut self) {
         match self.explorer.nodes.get(self.explorer.sel).cloned() {
             Some(Node::Table(r, ..)) => self.open_table(r, TablePage::Schema),
+            // Its datasets have no place in a list of matches.
+            Some(Node::Project(p)) if !self.explorer.filter.is_empty() => {
+                self.explorer.filter.clear();
+                self.explorer.open.insert(p.clone());
+                self.open_project(&p, false);
+                self.rebuild_nodes();
+                let e = &mut self.explorer;
+                e.sel = e.nodes.iter().position(|n| matches!(n, Node::Project(x) if *x == p)).unwrap_or(0);
+                e.top = e.sel;
+            }
             Some(_) => self.toggle_node(None),
             None => {}
         }

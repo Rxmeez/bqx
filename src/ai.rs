@@ -45,11 +45,11 @@ impl Ai {
     }
 
     /// Streams a chat answer, calling `on` with each piece of text.
-    pub async fn chat(&self, model: &str, system: &str, user: &str, mut on: impl FnMut(&str)) -> Result<String> {
+    pub async fn chat(&self, model: &str, system: &str, user: &str, temperature: f32, mut on: impl FnMut(&str)) -> Result<String> {
         let body = json!({
             "model": model, "keep_alive": "20m", "stream": true,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "options": {"temperature": 0.1, "num_ctx": 8192},
+            "options": {"temperature": temperature, "num_ctx": 8192},
         });
         let mut r = self.http.post(format!("{}/api/chat", self.url)).timeout(Duration::from_secs(180)).json(&body).send().await?;
         let (mut out, mut buf) = (String::new(), Vec::new());
@@ -117,7 +117,57 @@ pub fn extract_sql(s: &str) -> String {
 
 pub const SYSTEM: &str = "You write GoogleSQL for BigQuery. Use only the tables and columns given. \
 Quote table names with backticks exactly as given. Filter on the partition column when there is one. \
-Reply with one SQL query in a ```sql block and nothing else.";
+Reply with one SQL query in a ```sql block and nothing else.
+Work in steps: one CTE per step in a `with` clause, each selecting from the one before by the names it gave.
+Rules that are easy to get wrong in BigQuery:
+- A window function cannot be nested in another one or in an aggregate. Compute it in a CTE, then aggregate in the next.
+- Every selected column is aggregated or in the group by.
+- Median and percentiles: approx_quantiles(x, 100)[offset(50)] with group by. percentile_cont needs over ().
+- Filter on a window function with qualify, or in the next CTE.
+- Date differences: date_diff(later, earlier, day). Convert a timestamp with date(x) first. Months: date_trunc(d, month).
+- Rolling days: one row per day first, then rows between 6 preceding and current row.
+- \"Last N days of data\" counts back from the max date in the table, not from today.
+- Ratios: safe_divide(a, b). Every CTE is listed in from before its columns are used.
+- A CTE never has the name of one of its columns: call it daily, not revenue.";
+
+/// What usually helps against an error, in words a small model follows.
+const HINTS: &[(&str, &str)] = &[
+    ("neither grouped nor aggregated", "Add the column to the group by of that select, or compute it in a CTE before."),
+    ("not allowed in GROUP BY", "Aggregate in one CTE and group by its result in the next."),
+    ("STRUCT<", "That name is a CTE as well as a column. Rename the CTE."),
+    ("not found inside", "That CTE or table does not have this column. Select it there first, or take it from the table that has it."),
+    ("Unrecognized name", "Only columns of the tables in from exist there. Add the column to the CTE it should come from, or join its table."),
+    ("nalytic function", "Compute the window function in its own CTE and use its result in the next one."),
+    ("No matching signature", "Convert the argument first, for example date(x) for a timestamp."),
+    ("OVER keyword", "approx_quantiles takes no over (). For the percentile of each row use percent_rank() over (order by x)."),
+    ("Syntax error", "GoogleSQL does not have this syntax. Write that part in another way."),
+];
+
+/// Names the real columns that look like the one a query made up.
+/// `request` lists the tables as `-- name (column TYPE, …)`.
+fn like(request: &str, error: &str) -> String {
+    let Some(name) = error.split_once("Unrecognized name: ").map(|x| x.1).or_else(|| error.split_once("Name ").filter(|x| x.1.contains("not found inside")).map(|x| x.1)) else { return String::new() };
+    let name = name.split([' ', ';']).next().unwrap_or("").rsplit('.').next().unwrap_or("").to_lowercase();
+    let mut out = vec![];
+    for (table, cols) in request.lines().filter_map(|l| l.strip_prefix("-- ")?.split_once(" (")) {
+        for c in cols.split(", ").filter_map(|c| c.split(' ').next()) {
+            let low = c.to_lowercase();
+            if low.len() > 2 && name.len() > 2 && (low.contains(&name) || name.contains(&low)) {
+                out.push(format!("{c} in {table}"));
+            }
+        }
+    }
+    out.truncate(6);
+    if out.is_empty() { out } else { vec![format!("\nColumns that exist: {}.", out.join(", "))] }.concat()
+}
+
+/// Asks for a correction: the error, the line it is in and a hint.
+pub fn repair(request: &str, sql: &str, error: &str) -> String {
+    let line = error.rsplit_once(" at [").and_then(|x| x.1.split(':').next()?.parse::<usize>().ok()).and_then(|n| sql.lines().nth(n.checked_sub(1)?));
+    let at = line.map_or(String::new(), |l| format!("\nThe error is in this line: {}", l.trim()));
+    let hint = HINTS.iter().find(|h| error.contains(h.0)).map_or(String::new(), |h| format!("\n{}", h.1));
+    format!("{request}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {error}{at}{hint}{}\nReply with the whole corrected query.", like(request, error))
+}
 
 #[cfg(test)]
 mod tests {
@@ -135,5 +185,14 @@ mod tests {
         assert_eq!(extract_sql("Sure:\n```sql\nselect 1\n```\nDone"), "select 1");
         assert_eq!(extract_sql("select 2"), "select 2");
         assert_eq!(extract_sql("```\nselect 3"), "select 3");
+    }
+
+    #[test]
+    fn repairs_point_at_the_line() {
+        let s = repair("r", "select a\nfrom t", "Unrecognized name: a at [1:8]");
+        assert!(s.contains("this line: select a\nOnly columns"));
+        assert!(!repair("r", "select a", "odd").contains("this line"));
+        let s = repair("Tables:\n-- `d.c` (id INT64, city STRING) partitioned by x\n", "select 1", "Name customer_city not found inside o at [1:1]");
+        assert!(s.contains("Columns that exist: city in `d.c`."), "{s}");
     }
 }

@@ -31,7 +31,7 @@ Three things are enough to start:
 - Right-click anything to see what it can do. Tabs, dividers, columns, scrollbars,
   filters and the hints at the bottom all respond to the mouse.
 
-Editing is vim: motions, operators, text objects, `.`, marks, macros, `:42`, `:%s/a/b`.
+Editing is vim: motions, operators, text objects, block selection (`Ctrl+V`), `.`, marks, macros, `:42`, `:%s/a/b`.
 New tabs start in insert mode, so you can also just type. `Space u v` turns vim off.
 
 | Key | Does |
@@ -75,4 +75,5 @@ in `usd_per_tib`.
 
 `bqx --config` writes `~/.config/bqx/config.toml` with all defaults: themes
 (midnight, mocha, tokyo, ember, forest, daylight), vim mode, extra projects, models.
-History and open tabs live in `~/.local/share/bqx`.
+History and open tabs live in `~/.local/share/bqx`. Search covers the
+latest 100,000 queries and every starred one.

@@ -93,10 +93,40 @@ impl App {
                 s.mark(true);
                 s.sort(desc, add);
             }
-            Slice::Freq => self.derive(ops::freq),
-            Slice::Group => self.derive(ops::group),
-            Slice::Describe => self.derive(|s| Some(ops::describe(s))),
+            Slice::Freq => self.derive_big(ops::freq),
+            Slice::Group => self.derive_big(ops::group),
+            Slice::Describe => self.derive_big(|s| Some(ops::describe(s))),
             Slice::Again => s.rebuild(),
+        }
+    }
+
+    /// Derives a sheet, on another thread when there are many rows. Any step
+    /// taken in the meantime makes the answer stale.
+    fn derive_big(&mut self, f: fn(&Sheet) -> Option<Sheet>) {
+        const BIG: usize = 100_000;
+        let id = self.id();
+        let tab = self.tab().id;
+        let Some(g) = self.grid() else { return };
+        if g.top().rows.len() < BIG {
+            return self.derive(f);
+        }
+        g.counting = Some((id, g.top().version));
+        let s = g.top().clone();
+        self.spawn(|tx| async move {
+            if let Ok(s) = tokio::task::spawn_blocking(move || f(&s)).await {
+                _ = tx.send(Msg::Derived { tab, id, sheet: s.map(Box::new) });
+            }
+        });
+    }
+
+    pub(super) fn derived(&mut self, tab: u64, id: u64, sheet: Option<Box<Sheet>>) {
+        let Some(g) = self.tab_grid(tab) else { return };
+        let Some((want, version)) = g.counting else { return };
+        if want == id {
+            g.counting = None;
+            if let Some(s) = sheet.filter(|_| g.top().version == version) {
+                g.sheets.push(*s);
+            }
         }
     }
 
@@ -332,6 +362,11 @@ impl App {
     /// Undoes the last step: a filter, a sort, a drill-down, or the sheet
     /// itself. False when nothing is left to undo.
     pub(super) fn grid_back(&mut self) -> bool {
+        if let Some(g) = self.grid()
+            && g.counting.take().is_some()
+        {
+            return true;
+        }
         let Some(g) = self.grid() else { return false };
         let steps = g.top().steps();
         if g.sheets.len() == 1 && g.trail.last().is_some_and(|t| steps <= t.1 + 1) {

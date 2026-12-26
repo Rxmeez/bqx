@@ -71,6 +71,8 @@ pub struct Grid {
     /// The user chose to work with the loaded rows only.
     pub loaded_only: bool,
     pub slicing: Option<Slicing>,
+    /// A count or group under way: its id and the view it belongs to.
+    pub counting: Option<(u64, u64)>,
     /// For a slice: milliseconds taken, then bytes billed and cache use.
     pub took: i64,
     pub bill: Option<(i64, bool)>,
@@ -86,7 +88,7 @@ pub type ProfileKey = (usize, u64, usize, usize);
 
 impl Grid {
     pub fn new(sheet: Sheet, source: Option<Source>, total: u64, gen_id: u64) -> Self {
-        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None, parent: None, drilled: None, trail: vec![], remote: None, truncated: false, loaded_only: false, slicing: None, took: 0, bill: None }
+        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None, parent: None, drilled: None, trail: vec![], remote: None, truncated: false, loaded_only: false, slicing: None, counting: None, took: 0, bill: None }
     }
     pub fn top(&mut self) -> &mut Sheet {
         self.sheets.last_mut().expect("the root sheet is never popped")
@@ -95,7 +97,7 @@ impl Grid {
         self.sheets[0].frame.len as u64
     }
     pub fn busy(&self) -> bool {
-        self.loading || self.slicing.is_some()
+        self.loading || self.slicing.is_some() || self.counting.is_some()
     }
     /// Every row of the data in question is here.
     pub fn whole(&self) -> bool {

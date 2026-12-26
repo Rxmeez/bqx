@@ -22,6 +22,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     {
         let l = q.ed.line_of(q.ed.cur);
         let pos = match q.ed.selection() {
+            Some(_) if q.ed.block().is_some() => format!("{} lines", q.ed.block().map_or(0, |b| b.len())),
             Some(s) => format!("{} selected", s.len()),
             None => format!("{}:{}", l + 1, q.ed.col_of(q.ed.cur) + 1),
         };
@@ -33,7 +34,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     }
     q.ed.scroll(body.height as usize, body.width as usize);
     let ed = &q.ed;
-    let sel = ed.selection();
+    let block = ed.block();
+    let sel = ed.selection().filter(|_| block.is_none());
     let cur_line = ed.line_of(ed.cur);
     let stmt = ed.statement();
     let multi = ed.toks().iter().filter(|k| k.text(ed.text()) == ";").count() > 1 || stmt.1 + 1 < ed.text().trim_end().len();
@@ -91,6 +93,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             if s.end > l.end && line.is_empty() {
                 tint(b, Rect { x: body.x, y, width: 1, height: 1 }, t.sel);
             }
+        }
+        if let Some((_, s)) = block.iter().flatten().find(|x| x.0 == n) {
+            mark(b, s.start, s.end, Style::new().bg(t.sel));
         }
         if let Some((p, m)) = pair.filter(|_| focused) {
             for i in [p, m] {

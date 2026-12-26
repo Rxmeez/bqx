@@ -584,12 +584,13 @@ impl App {
             let user = format!("{user}{notes}\nRequest: {request}");
             let mut bad = false;
             let res = async {
-                let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, |_| {}).await?);
+                let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, 0.1, |_| {}).await?);
                 let mut wrong = bq.dry_run(&project, &sql, &o).await.err();
-                for _ in 0..2 {
+                // The last attempt gets more freedom, or it repeats itself.
+                for heat in [0.1, 0.5] {
                     let Some(e) = &wrong else { break };
-                    let retry = format!("{user}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {e}\nReply with the corrected query.");
-                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &retry, |_| {}).await?);
+                    let retry = ai::repair(&user, &sql, &e.to_string());
+                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &retry, heat, |_| {}).await?);
                     wrong = bq.dry_run(&project, &sql, &o).await.err();
                 }
                 bad = wrong.is_some();
@@ -626,7 +627,7 @@ impl App {
         let (ai, m) = (self.ai.clone(), self.cfg.ai.ask_model.clone());
         self.spawn(|tx| async move {
             let t = tx.clone();
-            let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, |s| _ = t.send(Msg::AiText { tab, text: s.into() })).await;
+            let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { tab, text: s.into() })).await;
             _ = tx.send(Msg::AiDone { tab, res, sql: false, bad: false });
         });
     }

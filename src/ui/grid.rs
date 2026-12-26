@@ -216,6 +216,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if let Some(s) = &g.slicing {
         facts = if s.cancel { "Cancelling".into() } else { format!("{} {} over every row {} · Ctrl+X cancels", spin(), s.what, util::duration(s.since.elapsed().as_millis() as i64)) };
     }
+    if g.counting.is_some() {
+        facts = format!("{} counting {} rows · q cancels", spin(), util::count(g.top().rows.len() as u64));
+    }
     let mut path = g.remote.as_ref().map(|r| r.steps.clone()).unwrap_or_default();
     path.extend(g.sheets.iter().skip(1).map(|s| s.title.clone()));
     let partial = g.loaded_only && !g.whole() && g.sheets.len() == 1;
@@ -332,7 +335,11 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         let hst = if on_col && focused { t.bold(t.accent) } else { t.bold(t.text) }.bg(t.raised);
         let tail = sort.clone().unwrap_or_else(|| icon.into());
         let nw = (w as usize).saturating_sub(width(&tail) + usize::from(!tail.is_empty()));
-        let nm = util::fit(&f.name, nw);
+        // A short name matters more than the rank of its sort key.
+        let short = nw < width(&f.name).min(3);
+        let tail = if short && sort.is_some() { tail.chars().take(1).collect() } else { tail };
+        let nw = if short { (w as usize).saturating_sub(width(&tail) + 1) } else { nw };
+        let nm = util::fit(&f.name, nw.max(1));
         let tst = if sort.is_some() { t.s(t.accent2) } else { t.s(t.faint) }.bg(t.raised);
         if numeric {
             let nx = put_right(b, x, x + w, r.y, &nm, hst);

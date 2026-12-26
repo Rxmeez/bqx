@@ -305,7 +305,7 @@ fn perf() {
     r.typed("l");
     time("sort 1M strings", 1, || r.typed("S"));
     r.typed("S");
-    time("frequency table of 1M rows", 3, || r.typed("Fq"));
+    time("start a count of 1M rows (runs aside)", 3, || r.typed("Fq"));
     time("filter 1M rows and undo", 3, || r.typed("=u"));
 }
 
@@ -1123,4 +1123,87 @@ fn every_pane_key_can_be_pressed_from_the_finder() {
     r.ctrl('k');
     r.typed("settings\n");
     assert!(r.screen().contains("confirm_above_usd"));
+}
+
+#[test]
+fn big_counts_leave_the_screen_alone() {
+    let mut r = Rig::with_rows(120_000);
+    r.typed("lF");
+    assert!(r.app.grid().unwrap().counting.is_some());
+    assert!(r.screen().contains("counting 120,000 rows"));
+    let m = r._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    r.app.update(m);
+    let g = r.app.grid().unwrap();
+    assert!(g.counting.is_none() && g.sheets.len() == 2);
+    // Leaving first makes the answer stale.
+    r.typed("qFq");
+    let m = r._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    r.app.update(m);
+    assert_eq!(r.app.grid().unwrap().sheets.len(), 1);
+}
+
+#[test]
+fn a_found_project_opens_in_the_tree() {
+    let mut r = Rig::new(80, 30);
+    r.app.cat.projects = vec!["p".into(), "far-away".into()];
+    r.app.cat.datasets.insert("far-away".into(), vec![Dataset { id: "stars".into(), location: "EU".into() }]);
+    r.ctrl('e');
+    r.typed("/far\n");
+    let e = &r.app.explorer;
+    assert!(e.filter.is_empty() && matches!(&e.nodes[e.sel], Node::Project(p) if p == "far-away"));
+    assert!(r.screen().contains("stars"));
+    r.typed("q");
+    r.ctrl('b');
+    r.ctrl('b');
+    assert!(r.screen().contains("Not pinned"));
+}
+
+#[test]
+fn the_whole_query_can_be_selected_with_vim_keys() {
+    let mut r = Rig::new(120, 30);
+    r.typed("select 1\nfrom t");
+    r.app.q().unwrap().ed.vim.on = true;
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.ctrl('k');
+    r.typed("select the whole\nd");
+    assert_eq!(r.app.q().unwrap().ed.text(), "");
+}
+
+#[test]
+fn everyday_phrases_find_their_command() {
+    use crate::app::{action::SPECS, overlay::PickKind};
+    for (typed, want) in [("filter tables", Action::FocusExplorer), ("open query", Action::Jobs)] {
+        let mut r = Rig::new(120, 30);
+        r.ctrl('k');
+        r.typed(typed);
+        let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
+        let i = p.current().unwrap();
+        assert!(i.kind == PickKind::Commands && SPECS[i.id].action == want, "{typed} found {}", i.label);
+    }
+}
+
+#[test]
+fn equals_formats_the_statement_at_the_cursor() {
+    let mut r = Rig::new(120, 30);
+    r.typed("select a,b from t;\nselect   1");
+    r.app.q().unwrap().ed.vim.on = true;
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("gg==");
+    let q = r.app.q().unwrap();
+    assert!(q.ed.text().starts_with("select\n  a,\n  b\nfrom t;") && q.ed.text().ends_with("select   1"), "{}", q.ed.text());
+    assert!(q.ed.selection().is_none());
+}
+
+#[test]
+fn a_second_sort_mark_leaves_the_name() {
+    let mut r = Rig::with_rows(50);
+    r.typed("s");
+    r.typed("l");
+    r.key(KeyCode::Char('s'), KeyModifiers::ALT);
+    let g = r.app.grid().unwrap();
+    assert_eq!(g.top().sorts.len(), 2);
+    let names: Vec<String> = g.top().frame.fields.iter().map(|f| f.name.clone()).collect();
+    let s = r.screen();
+    let head = s.lines().find(|l| l.contains('▲')).unwrap();
+    assert!(names.iter().take(2).all(|n| head.contains(n.as_str())), "{head}");
 }

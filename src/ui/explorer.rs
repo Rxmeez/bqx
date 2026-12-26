@@ -219,9 +219,18 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
                 // The table comes first, so narrow panes cut the dataset instead,
                 // and the kind of partition before either.
                 let room = right.saturating_sub(x + 3) as usize;
-                let tag = if item.bytes <= 0 && width(&tr.table) + width(&tag) + 1 > room { String::new() } else { tag };
+                // Another project is what tells equal names apart; the size gives way to it.
+                let other = flat && tr.project != app.project;
+                let need = width(&tr.table) + if other { width(&tr.dataset) + width(&tr.project) + 5 } else { 0 };
+                let tag = if (item.bytes <= 0 || other) && need + width(&tag) + 1 > room { String::new() } else { tag };
                 let nx = put_right(b, r.x, right, yy, &tag, t.s(if sel { t.dim } else { t.faint }));
-                let ds = if tr.project == app.project { format!("  {}", tr.dataset) } else { format!("  {} · {}", tr.dataset, tr.project) };
+                let ds = if other {
+                    let left = (nx.saturating_sub(x + 3) as usize).saturating_sub(width(&tr.table) + width(&tr.dataset) + 5);
+                    format!("  {} · {}", tr.dataset, util::fit_mid(&tr.project, left.max(6)))
+                } else {
+                    let left = (nx.saturating_sub(x + 3) as usize).saturating_sub(width(&tr.table) + 3);
+                    if left < 4 { String::new() } else { format!("  {}", util::fit(&tr.dataset, left)) }
+                };
                 let nst = if sel { t.bold(t.text) } else { t.s(t.text) };
                 runs(b, x, yy, nx.saturating_sub(1), &[(icon, t.s(c)), (&util::fit_mid(&tr.table, nx.saturating_sub(x + 3) as usize), nst), (if flat { &ds } else { "" }, t.s(if sel { t.dim } else { t.faint }))]);
             }

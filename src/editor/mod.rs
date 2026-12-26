@@ -37,6 +37,8 @@ pub struct Editor {
     group: u32,
     last: Instant,
     pub search: String,
+    /// Set by `*`: a search for this text matches whole words only.
+    word: Option<String>,
     pub vim: vim::Vim,
     pub page: usize,
 }
@@ -66,6 +68,7 @@ impl Editor {
             group: 0,
             last: Instant::now(),
             search: String::new(),
+            word: None,
             vim: vim::Vim::default(),
             page: 20,
         };
@@ -203,7 +206,7 @@ impl Editor {
         let (lo, hi) = (a.min(self.cur), a.max(self.cur));
         match self.vim.mode {
             vim::Mode::VisualLine if self.vim.on => Some(self.lines[self.line_of(lo)]..self.line(self.line_of(hi)).end),
-            vim::Mode::Visual if self.vim.on => Some(lo..self.next(hi)),
+            vim::Mode::Visual | vim::Mode::VisualBlock if self.vim.on => Some(lo..self.next(hi)),
             _ => (lo != hi).then_some(lo..hi),
         }
     }
@@ -665,12 +668,16 @@ impl Editor {
             return false;
         }
         let (hay, n) = (self.text.to_ascii_lowercase(), self.search.to_ascii_lowercase());
+        let b = hay.as_bytes();
+        let whole = self.word.as_deref() == Some(&self.search);
+        let hits: Vec<usize> = hay.match_indices(&n).map(|m| m.0).filter(|&i| !whole || !((i > 0 && is_ident(b[i - 1])) || b.get(i + n.len()).is_some_and(|&c| is_ident(c)))).collect();
         let hit = if back {
-            hay[..self.cur].rfind(&n).or_else(|| hay.rfind(&n))
+            hits.iter().rev().find(|&&i| i < self.cur).or(hits.last())
         } else {
             let s = if from_here { self.cur } else { self.next(self.cur) };
-            hay[s..].find(&n).map(|i| i + s).or_else(|| hay.find(&n))
-        };
+            hits.iter().find(|&&i| i >= s).or(hits.first())
+        }
+        .copied();
         if let Some(p) = hit {
             self.go(p, false);
         }

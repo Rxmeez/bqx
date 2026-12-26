@@ -56,6 +56,7 @@ pub enum Msg {
     Ghost { tab: u64, version: u64, cur: usize, text: String },
     Models(Vec<String>),
     AiText { tab: u64, text: String },
+    Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
     AiDone { tab: u64, res: Result<String>, sql: bool, bad: bool },
     Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
     ExportProgress(u64, u64),
@@ -963,7 +964,7 @@ impl App {
                         if bad {
                             self.toast(Tone::Bad, "The model's draft still has an error, shown below it. Ctrl+Z restores yours");
                         } else {
-                            self.toast(Tone::Good, "Query ready. Check the dry run before running");
+                            self.toast(Tone::Good, "BigQuery accepts this draft. Check that it answers your question");
                         }
                     }
                     Ok(_) => {}
@@ -987,6 +988,7 @@ impl App {
             Msg::Priced { .. } => {}
             Msg::SliceJob { tab, key, job } => self.slice_job(tab, key, job),
             Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
+            Msg::Derived { tab, id, sheet } => self.derived(tab, id, sheet),
             Msg::NextProof { key, bytes } => self.next_proof(key, bytes),
         }
     }
@@ -1437,7 +1439,7 @@ impl QueryTab {
     }
     /// The selection if it can run by itself, else the statement under the cursor.
     pub fn target(&self) -> (usize, usize) {
-        self.ed.selection().filter(|r| sql::runnable(&self.ed.text()[r.clone()])).map_or_else(|| self.ed.statement(), |r| (r.start, r.end))
+        self.ed.selection().filter(|_| self.ed.block().is_none()).filter(|r| sql::runnable(&self.ed.text()[r.clone()])).map_or_else(|| self.ed.statement(), |r| (r.start, r.end))
     }
     pub fn statement_text(&self) -> &str {
         let (a, b) = self.target();
