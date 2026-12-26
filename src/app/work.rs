@@ -529,7 +529,7 @@ impl App {
         if !self.need_ai() {
             return;
         }
-        let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2).map(|w| w.trim_end_matches('s').to_string()).collect();
+        let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2 && !["the", "and", "for", "per", "has", "have", "with", "each", "most", "from", "which", "who", "all"].contains(w)).map(|w| w.trim_end_matches('s').to_string()).collect();
         let project = self.project.clone();
         let tab = self.tab().id;
         let mut tables = vec![];
@@ -553,7 +553,7 @@ impl App {
         // Names alone miss much: the columns of the best ones decide.
         ranked.truncate(24);
         let mut infos: HashMap<TableRef, Arc<TableInfo>> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone()))).collect();
-        let sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
+        let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         self.ai_busy = Some(tab);
         let (ai, bq, m, o) = (self.ai.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
         let request = request.to_string();
@@ -569,16 +569,9 @@ impl App {
                     _ = tx.send(Msg::Table(t, Ok(i)));
                 }
             }
-            for (score, t) in &mut ranked {
-                let cols: Vec<String> = infos.get(t).map_or(vec![], |i| i.fields.iter().map(|f| f.name.to_lowercase()).collect());
-                let vals = sampled.get(t).map_or(vec![], |s| s.iter().flat_map(|c| c.values.iter().map(|v| v.to_lowercase())).collect());
-                *score += 30 * words.iter().filter(|w| cols.iter().chain(&vals).any(|c| c.contains(w.as_str()))).count() as u32;
-            }
-            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
-            tables.extend(ranked.into_iter().take(6).map(|x| x.1));
-            tables.retain(|t| infos.contains_key(t));
             // Rows are free to read and show how values are spelled.
-            let reads = tables.iter().filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none()).map(|t| {
+            let every: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
+            let reads: Vec<_> = every.iter().filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none()).map(|t| {
                 let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
                 async move {
                     let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
@@ -586,12 +579,28 @@ impl App {
                     let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
                     Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
                 }
-            });
-            let mut values: Vec<Column> = sampled.values().flatten().cloned().collect();
-            for (t, c) in futures::future::join_all(reads).await.into_iter().flatten() {
-                values.extend(c.iter().cloned());
-                _ = tx.send(Msg::Samples(t, c));
+            }).collect();
+            let mut reads = futures::stream::iter(reads).buffer_unordered(8);
+            while let Some(r) = reads.next().await {
+                if let Some((t, c)) = r {
+                    sampled.insert(t.clone(), c.clone());
+                    _ = tx.send(Msg::Samples(t, c));
+                }
             }
+            let texts: Vec<String> = ranked.iter().map(|(_, t)| {
+                let cols = infos.get(t).into_iter().flat_map(|i| i.fields.iter().map(|f| f.name.to_lowercase()));
+                let vals = sampled.get(t).into_iter().flatten().flat_map(|c| c.values.iter().map(|v| v.to_lowercase()));
+                cols.chain(vals).collect::<Vec<_>>().join(" ")
+            }).collect();
+            for w in &words {
+                // A word that few tables know says more than `order` does.
+                let has: Vec<usize> = (0..texts.len()).filter(|&i| texts[i].contains(w.as_str())).collect();
+                has.iter().for_each(|&i| ranked[i].0 += 120 / has.len() as u32);
+            }
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+            tables.extend(ranked.into_iter().take(6).map(|x| x.1));
+            tables.retain(|t| infos.contains_key(t));
+            let mut values: Vec<Column> = sampled.into_values().flatten().collect();
             values.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
             let used: Vec<String> = tables.iter().map(|t| t.sql(&project)).collect();
             let mut notes = String::new();

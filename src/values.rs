@@ -207,20 +207,23 @@ pub fn assumes(request: &str, sql: &str, cols: &[Column]) -> (String, bool) {
             out += &format!("{lead} {}. ", v.join(", "));
         }
     }
-    if let Some(g) = grouping(sql) {
+    if let Some(g) = clause(sql, "group") {
         out += &format!("Groups by {g}. ");
+    }
+    if let Some(g) = clause(sql, "partition") {
+        out += &format!("Ranks or compares within {g}. ");
     }
     (out.clone(), !missing.is_empty() || out.contains("You did not"))
 }
 
-/// The columns of the last `group by`, unless they are only numbers.
-fn grouping(sql: &str) -> Option<String> {
+/// The columns of the last `group by` or `partition by`, unless they are only numbers.
+fn clause(sql: &str, word: &str) -> Option<String> {
     let toks: Vec<_> = lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
-    let i = (1..toks.len()).rev().find(|&i| toks[i].is(sql, "by") && toks[i - 1].is(sql, "group"))?;
+    let i = (1..toks.len()).rev().find(|&i| toks[i].is(sql, "by") && toks[i - 1].is(sql, word))?;
     let mut depth = 0;
     let end = toks[i + 1..].iter().take_while(|t| {
         depth += match t.text(sql) { "(" => 1, ")" => -1, _ => 0 };
-        depth >= 0 && t.text(sql) != ";" && !(depth == 0 && ["order", "having", "limit", "qualify", "window", "union"].iter().any(|w| t.is(sql, w)))
+        depth >= 0 && t.text(sql) != ";" && !(depth == 0 && ["order", "having", "limit", "qualify", "window", "union", "rows", "range"].iter().any(|w| t.is(sql, w)))
     });
     let v: Vec<_> = end.collect();
     let s = &sql[v.first()?.start..v.last()?.end];
@@ -265,6 +268,7 @@ mod tests_ {
         assert!(complaint("all orders", "select 1 from `d.o` where status = 'Shipped'", &c).unwrap().contains("does not mention"));
         assert!(complaint("web orders", "select 1 from `d.o` where store = 'Web'", &c).unwrap().contains("'web' is a value of channel"));
         assert_eq!(assumes("x", "select 'web' as channel, count(*) from t group by week, store order by 1", &c), ("Groups by week, store. ".into(), false));
+        assert_eq!(assumes("x", "select rank() over (partition by city order by n desc) from t", &c).0, "Ranks or compares within city. ");
     }
 
     #[test]
