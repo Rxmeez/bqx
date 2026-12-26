@@ -7,6 +7,7 @@ use super::{App, Msg, web};
 use crate::bq::types::*;
 use crate::editor::vim;
 use crate::export::{Format, to_text};
+use crate::grid::join::Role;
 use crate::grid::ops;
 use crate::grid::sheet::{Filter, Kind, Op, Sheet};
 use crate::ui::theme;
@@ -498,6 +499,7 @@ impl App {
             A::Filters => self.filter_menu(None),
             A::Compare => self.compare(),
             A::CompareWith => self.compare_menu(),
+            A::Versus => self.versus(),
             A::Config => {
                 let title = crate::config::config_path().display().to_string();
                 let text = format!("# In effect now. `bqx --config` writes the file; a restart applies changes.\n\n{}", self.cfg.text());
@@ -983,6 +985,31 @@ impl App {
                 }
                 return;
             }
+            Overlay::Versus(v) => {
+                let n = v.cols.as_ref().map_or(0, |c| c.len());
+                match k.code {
+                    K::Down | K::Char('j') => v.sel = (v.sel + 1).min(n.saturating_sub(1)),
+                    K::Up | K::Char('k') => v.sel = v.sel.saturating_sub(1),
+                    K::PageDown => v.sel = (v.sel + 10).min(n.saturating_sub(1)),
+                    K::PageUp => v.sel = v.sel.saturating_sub(10),
+                    K::Char('g') | K::Home => v.sel = 0,
+                    K::Char('G') | K::End => v.sel = n.saturating_sub(1),
+                    _ => {}
+                }
+                let i = v.sel;
+                self.overlay = Some(o);
+                match k.code {
+                    K::Char(' ') | K::Tab => self.versus_role(i, None),
+                    K::Char('m') => self.versus_role(i, Some(Role::Match)),
+                    K::Char('c') => self.versus_role(i, Some(Role::Compare)),
+                    K::Char('x') => self.versus_role(i, Some(Role::Skip)),
+                    K::Char('s') => self.versus_swap(),
+                    K::Enter => self.versus_go(true),
+                    K::Char('e') => self.versus_go(false),
+                    _ => {}
+                }
+                return;
+            }
             Overlay::Peek(r) => {
                 let r = r.clone();
                 match k.code {
@@ -1065,6 +1092,7 @@ impl App {
             PickKind::Projects => self.set_project(&i.label),
             PickKind::Tabs => self.switch(i.id),
             PickKind::Compare => self.compare_with(i.id as u64),
+            PickKind::Versus => self.versus_with(i.id),
             PickKind::Themes => {
                 self.theme = theme::Theme::named(&i.label);
                 self.store.set("theme", &i.label);
@@ -1877,6 +1905,9 @@ impl App {
             K::Char('n') => _ = s.find(false, false),
             K::Char('N') => _ = s.find(true, false),
             K::Char('C') => self.compare(),
+            K::Char('d') if s.diff.as_ref().is_some_and(|d| d.sql) => {
+                self.toast(Tone::Info, "Equal rows stay in BigQuery. Remove the line \"where change != 'same'\" from the query to see them");
+            }
             K::Char('d') if s.diff.is_some() => s.toggle_same(),
             K::Char('(') => {
                 if s.diff.is_some() {
@@ -1988,7 +2019,7 @@ impl App {
         // Both sides of a cell in a comparison.
         if let Some((a, b, by)) = s.change_here() {
             let [old, new] = s.diff.as_ref().map(|d| d.names.clone()).unwrap_or_default();
-            let title = s.src().map(|c| s.frame.fields[c].name.clone()).unwrap_or_default();
+            let title = s.src().map(|c| s.name(c).to_string()).unwrap_or_default();
             let by = if by.is_empty() { by } else { format!("  ({by})") };
             let text = format!("{old}\n{}\n\n{new}{by}\n{}", pretty(a), pretty(b));
             self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });

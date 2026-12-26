@@ -39,6 +39,77 @@ fn field(b: &mut Buffer, r: Rect, t: &Theme, i: &Input, on: bool) -> (u16, u16) 
     (r.x + (before - skip.min(before)) as u16, r.y)
 }
 
+/// Which columns name a row and which are compared, with the price of it all.
+fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::app::versus::Versus) {
+    use crate::grid::join::Role;
+    let n = v.cols.as_ref().map_or(3, |c| c.len());
+    let w = 84.min(area.width.saturating_sub(4));
+    let inner = w.saturating_sub(4);
+    let mut notes: Vec<(String, Style)> = vec![];
+    if let Some(Err(e)) = &v.price {
+        notes.extend(wrap(e, inner as usize).into_iter().take(4).map(|l| (l, t.s(t.bad))));
+    }
+    notes.extend(v.notes.iter().flat_map(|l| wrap(l, inner as usize).into_iter().take(2)).map(|l| (l, t.s(t.dim))));
+    if v.cols.as_ref().is_some_and(|c| !c.is_empty() && c.iter().all(|c| c.role != Role::Match)) {
+        notes.push(("Nothing to match rows by, so only the totals are compared".into(), t.s(t.warn)));
+    }
+    let extra = notes.len() as u16 + u16::from(!notes.is_empty());
+    let r = card(b, area, t, w, (n as u16).max(1).saturating_add(7 + extra));
+    app.hits.push((r, Hit::Card));
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let name = |s: &str| util::fit(s, 26);
+    let e = runs(b, x, r.y + 1, right, &[("Compare  ", t.bold(t.text)), (&name(&v.a.name), t.bold(t.bad)), ("  →  ", t.s(t.dim)), (&name(&v.b.name), t.bold(t.good))]);
+    app.hits.push((Rect { x: x + 9, y: r.y + 1, width: e.saturating_sub(x + 9), height: 1 }, Hit::Press(KeyCode::Char('s'), KeyModifiers::NONE)));
+    let usd = app.cfg.usd_per_tib;
+    let (price, st) = match &v.price {
+        None => (format!("{} {}", spin(), if v.cols.is_none() { "reading columns" } else { "pricing" }), t.s(t.dim)),
+        Some(Err(_)) => ("not possible".into(), t.s(t.bad)),
+        Some(Ok(d)) if d.unknown => ("$ ?".into(), t.bold(t.warn)),
+        Some(Ok(d)) if d.bytes == 0 => ("free".into(), t.bold(t.good)),
+        Some(Ok(d)) => {
+            // The smallest charge for reading a table is 10 MB.
+            let n = d.bytes.max(10 << 20);
+            let c = util::cost(n, usd);
+            (format!("scans {} · {}", util::bytes(n), util::usd(c)), t.bold(if c > app.cfg.confirm_above_usd { t.warn } else { t.good }))
+        }
+    };
+    put_right(b, e + 1, right, r.y + 1, &price, st);
+    let h = r.height.saturating_sub(6 + extra) as usize;
+    v.top = v.top.min(v.sel).max((v.sel + 1).saturating_sub(h.max(1)));
+    for (i, c) in v.cols.iter().flatten().enumerate().skip(v.top).take(h) {
+        let y = r.y + 3 + (i - v.top) as u16;
+        let line = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+        if i == v.sel {
+            fill(b, line, t.sel);
+        }
+        let (mark, word, col) = match c.role {
+            Role::Match => ("●", "match rows by it", t.accent),
+            Role::Compare if c.a.ty.numeric() && c.b.ty.numeric() && !c.b.repeated => ("~", "compare the sum", t.warn),
+            Role::Compare => ("~", "compare", t.warn),
+            Role::Skip => ("○", "leave out", t.faint),
+        };
+        put(b, x, y, 2, mark, t.bold(col));
+        let nw = (inner / 2).saturating_sub(2);
+        put(b, x + 2, y, nw, &util::fit(&c.b.name, nw as usize), t.s(if c.role == Role::Skip { t.dim } else { t.text }));
+        let ty = if c.a.type_label() == c.b.type_label() { c.b.type_label() } else { format!("{} → {}", c.a.type_label(), c.b.type_label()) };
+        put(b, x + 3 + nw, y, 18, &util::fit(&ty, 18), t.s(t.faint));
+        put_right(b, x + 22 + nw, right, y, word, t.s(col));
+        app.hits.push((line, Hit::Role(i)));
+    }
+    scrollbar(b, Rect { x: r.x, y: r.y + 3, width: r.width, height: h as u16 }, t, v.top, n);
+    for (i, (l, st)) in notes.iter().enumerate() {
+        put(b, x, r.bottom() - 2 - notes.len() as u16 + i as u16 - 1, inner, l, *st);
+    }
+    let y = r.bottom() - 2;
+    let mut cx = x;
+    for (k, l, code) in [("Enter", "run", KeyCode::Enter), ("Space", "change the column", KeyCode::Char(' ')), ("s", "swap sides", KeyCode::Char('s')), ("e", "open the SQL", KeyCode::Char('e')), ("Esc", "cancel", KeyCode::Esc)] {
+        let from = cx;
+        cx = runs(b, cx, y, right, &[(k, t.s(t.accent)), (" ", t.s(t.dim)), (l, t.s(t.dim))]);
+        app.hits.push((Rect { x: from, y, width: cx - from, height: 1 }, Hit::Press(code, KeyModifiers::NONE)));
+        cx += 3;
+    }
+}
+
 pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme.clone();
     let mut o = app.overlay.take()?;
@@ -182,6 +253,10 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             app.hits.push((Rect { x: r.x + 2, y: foot, width: 9, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             None
         }
+        Overlay::Versus(v) => {
+            versus(b, area, app, &t, v);
+            None
+        }
         Overlay::Menu { x, y, items, sel } => {
             let w = items.iter().map(|i| width(&i.label)).max().unwrap_or(10).min(area.width as usize - 12) as u16 + 8;
             let h = items.len() as u16 + 2;
@@ -273,6 +348,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
         PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
         PickKind::Tabs => ("Switch tab", "Press a number to jump"),
+        PickKind::Versus => ("Compare this query with", "Matched by dimensions, in BigQuery. Any number of rows"),
         PickKind::Compare => ("Compare with", "Earlier results of this tab, and other tabs"),
         PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
         PickKind::Themes => ("Theme", ""),
@@ -280,7 +356,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     let hist = p.kind == PickKind::History;
     let (w, h) = match p.kind {
         PickKind::History => (area.width.saturating_sub(8).min(170), area.height.saturating_sub(4)),
-        PickKind::Tables => (100, 24),
+        PickKind::Tables | PickKind::Versus => (100, 24),
         PickKind::Themes => (34, 11),
         PickKind::Anything => (100, area.height * 7 / 10),
         _ => (76, 22),

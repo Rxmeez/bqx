@@ -545,6 +545,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("b", "bqx's own"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
         (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
+        _ if diff && depth == 1 => vec![("C", "switch sides"), ("n/N", "next change"), ("z", "show the query"), ("v", "row, both sides"), ("Enter", "both values"), ("f", "filter"), ("s/S", "sort"), ("F", "frequency"), ("e", "export"), ("?", "keys")],
         _ if diff => vec![("C", "switch sides"), ("n/N", "next change"), ("d", "all rows"), ("v", "row, both sides"), ("Enter", "both values"), ("f", "filter"), ("s/S", "sort"), ("e", "export"), ("q", "back"), ("?", "keys")],
         _ if depth > 1 && rows => vec![("q", "back"), ("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
         _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("s/S", "sort"), ("f", "filter"), ("e", "export"), ("?", "keys")],

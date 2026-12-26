@@ -218,19 +218,22 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     }
     if let Some(a) = &g.counting {
         facts = format!("{} {} · q cancels", spin(), a.what);
-    } else if g.top().diff.is_some() {
-        facts = match g.top().change_here() {
+    } else if let Some(sql) = g.top().diff.as_ref().map(|d| d.sql) {
+        let here = g.top().change_here();
+        facts = match here {
             Some((a, b, by)) => {
                 let by = if by.is_empty() { by } else { format!(" ({by})") };
                 format!("{} → {}{by}", util::one_line(&a, 18), util::one_line(&b, 18))
             }
+            // What the comparison cost is worth knowing.
+            None if sql => facts,
             None => format!("{} of {} rows", util::count(shown), util::count(g.top().frame.len as u64)),
         };
     }
     let mut path = g.remote.as_ref().map(|r| r.steps.clone()).unwrap_or_default();
     path.extend(g.sheets.iter().skip(1).map(|s| s.title.clone()));
     // The sides say well enough that this is a comparison.
-    if g.top().diff.is_some() {
+    if g.sheets.len() > 1 && g.top().diff.is_some() {
         path.pop();
     }
     let partial = g.loaded_only && !g.whole() && g.sheets.len() == 1;
@@ -338,7 +341,7 @@ fn sides(t: &Theme, d: &crate::grid::diff::Diff, filters: &[crate::grid::sheet::
         v.push((format!("{sign}{}", util::count(n as u64)), if on { st.add_modifier(Modifier::UNDERLINED) } else { st }, Some(Hit::Changes(word)), true));
     }
     if d.part.iter().any(|p| p.is_some()) {
-        v.push((" part ".into(), t.s(t.bg).bg(t.warn), Some(Hit::Do(crate::app::Action::LoadAll)), true));
+        v.push((" part ".into(), t.s(t.bg).bg(t.warn), (!d.sql).then_some(Hit::Do(crate::app::Action::LoadAll)), true));
     }
     v.push((
         match &d.by {
@@ -415,10 +418,10 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         let tail = sort.clone().unwrap_or_else(|| icon.into());
         let nw = (w as usize).saturating_sub(width(&tail) + usize::from(!tail.is_empty()));
         // A short name matters more than the rank of its sort key.
-        let short = nw < width(&f.name).min(3);
+        let short = nw < width(s.name(cv.src)).min(3);
         let tail = if short && sort.is_some() { tail.chars().take(1).collect() } else { tail };
         let nw = if short { (w as usize).saturating_sub(width(&tail) + 1) } else { nw };
-        let nm = util::fit(&f.name, nw.max(1));
+        let nm = util::fit(s.name(cv.src), nw.max(1));
         let tst = if sort.is_some() { t.s(t.accent2) } else { t.s(t.faint) }.bg(t.raised);
         if numeric {
             let nx = put_right(b, x, x + w, r.y, &nm, hst);
@@ -454,7 +457,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             let hot = on_row && on_col && focused;
             let absent = s.diff.as_ref().is_some_and(|d| d.absent(&s.frame, cv.src, src));
             // A key stays readable where its row is missing; the rest is blank.
-            if absent && (col.is_null(src) || s.diff.as_ref().is_some_and(|d| d.alone(cv.src).is_some())) {
+            if absent && (col.is_null(src) || s.diff.as_ref().is_some_and(|d| d.blank(cv.src))) {
                 let st = t.s(if hot { t.bg } else { t.faint });
                 if numeric { put_right(b, x, x + w, y, "·", st) } else { put(b, x, y, w, "·", st) };
                 continue;
@@ -541,7 +544,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         }
     }
     if s.rows.is_empty() {
-        let m = if s.filters.is_empty() { "No rows" } else { "No rows match. Press u to remove the last filter" };
+        let m = if s.diff.is_some() && s.filters.is_empty() { "No differences" } else if s.filters.is_empty() { "No rows" } else { "No rows match. Press u to remove the last filter" };
         put(b, r.x + gutter, r.y + 2, r.width.saturating_sub(gutter), m, t.s(t.dim));
     }
     scrollbar(b, Rect { y: r.y + 1, height: h as u16, ..r }, &t, s.top, s.rows.len());

@@ -85,6 +85,8 @@ pub enum PickKind {
     Tabs,
     /// A result to compare with, by the id of its run or tab.
     Compare,
+    /// A query to compare with in BigQuery, by position in `App::versus_with`.
+    Versus,
     Columns,
     Datasets,
     /// A column of any table with a known schema.
@@ -223,6 +225,8 @@ pub enum Overlay {
     Peek(TableRef),
     /// Work on every row in BigQuery, or on the loaded ones.
     Scope(Box<super::slice::Scope>),
+    /// What to match and what to compare in two queries.
+    Versus(Box<super::versus::Versus>),
     /// Actions for the thing under the pointer or cursor.
     Menu { x: u16, y: u16, items: Vec<MenuItem>, sel: usize },
 }

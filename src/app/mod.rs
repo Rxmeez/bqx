@@ -8,6 +8,7 @@ pub mod next;
 pub mod overlay;
 pub mod slice;
 pub mod state;
+pub mod versus;
 mod web;
 mod work;
 #[cfg(test)]
@@ -58,6 +59,8 @@ pub enum Msg {
     Models(Vec<String>),
     AiText { tab: u64, text: String },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
+    /// Columns or price of a comparison made by BigQuery.
+    Versus { key: u64, res: versus::VersusMsg },
     /// Two results compared, and whether loading the rest of one failed.
     Compared { tab: u64, id: u64, res: Result<Box<crate::grid::sheet::Sheet>, String>, failed: bool },
     /// `note` says what a draft assumes about the data.
@@ -143,6 +146,8 @@ pub struct App {
     pub area: Rect,
     pub spend_today: i64,
     pub hist_all: bool,
+    /// Queries offered to compare with, by position in the open picker.
+    pub versus_with: Vec<versus::Operand>,
     requested: HashSet<TableRef>,
     /// Text version and cursor of a completion that lacked data.
     waiting: Option<(u64, usize)>,
@@ -222,6 +227,7 @@ impl App {
             area: Rect::default(),
             spend_today: 0,
             hist_all: false,
+            versus_with: vec![],
             requested: HashSet::new(),
             waiting: None,
             learned: HashSet::new(),
@@ -565,7 +571,7 @@ impl App {
 
     /// Runs after every input: schedules the dry run and predictions when the
     /// statement under the cursor changed.
-    fn after_input(&mut self) {
+    pub(super) fn after_input(&mut self) {
         let Some(q) = self.q() else { return };
         let seen = (q.ed.version, q.ed.cur);
         if seen == q.seen {
@@ -653,7 +659,11 @@ impl App {
     // ---- timers --------------------------------------------------------
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        let pricing = matches!(&self.overlay, Some(overlay::Overlay::Scope(s)) if s.price.is_none());
+        let pricing = match &self.overlay {
+            Some(overlay::Overlay::Scope(s)) => s.price.is_none(),
+            Some(overlay::Overlay::Versus(v)) => v.price.is_none(),
+            _ => false,
+        };
         let busy = pricing || self.ai_busy.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let anim = busy.then(|| Instant::now() + Duration::from_millis(80));
@@ -1002,6 +1012,7 @@ impl App {
             Msg::SliceJob { tab, key, job } => self.slice_job(tab, key, job),
             Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
             Msg::Derived { tab, id, sheet } => self.derived(tab, id, sheet),
+            Msg::Versus { key, res } => self.versus_answer(key, res),
             Msg::Compared { tab, id, res, failed } => self.compared(tab, id, res, failed),
             Msg::NextProof { key, bytes } => self.next_proof(key, bytes),
         }
@@ -1042,11 +1053,25 @@ impl App {
                 q.at = h.at;
                 q.grid = (!p.frame.fields.is_empty())
                     .then(|| Grid::new(Sheet::new("results", Kind::Data, Arc::new(p.frame)), Some(Source::Job(job.clone())), p.total, run));
+                let verdict = q.grid.as_mut().and_then(|g| {
+                    let s = &mut g.sheets[0];
+                    crate::grid::join::adopt(s, &q.sql).then(|| s.diff.as_ref().and_then(|d| d.part[1]))
+                });
+                let none = verdict.is_some() && p.total == 0;
                 let ddl = q.grid.is_none();
                 self.fetch_job_info(tab, run, job);
                 self.load_rows(tab, self.cfg.autoload_rows);
                 if ddl {
                     self.refresh_catalog();
+                }
+                // The answer matters here, not the SQL that found it.
+                if verdict.is_some() && self.tab().id == tab && self.focus == Focus::Results {
+                    self.zoom = true;
+                }
+                if none {
+                    self.toast(Tone::Good, "No differences: every row has an equal partner");
+                } else if let Some(Some((n, all))) = verdict {
+                    self.toast(Tone::Warn, format!("Showing the first {} of {} differences. The counts in the heading cover all of them", util::count(n), util::count(all)));
                 }
             }
             Err(e) => {

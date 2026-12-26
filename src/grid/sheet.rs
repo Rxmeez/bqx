@@ -249,6 +249,16 @@ impl Sheet {
         self.rows.get(self.row).map(|&r| r as usize)
     }
 
+    /// The name to show for a column. In a comparison made by BigQuery the
+    /// names carry their side.
+    pub fn name(&self, src: usize) -> &str {
+        let n = self.frame.fields[src].name.as_str();
+        match &self.diff {
+            Some(d) if d.sql && d.twin(src).is_some() => &n[..n.len() - 2],
+            _ => n,
+        }
+    }
+
     pub fn cell(&self) -> Option<String> {
         let (c, r) = (self.src()?, self.cur()?);
         Some(if self.frame.cols[c].is_null(r) { "NULL".into() } else { self.frame.text(c, r) })
@@ -263,6 +273,7 @@ impl Sheet {
             fill_struct(frame, parent, base, n, start);
         }
         self.version += 1;
+        super::join::scan(self, start);
         if self.sorts.is_empty() {
             let new = self.matching(start);
             self.rows.extend(new);
@@ -352,7 +363,7 @@ impl Sheet {
         let l = f.short_label(&self.frame, w);
         match &self.diff {
             Some(_) if *f == super::diff::only() => "changes only".into(),
-            Some(d) if d.is_old(f.col) => format!("{}: {l}", crate::util::fit(&d.names[0], 10)),
+            Some(d) if d.is_old(f.col) && !d.sql => format!("{}: {l}", crate::util::fit(&d.names[0], 10)),
             _ => l,
         }
     }

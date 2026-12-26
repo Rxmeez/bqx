@@ -76,6 +76,21 @@ because BigQuery's own sums do. It costs nothing: up to 300,000 rows are loaded 
 of larger results the loaded part is compared, with a warning. Earlier results are kept until
 you close the tab: at most eight, and about 100 MB.
 
+### Two queries, joined on their dimensions
+
+`Space d j` compares the query under the cursor with another one: an earlier run, a query in
+another tab, or one from your history. BigQuery does the work, so the size does not matter.
+
+Every dimension (text, dates, ids, flags) becomes part of the key, and numbers are summed and
+compared. A dialog shows what each column is used for and what the comparison costs; `Space`
+changes a column, `e` opens the SQL instead of running it. The times rows were loaded
+(`updated_at`, `loaded_at`) are left out at first, because they would make every row look new.
+
+The answer opens in a tab of its own with the same keys as above: `C` switches sides, `n` goes to
+the next change. Nulls match nulls. When the dimensions do not name a row uniquely, a
+`row_count` column appears, and rows with a different count are changed. The first 100,000
+differences are listed; the counts in the heading cover all of them.
+
 ## Results of any size
 
 Large results are never downloaded in full. Filters, sorts, counts and groups on rows

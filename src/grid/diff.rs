@@ -41,17 +41,20 @@ pub struct Diff {
     pub gained: usize,
     /// Rows compared and rows there are, for each side that is not all here.
     pub part: [Option<(u64, u64)>; 2],
+    /// BigQuery did the comparison, and kept the equal rows to itself.
+    pub sql: bool,
     /// For each column of the frame: its side, and the same column of the other.
-    cols: Vec<Place>,
+    pub(super) cols: Vec<Place>,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Place {
-    /// `None` for the column that says what happened.
-    old: Option<bool>,
-    twin: Option<usize>,
+pub(super) struct Place {
+    /// `None` for the column that says what happened, and for keys that are
+    /// there only once.
+    pub old: Option<bool>,
+    pub twin: Option<usize>,
     /// Some cell of this column changed.
-    hot: bool,
+    pub hot: bool,
 }
 
 impl Diff {
@@ -72,8 +75,10 @@ impl Diff {
     }
     /// The side on screen does not have this cell.
     pub fn absent(&self, f: &Frame, src: usize, row: usize) -> bool {
-        let Some(old) = self.cols[src].old else { return false };
-        (self.cols[src].twin.is_none() && old != self.old)
+        if src == 0 {
+            return false;
+        }
+        self.alone(src).is_some_and(|old| old != self.old)
             || match f.cols[0].str(row) {
                 Some("added") => self.old,
                 Some("removed") => !self.old,
@@ -82,6 +87,10 @@ impl Diff {
     }
     pub fn changed(&self, f: &Frame, src: usize, row: usize) -> bool {
         self.cols[src].hot && f.cols[0].str(row) == Some("changed") && self.cols[src].twin.is_some_and(|t| !same(f, src, row, f, t, row))
+    }
+    /// A missing cell shows nothing, unless it is the key that names the row.
+    pub fn blank(&self, src: usize) -> bool {
+        self.alone(src).is_some() || (self.sql && self.cols[src].twin.is_some())
     }
     pub fn differs(&self) -> bool {
         self.added + self.removed + self.changed > 0
@@ -174,16 +183,9 @@ impl Match<'_> {
         k
     }
 
-    /// A column that can name a row, and whether it is more likely a measure.
     fn role(&self, i: usize) -> Option<bool> {
-        let f = &self.b.fields[self.both[i].1];
-        if f.repeated || self.a.fields[self.both[i].0].repeated || matches!(f.ty, Ty::Float | Ty::Record | Ty::Json | Ty::Geography) {
-            return None;
-        }
-        let n = f.name.to_lowercase();
-        let id = n == "id" || ["_id", "_key", "_no", "_code", "_number"].iter().any(|e| n.ends_with(e)) || f.name.ends_with("Id") || f.name.ends_with("ID");
-        let part = ["year", "quarter", "month", "week", "day", "hour", "minute", "weekday"].iter().any(|p| n == *p || n.ends_with(&format!("_{p}")));
-        Some(number(f) && !id && !part)
+        let (a, b) = self.both[i];
+        measure(&self.a.fields[a]).and(measure(&self.b.fields[b]))
     }
 
     /// The columns whose values name each row once in both results.
@@ -243,6 +245,18 @@ impl Match<'_> {
     fn rows_equal(&self, i: usize, j: usize) -> bool {
         self.both.iter().all(|&(a, b)| same(self.a, a, i, self.b, b, j))
     }
+}
+
+/// Whether a column that could name a row is more likely a measure; nothing
+/// for a column that cannot name one.
+pub fn measure(f: &Field) -> Option<bool> {
+    if f.repeated || matches!(f.ty, Ty::Float | Ty::Record | Ty::Json | Ty::Geography | Ty::Range | Ty::Interval) {
+        return None;
+    }
+    let n = f.name.to_lowercase();
+    let id = n == "id" || ["_id", "_key", "_no", "_code", "_number"].iter().any(|e| n.ends_with(e)) || f.name.ends_with("Id") || f.name.ends_with("ID");
+    let part = ["year", "quarter", "month", "week", "day", "hour", "minute", "weekday"].iter().any(|p| n == *p || n.ends_with(&format!("_{p}")));
+    Some(number(f) && !id && !part)
 }
 
 /// Partners by key. Equal keys pair up in order: first with first.
@@ -327,7 +341,7 @@ pub fn compare(old: &Side, new: &Side, pins: &[String]) -> Result<Sheet, String>
     rows.extend(gone.map(|(_, i)| (Some(i), None)));
 
     let part = |s: &Side| (s.total > s.frame.len as u64).then_some((s.frame.len as u64, s.total));
-    let mut d = Diff { old: false, names: [old.name.clone(), new.name.clone()], by, added: 0, removed: 0, changed: 0, same: 0, lost: a.fields.len() - m.both.len(), gained: b.fields.len() - m.both.len(), part: [part(old), part(new)], cols: vec![] };
+    let mut d = Diff { old: false, names: [old.name.clone(), new.name.clone()], by, added: 0, removed: 0, changed: 0, same: 0, lost: a.fields.len() - m.both.len(), gained: b.fields.len() - m.both.len(), part: [part(old), part(new)], sql: false, cols: vec![] };
 
     let mut what = Field::new("change", Ty::String);
     what.unit = Unit::Change;
@@ -404,9 +418,7 @@ pub fn compare(old: &Side, new: &Side, pins: &[String]) -> Result<Sheet, String>
     }
     s.autosize();
     // Start on something worth looking at.
-    s.next_change(false, true);
-    let hot = s.visible_src().iter().position(|&c| s.diff.as_ref().is_some_and(|d| d.hot(c)));
-    s.col = s.col.max(hot.unwrap_or(0));
+    s.first_change();
     Ok(s)
 }
 
@@ -423,6 +435,12 @@ impl Sheet {
         for c in &mut self.cols {
             c.src = d.twin(c.src).unwrap_or(c.src);
         }
+    }
+
+    pub(super) fn first_change(&mut self) {
+        self.next_change(false, true);
+        let hot = self.visible_src().iter().position(|&c| self.diff.as_ref().is_some_and(|d| d.hot(c)));
+        self.col = self.col.max(hot.unwrap_or(0));
     }
 
     /// Goes to the next changed cell, or added or removed row.
@@ -467,7 +485,12 @@ impl Sheet {
         let again = self.filters.contains(&f);
         self.mark(false);
         self.filters.retain(|f| f.col != 0);
-        self.filters.push(if again { only() } else { f });
+        let all = self.diff.as_ref().is_some_and(|d| d.sql);
+        match again {
+            true if all => {}
+            true => self.filters.push(only()),
+            false => self.filters.push(f),
+        }
         self.rebuild();
     }
 
@@ -510,13 +533,14 @@ impl Sheet {
         what.unit = Unit::Change;
         let mut f = Frame::new(vec![Field::new("column", Ty::String), Field::new(&d.names[0], Ty::String), Field::new(&d.names[1], Ty::String), what]);
         for c in self.visible_src().into_iter().filter(|c| *c > 0) {
-            f.cols[0].push_str(&self.frame.fields[c].name);
+            f.cols[0].push_str(self.name(c));
             let twin = d.twin(c);
             let word = self.frame.cols[0].str(r);
             let sides = match (d.alone(c), twin) {
                 (Some(true), _) => [Some(c), None],
                 (Some(false), _) => [None, Some(c)],
                 (None, Some(t)) if d.old => [Some(c), Some(t)],
+                (None, None) => [Some(c), Some(c)],
                 (None, t) => [t, Some(c)],
             };
             for (i, side) in sides.into_iter().enumerate() {

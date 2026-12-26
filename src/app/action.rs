@@ -62,6 +62,8 @@ pub enum Action {
     /// This result against the one before; in a comparison, the other side.
     Compare,
     CompareWith,
+    /// Two queries of any size, joined on their dimensions.
+    Versus,
     /// Actions for the thing under the cursor.
     Menu,
     Peek,
@@ -138,6 +140,7 @@ pub const SPECS: &[Spec] = &[
     s(A::Describe, "Describe all columns", "D", "dd", "Results"),
     s(A::Compare, "Compare with the last result; again to switch sides", "C", "dv", "Results"),
     s(A::CompareWith, "Compare with another result…", "", "dV", "Results"),
+    s(A::Versus, "Compare with another query in BigQuery, by dimensions", "", "dj", "Results"),
     s(A::Profile, "Column profile panel", "i", "dp", "Results"),
     s(A::GotoColumn, "Go to column", "c", "dc", "Results"),
     s(A::Plan, "Query plan and job details", "p", "di", "Results"),
@@ -160,6 +163,7 @@ impl Action {
             A::Group => "pivot aggregate sum summarise summarize",
             A::Describe => "statistics stats summary null min max mean",
             A::Compare => "diff difference changes before after previous run flip switch toggle old new",
+            A::Versus => "diff difference join changes added removed fingerprint key two queries a b versus",
             A::CompareWith => "diff difference changes before after previous run tab",
             A::Profile => "histogram distribution stats",
             A::CopyTsv => "excel spreadsheet clipboard",

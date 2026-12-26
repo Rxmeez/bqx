@@ -1403,3 +1403,91 @@ fn a_count_inside_a_comparison_goes_back_step_by_step() {
     r.typed("q");
     assert_eq!(depth(&mut r).0, 1, "nothing stale is left");
 }
+
+#[test]
+fn compares_two_queries_by_their_dimensions() {
+    use super::versus::VersusMsg;
+    let mut r = Rig::new(140, 40);
+    r.app.act(Action::Versus);
+    assert!(r.app.toast.as_ref().unwrap().text.contains("Write or open a query first"));
+    r.typed("select city, orders, rate from shop.orders;");
+    r.app.act(Action::Versus);
+    assert!(r.app.toast.as_ref().unwrap().text.contains("no other query"));
+    r.ctrl('t');
+    r.typed("select city, orders, rate from shop.customers;");
+    r.app.act(Action::Versus);
+    let s = r.screen();
+    assert!(s.contains("Compare this query with") && s.contains("query 1 · select city"), "{s}");
+    r.typed("\n");
+    assert!(r.screen().contains("reading columns"));
+    let answer = |r: &mut Rig, res| {
+        let Some(overlay::Overlay::Versus(v)) = &r.app.overlay else { panic!("no dialog") };
+        let key = v.key;
+        r.app.update(Msg::Versus { key, res });
+    };
+    let cols = || vec![Field::new("city", Ty::String), Field::new("orders", Ty::Int), Field::new("rate", Ty::Float)];
+    answer(&mut r, VersusMsg::Columns(Ok((cols(), cols()))));
+    // An answer to an older request is dropped.
+    r.app.update(Msg::Versus { key: 0, res: VersusMsg::Price(Err(anyhow::anyhow!("old"))) });
+    answer(&mut r, VersusMsg::Price(Ok(DryRun { bytes: 5 << 30, precise: true, statement: "SELECT".into(), ..Default::default() })));
+    let s = r.screen();
+    for want in ["query 1  →  query 2", "scans 5.0 GB", "match rows by it", "compare the sum"] {
+        assert!(s.contains(want), "{want}\n{s}");
+    }
+    let sql = |r: &Rig| match &r.app.overlay {
+        Some(overlay::Overlay::Versus(v)) => (v.sql.clone(), v.price.is_none()),
+        _ => panic!("no dialog"),
+    };
+    // A click changes what a column is for, and prices it again.
+    r.click(MouseButton::Left, &Hit::Role(2));
+    assert!(sql(&r).1 && !sql(&r).0.contains("rate_a"));
+    r.typed("c");
+    assert!(sql(&r).0.contains("rate_a"));
+    r.typed("s");
+    assert!(sql(&r).0.contains("-- a: query 2\n-- b: query 1\n"));
+    r.typed("s\n");
+    // It opens in its own tab, and waits for the dry run like any query.
+    assert_eq!(r.app.tab().title, "query 1 vs query 2");
+    let q = r.app.q().unwrap();
+    assert!(q.run_after_dry && matches!(q.state, RunState::Idle));
+    r.dry(1000, vec![]);
+    assert!(matches!(r.app.q().unwrap().state, RunState::Running { .. }));
+
+    let mut totals = Field::new("totals", Ty::Record);
+    totals.fields = ["added", "removed", "changed", "same"].map(|n| Field::new(n, Ty::Int)).to_vec();
+    let mut f = Frame::new([("change", Ty::String), ("city", Ty::String), ("orders_a", Ty::Int), ("orders_b", Ty::Int), ("rate_a", Ty::Float), ("rate_b", Ty::Float), ("row_count_a", Ty::Int), ("row_count_b", Ty::Int)].map(|(n, t)| Field::new(n, t)).into_iter().chain([totals]).collect());
+    for row in [["changed", "Oslo", "10", "15", "1", "1", "1", "1"], ["added", "Kyiv", "", "4", "", "2", "0", "1"], ["removed", "Rome", "3", "", "2", "", "1", "0"]] {
+        for (c, v) in f.cols.iter_mut().zip(row) {
+            if v.is_empty() { c.push_null() } else { c.push_str(v) }
+        }
+        f.cols[8].push_str(r#"{"added":"1","removed":"1","changed":"1","same":"97"}"#);
+        f.len += 1;
+    }
+    let send = |r: &mut Rig, f: Frame, total| {
+        let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+        r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f, total, affected: None }) });
+    };
+    let empty = Frame::new(f.fields.clone());
+    send(&mut r, f, 3);
+    assert_eq!(r.app.focus, Focus::Results);
+    let s = r.screen();
+    for want in ["query 1  query 2", "+1 −1 ~1", "by city", "10 → 15 (+5, +50.0%)"] {
+        assert!(s.contains(want), "{want}\n{s}");
+    }
+    assert!(!s.contains("orders_b ") && !s.contains("row_count ") && !s.contains("totals {}"), "one copy of each column\n{s}");
+    r.typed("C");
+    let g = r.app.grid().unwrap().top();
+    assert_eq!((g.cell().unwrap().as_str(), g.name(g.src().unwrap())), ("10", "orders"));
+    r.typed("jj");
+    assert_eq!(r.app.grid().unwrap().top().cell().unwrap(), "3");
+    r.typed("d");
+    assert!(r.app.toast.as_ref().unwrap().text.contains("Equal rows stay in BigQuery"));
+    r.typed("v");
+    let s = r.screen();
+    assert!(s.contains("removed") && s.contains("orders"), "{s}");
+    // Nothing differs.
+    r.typed("q");
+    r.app.run(true);
+    send(&mut r, empty, 0);
+    assert!(r.app.toast.as_ref().unwrap().text.contains("No differences"));
+}

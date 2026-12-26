@@ -329,6 +329,8 @@ pub enum Hit {
     Press(KeyCode, KeyModifiers),
     /// Inside a dialog, but on nothing in particular.
     Card,
+    /// A column in the dialog that compares two queries.
+    Role(usize),
     /// Export format and row choice.
     Format(usize),
     Rows(bool),

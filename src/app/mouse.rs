@@ -142,6 +142,7 @@ impl App {
                         }
                     }
                 }
+                Some((_, Hit::Role(i))) => self.versus_role(i, None),
                 Some((_, Hit::Rows(want))) => {
                     match &mut self.overlay {
                         Some(Overlay::Export { all, .. }) => *all = want,
@@ -283,7 +284,7 @@ impl App {
                 self.focus = Focus::Results;
                 return self.set_page(p);
             }
-            Hit::PickItem(_) | Hit::Leader(_) | Hit::Card | Hit::Format(_) | Hit::Rows(_) => {}
+            Hit::PickItem(_) | Hit::Leader(_) | Hit::Role(_) | Hit::Card | Hit::Format(_) | Hit::Rows(_) => {}
         }
         if right {
             self.open_menu(Some((m.column, m.row)));
@@ -370,6 +371,7 @@ impl App {
                 ("Expand *", 'e', Act(Action::ExpandStar)),
                 ("Peek at table", 'k', Act(Action::Peek)),
                 ("Open table", 'd', Act(Action::OpenTableAtCursor)),
+                ("Compare with another query…", 'c', Act(Action::Versus)),
                 ("Ask the local model", 'a', Act(Action::Ask)),
                 ("Copy query", 'y', Act(Action::CopySql)),
                 ("Open in web console", 'o', Act(Action::WebConsole)),
