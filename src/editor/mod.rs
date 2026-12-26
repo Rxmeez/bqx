@@ -1,0 +1,632 @@
+//! Text editor model. One `String` holds the buffer so byte offsets are shared
+//! with the lexer, completion and error positions. Every change goes through
+//! `replace`, which makes undo exact by construction.
+pub mod vim;
+use crate::sql::{self, Token, is_ident};
+use crate::util::width;
+use std::ops::Range;
+use std::time::Instant;
+use unicode_segmentation::GraphemeCursor;
+
+struct Edit {
+    at: usize,
+    removed: String,
+    inserted: String,
+    before: usize,
+    group: u32,
+}
+
+pub struct Editor {
+    text: String,
+    lines: Vec<usize>,
+    toks: Vec<Token>,
+    pub cur: usize,
+    pub anchor: Option<usize>,
+    goal: Option<usize>,
+    pub top: usize,
+    pub left: usize,
+    /// Bumped on every change; debounced work keys off it.
+    pub version: u64,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+    group: u32,
+    last: Instant,
+    pub search: String,
+    pub vim: vim::Vim,
+    pub page: usize,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl Editor {
+    pub fn new(text: &str) -> Self {
+        let mut e = Self {
+            text: normalise(text),
+            lines: vec![],
+            toks: vec![],
+            cur: 0,
+            anchor: None,
+            goal: None,
+            top: 0,
+            left: 0,
+            version: 1,
+            undo: vec![],
+            redo: vec![],
+            group: 0,
+            last: Instant::now(),
+            search: String::new(),
+            vim: vim::Vim::default(),
+            page: 20,
+        };
+        e.reindex();
+        e
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn toks(&self) -> &[Token] {
+        &self.toks
+    }
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn reindex(&mut self) {
+        self.lines.clear();
+        self.lines.push(0);
+        self.lines.extend(self.text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
+        self.toks = sql::lex(&self.text);
+    }
+
+    /// Byte range of a line without its newline.
+    pub fn line(&self, n: usize) -> Range<usize> {
+        let a = self.lines[n];
+        a..self.lines.get(n + 1).map_or(self.text.len(), |e| e - 1)
+    }
+    pub fn line_of(&self, pos: usize) -> usize {
+        self.lines.partition_point(|&s| s <= pos) - 1
+    }
+    /// Display column of a byte offset.
+    pub fn col_of(&self, pos: usize) -> usize {
+        width(&self.text[self.lines[self.line_of(pos)]..pos])
+    }
+    pub fn at_col(&self, line: usize, col: usize) -> usize {
+        let r = self.line(line);
+        let mut w = 0;
+        for (i, c) in self.text[r.clone()].char_indices() {
+            let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if w + cw > col {
+                return r.start + i;
+            }
+            w += cw;
+        }
+        r.end
+    }
+
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let a = self.anchor?;
+        let (lo, hi) = (a.min(self.cur), a.max(self.cur));
+        match self.vim.mode {
+            vim::Mode::VisualLine if self.vim.on => Some(self.lines[self.line_of(lo)]..self.line(self.line_of(hi)).end),
+            vim::Mode::Visual if self.vim.on => Some(lo..self.next(hi)),
+            _ => (lo != hi).then_some(lo..hi),
+        }
+    }
+    pub fn selected(&self) -> Option<&str> {
+        self.selection().map(|r| &self.text[r])
+    }
+    pub fn statement(&self) -> (usize, usize) {
+        sql::statement_at(&self.text, &self.toks, self.cur)
+    }
+
+    // ---- editing -------------------------------------------------------
+
+    /// The only mutation. Leaves the cursor after the inserted text.
+    pub fn replace(&mut self, r: Range<usize>, s: &str) {
+        let s = normalise(s);
+        let removed = self.text[r.clone()].to_string();
+        if removed.is_empty() && s.is_empty() {
+            return;
+        }
+        // Consecutive typing undoes as one step; spaces and pauses split it.
+        let typing = removed.is_empty() && s.chars().count() == 1 && s != "\n" && s != " ";
+        let joins = typing
+            && self.last.elapsed().as_millis() < 900
+            && self.undo.last().is_some_and(|e| e.group == self.group && e.removed.is_empty() && e.at + e.inserted.len() == r.start && !e.inserted.ends_with([' ', '\n']));
+        self.last = Instant::now();
+        self.redo.clear();
+        let before = self.cur;
+        self.text.replace_range(r.clone(), &s);
+        self.cur = r.start + s.len();
+        if joins {
+            self.undo.last_mut().unwrap().inserted.push_str(&s);
+        } else {
+            self.undo.push(Edit { at: r.start, removed, inserted: s, before, group: self.group });
+        }
+        self.touch();
+    }
+
+    fn touch(&mut self) {
+        self.anchor = None;
+        self.goal = None;
+        self.version += 1;
+        self.reindex();
+    }
+
+    /// Runs several edits as a single undo step.
+    fn grouped(&mut self, f: impl FnOnce(&mut Self)) {
+        self.group += 1;
+        let n = self.undo.len();
+        f(self);
+        let g = self.group;
+        self.undo[n..].iter_mut().for_each(|e| e.group = g);
+        self.group += 1;
+    }
+
+    fn revert(&mut self, back: bool) {
+        let mut group = None;
+        while let Some(e) = if back { self.undo.last() } else { self.redo.last() } {
+            // Even groups hold standalone edits, so each is its own step.
+            if group.is_some_and(|g| g != e.group || g % 2 == 0) {
+                break;
+            }
+            group = Some(e.group);
+            let e = if back { self.undo.pop() } else { self.redo.pop() }.unwrap();
+            let (old, new) = if back { (&e.inserted, &e.removed) } else { (&e.removed, &e.inserted) };
+            self.text.replace_range(e.at..e.at + old.len(), new);
+            self.cur = if back { e.before } else { e.at + new.len() };
+            if back { self.redo.push(e) } else { self.undo.push(e) }
+        }
+        if group.is_some() {
+            self.touch();
+        }
+    }
+    pub fn undo(&mut self) {
+        self.revert(true);
+    }
+    pub fn redo(&mut self) {
+        self.revert(false);
+    }
+
+    /// Replaces everything, undoably.
+    pub fn set(&mut self, s: &str) {
+        self.replace(0..self.text.len(), s);
+        self.last = Instant::now() - std::time::Duration::from_secs(5);
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        let r = self.selection().unwrap_or(self.cur..self.cur);
+        self.replace(r, s);
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        let next = self.text[self.cur..].chars().next();
+        let prev = self.text[..self.cur].chars().next_back();
+        let pair = match c {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '\'' | '"' | '`' => Some(c),
+            _ => None,
+        };
+        if let (Some(close), Some(r)) = (pair, self.selection()) {
+            let inner = self.text[r.clone()].to_string();
+            self.replace(r, &format!("{c}{inner}{close}"));
+            return;
+        }
+        let closer = matches!(c, ')' | ']' | '\'' | '"' | '`');
+        if closer && next == Some(c) {
+            self.cur += c.len_utf8();
+            return;
+        }
+        let mut buf = [0; 4];
+        self.insert(c.encode_utf8(&mut buf));
+        let word = |x: Option<char>| x.is_some_and(|x| x.is_alphanumeric() || x == '_');
+        let quote = matches!(c, '\'' | '"' | '`');
+        if let Some(close) = pair
+            && !word(next)
+            && next != Some('`')
+            && !(quote && (word(prev) || prev == Some(c)))
+        {
+            let at = self.cur;
+            self.replace(at..at, close.encode_utf8(&mut buf));
+            self.cur = at;
+        }
+    }
+
+    pub fn newline(&mut self) {
+        let at = self.selection().map_or(self.cur, |r| r.start);
+        let l = self.line(self.line_of(at));
+        let lead: String = self.text[l.start..at].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let open = self.text[l.start..at].trim_end().ends_with('(');
+        let close = self.text[at..].starts_with(')');
+        self.insert(&format!("\n{lead}{}", if open { "  " } else { "" }));
+        if open && close {
+            let c = self.cur;
+            self.replace(c..c, &format!("\n{lead}"));
+            self.cur = c;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(r) = self.selection() {
+            return self.replace(r, "");
+        }
+        let p = self.prev(self.cur);
+        let pair = matches!((self.text[p..self.cur].chars().next(), self.text[self.cur..].chars().next()),
+            (Some('('), Some(')')) | (Some('['), Some(']')) | (Some('\''), Some('\'')) | (Some('"'), Some('"')) | (Some('`'), Some('`')));
+        let end = if pair { self.cur + 1 } else { self.cur };
+        self.replace(p..end, "");
+    }
+    pub fn delete(&mut self) {
+        let r = self.selection().unwrap_or(self.cur..self.next(self.cur));
+        self.replace(r, "");
+    }
+    pub fn delete_word_back(&mut self) {
+        let r = self.selection().unwrap_or(self.word_left(self.cur)..self.cur);
+        self.replace(r, "");
+    }
+    pub fn delete_to_start(&mut self) {
+        let r = self.selection().unwrap_or(self.line(self.line_of(self.cur)).start..self.cur);
+        self.replace(r, "");
+    }
+
+    fn sel_lines(&self) -> (usize, usize) {
+        let r = self.selection().unwrap_or(self.cur..self.cur);
+        let b = self.line_of(r.end);
+        let a = self.line_of(r.start);
+        // A selection ending at column 0 does not include that line.
+        (a, if b > a && r.end == self.lines[b] { b - 1 } else { b })
+    }
+
+    fn map_lines(&mut self, f: impl Fn(&str) -> String) {
+        let (a, b) = self.sel_lines();
+        let r = self.line(a).start..self.line(b).end;
+        let had = self.anchor.is_some();
+        let old = self.text[r.clone()].to_string();
+        let new = old.split('\n').map(f).collect::<Vec<_>>().join("\n");
+        let (cur, len) = (self.cur, old.len());
+        self.grouped(|e| e.replace(r.clone(), &new));
+        if had {
+            self.anchor = Some(r.start);
+        } else {
+            self.cur = (cur + new.len()).saturating_sub(len).clamp(r.start, r.start + new.len());
+            while !self.text.is_char_boundary(self.cur) {
+                self.cur -= 1;
+            }
+        }
+    }
+    pub fn indent(&mut self) {
+        self.map_lines(|l| if l.is_empty() { String::new() } else { format!("  {l}") });
+    }
+    pub fn outdent(&mut self) {
+        self.map_lines(|l| l.strip_prefix("  ").or(l.strip_prefix(' ')).unwrap_or(l).to_string());
+    }
+    pub fn toggle_comment(&mut self) {
+        let (a, b) = self.sel_lines();
+        let all = (a..=b).all(|n| {
+            let l = self.text[self.line(n)].trim_start();
+            l.is_empty() || l.starts_with("--")
+        });
+        self.map_lines(|l| {
+            let ind = l.len() - l.trim_start().len();
+            let body = &l[ind..];
+            if all {
+                let body = body.strip_prefix("--").unwrap_or(body);
+                format!("{}{}", &l[..ind], body.strip_prefix(' ').unwrap_or(body))
+            } else if body.is_empty() {
+                l.to_string()
+            } else {
+                format!("{}-- {body}", &l[..ind])
+            }
+        });
+    }
+
+    pub fn duplicate(&mut self) {
+        let (a, b) = self.sel_lines();
+        let r = self.line(a).start..self.line(b).end;
+        let s = format!("\n{}", &self.text[r.clone()]);
+        let cur = self.cur;
+        self.replace(r.end..r.end, &s);
+        self.cur = cur + s.len();
+    }
+
+    pub fn move_lines(&mut self, down: bool) {
+        let (a, b) = self.sel_lines();
+        if (down && b + 1 >= self.lines.len()) || (!down && a == 0) {
+            return;
+        }
+        let (x, y) = if down { (a, b + 1) } else { (a - 1, b) };
+        let r = self.line(x).start..self.line(y).end;
+        let mut v: Vec<&str> = self.text[r.clone()].split('\n').collect();
+        let shift = if down { v[v.len() - 1].len() + 1 } else { v[0].len() + 1 };
+        if down { v.rotate_right(1) } else { v.rotate_left(1) }
+        let s = v.join("\n");
+        let (cur, anchor) = (self.cur, self.anchor);
+        self.grouped(|e| e.replace(r, &s));
+        let m = |p: usize| if down { p + shift } else { p - shift };
+        self.cur = m(cur);
+        self.anchor = anchor.map(m);
+    }
+
+    /// Removes the current line (or selected lines) and returns the text.
+    pub fn cut_lines(&mut self) -> String {
+        let (a, b) = self.sel_lines();
+        let r = self.line(a).start..self.line(b).end;
+        let s = format!("{}\n", &self.text[r.clone()]);
+        let r = if r.end < self.text.len() { r.start..r.end + 1 } else { r.start.saturating_sub(1)..r.end };
+        let line = a;
+        self.replace(r, "");
+        self.cur = self.lines[line.min(self.lines.len() - 1)];
+        s
+    }
+
+    pub fn replace_all(&mut self, from: &str, to: &str) -> usize {
+        let n = self.text.matches(from).count();
+        if n > 0 && !from.is_empty() {
+            let s = self.text.replace(from, to);
+            let cur = self.cur.min(s.len());
+            self.set(&s);
+            self.cur = cur;
+            while !self.text.is_char_boundary(self.cur) {
+                self.cur -= 1;
+            }
+        }
+        n
+    }
+
+    // ---- movement ------------------------------------------------------
+
+    pub fn next(&self, p: usize) -> usize {
+        GraphemeCursor::new(p, self.text.len(), true).next_boundary(&self.text, 0).ok().flatten().unwrap_or(self.text.len())
+    }
+    pub fn prev(&self, p: usize) -> usize {
+        GraphemeCursor::new(p, self.text.len(), true).prev_boundary(&self.text, 0).ok().flatten().unwrap_or(0)
+    }
+    pub fn word_left(&self, mut p: usize) -> usize {
+        let b = self.text.as_bytes();
+        while p > 0 && b[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        let w = p > 0 && is_ident(b[p - 1]);
+        while p > 0 && !b[p - 1].is_ascii_whitespace() && is_ident(b[p - 1]) == w {
+            p -= 1;
+        }
+        p
+    }
+    pub fn word_right(&self, mut p: usize) -> usize {
+        let b = self.text.as_bytes();
+        let w = p < b.len() && is_ident(b[p]);
+        while p < b.len() && !b[p].is_ascii_whitespace() && is_ident(b[p]) == w {
+            p += 1;
+        }
+        while p < b.len() && b[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        p
+    }
+    pub fn word_at(&self, p: usize) -> Range<usize> {
+        let b = self.text.as_bytes();
+        let (mut a, mut z) = (p, p);
+        while a > 0 && is_ident(b[a - 1]) {
+            a -= 1;
+        }
+        while z < b.len() && is_ident(b[z]) {
+            z += 1;
+        }
+        a..z
+    }
+
+    pub fn go(&mut self, p: usize, select: bool) {
+        match (select, self.anchor) {
+            (true, None) => self.anchor = Some(self.cur),
+            (false, _) if !self.vim.visual() => self.anchor = None,
+            _ => {}
+        }
+        self.cur = p.min(self.text.len());
+        self.goal = None;
+    }
+    pub fn left(&mut self, select: bool) {
+        // Collapsing a selection lands on its edge, as in every other editor.
+        let p = match self.selection().filter(|_| !select && !self.vim.on) {
+            Some(r) => r.start,
+            None => self.prev(self.cur),
+        };
+        self.go(p, select);
+    }
+    pub fn right(&mut self, select: bool) {
+        let p = match self.selection().filter(|_| !select && !self.vim.on) {
+            Some(r) => r.end,
+            None => self.next(self.cur),
+        };
+        self.go(p, select);
+    }
+    pub fn vertical(&mut self, d: isize, select: bool) {
+        let col = self.goal.unwrap_or_else(|| self.col_of(self.cur));
+        let l = self.line_of(self.cur);
+        let n = l.saturating_add_signed(d).min(self.lines.len() - 1);
+        let p = match n == l && d != 0 {
+            true if d < 0 => 0,
+            true => self.text.len(),
+            false => self.at_col(n, col),
+        };
+        self.go(p, select);
+        self.goal = Some(col);
+    }
+    pub fn home(&mut self, select: bool) {
+        let r = self.line(self.line_of(self.cur));
+        let first = r.start + self.text[r.clone()].len() - self.text[r.clone()].trim_start().len();
+        self.go(if self.cur == first { r.start } else { first }, select);
+    }
+    pub fn end(&mut self, select: bool) {
+        self.go(self.line(self.line_of(self.cur)).end, select);
+    }
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cur = self.text.len();
+    }
+
+    /// The bracket paired with the one at (or just before) the cursor.
+    pub fn matching(&self, p: usize) -> Option<(usize, usize)> {
+        let br: Vec<(usize, u8)> = self
+            .toks
+            .iter()
+            .filter(|t| t.kind == sql::Kind::Punct)
+            .map(|t| (t.start, self.text.as_bytes()[t.start]))
+            .filter(|t| b"()[]".contains(&t.1))
+            .collect();
+        let i = br.iter().position(|t| t.0 == p).or_else(|| br.iter().position(|t| t.0 + 1 == p))?;
+        let open = matches!(br[i].1, b'(' | b'[');
+        let mut d = 0;
+        let mut it: Box<dyn Iterator<Item = &(usize, u8)>> = if open { Box::new(br[i..].iter()) } else { Box::new(br[..=i].iter().rev()) };
+        it.find(|t| {
+            d += if matches!(t.1, b'(' | b'[') == open { 1 } else { -1 };
+            d == 0
+        })
+        .map(|t| (br[i].0, t.0))
+    }
+
+    pub fn find(&mut self, back: bool, from_here: bool) -> bool {
+        if self.search.is_empty() {
+            return false;
+        }
+        let (hay, n) = (self.text.to_ascii_lowercase(), self.search.to_ascii_lowercase());
+        let hit = if back {
+            hay[..self.cur].rfind(&n).or_else(|| hay.rfind(&n))
+        } else {
+            let s = if from_here { self.cur } else { self.next(self.cur) };
+            hay[s..].find(&n).map(|i| i + s).or_else(|| hay.find(&n))
+        };
+        if let Some(p) = hit {
+            self.go(p, false);
+        }
+        hit.is_some()
+    }
+
+    pub fn scroll(&mut self, h: usize, w: usize) {
+        self.page = h.max(1);
+        let l = self.line_of(self.cur);
+        self.top = self.top.clamp((l + 1).saturating_sub(h), l).min(self.lines.len().saturating_sub(1));
+        let c = self.col_of(self.cur);
+        if c < self.left {
+            self.left = c.saturating_sub(4);
+        } else if w > 0 && c >= self.left + w {
+            self.left = c + 5 - w.min(c + 5);
+        }
+    }
+}
+
+fn normalise(s: &str) -> String {
+    if s.contains(['\r', '\t', '\u{a0}']) { s.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ").replace('\u{a0}', " ") } else { s.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> Editor {
+        let p = s.find('|').unwrap();
+        let mut e = Editor::new(&s.replace('|', ""));
+        e.cur = p;
+        e
+    }
+    fn show(e: &Editor) -> String {
+        let mut s = e.text().to_string();
+        s.insert(e.cur, '|');
+        s
+    }
+    fn typed(e: &mut Editor, s: &str) {
+        s.chars().for_each(|c| e.type_char(c));
+    }
+
+    #[test]
+    fn pairs_open_close_and_delete() {
+        let mut e = at("select |");
+        typed(&mut e, "count(x)");
+        assert_eq!(show(&e), "select count(x)|");
+        let mut e = at("f|");
+        typed(&mut e, "(");
+        assert_eq!(show(&e), "f(|)");
+        e.backspace();
+        assert_eq!(show(&e), "f|");
+        let mut e = at("it|");
+        typed(&mut e, "'s");
+        assert_eq!(show(&e), "it's|");
+    }
+
+    #[test]
+    fn undo_redo_round_trips() {
+        let mut e = at("|");
+        typed(&mut e, "select a");
+        e.newline();
+        typed(&mut e, "from t");
+        let full = e.text().to_string();
+        let mut n = 0;
+        while !e.text().is_empty() {
+            e.undo();
+            n += 1;
+            assert!(n < 30);
+        }
+        for _ in 0..n {
+            e.redo();
+        }
+        assert_eq!(e.text(), full);
+    }
+
+    #[test]
+    fn line_operations() {
+        let mut e = at("a\nb|\nc");
+        e.move_lines(false);
+        assert_eq!(show(&e), "b|\na\nc");
+        e.move_lines(true);
+        assert_eq!(show(&e), "a\nb|\nc");
+        e.duplicate();
+        assert_eq!(show(&e), "a\nb\nb|\nc");
+        e.toggle_comment();
+        assert_eq!(e.text(), "a\nb\n-- b\nc");
+        e.toggle_comment();
+        assert_eq!(show(&e), "a\nb\nb|\nc");
+        assert_eq!(e.cut_lines(), "b\n");
+        assert_eq!(show(&e), "a\nb\n|c");
+    }
+
+    #[test]
+    fn indents_after_open_paren() {
+        let mut e = at("  from (|)");
+        e.newline();
+        assert_eq!(show(&e), "  from (\n    |\n  )");
+    }
+
+    #[test]
+    fn unicode_is_safe() {
+        let mut e = at("'héllo 👨‍👩‍👧 wörld'|");
+        for _ in 0..30 {
+            e.left(false);
+        }
+        assert_eq!(e.cur, 0);
+        for _ in 0..30 {
+            e.right(true);
+        }
+        e.backspace();
+        assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn brackets_ignore_strings() {
+        let e = at("|f(')', (x))");
+        assert_eq!(e.matching(1), Some((1, 10)));
+        assert_eq!(e.matching(10), Some((10, 1)));
+    }
+
+    #[test]
+    fn vertical_keeps_goal_column() {
+        let mut e = at("abcdef|\nx\nabcdef");
+        e.vertical(1, false);
+        e.vertical(1, false);
+        assert_eq!(show(&e), "abcdef\nx\nabcdef|");
+    }
+}

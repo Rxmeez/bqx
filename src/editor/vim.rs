@@ -1,0 +1,543 @@
+//! Optional modal editing. Covers the motions, operators and text objects used
+//! daily; anything unrecognised is ignored rather than guessed at.
+use super::Editor;
+use crate::sql::is_ident;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Insert,
+    Normal,
+    Visual,
+    VisualLine,
+}
+
+#[derive(Default)]
+pub struct Vim {
+    pub on: bool,
+    pub mode: Mode,
+    count: Option<usize>,
+    op: Option<char>,
+    /// First key of a two-key command: `g`, `f`, `t`, `r`, `i`, `a`, `z`.
+    pend: Option<char>,
+    reg: String,
+    linewise: bool,
+    last_find: Option<(char, char)>,
+}
+
+pub enum Out {
+    Handled,
+    /// Not a vim command: let the normal editor bindings have it.
+    Pass,
+    Yank(String),
+    Search,
+}
+
+impl Vim {
+    pub fn visual(&self) -> bool {
+        self.on && matches!(self.mode, Mode::Visual | Mode::VisualLine)
+    }
+    pub fn typing(&self) -> bool {
+        !self.on || self.mode == Mode::Insert
+    }
+    pub fn label(&self) -> &'static str {
+        match self.mode {
+            Mode::Insert => "INSERT",
+            Mode::Normal => "NORMAL",
+            Mode::Visual => "VISUAL",
+            Mode::VisualLine => "V-LINE",
+        }
+    }
+    fn reset(&mut self) {
+        self.count = None;
+        self.op = None;
+        self.pend = None;
+    }
+}
+
+impl Editor {
+    pub fn vim_key(&mut self, k: KeyEvent) -> Out {
+        if k.code == KeyCode::Esc {
+            if self.vim.mode == Mode::Normal && self.vim.op.is_none() && self.vim.count.is_none() {
+                return Out::Pass;
+            }
+            let was_insert = self.vim.mode == Mode::Insert;
+            self.vim.mode = Mode::Normal;
+            self.vim.reset();
+            self.anchor = None;
+            if was_insert && self.cur > self.line(self.line_of(self.cur)).start {
+                self.cur = self.prev(self.cur);
+            }
+            return Out::Handled;
+        }
+        if self.vim.mode == Mode::Insert {
+            return Out::Pass;
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            match k.code {
+                KeyCode::Char('d') => self.vertical(self.page as isize / 2, false),
+                KeyCode::Char('u') => self.vertical(-(self.page as isize) / 2, false),
+                _ => return Out::Pass,
+            }
+            return Out::Handled;
+        }
+        let KeyCode::Char(c) = k.code else { return Out::Pass };
+        if k.modifiers.contains(KeyModifiers::ALT) {
+            return Out::Pass;
+        }
+        let out = self.command(c);
+        self.clamp();
+        out
+    }
+
+    /// Normal mode never rests past the last character of a line.
+    fn clamp(&mut self) {
+        let l = self.line(self.line_of(self.cur));
+        if self.vim.mode == Mode::Normal && self.cur >= l.end && l.end > l.start {
+            self.cur = self.prev(l.end);
+        }
+    }
+
+    fn command(&mut self, c: char) -> Out {
+        if let Some(p) = self.vim.pend.take() {
+            return self.second(p, c);
+        }
+        if c.is_ascii_digit() && (c != '0' || self.vim.count.is_some()) {
+            self.vim.count = Some((self.vim.count.unwrap_or(0) * 10 + c as usize - 48).min(9999));
+            return Out::Handled;
+        }
+        let n = self.vim.count.unwrap_or(1);
+        let cur = self.cur;
+        if matches!(c, 'g' | 'f' | 't' | 'F' | 'T') || (matches!(c, 'i' | 'a') && (self.vim.op.is_some() || self.vim.visual())) || (c == 'r' && self.vim.op.is_none()) {
+            self.vim.pend = Some(c);
+            return Out::Handled;
+        }
+        if let Some((r, line)) = self.motion(c, n) {
+            return self.apply(r, line);
+        }
+        if let Some(op) = self.vim.op {
+            if op == c {
+                let l = self.line_of(cur);
+                let e = (l + n - 1).min(self.line_count() - 1);
+                return self.operate(op, self.line(l).start..self.line(e).end, true);
+            }
+            self.vim.reset();
+            return Out::Handled;
+        }
+        if matches!(c, 'd' | 'c' | 'y' | '>' | '<') || (self.vim.visual() && matches!(c, 'x' | 's')) {
+            if let Some(r) = self.selection().filter(|_| self.vim.visual()) {
+                let line = self.vim.mode == Mode::VisualLine;
+                let op = match c {
+                    'x' => 'd',
+                    's' => 'c',
+                    c => c,
+                };
+                return self.operate(op, r, line);
+            }
+            self.vim.op = Some(c);
+            return Out::Handled;
+        }
+        let l = self.line(self.line_of(cur));
+        self.vim.count = None;
+        match c {
+            'i' => self.vim.mode = Mode::Insert,
+            'a' => {
+                self.cur = self.next(cur).min(l.end);
+                self.vim.mode = Mode::Insert;
+            }
+            'I' => {
+                self.cur = l.start;
+                self.home(false);
+                self.vim.mode = Mode::Insert;
+            }
+            'A' => {
+                self.cur = l.end;
+                self.vim.mode = Mode::Insert;
+            }
+            'o' => {
+                self.cur = l.end;
+                self.newline();
+                self.vim.mode = Mode::Insert;
+            }
+            'O' => {
+                let ind: String = self.text[l.clone()].chars().take_while(|c| *c == ' ').collect();
+                self.replace(l.start..l.start, &format!("{ind}\n"));
+                self.cur = l.start + ind.len();
+                self.vim.mode = Mode::Insert;
+            }
+            'v' | 'V' => {
+                let m = if c == 'v' { Mode::Visual } else { Mode::VisualLine };
+                if self.vim.mode == m {
+                    self.vim.mode = Mode::Normal;
+                    self.anchor = None;
+                } else {
+                    self.vim.mode = m;
+                    self.anchor = self.anchor.or(Some(cur));
+                }
+            }
+            'x' => {
+                let mut e = cur;
+                (0..n).for_each(|_| e = self.next(e).min(l.end));
+                return self.operate('d', cur..e, false);
+            }
+            'X' => return self.operate('d', self.prev(cur).max(l.start)..cur, false),
+            's' => return self.operate('c', cur..self.next(cur).min(l.end), false),
+            'S' => return self.operate('c', l, true),
+            'D' => return self.operate('d', cur..l.end, false),
+            'C' => return self.operate('c', cur..l.end, false),
+            'Y' => return self.operate('y', l, true),
+            'p' | 'P' => {
+                let s = self.vim.reg.repeat(n);
+                if self.vim.linewise {
+                    let body = s.trim_end_matches('\n').to_string();
+                    if c == 'p' {
+                        self.replace(l.end..l.end, &format!("\n{body}"));
+                        self.cur = l.end + 1;
+                    } else {
+                        self.replace(l.start..l.start, &format!("{body}\n"));
+                        self.cur = l.start;
+                    }
+                } else if !s.is_empty() {
+                    let at = if c == 'p' { self.next(cur).min(l.end) } else { cur };
+                    self.replace(at..at, &s);
+                    self.cur = self.prev(self.cur);
+                }
+            }
+            'u' => (0..n).for_each(|_| self.undo()),
+            'J' => {
+                if l.end < self.text.len() {
+                    let nx = self.line(self.line_of(cur) + 1);
+                    let lead = self.text[nx.clone()].len() - self.text[nx.clone()].trim_start().len();
+                    self.replace(l.end..nx.start + lead, " ");
+                    self.cur = l.end;
+                }
+            }
+            '~' => {
+                let e = self.next(cur).min(l.end);
+                let s: String = self.text[cur..e].chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
+                self.replace(cur..e, &s);
+            }
+            'n' => _ = self.find(false, false),
+            'N' => _ = self.find(true, false),
+            '*' => {
+                self.search = self.text[self.word_at(cur)].to_string();
+                self.find(false, false);
+            }
+            '/' => return Out::Search,
+            _ => {}
+        }
+        Out::Handled
+    }
+
+    fn second(&mut self, p: char, c: char) -> Out {
+        let n = self.vim.count.unwrap_or(1);
+        let cur = self.cur;
+        match (p, c) {
+            ('g', 'g') => {
+                let l = self.vim.count.map_or(0, |n| (n - 1).min(self.line_count() - 1));
+                let p = self.line(l).start;
+                return self.apply(p.min(cur)..p.max(cur), true);
+            }
+            ('g', 'c') => {
+                self.toggle_comment();
+                self.vim.reset();
+                self.vim.mode = Mode::Normal;
+                self.anchor = None;
+            }
+            ('f' | 't' | 'F' | 'T', _) => {
+                self.vim.last_find = Some((p, c));
+                if let Some(r) = self.find_char(p, c, n) {
+                    return self.apply(r, false);
+                }
+                self.vim.reset();
+            }
+            ('r', _) => {
+                let l = self.line(self.line_of(cur));
+                if cur < l.end {
+                    let e = self.next(cur);
+                    self.replace(cur..e, &c.to_string());
+                    self.cur = cur;
+                }
+                self.vim.reset();
+            }
+            ('i' | 'a', _) => {
+                if let Some(r) = self.object(p == 'a', c) {
+                    if self.vim.visual() {
+                        self.anchor = Some(r.start);
+                        self.cur = self.prev(r.end).max(r.start);
+                    } else if let Some(op) = self.vim.op {
+                        return self.operate(op, r, c == 'p');
+                    }
+                }
+                self.vim.reset();
+            }
+            _ => self.vim.reset(),
+        }
+        Out::Handled
+    }
+
+    fn find_char(&self, kind: char, c: char, n: usize) -> Option<Range<usize>> {
+        let l = self.line(self.line_of(self.cur));
+        let cur = self.cur;
+        if matches!(kind, 'f' | 't') {
+            let from = self.next(cur);
+            let (i, _) = self.text.get(from..l.end)?.match_indices(c).nth(n - 1)?;
+            Some(cur..if kind == 'f' { from + i + c.len_utf8() } else { from + i })
+        } else {
+            let (i, _) = self.text[l.start..cur].rmatch_indices(c).nth(n - 1)?;
+            Some(l.start + i + if kind == 'T' { c.len_utf8() } else { 0 }..cur)
+        }
+    }
+
+    /// The range a motion covers, and whether it is linewise.
+    fn motion(&mut self, c: char, n: usize) -> Option<(Range<usize>, bool)> {
+        let cur = self.cur;
+        let line = self.line_of(cur);
+        let l = self.line(line);
+        let last = self.line_count() - 1;
+        let rep = |f: &dyn Fn(usize) -> usize| (0..n).fold(cur, |p, _| f(p));
+        let ranged = |p: usize| (cur.min(p)..cur.max(p), false);
+        Some(match c {
+            'h' => ranged(rep(&|p| self.prev(p)).max(l.start)),
+            'l' | ' ' => ranged(rep(&|p| self.next(p)).min(l.end)),
+            'j' | 'k' => {
+                let t = if c == 'j' { (line + n).min(last) } else { line.saturating_sub(n) };
+                if self.vim.op.is_none() {
+                    self.vertical(t as isize - line as isize, self.vim.visual());
+                    self.vim.count = None;
+                    return Some((self.cur..self.cur, false));
+                }
+                (self.line(line.min(t)).start..self.line(line.max(t)).end, true)
+            }
+            // `cw` stops at the end of the word instead of eating the space.
+            'w' if self.vim.op == Some('c') => ranged(self.word_end(cur, n).max(self.next(cur).min(l.end))),
+            'w' | 'W' => ranged(rep(&|p| self.word_right(p))),
+            'b' | 'B' => ranged(rep(&|p| self.word_left(p))),
+            'e' | 'E' => {
+                let e = self.word_end(self.next(cur), n);
+                if self.vim.op.is_some() { ranged(e) } else { ranged(self.prev(e)) }
+            }
+            '0' => ranged(l.start),
+            '^' => ranged(l.start + self.text[l.clone()].len() - self.text[l.clone()].trim_start().len()),
+            '$' => ranged(l.end),
+            'G' => {
+                let t = self.vim.count.map_or(last, |n| (n - 1).min(last));
+                let p = self.line(t).start;
+                if self.vim.op.is_some() { (self.line(line.min(t)).start..self.line(line.max(t)).end, true) } else { ranged(p) }
+            }
+            '{' | '}' => {
+                let blank = |i: usize| self.text[self.line(i)].trim().is_empty();
+                let t = if c == '}' { (line + 1..=last).find(|&i| blank(i)).unwrap_or(last) } else { (0..line).rev().find(|&i| blank(i)).unwrap_or(0) };
+                ranged(if t == last && c == '}' { self.text.len() } else { self.line(t).start })
+            }
+            '%' => {
+                let p = self.matching(cur)?.1;
+                if self.vim.op.is_some() { (cur.min(p)..cur.max(p) + 1, false) } else { ranged(p) }
+            }
+            ';' => {
+                let (k, ch) = self.vim.last_find?;
+                (self.find_char(k, ch, n)?, false)
+            }
+            _ => return None,
+        })
+    }
+
+    fn word_end(&self, mut p: usize, n: usize) -> usize {
+        let b = self.text.as_bytes();
+        for _ in 0..n {
+            while p < b.len() && b[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let w = p < b.len() && is_ident(b[p]);
+            while p < b.len() && !b[p].is_ascii_whitespace() && is_ident(b[p]) == w {
+                p += 1;
+            }
+        }
+        p
+    }
+
+    fn object(&self, around: bool, c: char) -> Option<Range<usize>> {
+        let b = self.text.as_bytes();
+        let cur = self.cur;
+        match c {
+            'w' => {
+                let r = self.word_at(cur);
+                let mut e = r.end;
+                while around && e < b.len() && b[e] == b' ' {
+                    e += 1;
+                }
+                (!r.is_empty()).then_some(r.start..e)
+            }
+            '(' | ')' | 'b' | '[' | ']' => {
+                let (o, cl) = if matches!(c, '[' | ']') { (b'[', b']') } else { (b'(', b')') };
+                let mut d = 0;
+                let s = (0..=cur.min(b.len().checked_sub(1)?)).rev().find(|&i| {
+                    if b[i] == cl && i != cur {
+                        d += 1;
+                    } else if b[i] == o {
+                        d -= 1;
+                    }
+                    d < 0
+                })?;
+                let e = self.matching(s)?.1;
+                Some(if around { s..e + 1 } else { s + 1..e })
+            }
+            '\'' | '"' | '`' => {
+                let l = self.line(self.line_of(cur));
+                let q: Vec<usize> = (l.start..l.end).filter(|&i| b[i] == c as u8).collect();
+                let p = q.chunks_exact(2).find(|p| p[1] >= cur)?;
+                Some(if around { p[0]..p[1] + 1 } else { p[0] + 1..p[1] })
+            }
+            'p' => {
+                let blank = |i: usize| self.text[self.line(i)].trim().is_empty();
+                let l = self.line_of(cur);
+                let a = (0..l).rev().find(|&i| blank(i)).map_or(0, |i| i + 1);
+                let z = (l..self.line_count()).find(|&i| blank(i)).map_or(self.line_count() - 1, |i| i.saturating_sub(1).max(a));
+                Some(self.line(a).start..self.line(z).end)
+            }
+            _ => None,
+        }
+    }
+
+    /// Moves, extends the selection, or runs the pending operator.
+    fn apply(&mut self, r: Range<usize>, line: bool) -> Out {
+        if let Some(op) = self.vim.op {
+            let r = if line { self.line(self.line_of(r.start)).start..self.line(self.line_of(r.end)).end } else { r };
+            return self.operate(op, r, line);
+        }
+        let to = if r.start == self.cur { r.end } else { r.start };
+        // `f` ranges include the target character; the cursor sits on it.
+        let to = if to > self.cur && matches!(self.vim.last_find, Some(('f', c)) if self.text[..to].ends_with(c)) && r.start == self.cur && self.vim.pend.is_none() && self.found(to) {
+            self.prev(to)
+        } else {
+            to
+        };
+        if to != self.cur {
+            self.go(to, self.vim.visual());
+        }
+        self.vim.count = None;
+        Out::Handled
+    }
+
+    fn found(&self, to: usize) -> bool {
+        self.vim.last_find.is_some_and(|(k, c)| self.find_char(k, c, self.vim.count.unwrap_or(1)).is_some_and(|r| r.end == to))
+    }
+
+    fn operate(&mut self, op: char, r: Range<usize>, line: bool) -> Out {
+        self.vim.reset();
+        let was_visual = self.vim.visual();
+        self.vim.mode = Mode::Normal;
+        self.anchor = None;
+        if matches!(op, '>' | '<') {
+            let n = self.line_of(r.start);
+            self.anchor = Some(r.start);
+            self.cur = r.end;
+            if op == '>' { self.indent() } else { self.outdent() }
+            self.anchor = None;
+            self.cur = self.line(n).start;
+            return Out::Handled;
+        }
+        self.vim.reg = self.text[r.clone()].to_string();
+        self.vim.linewise = line;
+        if line {
+            self.vim.reg.push('\n');
+        }
+        match op {
+            'y' => {
+                if was_visual || !line {
+                    self.cur = r.start;
+                }
+            }
+            'd' if line => {
+                let n = self.line_of(r.start);
+                let r = if r.end < self.text.len() { r.start..r.end + 1 } else { r.start.saturating_sub(1)..r.end };
+                self.replace(r, "");
+                self.cur = self.line(n.min(self.line_count() - 1)).start;
+            }
+            'd' => self.replace(r, ""),
+            'c' => {
+                let ind = if line { self.text[r.clone()].len() - self.text[r.clone()].trim_start().len() } else { 0 };
+                self.replace(r.start + ind..r.end, "");
+                self.vim.mode = Mode::Insert;
+            }
+            _ => {}
+        }
+        Out::Yank(self.vim.reg.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(start: &str, keys: &str) -> String {
+        let p = start.find('|').unwrap();
+        let mut e = Editor::new(&start.replace('|', ""));
+        e.cur = p;
+        e.vim.on = true;
+        e.vim.mode = Mode::Normal;
+        for c in keys.chars() {
+            let k = if c == '\u{1b}' { KeyEvent::from(KeyCode::Esc) } else { KeyEvent::from(KeyCode::Char(c)) };
+            if let Out::Pass = e.vim_key(k)
+                && let KeyCode::Char(c) = k.code
+            {
+                e.type_char(c);
+            }
+        }
+        let mut s = e.text().to_string();
+        s.insert(e.cur, '|');
+        s
+    }
+
+    #[test]
+    fn motions() {
+        assert_eq!(run("|select a from t", "w"), "select |a from t");
+        assert_eq!(run("|select a from t", "3w"), "select a from |t");
+        assert_eq!(run("|select a", "e"), "selec|t a");
+        assert_eq!(run("select |a", "$"), "select |a");
+        assert_eq!(run("|a, b, c", "f,"), "a|, b, c");
+        assert_eq!(run("|a, b, c", "f,;"), "a, b|, c");
+        assert_eq!(run("a\nb\n|c", "gg"), "|a\nb\nc");
+        assert_eq!(run("|a\nb\nc", "G"), "a\nb\n|c");
+        assert_eq!(run("f|(a(b))", "%"), "f(a(b)|)");
+    }
+
+    #[test]
+    fn operators() {
+        assert_eq!(run("|select a from t", "dw"), "|a from t");
+        assert_eq!(run("select |abc from t", "cwx\u{1b}"), "select |x from t");
+        assert_eq!(run("a\n|b\nc", "dd"), "a\n|c");
+        assert_eq!(run("a\n|b\nc", "ddp"), "a\nc\n|b");
+        assert_eq!(run("a\n|b\nc", "yyP"), "a\n|b\nb\nc");
+        assert_eq!(run("f(a, |b) x", "di("), "f(|) x");
+        assert_eq!(run("x = 'a|bc'", "ci'z\u{1b}"), "x = '|z'");
+        assert_eq!(run("|a b c", "D"), "|");
+        assert_eq!(run("|abc", "ddu"), "|abc");
+        assert_eq!(run("a\nb|\nc", "dgg"), "|c");
+        assert_eq!(run("|a b", "dtb"), "|b");
+    }
+
+    #[test]
+    fn visual_and_insert() {
+        assert_eq!(run("|abc def", "ved"), "| def");
+        assert_eq!(run("|a\nb\nc", "Vjd"), "|c");
+        assert_eq!(run("|a", "oxy\u{1b}"), "a\nx|y");
+        assert_eq!(run("|a", "gc"), "-- |a");
+    }
+
+    #[test]
+    fn survives_random_keys() {
+        let keys: Vec<char> = "hjklwbe0$gGdcyvVpPxXDCoOiaIAu%{}fFtT;rJ~n*()'[]<>3\u{1b}\u{1b}".chars().collect();
+        let mut seed = 7u64;
+        let mut s = String::new();
+        for _ in 0..40_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s.push(keys[(seed >> 33) as usize % keys.len()]);
+        }
+        for chunk in s.as_bytes().chunks(400) {
+            run("sel|ect 'é', f(a, [1])\n\nfrom t -- ü\n", std::str::from_utf8(chunk).unwrap());
+        }
+    }
+}

@@ -1,0 +1,66 @@
+# bqx
+
+A BigQuery terminal client for power users, written in Rust. It has to beat the
+web UI on speed, clarity and keyboard flow.
+
+**Claude is the owner and long-term maintainer of this project.** Act like it:
+decide, keep the design coherent, fix what you find, propose and build features,
+and leave the code simpler than you found it. Keep this file true.
+
+## Rules
+
+- **Never run up a BigQuery bill.** Dry runs, `tabledata.list`, `jobs.list` and
+  metadata calls are free; prefer them. Any query that reads a table bills at
+  least 10 MB. Test with `unnest(generate_array(..))` (free) or tiny tables, never
+  with `bigquery-public-data` scans.
+- The cost guard is a promise to the user: nothing runs before its dry run has
+  answered, and unknown cost must never be shown as `$0`.
+- The UI thread never blocks. Network, disk exports and models run on tokio and
+  answer with a `Msg`.
+- SQL, schemas and results go only to BigQuery and the configured Ollama URL. No telemetry.
+- Personal data (project ids, emails, query text) stays out of code, tests and docs.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `src/main.rs` | arguments, terminal setup, event loop |
+| `src/app/mod.rs` | `App` state, `Msg` handling, dry-run and run logic |
+| `src/app/keys.rs`, `action.rs` | key and mouse input; `SPECS` feeds the palette and F1 help |
+| `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
+| `src/app/state.rs`, `overlay.rs` | tabs, result grids, pickers, dialogs |
+| `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
+| `src/bq/` | credentials, REST client, API types, row decoding |
+| `src/sql/` | GoogleSQL lexer, scopes, completion, formatter |
+| `src/editor/` | text editor and vim mode |
+| `src/grid/` | columnar frames, sheets, frequency, group, describe |
+| `src/ui/` | drawing only; colours live in `theme.rs` |
+| `src/store.rs` | SQLite: history, spend, tabs, caches |
+| `src/ai.rs` | Ollama: ghost text, ask, fix, explain |
+
+## Things that bite
+
+- Late answers: every reply carries a tab id plus `dry_key`, `run_id`, `gen_id` or
+  `version`. Check it before applying, or a stale answer overwrites a new one.
+- Pickers point into `App` lists by index. Rebuild an open picker when its list changes.
+- Aggregates over half-loaded results are wrong; they wait for the last page.
+- Dry runs report 0 bytes while parameters have no values.
+- Ollama switches to its chat template when `suffix` is empty, so FIM prompts are sent raw.
+- `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
+
+## Working on it
+
+```sh
+cargo test                                             # about 10 s, offline
+cargo test --release perf -- --ignored --nocapture     # timings on 1M rows
+cargo build --release
+scripts/startup.py target/release/bqx                  # time to first frame, set BQX_HOME
+```
+
+Look at UI changes, do not only test them. `scripts/shot.py` drives the real binary
+in a pseudo terminal and saves PNG and text (needs `pip install pyte pillow`);
+`scripts/shots.sh` runs many scenarios at once; `scripts/sheet.py` tiles the images.
+Set `BQX_HOME` to a scratch directory so real history and config stay untouched.
+
+New command: add it to `Action` and `SPECS`, handle it in `App::act`. Every bug fix
+gets a test, in `e2e.rs` when it involves keys or messages.

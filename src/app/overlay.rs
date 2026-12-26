@@ -1,0 +1,173 @@
+//! Modal surfaces: pickers, prompts and dialogs.
+use super::action::Action;
+use crate::bq::types::{Param, Ty};
+use crate::export::Format;
+use crate::util::Fuzzy;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// Single-line text field.
+#[derive(Clone, Default)]
+pub struct Input {
+    pub text: String,
+    pub cur: usize,
+}
+
+impl Input {
+    pub fn new(s: impl Into<String>) -> Self {
+        let text = s.into();
+        Self { cur: text.len(), text }
+    }
+
+    /// Returns whether the text changed. Unknown keys are ignored.
+    pub fn key(&mut self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let word = ctrl || k.modifiers.contains(KeyModifiers::ALT);
+        let prev = |s: &str, c: usize| s[..c].char_indices().next_back().map_or(0, |x| x.0);
+        let word_start = |s: &str, c: usize| {
+            let t = s[..c].trim_end();
+            t.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + t[i..].chars().next().unwrap().len_utf8()).min(t.len().saturating_sub(1))
+        };
+        match k.code {
+            KeyCode::Char('u') if ctrl => {
+                self.text.drain(..self.cur);
+                self.cur = 0;
+            }
+            KeyCode::Char('w') if ctrl => {
+                let a = word_start(&self.text, self.cur);
+                self.text.drain(a..self.cur);
+                self.cur = a;
+            }
+            KeyCode::Char('a') if ctrl => return self.jump(0),
+            KeyCode::Char('e') if ctrl => return self.jump(self.text.len()),
+            KeyCode::Char(c) if !word => {
+                self.text.insert(self.cur, c);
+                self.cur += c.len_utf8();
+            }
+            KeyCode::Backspace if self.cur > 0 => {
+                let a = if word { word_start(&self.text, self.cur) } else { prev(&self.text, self.cur) };
+                self.text.drain(a..self.cur);
+                self.cur = a;
+            }
+            KeyCode::Delete if self.cur < self.text.len() => _ = self.text.remove(self.cur),
+            KeyCode::Left => return self.jump(prev(&self.text, self.cur)),
+            KeyCode::Right => return self.jump(self.cur + self.text[self.cur..].chars().next().map_or(0, char::len_utf8)),
+            KeyCode::Home => return self.jump(0),
+            KeyCode::End => return self.jump(self.text.len()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn jump(&mut self, p: usize) -> bool {
+        self.cur = p;
+        false
+    }
+
+    pub fn paste(&mut self, s: &str) {
+        let s = s.replace(['\n', '\r'], " ");
+        self.text.insert_str(self.cur, &s);
+        self.cur += s.len();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickKind {
+    Commands,
+    Projects,
+    Tables,
+    History,
+    Tabs,
+    Columns,
+    Themes,
+}
+
+#[derive(Clone, Default)]
+pub struct PickItem {
+    /// Text that is searched and shown.
+    pub label: String,
+    pub detail: String,
+    pub right: String,
+    pub icon: &'static str,
+    /// Meaning depends on the picker: an index or database id.
+    pub id: usize,
+}
+
+pub struct Picker {
+    pub kind: PickKind,
+    pub input: Input,
+    pub items: Vec<PickItem>,
+    pub view: Vec<usize>,
+    pub sel: usize,
+    pub top: usize,
+    pub page: usize,
+    fuzzy: Fuzzy,
+}
+
+impl Picker {
+    pub fn new(kind: PickKind, items: Vec<PickItem>) -> Self {
+        let mut p = Self { kind, input: Input::default(), items, view: vec![], sel: 0, top: 0, page: 10, fuzzy: Fuzzy::default() };
+        p.refresh();
+        p
+    }
+    pub fn refresh(&mut self) {
+        self.view.clear();
+        // Queries are long enough for scattered letters to match nearly all of
+        // them, so whole words win, newest first. Fuzzy only rescues typos.
+        if self.kind == PickKind::History {
+            let words: Vec<String> = self.input.text.split_whitespace().map(str::to_lowercase).collect();
+            let hit = |i: &PickItem| {
+                let l = i.label.to_lowercase();
+                words.iter().all(|w| l.contains(w.as_str()))
+            };
+            self.view = (0..self.items.len()).filter(|&i| hit(&self.items[i])).collect();
+        }
+        if self.view.is_empty() {
+            self.view = self.fuzzy.rank(&self.input.text, self.items.iter().map(|i| i.label.as_str()));
+        }
+        self.sel = 0;
+        self.top = 0;
+    }
+    pub fn current(&self) -> Option<&PickItem> {
+        self.view.get(self.sel).map(|&i| &self.items[i])
+    }
+    pub fn step(&mut self, d: isize) {
+        let n = self.view.len();
+        if n == 0 {
+            return;
+        }
+        self.sel = match d {
+            1 if self.sel + 1 == n => 0,
+            -1 if self.sel == 0 => n - 1,
+            _ => self.sel.saturating_add_signed(d).min(n - 1),
+        };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    Filter,
+    SearchGrid,
+    Find,
+    Replace,
+    Rename,
+    SaveAs,
+    Ask,
+}
+
+pub enum Overlay {
+    Picker(Box<Picker>),
+    Prompt { kind: PromptKind, title: String, hint: &'static str, input: Input },
+    Params { items: Vec<(Param, Input)>, sel: usize },
+    Export { format: usize, all: bool, can_all: bool, path: Input, view_rows: usize, total: u64 },
+    Confirm { title: String, body: Vec<String>, yes: Action },
+    Cell { title: String, text: String, sql: bool, top: usize },
+    Help { top: usize },
+}
+
+pub const PARAM_TYPES: &[Ty] = &[Ty::String, Ty::Int, Ty::Float, Ty::Bool, Ty::Date, Ty::Datetime, Ty::Timestamp, Ty::Time, Ty::Numeric, Ty::Bytes];
+
+impl Overlay {
+    pub fn formats() -> [Format; 3] {
+        Format::ALL
+    }
+}

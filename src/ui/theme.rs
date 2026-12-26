@@ -1,0 +1,160 @@
+//! Colour palettes. Views use these roles, never literal colours.
+use ratatui::style::{Color, Modifier, Style};
+
+#[derive(Clone, Debug)]
+pub struct Theme {
+    /// Gaps between panes.
+    pub bg: Color,
+    pub panel: Color,
+    /// Dialogs, chips, header rows.
+    pub raised: Color,
+    /// Cursor line.
+    pub line: Color,
+    pub sel: Color,
+    pub border: Color,
+    pub text: Color,
+    pub dim: Color,
+    pub faint: Color,
+    pub accent: Color,
+    pub accent2: Color,
+    pub good: Color,
+    pub warn: Color,
+    pub bad: Color,
+    pub kw: Color,
+    pub func: Color,
+    pub ty: Color,
+    pub string: Color,
+    pub num: Color,
+    pub comment: Color,
+}
+
+pub const NAMES: &[&str] = &["midnight", "mocha", "tokyo", "ember", "forest", "daylight"];
+
+const fn c(h: u32) -> Color {
+    Color::Rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
+}
+
+const fn t(s: [u32; 6], x: [u32; 3], a: [u32; 2], g: [u32; 3], y: [u32; 6]) -> Theme {
+    Theme {
+        bg: c(s[0]),
+        panel: c(s[1]),
+        raised: c(s[2]),
+        line: c(s[3]),
+        sel: c(s[4]),
+        border: c(s[5]),
+        text: c(x[0]),
+        dim: c(x[1]),
+        faint: c(x[2]),
+        accent: c(a[0]),
+        accent2: c(a[1]),
+        good: c(g[0]),
+        warn: c(g[1]),
+        bad: c(g[2]),
+        kw: c(y[0]),
+        func: c(y[1]),
+        ty: c(y[2]),
+        string: c(y[3]),
+        num: c(y[4]),
+        comment: c(y[5]),
+    }
+}
+
+impl Theme {
+    pub fn named(n: &str) -> Self {
+        let mut th = match n {
+            "mocha" => t(
+                [0x11111b, 0x1e1e2e, 0x2a2b3d, 0x262637, 0x45475a, 0x313244],
+                [0xcdd6f4, 0x9399b2, 0x585b70],
+                [0xcba6f7, 0x89b4fa],
+                [0xa6e3a1, 0xf9e2af, 0xf38ba8],
+                [0xcba6f7, 0x89b4fa, 0xf9e2af, 0xa6e3a1, 0xfab387, 0x6c7086],
+            ),
+            "tokyo" => t(
+                [0x13141c, 0x1a1b26, 0x24283b, 0x1f2233, 0x364a82, 0x2f334d],
+                [0xc0caf5, 0x8089b3, 0x4a5178],
+                [0x7aa2f7, 0xbb9af7],
+                [0x9ece6a, 0xe0af68, 0xf7768e],
+                [0xbb9af7, 0x7aa2f7, 0x2ac3de, 0x9ece6a, 0xff9e64, 0x565f89],
+            ),
+            "ember" => t(
+                [0x14110f, 0x1d1917, 0x2b2522, 0x252019, 0x54402f, 0x382f2a],
+                [0xebdbc7, 0xa89984, 0x665c54],
+                [0xfe8019, 0xfabd2f],
+                [0xb8bb26, 0xfabd2f, 0xfb4934],
+                [0xfb6a4a, 0x8ec07c, 0xfabd2f, 0xb8bb26, 0xd3869b, 0x7c6f64],
+            ),
+            "forest" => t(
+                [0x0c1210, 0x131b18, 0x1e2925, 0x192320, 0x2c4a3f, 0x26332e],
+                [0xd3e0d8, 0x8aa197, 0x4d6259],
+                [0x5fd7a7, 0x7fc8f8],
+                [0x8ddb8c, 0xe5c76b, 0xf07178],
+                [0x5fd7a7, 0x7fc8f8, 0xe5c76b, 0xb5d99c, 0xf2a272, 0x5e756b],
+            ),
+            "daylight" => t(
+                [0xe6e8ee, 0xfafbfc, 0xeceef4, 0xf1f3f8, 0xcfe0ff, 0xd8dce6],
+                [0x24292f, 0x5b6472, 0xa3abb8],
+                [0x3b5bdb, 0x7048e8],
+                [0x2b8a3e, 0xb35c00, 0xd6293e],
+                [0x7048e8, 0x1864ab, 0x0b7285, 0x2b8a3e, 0xc2410c, 0x8b95a5],
+            ),
+            _ => t(
+                [0x0a0c12, 0x11141d, 0x1b2030, 0x171b27, 0x2a3a63, 0x252b3d],
+                [0xd6dcec, 0x8a94ad, 0x4b546c],
+                [0x7c9cff, 0x5eead4],
+                [0x6ee7a8, 0xfbbf6b, 0xff7a90],
+                [0xa78bfa, 0x67b7ff, 0x5eead4, 0x8fdca0, 0xffab70, 0x5c6684],
+            ),
+        };
+        if !truecolor() {
+            th.each(|c| *c = to_256(*c));
+        }
+        th
+    }
+
+    fn each(&mut self, f: impl Fn(&mut Color)) {
+        for c in [
+            &mut self.bg, &mut self.panel, &mut self.raised, &mut self.line, &mut self.sel, &mut self.border, &mut self.text, &mut self.dim, &mut self.faint,
+            &mut self.accent, &mut self.accent2, &mut self.good, &mut self.warn, &mut self.bad, &mut self.kw, &mut self.func, &mut self.ty, &mut self.string,
+            &mut self.num, &mut self.comment,
+        ] {
+            f(c);
+        }
+    }
+
+    pub fn s(&self, fg: Color) -> Style {
+        Style::new().fg(fg)
+    }
+    pub fn bold(&self, fg: Color) -> Style {
+        Style::new().fg(fg).add_modifier(Modifier::BOLD)
+    }
+
+    /// Green, amber or red by how much a query would cost.
+    pub fn cost(&self, usd: f64) -> Color {
+        if usd < 0.05 {
+            self.good
+        } else if usd < 0.5 {
+            self.warn
+        } else {
+            self.bad
+        }
+    }
+}
+
+fn truecolor() -> bool {
+    std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"))
+        || std::env::var("TERM").is_ok_and(|t| t.contains("kitty") || t.contains("ghostty") || t.contains("direct"))
+}
+
+/// Nearest entry in the 6×6×6 cube or the grey ramp.
+fn to_256(c: Color) -> Color {
+    let Color::Rgb(r, g, b) = c else { return c };
+    const L: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    let near = |v: u8| (0..6).min_by_key(|&i| (L[i] - i32::from(v)).abs()).unwrap();
+    let (x, y, z) = (near(r), near(g), near(b));
+    let d = |x: i32, y: i32, z: i32| (x - i32::from(r)).pow(2) + (y - i32::from(g)).pow(2) + (z - i32::from(b)).pow(2);
+    let cube = d(L[x], L[y], L[z]);
+    let avg = (i32::from(r) + i32::from(g) + i32::from(b)) / 3;
+    let gi = ((avg - 8).max(0) / 10).min(23);
+    let gv = 8 + gi * 10;
+    if d(gv, gv, gv) < cube { Color::Indexed(232 + gi as u8) } else { Color::Indexed((16 + 36 * x + 6 * y + z) as u8) }
+}

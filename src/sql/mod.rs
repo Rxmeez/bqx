@@ -1,0 +1,145 @@
+//! GoogleSQL tooling. Pure functions over text: no I/O and no UI types.
+pub mod complete;
+pub mod dict;
+pub mod format;
+pub mod lexer;
+pub mod scope;
+pub use lexer::{Kind, Token, lex};
+
+/// Byte range of the statement around `pos`. Scripts (DECLARE, BEGIN, loops,
+/// temp tables) only make sense as a whole, so they return the full buffer.
+pub fn statement_at(sql: &str, toks: &[Token], pos: usize) -> (usize, usize) {
+    if is_script(sql, toks) {
+        return (0, sql.len());
+    }
+    let mut ranges = vec![];
+    let mut start = 0;
+    for t in toks.iter().filter(|t| t.kind == Kind::Punct && &sql[t.start..t.end] == ";") {
+        ranges.push((start, t.end));
+        start = t.end;
+    }
+    ranges.push((start, sql.len()));
+    let code = |&(a, b): &(usize, usize)| toks.iter().any(|t| t.start >= a && t.end <= b && t.kind != Kind::Comment && &sql[t.start..t.end] != ";");
+    ranges.retain(code);
+    // Past the last `;` the cursor still means the statement it just finished.
+    let hit = ranges.iter().find(|r| pos <= r.1).or(ranges.last()).copied().unwrap_or((0, sql.len()));
+    let lead = sql[hit.0..hit.1].len() - sql[hit.0..hit.1].trim_start().len();
+    (hit.0 + lead, hit.0 + sql[hit.0..hit.1].trim_end().len().max(lead))
+}
+
+pub fn is_script(sql: &str, toks: &[Token]) -> bool {
+    let mut prev_create = false;
+    let mut start = true;
+    for t in toks.iter().filter(|t| t.kind != Kind::Comment) {
+        let w = &sql[t.start..t.end];
+        if t.kind != Kind::Punct {
+            let is = |k: &str| w.eq_ignore_ascii_case(k);
+            if start && ["DECLARE", "BEGIN", "LOOP", "WHILE", "REPEAT", "FOR", "IF", "SET"].iter().any(|k| is(k)) {
+                return true;
+            }
+            if prev_create && (is("TEMP") || is("TEMPORARY")) {
+                return true;
+            }
+            prev_create = is("CREATE") || (prev_create && (is("OR") || is("REPLACE")));
+        }
+        start = w == ";";
+    }
+    false
+}
+
+/// Turns BigQuery's `… at [line:col]` into a byte offset within `sql`.
+pub fn error_pos(msg: &str, sql: &str) -> Option<usize> {
+    let i = msg.rfind("at [")?;
+    let (l, c) = msg[i + 4..].split_once(']')?.0.split_once(':')?;
+    let (l, c): (usize, usize) = (l.parse().ok()?, c.parse().ok()?);
+    let mut off = 0;
+    for (n, line) in sql.split_inclusive('\n').enumerate() {
+        if n + 1 == l {
+            return Some(off + line.char_indices().nth(c.checked_sub(1)?).map_or(line.trim_end().len(), |x| x.0));
+        }
+        off += line.len();
+    }
+    Some(sql.len())
+}
+
+/// Drops leading comments and blank lines, for one-line previews.
+pub fn skip_comments(sql: &str) -> &str {
+    let mut s = sql.trim_start();
+    loop {
+        let rest = if s.starts_with("--") || s.starts_with('#') {
+            s.split_once('\n').map(|x| x.1)
+        } else if s.starts_with("/*") {
+            s.split_once("*/").map(|x| x.1)
+        } else {
+            return s;
+        };
+        match rest.map(str::trim_start).filter(|r| !r.is_empty()) {
+            Some(r) => s = r,
+            None => return s,
+        }
+    }
+}
+
+/// SQL laid out for a preview `w` columns wide: formatted only when a line
+/// would be cut off, otherwise exactly as written.
+pub fn readable(sql: &str, w: usize) -> std::borrow::Cow<'_, str> {
+    let s = sql.trim();
+    if s.len() < 20_000 && s.lines().any(|l| crate::util::width(l) > w) { format::format(s).into() } else { s.into() }
+}
+
+pub fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Quotes a dotted path only when GoogleSQL requires it.
+pub fn quote_path(p: &str) -> String {
+    let plain = p.split('.').all(|s| {
+        !s.is_empty() && s.bytes().all(is_ident) && !s.as_bytes()[0].is_ascii_digit() && !dict::is_reserved(s)
+    });
+    if plain { p.into() } else { format!("`{p}`") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(sql: &str, pos: usize) -> &str {
+        let (a, b) = statement_at(sql, &lex(sql), pos);
+        &sql[a..b]
+    }
+
+    #[test]
+    fn picks_statement_under_cursor() {
+        let s = "select 1;\n\nselect ';' as x;\n-- done\n";
+        assert_eq!(at(s, 3), "select 1;");
+        assert_eq!(at(s, 15), "select ';' as x;");
+        assert_eq!(at(s, s.len()), "select ';' as x;");
+    }
+
+    #[test]
+    fn scripts_run_whole() {
+        let s = "declare x int64 default 1; select x;";
+        assert_eq!(at(s, 30), s);
+        assert!(is_script("create or replace temp table t as select 1; select * from t", &lex("create or replace temp table t as select 1; select * from t")));
+        assert!(!is_script("select if(true,1,2); select 2", &lex("select if(true,1,2); select 2")));
+    }
+
+    #[test]
+    fn locates_errors() {
+        assert_eq!(error_pos("Unrecognized name: foo at [2:3]", "select\n  foo"), Some(9));
+        assert_eq!(error_pos("nope", "x"), None);
+    }
+
+    #[test]
+    fn previews_skip_comments() {
+        assert_eq!(skip_comments("-- a\n/* b */ # c\n select 1 -- d"), "select 1 -- d");
+        assert_eq!(skip_comments("-- only"), "-- only");
+    }
+
+    #[test]
+    fn quotes_when_needed() {
+        assert_eq!(quote_path("a.b_c"), "a.b_c");
+        assert_eq!(quote_path("my-proj.a.b"), "`my-proj.a.b`");
+        assert_eq!(quote_path("a.order"), "`a.order`");
+    }
+}

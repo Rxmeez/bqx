@@ -1,0 +1,400 @@
+use super::*;
+use crate::bq::types::{Job, Ty};
+use crate::grid::ops::{self, compact};
+use crate::grid::sheet::Kind as SheetKind;
+
+/// The lower pane of a query tab: results, progress, error or plan.
+pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
+    let t = app.theme.clone();
+    let focused = app.focus == Focus::Results && app.overlay.is_none();
+    let usd = app.cfg.usd_per_tib;
+    let Some(q) = app.q() else { return };
+    if q.show_plan {
+        title(b, r, &t, "QUERY PLAN", focused);
+        let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(3), height: r.height.saturating_sub(1) };
+        match &q.job {
+            Some(j) => {
+                let n = plan(b, inner, &t, j, usd, q.plan_top);
+                q.plan_top = q.plan_top.min(n.saturating_sub(inner.height as usize));
+            }
+            None => _ = put(b, inner.x, inner.y + 1, inner.width, "The plan appears once a query has run", t.s(t.dim)),
+        }
+        return;
+    }
+    let mid = r.y + r.height / 2;
+    match &q.state {
+        RunState::Idle => {
+            title(b, r, &t, "RESULTS", focused);
+            let rows = [("Ctrl+Enter", "run the statement under the cursor"), ("Ctrl+R", "search every query you have run"), ("Ctrl+O", "jump to any table"), ("Ctrl+K", "all commands")];
+            let y0 = mid.saturating_sub(2).max(r.y + 1);
+            for (i, (k, v)) in rows.iter().enumerate() {
+                let y = y0 + i as u16;
+                if y < r.bottom() {
+                    let x = r.x + (r.width.saturating_sub(48)) / 2;
+                    put_right(b, x, x + 11, y, k, t.s(t.accent));
+                    put(b, x + 13, y, 40, v, t.s(t.dim));
+                }
+            }
+        }
+        RunState::Running { since, progress, cancel, .. } => {
+            title(b, r, &t, "RUNNING", focused);
+            let ms = since.elapsed().as_millis() as i64;
+            let head = if *cancel { "Cancelling".into() } else { format!("{} {}", spin(), util::duration(ms)) };
+            put(b, r.x + (r.width.saturating_sub(width(&head) as u16)) / 2, mid.saturating_sub(1), r.width, &head, t.bold(t.text));
+            let w = (r.width / 2).clamp(10, 50);
+            let x = r.x + (r.width - w) / 2;
+            match progress {
+                Some((d, n, slot)) if *n > 0 => {
+                    let frac = *d as f64 / *n as f64;
+                    put(b, x, mid, w, &"━".repeat(w as usize), t.s(t.border));
+                    put(b, x, mid, (f64::from(w) * frac) as u16, &"━".repeat(w as usize), t.s(t.accent));
+                    let s = format!("{d}/{n} units · {} slot time", util::duration(*slot));
+                    put(b, r.x + (r.width.saturating_sub(width(&s) as u16)) / 2, mid + 1, r.width, &s, t.s(t.dim));
+                }
+                _ => {
+                    // Indeterminate: a short bar gliding back and forth.
+                    let span = u32::from(w.saturating_sub(8)).max(1);
+                    let p = (ms as u32 / 25) % (span * 2);
+                    let at = if p < span { p } else { span * 2 - p } as u16;
+                    put(b, x, mid, w, &"━".repeat(w as usize), t.s(t.border));
+                    put(b, x + at, mid, 8, "━━━━━━━━", t.s(t.accent));
+                }
+            }
+        }
+        RunState::Failed(m) if m.contains("was cancelled") => {
+            title(b, r, &t, "CANCELLED", focused);
+            put(b, r.x + 2, r.y + 2, r.width.saturating_sub(3), "Stopped at your request", t.s(t.dim));
+        }
+        RunState::Failed(m) => {
+            title(b, r, &t, "ERROR", focused);
+            let w = r.width.saturating_sub(6) as usize;
+            let mut y = r.y + 2;
+            for l in wrap(m, w).iter().take(r.height.saturating_sub(4) as usize) {
+                put(b, r.x + 2, y, 1, "▌", t.s(t.bad));
+                put(b, r.x + 4, y, w as u16, l, t.s(t.text));
+                y += 1;
+            }
+            if y + 1 < r.bottom() {
+                let fix = if app.ask_ready { "Ctrl+K then “fix” repairs it with the local model" } else { "The failing token is underlined in the editor" };
+                put(b, r.x + 4, y + 1, r.width - 5, fix, t.s(t.dim));
+            }
+        }
+        RunState::Done if q.grid.is_none() => {
+            title(b, r, &t, "DONE", focused);
+            let what = q.job.as_ref().map(|j| j.statement.to_lowercase().replace('_', " ")).unwrap_or_default();
+            let s = match q.affected {
+                Some(n) => format!("✓ {} rows affected in {}", util::count(n as u64), util::duration(q.took)),
+                None => format!("✓ {} finished in {}", if what.is_empty() { "statement" } else { &what }, util::duration(q.took)),
+            };
+            put(b, r.x + (r.width.saturating_sub(width(&s) as u16)) / 2, mid, r.width, &s, t.bold(t.good));
+        }
+        RunState::Done => draw(b, r, app, "RESULTS", false),
+    }
+}
+
+/// A grid with its heading, optional profile panel and column summary.
+pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
+    let t = app.theme.clone();
+    let focused = app.focus == Focus::Results && app.overlay.is_none();
+    let usd = app.cfg.usd_per_tib;
+    let show_profile = app.show_profile && r.width > 70;
+    let x = title(b, r, &t, name, focused);
+    let run = app.q().map(|q| (q.took, q.job.as_ref().map(|j| (j.billed, j.cache_hit))));
+    let Some(g) = app.grid() else { return };
+
+    // Heading: breadcrumb and filters on the left, run facts on the right.
+    let mut facts = String::new();
+    let (loaded, total) = (g.loaded(), g.total.max(g.loaded()));
+    let shown = g.top().rows.len() as u64;
+    if shown != g.top().frame.len as u64 {
+        facts += &format!("{} of ", util::count(shown));
+    }
+    if g.sheets.len() == 1 && loaded < total {
+        facts += &format!("{} loaded of {}", util::count(loaded), util::count(total));
+    } else {
+        facts += &util::count(g.top().frame.len as u64);
+    }
+    facts += if g.top().frame.len == 1 { " row" } else { " rows" };
+    if g.sheets.len() > 1 && loaded < total {
+        facts += &format!(" from the first {} of {} (L loads all)", util::count(loaded), util::count(total));
+    } else if let (Some((took, info)), false) = (run, plain) {
+        facts += &format!(" · {}", util::duration(took));
+        match info {
+            Some((_, true)) => facts += " · cached, free",
+            Some((n, _)) => facts += &format!(" · {} billed · {}", util::bytes(n as u64), util::usd(util::cost(n as u64, usd))),
+            None => {}
+        }
+    }
+    if g.loading {
+        facts = format!("{} {facts}", spin());
+    }
+    let mut right = put_right(b, x, r.right() - 1, r.y, &facts, t.s(t.dim));
+    right = right.saturating_sub(2);
+    let mut cx = x;
+    if g.sheets.len() > 1 {
+        let path: Vec<_> = g.sheets.iter().skip(1).map(|s| s.title.clone()).collect();
+        cx = runs(b, cx, r.y, right, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
+    }
+    let s = g.top();
+    for f in &s.filters {
+        let l = format!(" {} ", util::fit(&f.label(&s.frame), 30));
+        if cx + (width(&l) as u16) < right {
+            cx = put(b, cx, r.y, right - cx, &l, t.s(t.warn).bg(t.raised)) + 1;
+        }
+    }
+    if !s.selected.is_empty() {
+        put(b, cx, r.y, right.saturating_sub(cx), &format!("{} selected", util::count(s.selected.len() as u64)), t.s(t.good));
+    }
+    let mut body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
+    if show_profile && s.kind == SheetKind::Data {
+        let w = 38;
+        body.width -= w;
+        profile(b, Rect { x: body.right(), width: w, ..body }, &t, g);
+    }
+    table(b, body, app, focused);
+}
+
+fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
+    let t = app.theme.clone();
+    if r.height < 2 {
+        return;
+    }
+    let mut hits = vec![];
+    let Some(g) = app.grid() else { return };
+    let s = g.top();
+    let gutter = (s.rows.len().max(1).to_string().len() as u16).max(2) + 2;
+    let h = r.height as usize - 1;
+    let body_w = r.width.saturating_sub(gutter + 1);
+    s.scroll(h, body_w as usize);
+    let vis = s.visible();
+    let pinned = vis.iter().filter(|&&i| s.cols[i].pinned).count();
+    fill(b, Rect { height: 1, ..r }, t.raised);
+    let search = s.search.to_lowercase();
+    let mut x = r.x + gutter;
+    let right = r.right() - 1;
+    let mut buf = String::new();
+    for ci in (0..pinned).chain(s.left.max(pinned)..vis.len()) {
+        if x >= right {
+            break;
+        }
+        let cv = &s.cols[vis[ci]];
+        let f = &s.frame.fields[cv.src];
+        let col = &s.frame.cols[cv.src];
+        let numeric = f.ty.numeric() && !f.repeated;
+        let w = cv.width.min(right - x);
+        let on_col = ci == s.col;
+        // Header
+        let icon = match f.ty {
+            _ if f.repeated => "[]",
+            Ty::Record => "{}",
+            Ty::Json => "{}",
+            Ty::Bool => "◐",
+            _ if f.ty.temporal() => "◷",
+            _ if numeric => "#",
+            _ => "",
+        };
+        let sort = s.sorts.iter().position(|k| k.0 == cv.src).map(|i| {
+            let a = if s.sorts[i].1 { "▼" } else { "▲" };
+            if s.sorts.len() > 1 { format!("{a}{}", i + 1) } else { a.to_string() }
+        });
+        let hst = if on_col && focused { t.bold(t.accent) } else { t.bold(t.text) }.bg(t.raised);
+        let tail = sort.clone().unwrap_or_else(|| icon.into());
+        let nw = (w as usize).saturating_sub(width(&tail) + usize::from(!tail.is_empty()));
+        let nm = util::fit(&f.name, nw);
+        let tst = if sort.is_some() { t.s(t.accent2) } else { t.s(t.faint) }.bg(t.raised);
+        if numeric {
+            let nx = put_right(b, x, x + w, r.y, &nm, hst);
+            if nx > x + width(&tail) as u16 {
+                put(b, nx - 1 - width(&tail) as u16, r.y, 3, &tail, tst);
+            }
+        } else {
+            let e = put(b, x, r.y, w, &nm, hst);
+            put(b, e + 1, r.y, (x + w).saturating_sub(e + 1), &tail, tst);
+        }
+        hits.push((Rect { x, y: r.y, width: w + 2, height: 1 }, Hit::GridHead(ci)));
+        // Cells
+        for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
+            let i = s.top + row;
+            let src = s.rows[i] as usize;
+            let y = r.y + 1 + row as u16;
+            let on_row = i == s.row;
+            let bg = if on_row && on_col && focused {
+                t.accent
+            } else if s.selected.contains(&s.rows[i]) {
+                t.sel
+            } else if on_row || (on_col && focused) {
+                t.line
+            } else {
+                t.panel
+            };
+            let cell = Rect { x: x.saturating_sub(1), y, width: (w + 2).min(right + 1 - x), height: 1 };
+            if bg != t.panel {
+                tint(b, cell, bg);
+            }
+            hits.push((cell, Hit::GridCell(i, ci)));
+            let hot = on_row && on_col && focused;
+            if col.is_null(src) {
+                let st = t.s(if hot { t.bg } else { t.faint }).add_modifier(Modifier::ITALIC);
+                if numeric { put_right(b, x, x + w, y, "null", st) } else { put(b, x, y, w, "null", st) };
+                continue;
+            }
+            buf.clear();
+            col.write(src, &mut buf);
+            if let Some(n) = buf.find('\n') {
+                buf.truncate(n);
+                buf.push('⏎');
+            }
+            let fg = if hot {
+                t.bg
+            } else if matches!(s.kind, SheetKind::Freq(_)) && f.name == "share" {
+                t.accent
+            } else {
+                match f.ty {
+                    _ if f.repeated => t.dim,
+                    Ty::Record | Ty::Json => t.dim,
+                    Ty::Bool => if buf == "true" { t.good } else { t.bad },
+                    _ if f.ty.temporal() => t.ty,
+                    _ if numeric => t.num,
+                    _ => t.text,
+                }
+            };
+            let mut st = t.s(fg);
+            if hot {
+                st = st.add_modifier(Modifier::BOLD);
+            } else if !search.is_empty() && util::contains_ci(&buf, &search) {
+                st = st.fg(t.warn).add_modifier(Modifier::UNDERLINED);
+            }
+            let txt = util::fit(&buf, w as usize);
+            if numeric { put_right(b, x, x + w, y, &txt, st) } else { put(b, x, y, w, &txt, st) };
+        }
+        x += w + 2;
+        if ci + 1 == pinned && x < right {
+            for yy in r.y..r.bottom() {
+                put(b, x - 1, yy, 1, "┊", t.s(t.faint));
+            }
+            x += 1;
+        }
+    }
+    // Row numbers
+    for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
+        let i = s.top + row;
+        let st = if i == s.row { t.bold(t.text).bg(t.line) } else { t.s(t.faint) };
+        put_right(b, r.x, r.x + gutter - 2, r.y + 1 + row as u16, &(i + 1).to_string(), st);
+        if s.selected.contains(&s.rows[i]) {
+            put(b, r.x, r.y + 1 + row as u16, 1, "▌", t.s(t.good));
+        }
+    }
+    if s.rows.is_empty() {
+        let m = if s.filters.is_empty() { "No rows" } else { "No rows match. Press u to remove the last filter" };
+        put(b, r.x + gutter, r.y + 2, r.width.saturating_sub(gutter), m, t.s(t.dim));
+    }
+    scrollbar(b, Rect { y: r.y + 1, height: h as u16, ..r }, &t, s.top, s.rows.len());
+    app.hits.extend(hits);
+}
+
+/// Live profile of the current column.
+fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid) {
+    fill(b, r, t.panel);
+    for y in r.y..r.bottom() {
+        put(b, r.x, y, 1, "│", t.s(t.border));
+    }
+    let depth = g.sheets.len();
+    let s = g.top();
+    let Some(c) = s.src() else { return };
+    let key = (depth, s.version, c, s.selected.len());
+    let (name, ty) = (s.frame.fields[c].name.clone(), s.frame.fields[c].type_label());
+    if g.profile.as_ref().is_none_or(|p| p.0 != key) {
+        let s = g.top();
+        let p = ops::profile(&s.frame, c, &s.targets());
+        g.profile = Some((key, p));
+    }
+    let p = &g.profile.as_ref().unwrap().1;
+    let (x, w) = (r.x + 2, r.width.saturating_sub(3));
+    let mut y = r.y;
+    let e = put(b, x, y, w, &util::fit(&name, w as usize - 10), t.bold(t.accent));
+    put(b, e + 1, y, (r.right() - 1).saturating_sub(e + 1), &ty.to_lowercase(), t.s(t.ty));
+    y += 1;
+    let nulls = if p.rows == 0 { 0.0 } else { p.nulls as f64 / p.rows as f64 * 100.0 };
+    let mut rows: Vec<(&str, String)> = vec![("distinct", util::count(p.distinct as u64)), ("nulls", format!("{} ({nulls:.1}%)", util::count(p.nulls as u64)))];
+    rows.push(("min", p.min.clone()));
+    rows.push(("max", p.max.clone()));
+    for (k, v) in [("sum", p.sum), ("mean", p.mean), ("median", p.median), ("stddev", p.stddev)] {
+        if let Some(v) = v {
+            rows.push((k, format!("{}", (v * 1000.0).round() / 1000.0)));
+        }
+    }
+    for (k, v) in rows {
+        if y >= r.bottom() {
+            return;
+        }
+        put(b, x, y, 9, k, t.s(t.dim));
+        put_right(b, x + 9, r.right() - 1, y, &util::fit(&util::one_line(&v, 80), w as usize - 10), t.s(t.text));
+        y += 1;
+    }
+    y += 1;
+    let top = p.bins.iter().map(|x| x.1).max().unwrap_or(1).max(1) as f64;
+    let lw = if p.histogram { p.bins.iter().map(|x| width(&x.0)).max().unwrap_or(4).min(16) } else { 14 } as u16;
+    for (l, n) in &p.bins {
+        if y >= r.bottom() {
+            return;
+        }
+        let nx = put_right(b, x, r.right() - 1, y, &compact(*n as f64), t.s(t.dim));
+        if p.histogram {
+            put_right(b, x, x + lw, y, &util::fit(l, lw as usize), t.s(t.dim));
+        } else {
+            put(b, x, y, lw, &util::fit(&util::one_line(l, 60), lw as usize), t.s(t.text));
+        }
+        let bw = nx.saturating_sub(x + lw + 2);
+        put(b, x + lw + 1, y, bw, &ops::bar(*n as f64 / top, bw as usize), t.s(t.accent));
+        y += 1;
+    }
+}
+
+/// Job facts and a stage timeline. Returns the number of lines.
+pub fn plan(b: &mut Buffer, r: Rect, t: &Theme, j: &Job, usd: f64, top: usize) -> usize {
+    let mut n = 0usize;
+    let mut line = |b: &mut Buffer, parts: &[(&str, Style)]| {
+        if n >= top && n - top < r.height as usize {
+            runs(b, r.x, r.y + (n - top) as u16, r.right(), parts);
+        }
+        n += 1;
+    };
+    let (d, x) = (t.s(t.dim), t.s(t.text));
+    let cost = if j.cache_hit { "cached, free".to_string() } else { format!("{} billed, {}", util::bytes(j.billed as u64), util::usd(util::cost(j.billed as u64, usd))) };
+    let el = j.elapsed().max(0);
+    let slots = if el > 0 { format!("{:.1}", j.slot_ms as f64 / el as f64) } else { "0".into() };
+    line(b, &[("duration  ", d), (&util::duration(el), t.bold(t.text)), ("   slot time  ", d), (&util::duration(j.slot_ms), x), ("   average slots  ", d), (&slots, x), ("   ", d), (&cost, x)]);
+    line(b, &[("started   ", d), (&util::local_time(j.created), x), ("   queued  ", d), (&util::duration((j.started - j.created).max(0)), x), ("   job  ", d), (&j.id.id, t.s(t.faint))]);
+    if !j.tables.is_empty() {
+        let v: Vec<_> = j.tables.iter().take(6).map(|t| format!("{}.{}", t.dataset, t.table)).collect();
+        line(b, &[("tables    ", d), (&v.join("  "), t.s(t.accent2))]);
+    }
+    line(b, &[]);
+    let (lo, hi) = (j.stages.iter().map(|s| s.start).filter(|s| *s > 0).min().unwrap_or(0), j.stages.iter().map(|s| s.end).max().unwrap_or(0));
+    let span = (hi - lo).max(1) as f64;
+    let bw = (r.width as usize / 3).clamp(10, 40);
+    let most = j.stages.iter().map(|s| s.slot_ms).max().unwrap_or(0);
+    for s in &j.stages {
+        let a = ((s.start - lo).max(0) as f64 / span * bw as f64) as usize;
+        let len = (((s.end - s.start).max(0) as f64 / span * bw as f64).ceil() as usize).clamp(1, bw - a.min(bw - 1));
+        let a = a.min(bw - 1);
+        let bar = "━".repeat(len);
+        // The stage that used the most slot time is where tuning pays off.
+        let c = if s.slot_ms == most && most > 0 { t.warn } else { t.accent };
+        let spill = if s.spilled > 0 { format!("  spilled {}", util::bytes(s.spilled as u64)) } else { String::new() };
+        let pad = " ".repeat(a);
+        let rest = " ".repeat(bw - (a + len).min(bw));
+        line(b, &[
+            (&util::pad(&s.name, 18), x), (&pad, x), (&bar, t.s(c)), (&rest, x),
+            (&format!(" {:>8}", util::duration(s.slot_ms)), x),
+            (&format!("  {} → {} rows", util::short_count(s.read as u64), util::short_count(s.written as u64)), d), (&spill, t.s(t.bad)),
+        ]);
+        for st in &s.steps {
+            line(b, &[("    ", d), (&util::one_line(st, r.width as usize), t.s(t.faint))]);
+        }
+    }
+    if j.stages.is_empty() {
+        line(b, &[(if j.cache_hit { "Served from cache, so there is no plan" } else { "No plan for this job" }, d)]);
+    }
+    n
+}

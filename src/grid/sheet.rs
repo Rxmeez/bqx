@@ -1,0 +1,586 @@
+//! A sheet is a view over a shared frame: row order, filters, column layout and
+//! a cursor. Derived sheets (frequency, group, describe) own a new frame.
+use super::frame::Frame;
+use crate::bq::types::{Field, Ty};
+use crate::util::{contains_ci, width};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Contains,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Null,
+    NotNull,
+    NotContains,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filter {
+    pub col: usize,
+    pub op: Op,
+    pub val: String,
+}
+
+impl Filter {
+    /// Parses `>10`, `!=x`, `=x`, `!text`, `null`, `!null` or plain text.
+    pub fn parse(col: usize, s: &str) -> Option<Self> {
+        let s = s.trim();
+        let (op, val) = match s {
+            "" => return None,
+            "null" => (Op::Null, ""),
+            "!null" => (Op::NotNull, ""),
+            _ => [("!=", Op::Ne), (">=", Op::Ge), ("<=", Op::Le), (">", Op::Gt), ("<", Op::Lt), ("=", Op::Eq), ("!", Op::NotContains)]
+                .into_iter()
+                .find_map(|(p, op)| s.strip_prefix(p).map(|r| (op, r.trim())))
+                .unwrap_or((Op::Contains, s)),
+        };
+        Some(Self { col, op, val: val.into() })
+    }
+
+    pub fn label(&self, f: &Frame) -> String {
+        let n = &f.fields[self.col].name;
+        match self.op {
+            Op::Contains => format!("{n} ~ {}", self.val),
+            Op::NotContains => format!("{n} !~ {}", self.val),
+            Op::Null => format!("{n} is null"),
+            Op::NotNull => format!("{n} not null"),
+            Op::Eq => format!("{n} = {}", self.val),
+            Op::Ne => format!("{n} ≠ {}", self.val),
+            Op::Lt => format!("{n} < {}", self.val),
+            Op::Le => format!("{n} ≤ {}", self.val),
+            Op::Gt => format!("{n} > {}", self.val),
+            Op::Ge => format!("{n} ≥ {}", self.val),
+        }
+    }
+
+    /// Returns a predicate with the needle prepared once for the whole scan.
+    fn compile<'a>(&'a self, f: &'a Frame) -> Box<dyn Fn(usize) -> bool + 'a> {
+        let c = &f.cols[self.col];
+        let lower = self.val.to_lowercase();
+        let num = (f.fields[self.col].ty.numeric() && !f.fields[self.col].repeated).then(|| self.val.replace(',', "").parse::<f64>().ok()).flatten();
+        let ord = move |r: usize| -> Option<std::cmp::Ordering> {
+            if c.is_null(r) {
+                return None;
+            }
+            match num {
+                Some(n) => c.num(r).and_then(|x| x.partial_cmp(&n)),
+                None => Some(match c.str(r) {
+                    Some(s) => s.cmp(self.val.as_str()),
+                    None => f.text(self.col, r).as_str().cmp(self.val.as_str()),
+                }),
+            }
+        };
+        let has = move |r: usize| match c.str(r) {
+            Some(s) => contains_ci(s, &lower),
+            None => !c.is_null(r) && contains_ci(&f.text(self.col, r), &lower),
+        };
+        match self.op {
+            Op::Contains => Box::new(has),
+            Op::NotContains => Box::new(move |r| !has(r)),
+            Op::Null => Box::new(move |r| c.is_null(r)),
+            Op::NotNull => Box::new(move |r| !c.is_null(r)),
+            Op::Eq => Box::new(move |r| ord(r).is_some_and(|o| o.is_eq())),
+            // Rows with a null are kept: "not this value" should not hide them.
+            Op::Ne => Box::new(move |r| !ord(r).is_some_and(|o| o.is_eq())),
+            Op::Lt => Box::new(move |r| ord(r).is_some_and(|o| o.is_lt())),
+            Op::Le => Box::new(move |r| ord(r).is_some_and(|o| o.is_le())),
+            Op::Gt => Box::new(move |r| ord(r).is_some_and(|o| o.is_gt())),
+            Op::Ge => Box::new(move |r| ord(r).is_some_and(|o| o.is_ge())),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ColView {
+    pub src: usize,
+    pub width: u16,
+    pub hidden: bool,
+    pub pinned: bool,
+    /// Width before the user expanded the column to fit.
+    pub base: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Data,
+    /// Enter filters the parent by this parent column's value.
+    Freq(usize),
+    Group(Vec<usize>),
+    Describe,
+    Record,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sheet {
+    pub title: String,
+    pub kind: Kind,
+    pub frame: Arc<Frame>,
+    pub rows: Vec<u32>,
+    pub cols: Vec<ColView>,
+    pub sorts: Vec<(usize, bool)>,
+    pub filters: Vec<Filter>,
+    pub selected: HashSet<u32>,
+    pub row: usize,
+    /// Index into the visible columns.
+    pub col: usize,
+    pub top: usize,
+    pub left: usize,
+    pub search: String,
+    /// Bumped whenever rows or data change; caches key off it.
+    pub version: u64,
+    /// Rows on screen at the last draw; used for page movement.
+    pub page: usize,
+    /// Struct columns split into fields: `(parent, first child, count)`.
+    expanded: Vec<(usize, usize, usize)>,
+}
+
+const MAX_W: u16 = 40;
+
+impl Sheet {
+    pub fn new(title: impl Into<String>, kind: Kind, frame: Arc<Frame>) -> Self {
+        let mut s = Self {
+            title: title.into(),
+            kind,
+            rows: (0..frame.len as u32).collect(),
+            cols: (0..frame.cols.len()).map(|src| ColView { src, width: 8, hidden: false, pinned: false, base: 8 }).collect(),
+            frame,
+            sorts: vec![],
+            filters: vec![],
+            selected: HashSet::new(),
+            row: 0,
+            col: 0,
+            top: 0,
+            left: 0,
+            search: String::new(),
+            version: 0,
+            page: 20,
+            expanded: vec![],
+        };
+        s.autosize();
+        s
+    }
+
+    fn natural(&self, src: usize, sample: usize) -> u16 {
+        let f = &self.frame;
+        let head = width(&f.fields[src].name) + 2;
+        let mut buf = String::new();
+        let body = self.rows.iter().take(sample).map(|&r| {
+            buf.clear();
+            f.cols[src].write(r as usize, &mut buf);
+            width(buf.lines().next().unwrap_or(""))
+        });
+        body.max().unwrap_or(0).max(head).max(4).min(u16::MAX as usize) as u16
+    }
+
+    fn autosize(&mut self) {
+        for i in 0..self.cols.len() {
+            let w = self.natural(self.cols[i].src, 200).min(MAX_W);
+            self.cols[i].width = w;
+            self.cols[i].base = w;
+        }
+    }
+
+    /// Visible columns in display order: pinned first.
+    pub fn visible(&self) -> Vec<usize> {
+        let vis = |p: bool| (0..self.cols.len()).filter(move |&i| !self.cols[i].hidden && self.cols[i].pinned == p);
+        vis(true).chain(vis(false)).collect()
+    }
+
+    /// Source column under the cursor.
+    pub fn src(&self) -> Option<usize> {
+        self.visible().get(self.col).map(|&i| self.cols[i].src)
+    }
+
+    /// Frame row under the cursor.
+    pub fn cur(&self) -> Option<usize> {
+        self.rows.get(self.row).map(|&r| r as usize)
+    }
+
+    pub fn cell(&self) -> Option<String> {
+        let (c, r) = (self.src()?, self.cur()?);
+        Some(if self.frame.cols[c].is_null(r) { "NULL".into() } else { self.frame.text(c, r) })
+    }
+
+    pub fn append(&mut self, page: Frame) {
+        let start = self.frame.len;
+        let first = start == 0;
+        let frame = Arc::make_mut(&mut self.frame);
+        frame.append(page);
+        for &(parent, base, n) in &self.expanded {
+            fill_struct(frame, parent, base, n, start);
+        }
+        self.version += 1;
+        if self.sorts.is_empty() {
+            let new = self.matching(start);
+            self.rows.extend(new);
+        } else {
+            self.rebuild();
+        }
+        if first {
+            self.autosize();
+        }
+    }
+
+    fn matching(&self, from: usize) -> Vec<u32> {
+        let f = &*self.frame;
+        let preds: Vec<_> = self.filters.iter().map(|x| x.compile(f)).collect();
+        (from..f.len).filter(|&r| preds.iter().all(|p| p(r))).map(|r| r as u32).collect()
+    }
+
+    /// Recomputes rows from filters and sorts, keeping the cursor on its row.
+    pub fn rebuild(&mut self) {
+        let keep = self.cur();
+        self.rows = self.matching(0);
+        let f = self.frame.clone();
+        if !self.sorts.is_empty() {
+            let keys: Vec<_> = self.sorts.iter().map(|&(c, d)| (&f.cols[c], d, f.numeric_text(c))).collect();
+            self.rows.sort_by(|&a, &b| {
+                keys.iter()
+                    .map(|(c, desc, nt)| {
+                        let o = c.cmp(a as usize, b as usize, *nt);
+                        if *desc { o.reverse() } else { o }
+                    })
+                    .find(|o| o.is_ne())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        self.row = keep.and_then(|k| self.rows.iter().position(|&r| r as usize == k)).unwrap_or(0);
+        self.version += 1;
+    }
+
+    /// Sorting the same column the same way again clears the sort.
+    pub fn sort(&mut self, desc: bool, add: bool) {
+        let Some(c) = self.src() else { return };
+        if !add {
+            let same = self.sorts == [(c, desc)];
+            self.sorts = if same { vec![] } else { vec![(c, desc)] };
+        } else if let Some(k) = self.sorts.iter_mut().find(|k| k.0 == c) {
+            k.1 = desc;
+        } else {
+            self.sorts.push((c, desc));
+        }
+        self.rebuild();
+        self.row = 0;
+        self.top = 0;
+    }
+
+    pub fn add_filter(&mut self, f: Filter) {
+        if !self.filters.contains(&f) {
+            self.filters.push(f);
+            self.rebuild();
+        }
+    }
+
+    pub fn pop_filter(&mut self) -> bool {
+        let had = self.filters.pop().is_some();
+        if had {
+            self.rebuild();
+        }
+        had
+    }
+
+    /// Filter on the current cell: keep equal rows, or drop them.
+    pub fn filter_cell(&mut self, keep: bool) {
+        let (Some(c), Some(r)) = (self.src(), self.cur()) else { return };
+        let null = self.frame.cols[c].is_null(r);
+        let op = match (null, keep) {
+            (true, true) => Op::Null,
+            (true, false) => Op::NotNull,
+            (false, true) => Op::Eq,
+            (false, false) => Op::Ne,
+        };
+        self.add_filter(Filter { col: c, op, val: self.frame.text(c, r) });
+    }
+
+    pub fn move_row(&mut self, d: isize) {
+        self.row = self.row.saturating_add_signed(d).min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn move_col(&mut self, d: isize) {
+        self.col = self.col.saturating_add_signed(d).min(self.visible().len().saturating_sub(1));
+    }
+
+    pub fn goto_src(&mut self, src: usize) {
+        for c in &mut self.cols {
+            if c.src == src {
+                c.hidden = false;
+            }
+        }
+        if let Some(i) = self.visible().iter().position(|&i| self.cols[i].src == src) {
+            self.col = i;
+        }
+    }
+
+    pub fn hide(&mut self) {
+        let v = self.visible();
+        if v.len() > 1 {
+            self.cols[v[self.col]].hidden = true;
+            self.move_col(0);
+        }
+    }
+
+    pub fn unhide(&mut self) {
+        self.cols.iter_mut().for_each(|c| c.hidden = false);
+    }
+
+    pub fn pin(&mut self) {
+        let Some(&i) = self.visible().get(self.col) else { return };
+        self.cols[i].pinned = !self.cols[i].pinned;
+        self.col = self.visible().iter().position(|&x| x == i).unwrap_or(0);
+    }
+
+    pub fn toggle_width(&mut self) {
+        let Some(&i) = self.visible().get(self.col) else { return };
+        let full = self.natural(self.cols[i].src, 5000).min(200);
+        self.cols[i].width = if self.cols[i].width == full { self.cols[i].base } else { full };
+    }
+
+    pub fn resize(&mut self, d: i16) {
+        let Some(&i) = self.visible().get(self.col) else { return };
+        self.cols[i].width = self.cols[i].width.saturating_add_signed(d).clamp(3, 200);
+        self.cols[i].base = self.cols[i].width;
+    }
+
+    /// Moves the current column left or right in the display order.
+    pub fn shift_col(&mut self, d: isize) {
+        let v = self.visible();
+        let (Some(&a), Some(&b)) = (v.get(self.col), v.get(self.col.wrapping_add_signed(d))) else { return };
+        if self.cols[a].pinned == self.cols[b].pinned {
+            self.cols.swap(a, b);
+            self.col = self.col.wrapping_add_signed(d);
+        }
+    }
+
+    /// Jumps to the next cell containing the search text, wrapping around.
+    pub fn find(&mut self, back: bool, include_current: bool) -> bool {
+        let n = self.rows.len();
+        if self.search.is_empty() || n == 0 {
+            return false;
+        }
+        let needle = self.search.to_lowercase();
+        let vis = self.visible();
+        let mut buf = String::new();
+        for step in usize::from(!include_current)..=n {
+            let i = if back { (self.row + n - step % n) % n } else { (self.row + step) % n };
+            let r = self.rows[i] as usize;
+            // Prefer the current column, then look across the row.
+            for k in 0..vis.len() {
+                let ci = (self.col + k) % vis.len();
+                let c = &self.frame.cols[self.cols[vis[ci]].src];
+                buf.clear();
+                c.write(r, &mut buf);
+                if contains_ci(&buf, &needle) {
+                    self.row = i;
+                    self.col = ci;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn toggle_select(&mut self) {
+        if let Some(r) = self.cur() {
+            let r = r as u32;
+            if !self.selected.remove(&r) {
+                self.selected.insert(r);
+            }
+            self.move_row(1);
+        }
+    }
+
+    /// Selects every visible row, or clears the selection if there is one.
+    pub fn select_all(&mut self) {
+        if self.selected.is_empty() {
+            self.selected = self.rows.iter().copied().collect();
+        } else {
+            self.selected.clear();
+        }
+    }
+
+    /// Rows an action applies to: the selection in display order, else all.
+    pub fn targets(&self) -> Vec<u32> {
+        if self.selected.is_empty() {
+            self.rows.clone()
+        } else {
+            self.rows.iter().copied().filter(|r| self.selected.contains(r)).collect()
+        }
+    }
+
+    pub fn visible_src(&self) -> Vec<usize> {
+        self.visible().iter().map(|&i| self.cols[i].src).collect()
+    }
+
+    /// Replaces a STRUCT column with one column per field.
+    pub fn expand_struct(&mut self) -> bool {
+        let Some(c) = self.src() else { return false };
+        let f = self.frame.fields[c].clone();
+        if f.repeated || f.ty != Ty::Record {
+            return false;
+        }
+        let frame = Arc::make_mut(&mut self.frame);
+        let base = frame.cols.len();
+        for sub in &f.fields {
+            frame.cols.push(super::frame::Col::new(sub.ty, sub.repeated));
+            frame.fields.push(Field { name: format!("{}.{}", f.name, sub.name), ..sub.clone() });
+        }
+        fill_struct(frame, c, base, f.fields.len(), 0);
+        self.expanded.push((c, base, f.fields.len()));
+        let at = self.cols.iter().position(|v| v.src == c).unwrap();
+        self.cols[at].hidden = true;
+        for i in 0..f.fields.len() {
+            let w = self.natural(base + i, 200).min(MAX_W);
+            self.cols.insert(at + 1 + i, ColView { src: base + i, width: w, hidden: false, pinned: self.cols[at].pinned, base: w });
+        }
+        self.version += 1;
+        true
+    }
+
+    /// Keeps the cursor inside a viewport of `h` rows and `w` columns.
+    pub fn scroll(&mut self, h: usize, w: usize) {
+        self.page = h.max(1);
+        if self.row < self.top {
+            self.top = self.row;
+        } else if h > 0 && self.row >= self.top + h {
+            self.top = self.row + 1 - h;
+        }
+        self.top = self.top.min(self.rows.len().saturating_sub(h.min(self.rows.len())));
+        let v = self.visible();
+        let pinned = v.iter().filter(|&&i| self.cols[i].pinned).count();
+        let cw = |i: usize| self.cols[v[i]].width as usize + 2;
+        let pin_w: usize = (0..pinned).map(cw).sum();
+        self.left = self.left.max(pinned);
+        if self.col < pinned {
+            return;
+        }
+        if self.col < self.left {
+            self.left = self.col;
+        }
+        while self.left < self.col && pin_w + (self.left..=self.col).map(cw).sum::<usize>() > w {
+            self.left += 1;
+        }
+    }
+}
+
+/// Fills child columns `base..base+n` from the JSON in `parent`, from row `from`.
+fn fill_struct(frame: &mut Frame, parent: usize, base: usize, n: usize, from: usize) {
+    let subs = frame.fields[parent].fields.clone();
+    let mut new: Vec<_> = frame.cols.drain(base..base + n).collect();
+    for r in from..frame.len {
+        let v: serde_json::Value = frame.cols[parent].str(r).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        for (sub, col) in subs.iter().zip(&mut new) {
+            match &v[&sub.name] {
+                serde_json::Value::Null => col.push_null(),
+                serde_json::Value::String(s) if sub.ty == Ty::Timestamp && !sub.repeated => match parse_ts(s) {
+                    Some(t) => col.push_int(t),
+                    None => col.push_null(),
+                },
+                serde_json::Value::String(s) => col.push_api(s),
+                other => col.push_api(&other.to_string()),
+            }
+        }
+    }
+    frame.cols.splice(base..base, new);
+}
+
+pub fn parse_ts(s: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok().map(|t| t.and_utc().timestamp_micros())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn sample() -> Sheet {
+        let mut f = Frame::new(vec![Field::new("city", Ty::String), Field::new("n", Ty::Int), Field::new("amt", Ty::Numeric)]);
+        for (c, n, a) in [(Some("Oslo"), 3, "10.5"), (Some("Rome"), 1, "9"), (None, 2, "100"), (Some("Oslo"), 5, "2")] {
+            match c {
+                Some(c) => f.cols[0].push_str(c),
+                None => f.cols[0].push_null(),
+            }
+            f.cols[1].push_int(n);
+            f.cols[2].push_str(a);
+            f.len += 1;
+        }
+        Sheet::new("t", Kind::Data, Arc::new(f))
+    }
+
+    #[test]
+    fn sorts_numeric_text_by_value_and_toggles_off() {
+        let mut s = sample();
+        s.col = 2;
+        s.sort(false, false);
+        assert_eq!(s.rows, [3, 1, 0, 2]);
+        s.sort(false, false);
+        assert_eq!(s.rows, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn filters_compose_and_pop() {
+        let mut s = sample();
+        s.add_filter(Filter::parse(0, "=Oslo").unwrap());
+        s.add_filter(Filter::parse(1, ">3").unwrap());
+        assert_eq!(s.rows, [3]);
+        s.pop_filter();
+        assert_eq!(s.rows, [0, 3]);
+        s.pop_filter();
+        s.add_filter(Filter::parse(0, "!=Oslo").unwrap());
+        assert_eq!(s.rows, [1, 2], "nulls survive a not-equal filter");
+    }
+
+    #[test]
+    fn appending_respects_filter_and_sort() {
+        let mut s = sample();
+        s.add_filter(Filter::parse(0, "oslo").unwrap());
+        let page = (*sample().frame).clone();
+        s.append(page.clone());
+        assert_eq!(s.rows, [0, 3, 4, 7]);
+        s.col = 1;
+        s.sort(true, false);
+        s.append(page);
+        assert_eq!(s.rows, [3, 7, 11, 0, 4, 8]);
+    }
+
+    #[test]
+    fn find_wraps() {
+        let mut s = sample();
+        s.search = "rome".into();
+        assert!(s.find(false, true));
+        assert_eq!(s.row, 1);
+        assert!(s.find(false, false));
+        assert_eq!(s.row, 1);
+    }
+
+    #[test]
+    fn pinned_columns_come_first() {
+        let mut s = sample();
+        s.col = 2;
+        s.pin();
+        assert_eq!(s.visible_src(), [2, 0, 1]);
+        assert_eq!(s.col, 0);
+    }
+
+    #[test]
+    fn expands_structs() {
+        let mut rec = Field::new("r", Ty::Record);
+        rec.fields = vec![Field::new("x", Ty::Int), Field::new("y", Ty::String)];
+        let mut f = Frame::new(vec![rec]);
+        f.cols[0].push_str(r#"{"x":4,"y":"hi"}"#);
+        f.cols[0].push_null();
+        f.len = 2;
+        let page = f.clone();
+        let mut s = Sheet::new("t", Kind::Data, Arc::new(f));
+        assert!(s.expand_struct());
+        s.append(page);
+        assert_eq!(s.frame.text(1, 2), "4", "later pages expand too");
+        assert_eq!(s.visible_src(), [1, 2]);
+        assert_eq!(s.frame.text(1, 0), "4");
+        assert!(s.frame.cols[2].is_null(1));
+    }
+}

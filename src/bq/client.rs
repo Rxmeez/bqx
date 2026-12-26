@@ -1,0 +1,332 @@
+use super::auth::Auth;
+use super::decode::{RowsPage, into_frame};
+use super::types::*;
+use crate::grid::frame::Frame;
+use anyhow::{Context, Result, anyhow};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+const BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    auth: Arc<Auth>,
+}
+
+/// Anything whose rows can be paged for free.
+#[derive(Clone, Debug)]
+pub enum Source {
+    Job(JobId),
+    Table(TableRef),
+}
+
+pub struct Started {
+    pub job: JobId,
+    pub first: Option<FirstPage>,
+}
+
+pub struct FirstPage {
+    pub frame: Frame,
+    pub total: u64,
+    pub affected: Option<i64>,
+}
+
+#[derive(Clone, Default)]
+pub struct RunOpts {
+    pub params: Vec<Param>,
+    pub location: Option<String>,
+    pub max_bytes: Option<u64>,
+}
+
+/// Percent-encodes a path segment. Legacy project ids look like `domain.com:id`.
+fn seg(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b':' | b'$' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn params_json(ps: &[Param]) -> Value {
+    ps.iter()
+        .map(|p| {
+            json!({"name": p.name, "parameterType": {"type": p.ty.sql()}, "parameterValue": {"value": p.value}})
+        })
+        .collect()
+}
+
+impl Client {
+    pub fn new() -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(120))
+            .http2_adaptive_window(true)
+            .build()?;
+        Ok(Self { auth: Arc::new(Auth::new(http.clone())), http })
+    }
+
+    async fn call(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>) -> Result<bytes::Bytes> {
+        let mut attempt = 0;
+        loop {
+            let token = self.auth.token().await?;
+            let mut rq = self.http.request(method.clone(), format!("{BASE}/{path}")).bearer_auth(token).query(query);
+            if let Some(b) = body {
+                rq = rq.json(b);
+            }
+            attempt += 1;
+            let (status, bytes) = match rq.send().await {
+                Ok(r) => (r.status(), r.bytes().await?),
+                Err(e) if attempt < 4 && (e.is_connect() || e.is_request()) => {
+                    tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(anyhow!("Network error: {}", e.without_url())),
+            };
+            if status.is_success() {
+                return Ok(bytes);
+            }
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let reason = v["error"]["errors"][0]["reason"].as_str().unwrap_or("");
+            if status == StatusCode::UNAUTHORIZED && attempt == 1 {
+                self.auth.invalidate().await;
+                continue;
+            }
+            let retry = status.is_server_error() || matches!(reason, "rateLimitExceeded" | "backendError" | "jobRateLimitExceeded");
+            if retry && attempt < 5 {
+                tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                continue;
+            }
+            let msg = v["error"]["message"].as_str().map_or_else(|| format!("BigQuery returned {status}"), Into::into);
+            return Err(anyhow!(msg));
+        }
+    }
+
+    async fn json(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>) -> Result<Value> {
+        Ok(serde_json::from_slice(&self.call(method, path, query, body).await?)?)
+    }
+
+    /// Follows `nextPageToken`/`pageToken` until the list ends.
+    async fn list(&self, path: &str, key: &str, query: &[(&str, String)]) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        let mut token: Option<String> = None;
+        loop {
+            let mut q = query.to_vec();
+            q.extend(token.take().map(|t| ("pageToken", t)));
+            let mut v = self.json(Method::GET, path, &q, None).await?;
+            if let Value::Array(a) = v[key].take() {
+                out.extend(a);
+            }
+            match v["nextPageToken"].as_str() {
+                Some(t) if !t.is_empty() => token = Some(t.into()),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    pub async fn projects(&self) -> Result<Vec<String>> {
+        let v = self.list("projects", "projects", &[("maxResults", "1000".into())]).await?;
+        Ok(v.iter().map(|p| str_of(&p["id"])).collect())
+    }
+
+    pub async fn datasets(&self, project: &str) -> Result<Vec<Dataset>> {
+        let path = format!("projects/{}/datasets", seg(project));
+        let v = self.list(&path, "datasets", &[("maxResults", "1000".into())]).await?;
+        Ok(v.iter()
+            .map(|d| Dataset { id: str_of(&d["datasetReference"]["datasetId"]), location: str_of(&d["location"]) })
+            .collect())
+    }
+
+    pub async fn tables(&self, project: &str, dataset: &str) -> Result<Vec<TableItem>> {
+        let path = format!("projects/{}/datasets/{}/tables", seg(project), seg(dataset));
+        let q = [
+            ("maxResults", "1000".into()),
+            ("fields", "nextPageToken,tables(tableReference/tableId,type,timePartitioning/field,timePartitioning/type)".into()),
+        ];
+        let v = self.list(&path, "tables", &q).await?;
+        Ok(v.iter()
+            .map(|t| TableItem {
+                id: str_of(&t["tableReference"]["tableId"]),
+                kind: str_of(&t["type"]),
+                partition: t["timePartitioning"]["type"].as_str().map(Into::into),
+            })
+            .collect())
+    }
+
+    pub async fn table(&self, r: &TableRef) -> Result<TableInfo> {
+        let path = format!("projects/{}/datasets/{}/tables/{}", seg(&r.project), seg(&r.dataset), seg(&r.table));
+        Ok(TableInfo::from_api(&self.json(Method::GET, &path, &[], None).await?))
+    }
+
+    pub async fn dry_run(&self, project: &str, sql: &str, o: &RunOpts) -> Result<DryRun> {
+        let mut query = json!({"query": sql, "useLegacySql": false});
+        if !o.params.is_empty() {
+            query["parameterMode"] = "NAMED".into();
+            query["queryParameters"] = params_json(&o.params);
+        }
+        let mut body = json!({"configuration": {"dryRun": true, "query": query}});
+        if let Some(l) = &o.location {
+            body["jobReference"] = json!({"projectId": project, "location": l});
+        }
+        let v = self.json(Method::POST, &format!("projects/{}/jobs", seg(project)), &[], Some(&body)).await?;
+        let q = &v["statistics"]["query"];
+        Ok(DryRun {
+            bytes: num(&q["totalBytesProcessed"]).max(num(&v["statistics"]["totalBytesProcessed"])) as u64,
+            precise: q["totalBytesProcessedAccuracy"].as_str().is_none_or(|a| a == "PRECISE"),
+            statement: str_of(&q["statementType"]),
+            fields: Field::from_api(&q["schema"]),
+            tables: q["referencedTables"].as_array().map_or(vec![], |a| a.iter().map(TableRef::from_api).collect()),
+            params: q["undeclaredQueryParameters"].as_array().map_or(vec![], |a| {
+                a.iter()
+                    .map(|p| (str_of(&p["name"]), Ty::parse(p["parameterType"]["type"].as_str().unwrap_or("STRING"))))
+                    .collect()
+            }),
+        })
+    }
+
+    /// Starts a query through `jobs.query`, the lowest-latency path. Returns
+    /// quickly either with the first page or with a job id to poll and cancel.
+    pub async fn start(&self, project: &str, sql: &str, o: &RunOpts, page: u64) -> Result<Started> {
+        let mut body = json!({
+            "query": sql, "useLegacySql": false, "maxResults": page, "timeoutMs": 800,
+            "requestId": request_id(), "formatOptions": {"useInt64Timestamp": true}, "labels": {"client": "bqx"},
+        });
+        if !o.params.is_empty() {
+            body["parameterMode"] = "NAMED".into();
+            body["queryParameters"] = params_json(&o.params);
+        }
+        if let Some(l) = &o.location {
+            body["location"] = l.as_str().into();
+        }
+        if let Some(m) = o.max_bytes {
+            body["maximumBytesBilled"] = m.to_string().into();
+        }
+        let b = self.call(Method::POST, &format!("projects/{}/queries", seg(project)), &[], Some(&body)).await?;
+        parse_first(b, project).await
+    }
+
+    /// Long-polls until the job finishes, then returns the first page.
+    pub async fn wait(&self, job: &JobId, page: u64) -> Result<FirstPage> {
+        loop {
+            let q = [
+                ("location", job.location.clone()),
+                ("maxResults", page.to_string()),
+                ("timeoutMs", "20000".into()),
+                ("formatOptions.useInt64Timestamp", "true".into()),
+            ];
+            let b = self.call(Method::GET, &format!("projects/{}/queries/{}", seg(&job.project), seg(&job.id)), &q, None).await?;
+            if let Some(f) = parse_first(b, &job.project).await?.first {
+                return Ok(f);
+            }
+        }
+    }
+
+    /// Fetches rows `[start, start+want)`. A response may hold fewer rows than
+    /// asked for (10 MB cap), so this keeps going until the range is complete.
+    pub async fn rows(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
+        let mut out: Option<Frame> = None;
+        let mut total = 0;
+        loop {
+            let have = out.as_ref().map_or(0, |f| f.len as u64);
+            let mut q = vec![
+                ("startIndex", (start + have).to_string()),
+                ("maxResults", (want - have).to_string()),
+                ("formatOptions.useInt64Timestamp", "true".into()),
+            ];
+            let path = match src {
+                Source::Job(j) => {
+                    q.push(("location", j.location.clone()));
+                    q.push(("fields", "rows,totalRows,jobComplete".into()));
+                    format!("projects/{}/queries/{}", seg(&j.project), seg(&j.id))
+                }
+                Source::Table(t) => format!("projects/{}/datasets/{}/tables/{}/data", seg(&t.project), seg(&t.dataset), seg(&t.table)),
+            };
+            let b = self.call(Method::GET, &path, &q, None).await?;
+            let fields = fields.clone();
+            let (frame, t) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let p: RowsPage = serde_json::from_slice(&b).context("Unexpected row format")?;
+                Ok((into_frame(&fields, &p.rows), p.total_rows.and_then(|t| t.parse().ok()).unwrap_or(0)))
+            })
+            .await??;
+            total = total.max(t);
+            let got = frame.len as u64;
+            match &mut out {
+                Some(o) => o.append(frame),
+                None => out = Some(frame),
+            }
+            let have = have + got;
+            if got == 0 || have >= want || start + have >= total {
+                return Ok((out.unwrap(), total));
+            }
+        }
+    }
+
+    pub async fn job(&self, j: &JobId) -> Result<Job> {
+        let q = [("location", j.location.clone())];
+        Ok(Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?))
+    }
+
+    pub async fn cancel(&self, j: &JobId) -> Result<()> {
+        let q = [("location", j.location.clone())];
+        self.call(Method::POST, &format!("projects/{}/jobs/{}/cancel", seg(&j.project), seg(&j.id)), &q, Some(&json!({}))).await?;
+        Ok(())
+    }
+
+    /// Job history through `jobs.list`, which is free (unlike INFORMATION_SCHEMA.JOBS).
+    pub async fn jobs(&self, project: &str, all: bool, page: Option<String>, max: u32) -> Result<(Vec<Job>, Option<String>)> {
+        self.jobs_since(project, all, page, max, 0).await
+    }
+
+    /// `since` is a creation time in epoch milliseconds; 0 means no limit.
+    pub async fn jobs_since(&self, project: &str, all: bool, page: Option<String>, max: u32, since: i64) -> Result<(Vec<Job>, Option<String>)> {
+        let mut q = vec![
+            ("minCreationTime", since.to_string()),
+            ("projection", "full".to_string()),
+            ("maxResults", max.to_string()),
+            ("allUsers", all.to_string()),
+            // Query plans dominate the payload; they are loaded per job on demand.
+            (
+                "fields",
+                "nextPageToken,jobs(jobReference,state,errorResult,user_email,configuration(jobType,query(query)),\
+                 statistics(creationTime,startTime,endTime,totalBytesProcessed,totalSlotMs,\
+                 query(statementType,totalBytesBilled,totalSlotMs,cacheHit,referencedTables)))"
+                    .into(),
+            ),
+        ];
+        q.extend(page.map(|p| ("pageToken", p)));
+        let v = self.json(Method::GET, &format!("projects/{}/jobs", seg(project)), &q, None).await?;
+        let jobs = v["jobs"].as_array().map_or(vec![], |a| a.iter().map(Job::from_api).collect());
+        Ok((jobs, v["nextPageToken"].as_str().filter(|s| !s.is_empty()).map(Into::into)))
+    }
+}
+
+async fn parse_first(b: bytes::Bytes, project: &str) -> Result<Started> {
+    let project = project.to_string();
+    tokio::task::spawn_blocking(move || {
+        let p: RowsPage = serde_json::from_slice(&b).context("Unexpected query response")?;
+        let r = p.job_reference.unwrap_or_default();
+        let job = JobId { project, id: str_of(&r["jobId"]), location: str_of(&r["location"]) };
+        let first = (p.job_complete == Some(true)).then(|| {
+            let fields = Field::from_api(&p.schema.unwrap_or_default());
+            FirstPage {
+                frame: into_frame(&fields, &p.rows),
+                total: p.total_rows.and_then(|t| t.parse().ok()).unwrap_or(0),
+                affected: p.num_dml_affected_rows.and_then(|t| t.parse().ok()),
+            }
+        });
+        Ok(Started { job, first })
+    })
+    .await?
+}
+
+/// Makes retries of `jobs.query` idempotent: a repeated id never runs twice.
+fn request_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let r = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("bqx-{:016x}{:016x}", r(), r())
+}

@@ -1,0 +1,48 @@
+[package]
+name = "bqx"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, beautiful BigQuery TUI for power users"
+license = "MIT"
+default-run = "bqx"
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3", default-features = false }
+arrow-array = "60"
+arrow-schema = "60"
+base64 = "0.23"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+csv = "1"
+dirs = "6"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+mimalloc = { version = "3", default-features = false }
+nucleo-matcher = "0.3"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+ratatui = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "gzip", "json", "query", "form", "stream"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+toml = "1"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+
+# Dependencies are always optimised: the grid and lexer stay usable in dev builds.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"

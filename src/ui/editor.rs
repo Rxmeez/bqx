@@ -1,0 +1,241 @@
+use super::*;
+use crate::app::overlay::{Overlay, PromptKind};
+use crate::sql::complete::{ItemKind, signature_at};
+
+pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
+    let t = app.theme.clone();
+    let focused = app.focus == Focus::Editor;
+    fill(b, r, t.panel);
+    let foot = Rect { y: r.bottom() - 1, height: 1, ..r };
+    footer(b, foot, app, &t);
+    let title_s = app.tab().title.to_uppercase();
+    let x = title(b, r, &t, &title_s, focused && app.overlay.is_none());
+    let ln = app.q().map_or(0, |q| q.ed.line_count());
+    let gw = ln.to_string().len().max(2) as u16 + 3;
+    let body = Rect { x: r.x + gw, y: r.y + 1, width: r.width.saturating_sub(gw + 1), height: r.height.saturating_sub(2) };
+    app.hits.push((body, Hit::EditorPane));
+    let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
+    let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
+    let q = app.q()?;
+    {
+        let l = q.ed.line_of(q.ed.cur);
+        let pos = match q.ed.selection() {
+            Some(s) => format!("{} selected", s.len()),
+            None => format!("{}:{}", l + 1, q.ed.col_of(q.ed.cur) + 1),
+        };
+        put_right(b, x, r.right() - 1, r.y, &pos, t.s(t.faint));
+    }
+    q.ed.scroll(body.height as usize, body.width as usize);
+    let ed = &q.ed;
+    let sel = ed.selection();
+    let cur_line = ed.line_of(ed.cur);
+    let stmt = ed.statement();
+    let multi = ed.toks().iter().filter(|k| k.text(ed.text()) == ";").count() > 1 || stmt.1 + 1 < ed.text().trim_end().len();
+    let err = match &q.dry {
+        Dry::Err(m, at) => Some((m.as_str(), *at)),
+        _ => None,
+    };
+    let pair = ed.matching(ed.cur);
+    let ghost: Vec<&str> = q.ghost.as_ref().map(|g| g.0.split('\n').collect()).unwrap_or_default();
+    let search = (!ed.search.is_empty() && finding).then(|| ed.search.to_ascii_lowercase());
+    let mut y = body.y;
+    let mut caret = None;
+    let mut n = ed.top;
+    while y < body.bottom() && n < ed.line_count() {
+        let l = ed.line(n);
+        let on = n == cur_line;
+        if on && focused {
+            tint(b, Rect { x: r.x, y, width: r.width, height: 1 }, t.line);
+        }
+        put_right(b, r.x + 1, r.x + gw - 2, y, &(n + 1).to_string(), t.s(if on { t.text } else { t.faint }));
+        // Marks the statement that would run.
+        if multi && l.end > stmt.0 && l.start < stmt.1 {
+            put(b, r.x + gw - 2, y, 1, "▎", t.s(t.accent));
+        }
+        sql_line(b, body.x, y, body.width, &t, ed.text(), ed.toks(), l.start, l.end, ed.left);
+        let xs = |p: usize| (body.x as usize + ed.col_of(p).saturating_sub(ed.left)).min(body.right() as usize) as u16;
+        let mark = |b: &mut Buffer, a: usize, z: usize, st: Style| {
+            let (x0, x1) = (xs(a.max(l.start)), xs(z.min(l.end)));
+            b.set_style(Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }, st);
+        };
+        if let Some(s) = &search {
+            let low = ed.text()[l.clone()].to_ascii_lowercase();
+            for (i, _) in low.match_indices(s.as_str()) {
+                mark(b, l.start + i, l.start + i + s.len(), Style::new().bg(t.warn).fg(t.bg));
+            }
+        }
+        if let Some(s) = &sel
+            && s.start <= l.end
+            && s.end >= l.start
+        {
+            mark(b, s.start, s.end, Style::new().bg(t.sel));
+            if s.end > l.end && l.is_empty() {
+                tint(b, Rect { x: body.x, y, width: 1, height: 1 }, t.sel);
+            }
+        }
+        if let Some((p, m)) = pair.filter(|_| focused) {
+            for i in [p, m] {
+                if l.contains(&i) {
+                    mark(b, i, i + 1, Style::new().fg(t.accent2).add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
+                }
+            }
+        }
+        let mut end_x = xs(l.end);
+        if on && !ghost.is_empty() && focused {
+            // Drawn at the cursor; closers such as `)` slide to its right.
+            let x = put(b, xs(ed.cur), y, body.right().saturating_sub(xs(ed.cur)), ghost[0], t.s(t.faint).add_modifier(Modifier::ITALIC));
+            end_x = put(b, x, y, body.right().saturating_sub(x), &ed.text()[ed.cur..l.end], t.s(t.dim));
+        }
+        if let Some((m, Some(at))) = err
+            && l.start <= at
+            && at <= l.end
+        {
+            let w = ed.toks().iter().find(|k| k.start <= at && at < k.end).map_or(at + 1, |k| k.end);
+            mark(b, at, w.min(l.end), Style::new().fg(t.bad).add_modifier(Modifier::UNDERLINED));
+            let short = m.rsplit_once(" at [").map_or(m, |x| x.0);
+            let room = body.right().saturating_sub(end_x + 3);
+            if room > 12 && !(on && focused) {
+                put(b, end_x + 2, y, room, &util::fit(&format!("● {}", util::one_line(short, 200)), room as usize), t.s(t.bad));
+            }
+        }
+        if on {
+            caret = Some((xs(ed.cur).min(body.right() - 1), y));
+        }
+        y += 1;
+        if on && focused {
+            for g in ghost.iter().skip(1) {
+                if y >= body.bottom() {
+                    break;
+                }
+                put(b, body.x, y, body.width, g, t.s(t.faint).add_modifier(Modifier::ITALIC));
+                y += 1;
+            }
+        }
+        n += 1;
+    }
+    if ed.text().is_empty() {
+        put(b, body.x + 2, body.y, body.width.saturating_sub(2), hint, t.s(t.faint));
+    }
+    scrollbar(b, Rect { y: body.y, height: body.height, ..r }, &t, ed.top, ed.line_count());
+    caret.filter(|_| focused)
+}
+
+/// The dry-run line: always says what the next run would cost.
+fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
+    let usd = app.cfg.usd_per_tib;
+    let lint = app.lint();
+    let ai_busy = app.ai_busy == Some(app.tabs[app.active].id);
+    let Some(q) = app.q() else { return };
+    let right = r.right() - 1;
+    let x = r.x + 2;
+    if ai_busy {
+        runs(b, x, r.y, right, &[(spin(), t.s(t.accent2)), (" writing with the local model", t.s(t.dim))]);
+        return;
+    }
+    let sig = signature_at(q.ed.text(), q.ed.toks(), q.ed.cur);
+    match &q.dry {
+        Dry::Idle => _ = put(b, x, r.y, right - x, "Dry run cost appears here as you type", t.s(t.faint)),
+        Dry::Pending => _ = runs(b, x, r.y, right, &[(spin(), t.s(t.accent)), (" checking cost", t.s(t.dim))]),
+        Dry::Err(m, at) => {
+            let m = util::one_line(m, 400);
+            let m = if at.is_some() { m } else { m.rsplit_once(" at [").map_or(m.clone(), |x| x.0.into()) };
+            runs(b, x, r.y, right, &[("✗ ", t.s(t.bad)), (&util::fit(&m, (right - x - 2) as usize), t.s(t.bad))]);
+        }
+        Dry::Ok(d) => {
+            let c = util::cost(d.bytes, usd);
+            let col = t.cost(c);
+            // Without values BigQuery reports zero bytes, which is not a cost.
+            if !d.params.is_empty() {
+                let v: Vec<_> = d.params.iter().map(|p| format!("@{} {}", p.0, p.1.sql().to_lowercase())).collect();
+                runs(b, x, r.y, right, &[(" $ ? ", t.bold(t.bg).bg(t.warn)), (" cost is known once you set ", t.s(t.dim)), (&v.join(", "), t.s(t.warn))]);
+                return;
+            }
+            let approx = if d.precise { "" } else { "~" };
+            let cost = format!(" {approx}{} ", util::usd(c));
+            let size = format!(" {approx}{}", util::bytes(d.bytes));
+            let mut x = runs(b, x, r.y, right, &[(&cost, t.bold(t.bg).bg(col)), (&size, t.s(t.text))]);
+            let st = d.statement.to_lowercase().replace('_', " ");
+            if d.statement != "SELECT" && !st.is_empty() {
+                x = runs(b, x, r.y, right, &[("  ", Style::new()), (&st, t.bold(t.warn))]);
+            }
+            if !d.fields.is_empty() {
+                x = runs(b, x, r.y, right, &[(&format!("  {} column{}", d.fields.len(), if d.fields.len() == 1 { "" } else { "s" }), t.s(t.dim))]);
+            }
+            if let Some(l) = lint {
+                x = runs(b, x, r.y, right, &[("  ▲ ", t.s(t.warn)), (&l, t.s(t.warn))]);
+            }
+            let ps = q.param_list();
+            if !ps.is_empty() {
+                let v: Vec<_> = ps.iter().map(|p| if p.value.is_empty() { format!("@{}", p.name) } else { format!("@{}={}", p.name, util::fit(&p.value, 14)) }).collect();
+                x = runs(b, x, r.y, right, &[("  ", Style::new()), (&v.join(" "), t.s(t.warn))]);
+            }
+            if let Some((n, a, d)) = sig {
+                let s = format!("{n}({a})  {d}");
+                let w = width(&s) as u16;
+                if x + w + 3 < right {
+                    put_right(b, x + 2, right, r.y, &s, t.s(t.dim));
+                }
+            }
+            return;
+        }
+    }
+    if let (Some((n, a, d)), false) = (sig, matches!(q.dry, Dry::Err(_, Some(_)) if r.width < 100)) {
+        let s = format!("  {n}({a})  {d} ");
+        if width(&s) + 30 < r.width as usize {
+            put_right(b, r.x, right, r.y, &s, t.s(t.dim));
+        }
+    }
+}
+
+pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
+    let t = app.theme.clone();
+    if app.focus != Focus::Editor || app.overlay.is_some() {
+        return;
+    }
+    let Some((body, _)) = app.hits.iter().find(|h| h.1 == Hit::EditorPane).cloned() else { return };
+    let Some(q) = app.q() else { return };
+    let ed = &q.ed;
+    let Some(p) = &mut q.popup else { return };
+    let start = p.c.range.0.min(ed.cur);
+    let x = body.x + ed.col_of(start).saturating_sub(ed.left) as u16;
+    let y = body.y + (ed.line_of(ed.cur) - ed.top) as u16;
+    let n = p.c.items.len().min(9);
+    let lw = p.c.items.iter().take(60).map(|i| width(&i.label)).max().unwrap_or(0).min(56);
+    let dw = p.c.items.iter().take(60).map(|i| width(&i.detail)).max().unwrap_or(0).min(40);
+    let w = ((lw + dw + 7) as u16).clamp(20, area.width.saturating_sub(2));
+    let below = area.bottom().saturating_sub(y + 1) >= n as u16;
+    let r = Rect {
+        x: x.saturating_sub(3).min(area.right().saturating_sub(w)).max(area.x),
+        y: if below { y + 1 } else { y.saturating_sub(n as u16) },
+        width: w,
+        height: n as u16,
+    };
+    p.top = p.top.clamp((p.sel + 1).saturating_sub(n), p.sel);
+    fill(b, r, t.raised);
+    for (row, i) in (p.top..(p.top + n).min(p.c.items.len())).enumerate() {
+        let it = &p.c.items[i];
+        let yy = r.y + row as u16;
+        if i == p.sel {
+            fill(b, Rect { y: yy, height: 1, ..r }, t.sel);
+        }
+        let (icon, c) = match it.kind {
+            ItemKind::Column => ("│", t.accent2),
+            ItemKind::Table => ("▦", t.func),
+            ItemKind::View => ("◫", t.ty),
+            ItemKind::Dataset => ("▸", t.warn),
+            ItemKind::Cte => ("◇", t.kw),
+            ItemKind::Function => ("ƒ", t.func),
+            ItemKind::Keyword => ("·", t.kw),
+            ItemKind::Join => ("⋈", t.good),
+        };
+        put(b, r.x + 1, yy, 1, icon, t.s(c));
+        let st = if i == p.sel { t.bold(t.text) } else { t.s(t.text) };
+        let room = r.width.saturating_sub(4);
+        let end = put(b, r.x + 3, yy, room, &util::fit(&it.label, room as usize), st);
+        let left = (r.right() - 1).saturating_sub(end + 2);
+        if left > 3 {
+            put_right(b, end + 2, r.right() - 1, yy, &util::fit(&it.detail, left as usize), t.s(t.dim));
+        }
+    }
+    scrollbar(b, r, &t, p.top, p.c.items.len());
+}

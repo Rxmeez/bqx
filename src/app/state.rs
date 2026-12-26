@@ -1,0 +1,238 @@
+//! Plain data owned by the UI thread.
+use crate::bq::client::Source;
+use crate::bq::types::*;
+use crate::editor::Editor;
+use crate::grid::ops::Profile;
+use crate::grid::sheet::Sheet;
+use crate::sql::complete::Completion;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Explorer,
+    Editor,
+    Results,
+}
+
+/// Outcome of the background dry run for the statement under the cursor.
+#[derive(Clone, Default)]
+pub enum Dry {
+    #[default]
+    Idle,
+    Pending,
+    Ok(Arc<DryRun>),
+    /// Message, and the byte offset in the editor it refers to.
+    Err(String, Option<usize>),
+}
+
+#[derive(Default)]
+pub enum RunState {
+    #[default]
+    Idle,
+    Running {
+        since: Instant,
+        job: Option<JobId>,
+        cancel: bool,
+        /// `(done, total)` work units, and slot milliseconds so far.
+        progress: Option<(i64, i64, i64)>,
+    },
+    Done,
+    Failed(String),
+}
+
+/// A stack of sheets plus where further rows come from.
+pub struct Grid {
+    pub sheets: Vec<Sheet>,
+    pub source: Option<Source>,
+    pub fields: Arc<Vec<Field>>,
+    pub total: u64,
+    pub loading: bool,
+    /// Identifies the load, so pages from an older one are dropped.
+    pub gen_id: u64,
+    pub profile: Option<(ProfileKey, Profile)>,
+    /// Aggregation asked for while rows were still arriving.
+    pub pending: Option<super::Action>,
+}
+/// Sheet depth, version, source column and selection size.
+pub type ProfileKey = (usize, u64, usize, usize);
+
+impl Grid {
+    pub fn new(sheet: Sheet, source: Option<Source>, total: u64, gen_id: u64) -> Self {
+        Self { fields: Arc::new(sheet.frame.fields.clone()), sheets: vec![sheet], source, total, loading: false, gen_id, profile: None, pending: None }
+    }
+    pub fn top(&mut self) -> &mut Sheet {
+        self.sheets.last_mut().expect("the root sheet is never popped")
+    }
+    pub fn loaded(&self) -> u64 {
+        self.sheets[0].frame.len as u64
+    }
+    pub fn complete(&self) -> bool {
+        self.loaded() >= self.total
+    }
+}
+
+pub struct Popup {
+    pub c: Completion,
+    pub sel: usize,
+    pub top: usize,
+    /// The user moved the selection, so Enter accepts it.
+    pub touched: bool,
+}
+
+#[derive(Default)]
+pub struct QueryTab {
+    pub ed: Editor,
+    pub project: String,
+    pub named: bool,
+    pub dry: Dry,
+    /// Hash of (project, statement, params) the dry run belongs to.
+    pub dry_key: u64,
+    pub run_after_dry: bool,
+    pub params: HashMap<String, (Ty, String)>,
+    /// Set when the parameter dialog was just submitted.
+    pub params_ok: bool,
+    pub run_id: u64,
+    pub state: RunState,
+    pub sql: String,
+    pub grid: Option<Grid>,
+    pub affected: Option<i64>,
+    pub took: i64,
+    pub job: Option<Job>,
+    pub show_plan: bool,
+    pub plan_top: usize,
+    pub popup: Option<Popup>,
+    /// Text, and whether it came from history rather than the model.
+    pub ghost: Option<(String, bool)>,
+    pub seen: (u64, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TablePage {
+    Schema,
+    Preview,
+    Details,
+}
+
+pub struct TableTab {
+    pub r: TableRef,
+    pub page: TablePage,
+    pub grid: Option<Grid>,
+    pub error: Option<String>,
+    pub sel: usize,
+    pub top: usize,
+    pub filter: String,
+    pub filtering: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobFilter {
+    All,
+    Failed,
+    Running,
+}
+
+pub struct JobsTab {
+    pub project: String,
+    pub everyone: bool,
+    pub only: JobFilter,
+    pub jobs: Vec<Job>,
+    pub view: Vec<usize>,
+    pub next: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub gen_id: u64,
+    pub sel: usize,
+    pub top: usize,
+    pub page: usize,
+    pub filter: String,
+    pub filtering: bool,
+    /// Full job with its query plan, fetched when selected.
+    pub detail: Option<Job>,
+    pub scroll: usize,
+}
+
+impl JobsTab {
+    pub fn refilter(&mut self) {
+        let f = self.filter.to_lowercase();
+        let hit = |j: &Job| {
+            let ok = match self.only {
+                JobFilter::All => true,
+                JobFilter::Failed => j.error.is_some(),
+                JobFilter::Running => j.running(),
+            };
+            ok && (f.is_empty() || [&j.sql, &j.user, &j.id.id].iter().any(|s| crate::util::contains_ci(s, &f)))
+        };
+        self.view = (0..self.jobs.len()).filter(|&i| hit(&self.jobs[i])).collect();
+        self.sel = self.sel.min(self.view.len().saturating_sub(1));
+    }
+    pub fn current(&self) -> Option<&Job> {
+        self.view.get(self.sel).map(|&i| &self.jobs[i])
+    }
+}
+
+pub enum TabKind {
+    Query(Box<QueryTab>),
+    Table(Box<TableTab>),
+    Jobs(Box<JobsTab>),
+    File(Box<Grid>),
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub title: String,
+    pub kind: TabKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Project(String),
+    Dataset(String, String),
+    Table(TableRef, String, Option<String>),
+    Note(String),
+}
+
+#[derive(Default)]
+pub struct Explorer {
+    pub open: HashSet<String>,
+    pub nodes: Vec<Node>,
+    pub sel: usize,
+    pub top: usize,
+    pub page: usize,
+    pub filter: String,
+    pub filtering: bool,
+    pub loading: HashSet<String>,
+    pub errors: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Info,
+    Good,
+    Bad,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub tone: Tone,
+    pub until: Instant,
+}
+
+/// What a click at some screen position means.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    Tab(usize),
+    NewTab,
+    Project,
+    Explorer(usize),
+    ExplorerPane,
+    EditorPane,
+    ResultsPane,
+    GridCell(usize, usize),
+    GridHead(usize),
+    Job(usize),
+    TablePage(TablePage),
+    PickItem(usize),
+    Splitter,
+}

@@ -1,0 +1,243 @@
+//! Local persistence (SQLite): query history, saved tabs, catalog cache, prefs.
+//! History is mirrored in memory by the app, so search never touches the disk.
+use anyhow::Result;
+use rusqlite::{Connection, params};
+use std::hash::{Hash, Hasher};
+
+#[derive(Clone, Debug, Default)]
+pub struct HistoryItem {
+    pub id: i64,
+    pub sql: String,
+    pub project: String,
+    pub at: i64,
+    pub ms: i64,
+    pub bytes: i64,
+    pub rows: i64,
+    pub error: Option<String>,
+    pub runs: i64,
+    pub starred: bool,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SavedTab {
+    pub title: String,
+    pub sql: String,
+    pub cursor: usize,
+    pub project: String,
+}
+
+pub struct Store {
+    db: Connection,
+}
+
+/// Queries that differ only in whitespace share one history entry.
+pub fn fingerprint(sql: &str) -> i64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for w in sql.trim().trim_end_matches(';').split_whitespace() {
+        w.hash(&mut h);
+    }
+    h.finish() as i64
+}
+
+impl Store {
+    pub fn open(dir: &std::path::Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        Self::init(Connection::open(dir.join("bqx.db"))?)
+    }
+
+    #[cfg(test)]
+    pub fn memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(db: Connection) -> Result<Self> {
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS history(
+               id INTEGER PRIMARY KEY, fp INTEGER NOT NULL, project TEXT NOT NULL, sql TEXT NOT NULL,
+               at INTEGER NOT NULL, ms INTEGER, bytes INTEGER, rows INTEGER, error TEXT,
+               runs INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, name TEXT,
+               UNIQUE(fp, project));
+             CREATE INDEX IF NOT EXISTS history_at ON history(at DESC);
+             CREATE TABLE IF NOT EXISTS spend(job TEXT PRIMARY KEY, at INTEGER NOT NULL, bytes INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS tabs(pos INTEGER PRIMARY KEY, title TEXT, sql TEXT, cursor INTEGER, project TEXT);
+             CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL);",
+        )?;
+        Ok(Self { db })
+    }
+
+    /// Records a run. `imported` rows come from BigQuery's own job list: they
+    /// must not overwrite a newer local entry or inflate its run count.
+    pub fn record(&self, h: &HistoryItem, imported: bool) -> Result<()> {
+        let sql = if imported {
+            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(fp,project) DO UPDATE SET at=excluded.at, ms=excluded.ms, bytes=excluded.bytes, error=excluded.error
+             WHERE excluded.at > history.at"
+        } else {
+            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(fp,project) DO UPDATE SET sql=excluded.sql, at=excluded.at, ms=excluded.ms, bytes=excluded.bytes,
+             rows=excluded.rows, error=excluded.error, runs=history.runs+1"
+        };
+        self.db.prepare_cached(sql)?.execute(params![
+            fingerprint(&h.sql), h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error
+        ])?;
+        Ok(())
+    }
+
+    pub fn import(&mut self, items: &[HistoryItem]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        for i in items {
+            self.record(i, true)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn history(&self) -> Result<Vec<HistoryItem>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name FROM history ORDER BY at DESC LIMIT 20000",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(HistoryItem {
+                id: r.get(0)?,
+                sql: r.get(1)?,
+                project: r.get(2)?,
+                at: r.get(3)?,
+                ms: r.get::<_, Option<i64>>(4)?.unwrap_or(-1),
+                bytes: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                rows: r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
+                error: r.get(7)?,
+                runs: r.get(8)?,
+                starred: r.get(9)?,
+                name: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn star(&self, id: i64, on: bool) -> Result<()> {
+        self.db.execute("UPDATE history SET starred=?2 WHERE id=?1", params![id, on])?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: i64) -> Result<()> {
+        self.db.execute("DELETE FROM history WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// Saves a query under a name (starred), creating the entry if it never ran.
+    pub fn save_named(&self, project: &str, sql: &str, name: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO history(fp,project,sql,at,runs,starred,name) VALUES(?1,?2,?3,?4,0,1,?5)
+             ON CONFLICT(fp,project) DO UPDATE SET name=excluded.name, starred=1",
+            params![fingerprint(sql), project, sql.trim(), crate::util::now_ms(), name],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_spend(&self, job: &str, at: i64, bytes: i64) -> Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO spend VALUES(?1,?2,?3)", params![job, at, bytes])?;
+        Ok(())
+    }
+
+    pub fn spend_since(&self, at: i64) -> i64 {
+        self.db
+            .query_row("SELECT COALESCE(SUM(bytes),0) FROM spend WHERE at>=?1", [at], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    pub fn save_tabs(&mut self, tabs: &[SavedTab], active: usize) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM tabs", [])?;
+        for (i, t) in tabs.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO tabs VALUES(?1,?2,?3,?4,?5)",
+                params![i as i64, t.title, t.sql, t.cursor as i64, t.project],
+            )?;
+        }
+        tx.execute("INSERT OR REPLACE INTO kv VALUES('active_tab',?1)", [active.to_string()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn tabs(&self) -> Result<(Vec<SavedTab>, usize)> {
+        let mut st = self.db.prepare("SELECT title,sql,cursor,project FROM tabs ORDER BY pos")?;
+        let v = st
+            .query_map([], |r| {
+                Ok(SavedTab { title: r.get(0)?, sql: r.get(1)?, cursor: r.get::<_, i64>(2)? as usize, project: r.get(3)? })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let a = self.get("active_tab").and_then(|s| s.parse().ok()).unwrap_or(0);
+        Ok((v, a))
+    }
+
+    pub fn get(&self, k: &str) -> Option<String> {
+        self.db.query_row("SELECT v FROM kv WHERE k=?1", [k], |r| r.get(0)).ok()
+    }
+
+    pub fn set(&self, k: &str, v: &str) {
+        let _ = self.db.execute("INSERT OR REPLACE INTO kv VALUES(?1,?2)", [k, v]);
+    }
+
+    pub fn cache_get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
+        let s: String = self.db.query_row("SELECT v FROM cache WHERE k=?1", [k], |r| r.get(0)).ok()?;
+        serde_json::from_str(&s).ok()
+    }
+
+    pub fn cache_prefix<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
+        let Ok(mut st) = self.db.prepare("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
+        let hi = format!("{prefix}\u{10FFFF}");
+        let Ok(rows) = st.query_map([prefix, &hi], |r| r.get::<_, String>(0)) else { return vec![] };
+        rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
+    }
+
+    pub fn cache_put<T: serde::Serialize>(&self, k: &str, v: &T) {
+        if let Ok(s) = serde_json::to_string(v) {
+            let _ = self
+                .db
+                .execute("INSERT OR REPLACE INTO cache VALUES(?1,?2,?3)", params![k, s, crate::util::now_ms()]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(sql: &str, at: i64) -> HistoryItem {
+        HistoryItem { sql: sql.into(), project: "p".into(), at, ..Default::default() }
+    }
+
+    #[test]
+    fn history_dedupes_on_whitespace_and_counts_runs() {
+        let s = Store::memory().unwrap();
+        s.record(&item("select 1", 10), false).unwrap();
+        s.record(&item("select\n  1;", 20), false).unwrap();
+        s.record(&item("select 2", 15), false).unwrap();
+        let h = s.history().unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].at, h[0].runs), (20, 2));
+    }
+
+    #[test]
+    fn import_never_overwrites_newer_local_runs() {
+        let mut s = Store::memory().unwrap();
+        s.record(&item("select 1", 50), false).unwrap();
+        s.import(&[item("select 1", 40), item("select 3", 5)]).unwrap();
+        let h = s.history().unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].at, h[0].runs), (50, 1));
+    }
+
+    #[test]
+    fn tabs_round_trip() {
+        let mut s = Store::memory().unwrap();
+        let t = SavedTab { title: "a".into(), sql: "select 1".into(), cursor: 3, project: "p".into() };
+        s.save_tabs(&[t.clone(), t], 1).unwrap();
+        let (v, a) = s.tabs().unwrap();
+        assert_eq!((v.len(), a, v[0].cursor), (2, 1, 3));
+    }
+}

@@ -1,0 +1,1082 @@
+//! Application state and the single-threaded update loop. Background tasks run
+//! on tokio and report back through `Msg`; nothing here ever blocks on I/O.
+pub mod action;
+pub mod keys;
+pub mod overlay;
+pub mod state;
+mod work;
+#[cfg(test)]
+mod e2e;
+
+use crate::ai::Ai;
+use crate::bq::client::{FirstPage, Source};
+use crate::bq::Client;
+use crate::bq::types::*;
+use crate::catalog::Catalog;
+use crate::config::Config;
+use crate::editor::{Editor, vim};
+use crate::grid::frame::Frame;
+use crate::grid::sheet::{Kind, Sheet};
+use crate::sql;
+use crate::store::{HistoryItem, SavedTab, Store};
+use crate::ui::theme::Theme;
+use crate::util;
+pub use action::Action;
+use anyhow::Result;
+use overlay::Overlay;
+use ratatui::crossterm::event::Event;
+use ratatui::layout::Rect;
+use state::*;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+pub enum Msg {
+    Input(Event),
+    Projects(Result<Vec<String>>),
+    Datasets(String, Result<Vec<Dataset>>),
+    Tables(String, String, Result<Vec<TableItem>>),
+    Table(TableRef, Result<TableInfo>),
+    Dry { tab: u64, key: u64, offset: usize, res: Result<DryRun> },
+    Started { tab: u64, run: u64, job: JobId },
+    Progress { tab: u64, run: u64, job: Job },
+    First { tab: u64, run: u64, job: JobId, res: Result<FirstPage> },
+    Rows { tab: u64, gen_id: u64, start: u64, res: Result<(Frame, u64)>, last: bool },
+    JobInfo { tab: u64, run: u64, job: Job },
+    Jobs { tab: u64, gen_id: u64, append: bool, res: Result<(Vec<Job>, Option<String>)> },
+    JobDetail { tab: u64, job: Job },
+    Imported(String, Vec<Job>),
+    ImportDone(String, i64),
+    Ghost { tab: u64, version: u64, cur: usize, text: String },
+    Models(Vec<String>),
+    AiText { tab: u64, text: String },
+    AiDone { tab: u64, res: Result<String>, sql: bool },
+    Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
+    ExportProgress(u64, u64),
+    Toast(Tone, String),
+    ExportDone(Result<(std::path::PathBuf, u64)>),
+}
+
+/// Rows in the first response. Small enough to feel instant, larger than any screen.
+pub const FIRST_PAGE: u64 = 500;
+pub const PAGE: u64 = 5_000;
+
+pub struct App {
+    pub cfg: Config,
+    pub theme: Theme,
+    pub store: Store,
+    pub cat: Catalog,
+    pub bq: Client,
+    pub ai: Ai,
+    pub ai_ready: bool,
+    pub ask_ready: bool,
+    pub ai_busy: Option<u64>,
+    rt: tokio::runtime::Handle,
+    tx: Sender<Msg>,
+    pub project: String,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    closed: Vec<SavedTab>,
+    next_id: u64,
+    pub focus: Focus,
+    pub zoom: bool,
+    pub show_explorer: bool,
+    pub show_profile: bool,
+    /// Share of the height given to the editor, in percent.
+    pub split: u16,
+    pub explorer: Explorer,
+    pub overlay: Option<Overlay>,
+    pub toast: Option<Toast>,
+    pub history: Vec<HistoryItem>,
+    /// Distinct trimmed lines from past queries, newest first.
+    hist_lines: Vec<String>,
+    pub exporting: Option<(u64, u64)>,
+    pub hits: Vec<(Rect, Hit)>,
+    pub area: Rect,
+    pub spend_today: i64,
+    pub hist_all: bool,
+    requested: HashSet<TableRef>,
+    imported: HashSet<String>,
+    dry_at: Option<Instant>,
+    ghost_at: Option<Instant>,
+    peek_at: Option<Instant>,
+    save_at: Option<Instant>,
+    detail_at: Option<Instant>,
+    pub frame_no: u64,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(cfg: Config, store: Store, rt: tokio::runtime::Handle, tx: Sender<Msg>) -> Result<Self> {
+        let project = store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default();
+        let theme = Theme::named(&store.get("theme").unwrap_or(cfg.theme.clone()));
+        let ai = Ai::new(&cfg.ai.url);
+        let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), ..Default::default() };
+        for (p, d) in store.cache_prefix::<(String, Vec<Dataset>)>("ds/") {
+            cat.datasets.insert(p, d);
+        }
+        for (p, d, t) in store.cache_prefix::<(String, String, Vec<TableItem>)>("tb/") {
+            cat.tables.insert((p, d), t);
+        }
+        for i in store.cache_prefix::<TableInfo>("ti/") {
+            cat.infos.insert(i.r.clone(), Arc::new(i));
+        }
+        let mut app = Self {
+            theme,
+            store,
+            cat,
+            bq: Client::new()?,
+            ai,
+            ai_ready: false,
+            ask_ready: false,
+            ai_busy: None,
+            rt,
+            tx,
+            project,
+            tabs: vec![],
+            active: 0,
+            closed: vec![],
+            next_id: 1,
+            focus: Focus::Editor,
+            zoom: false,
+            show_explorer: true,
+            show_profile: false,
+            split: 45,
+            explorer: Explorer::default(),
+            overlay: None,
+            toast: None,
+            history: vec![],
+            hist_lines: vec![],
+            exporting: None,
+            hits: vec![],
+            area: Rect::default(),
+            spend_today: 0,
+            hist_all: false,
+            requested: HashSet::new(),
+            imported: HashSet::new(),
+            dry_at: None,
+            ghost_at: None,
+            peek_at: None,
+            save_at: None,
+            detail_at: None,
+            frame_no: 0,
+            quit: false,
+            cfg,
+        };
+        if app.store.get("vim").is_some_and(|v| v == "1") {
+            app.cfg.vim = true;
+        }
+        let (saved, active) = app.store.tabs().unwrap_or_default();
+        for t in saved {
+            app.restore(t);
+        }
+        if app.tabs.is_empty() {
+            app.new_query("", None);
+        }
+        app.active = active.min(app.tabs.len() - 1);
+        app.sync_project();
+        app.reload_history();
+        app.explorer.open.insert(app.project.clone());
+        app.rebuild_nodes();
+        Ok(app)
+    }
+
+    /// Starts background refreshes. Called after the first frame is on screen.
+    pub fn boot(&mut self) {
+        self.fetch_projects();
+        self.open_project(&self.project.clone(), true);
+        if self.cfg.ai.enabled {
+            self.fetch_models();
+        }
+        self.after_input();
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// False only when the active project clearly cannot be used.
+    pub fn known_project(&self) -> bool {
+        self.cat.projects.contains(&self.project) || self.cat.datasets.contains_key(&self.project)
+    }
+
+    // ---- tabs ----------------------------------------------------------
+
+    pub fn tab(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+    pub fn q(&mut self) -> Option<&mut QueryTab> {
+        match &mut self.tabs[self.active].kind {
+            TabKind::Query(q) => Some(q),
+            _ => None,
+        }
+    }
+    fn q_by(&mut self, id: u64) -> Option<&mut QueryTab> {
+        self.tabs.iter_mut().find(|t| t.id == id).and_then(|t| match &mut t.kind {
+            TabKind::Query(q) => Some(&mut **q),
+            _ => None,
+        })
+    }
+    /// The grid on screen, whichever kind of tab holds it.
+    pub fn grid(&mut self) -> Option<&mut Grid> {
+        match &mut self.tabs[self.active].kind {
+            TabKind::Query(q) if !q.show_plan => q.grid.as_mut(),
+            TabKind::Table(t) if t.page == TablePage::Preview => t.grid.as_mut(),
+            TabKind::File(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    fn restore(&mut self, t: SavedTab) {
+        let id = self.id();
+        let mut ed = Editor::new(&t.sql);
+        ed.cur = t.cursor.min(t.sql.len());
+        while !ed.text().is_char_boundary(ed.cur) {
+            ed.cur -= 1;
+        }
+        ed.vim.on = self.cfg.vim;
+        ed.vim.mode = if self.cfg.vim { vim::Mode::Normal } else { vim::Mode::Insert };
+        let named = !t.title.starts_with("query ");
+        let project = if t.project.is_empty() { self.project.clone() } else { t.project };
+        let q = QueryTab { ed, project, named, ..Default::default() };
+        self.tabs.push(Tab { id, title: t.title, kind: TabKind::Query(Box::new(q)) });
+    }
+
+    pub fn new_query(&mut self, sql: &str, title: Option<String>) {
+        let n = (1..).find(|n| !self.tabs.iter().any(|t| t.title == format!("query {n}"))).unwrap();
+        let title = title.unwrap_or_else(|| format!("query {n}"));
+        self.restore(SavedTab { title, sql: sql.into(), cursor: sql.len(), project: self.project.clone() });
+        self.active = self.tabs.len() - 1;
+        self.focus = Focus::Editor;
+        if sql.is_empty()
+            && let Some(q) = self.q()
+        {
+            q.ed.vim.mode = vim::Mode::Insert;
+        }
+        self.zoom = false;
+        self.queue_save();
+    }
+
+    pub fn switch(&mut self, i: usize) {
+        if i < self.tabs.len() && i != self.active {
+            self.active = i;
+            self.sync_project();
+            self.zoom = false;
+            self.focus = match self.tabs[i].kind {
+                TabKind::Query(_) => Focus::Editor,
+                _ => Focus::Results,
+            };
+            self.queue_save();
+        }
+    }
+
+    pub fn close_tab(&mut self) {
+        if let TabKind::Query(q) = &self.tabs[self.active].kind
+            && !q.ed.text().trim().is_empty()
+        {
+            let t = &self.tabs[self.active];
+            self.closed.push(SavedTab { title: t.title.clone(), sql: q.ed.text().into(), cursor: q.ed.cur, project: q.project.clone() });
+        }
+        self.do_cancel();
+        self.tabs.remove(self.active);
+        if self.tabs.is_empty() {
+            self.new_query("", None);
+        }
+        let i = self.active.min(self.tabs.len() - 1);
+        self.active = usize::MAX;
+        self.switch(i);
+    }
+
+    pub fn reopen(&mut self) {
+        if let Some(t) = self.closed.pop() {
+            self.restore(t);
+            self.switch(self.tabs.len() - 1);
+        }
+    }
+
+    /// The active query tab decides which project is billed.
+    fn sync_project(&mut self) {
+        if let Some(p) = self.q().map(|q| q.project.clone())
+            && p != self.project
+            && !p.is_empty()
+        {
+            self.project = p;
+            self.explorer.open.insert(self.project.clone());
+            self.rebuild_nodes();
+            self.open_project(&self.project.clone(), false);
+        }
+    }
+
+    pub fn set_project(&mut self, p: &str) {
+        self.project = p.to_string();
+        if let Some(q) = self.q() {
+            q.project = p.to_string();
+        }
+        self.store.set("project", p);
+        self.explorer.open.insert(p.into());
+        self.explorer.sel = 0;
+        self.open_project(p, true);
+        self.rebuild_nodes();
+        self.toast(Tone::Good, format!("Billing to {p}"));
+        if let TabKind::Jobs(_) = self.tab().kind {
+            self.reload_jobs();
+        }
+        self.queue_save();
+    }
+
+    pub fn open_table(&mut self, r: TableRef, page: TablePage) {
+        let found = self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Table(x) if x.r == r));
+        let i = found.unwrap_or_else(|| {
+            let id = self.id();
+            let t = TableTab { r: r.clone(), page, grid: None, error: None, sel: 0, top: 0, filter: String::new(), filtering: false };
+            self.tabs.push(Tab { id, title: r.table.clone(), kind: TabKind::Table(Box::new(t)) });
+            self.tabs.len() - 1
+        });
+        self.fetch_table(&r, true);
+        self.switch(i);
+        self.focus = Focus::Results;
+        self.set_page(page);
+    }
+
+    pub fn set_page(&mut self, page: TablePage) {
+        let TabKind::Table(t) = &mut self.tab().kind else { return };
+        t.page = page;
+        let r = t.r.clone();
+        if page == TablePage::Preview && t.grid.is_none() && t.error.is_none() {
+            self.fetch_preview(r);
+        }
+    }
+
+    pub fn open_jobs(&mut self) {
+        if let Some(i) = self.tabs.iter().position(|t| matches!(t.kind, TabKind::Jobs(_))) {
+            self.switch(i);
+        } else {
+            let id = self.id();
+            let j = JobsTab {
+                project: self.project.clone(),
+                everyone: false,
+                only: JobFilter::All,
+                jobs: vec![],
+                view: vec![],
+                next: None,
+                loading: false,
+                error: None,
+                gen_id: 0,
+                sel: 0,
+                top: 0,
+                page: 20,
+                filter: String::new(),
+                filtering: false,
+                detail: None,
+                scroll: 0,
+            };
+            self.tabs.push(Tab { id, title: "jobs".into(), kind: TabKind::Jobs(Box::new(j)) });
+            self.switch(self.tabs.len() - 1);
+        }
+        self.focus = Focus::Results;
+        self.reload_jobs();
+    }
+
+    pub fn open_file(&mut self, path: &std::path::Path) -> Result<()> {
+        let f = crate::export::read_file(path)?;
+        let name = path.file_name().map_or("file".into(), |n| n.to_string_lossy().into_owned());
+        let id = self.id();
+        let total = f.len as u64;
+        let g = Grid::new(Sheet::new("data", Kind::Data, Arc::new(f)), None, total, id);
+        self.tabs.push(Tab { id, title: name, kind: TabKind::File(Box::new(g)) });
+        self.switch(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    pub fn save_tabs(&mut self) {
+        let mut active = 0;
+        let mut v = vec![];
+        for (i, t) in self.tabs.iter().enumerate() {
+            if let TabKind::Query(q) = &t.kind {
+                if i <= self.active {
+                    active = v.len();
+                }
+                v.push(SavedTab { title: t.title.clone(), sql: q.ed.text().into(), cursor: q.ed.cur, project: q.project.clone() });
+            }
+        }
+        let _ = self.store.save_tabs(&v, active);
+    }
+
+    fn queue_save(&mut self) {
+        self.save_at.get_or_insert(Instant::now() + Duration::from_millis(1200));
+    }
+
+    pub fn toast(&mut self, tone: Tone, text: impl Into<String>) {
+        let secs = if tone == Tone::Bad { 7 } else { 3 };
+        self.toast = Some(Toast { text: text.into(), tone, until: Instant::now() + Duration::from_secs(secs) });
+    }
+
+    // ---- history -------------------------------------------------------
+
+    pub fn reload_history(&mut self) {
+        let old = std::mem::replace(&mut self.history, self.store.history().unwrap_or_default());
+        // An open picker refers to history by position.
+        if let Some(Overlay::Picker(p)) = &self.overlay
+            && p.kind == overlay::PickKind::History
+        {
+            let (query, chosen) = (p.input.clone(), p.current().map(|i| old[i.id].sql.clone()));
+            self.history_picker("");
+            if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                p.input = query;
+                p.refresh();
+                if let Some(at) = p.view.iter().position(|&v| Some(&self.history[p.items[v].id].sql) == chosen.as_ref()) {
+                    p.sel = at;
+                }
+            }
+        }
+        self.cat.usage.clear();
+        let mut seen = HashSet::new();
+        self.hist_lines.clear();
+        for h in self.history.iter().take(2000).filter(|h| h.error.is_none()) {
+            self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32);
+            for l in h.sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300) {
+                if self.hist_lines.len() < 20_000 && seen.insert(l.to_lowercase()) {
+                    self.hist_lines.push(l.to_string());
+                }
+            }
+        }
+        self.spend_today = self.store.spend_since(util::midnight_ms());
+    }
+
+    /// Instant prediction from past queries: first the whole query, then the line.
+    fn history_ghost(&self, text: &str, stmt_start: usize, cur: usize) -> Option<String> {
+        let typed = text[stmt_start..cur].trim_start();
+        let rest = &text[cur..];
+        if !rest.split('\n').next().unwrap_or("").trim().is_empty() {
+            return None;
+        }
+        if typed.len() >= 8 && rest.trim().is_empty() {
+            for h in self.history.iter().filter(|h| h.error.is_none() && h.sql.len() > typed.len()) {
+                if let Some(i) = prefix_end(&h.sql, typed) {
+                    let g = h.sql[i..].trim_end();
+                    if !g.trim().is_empty() {
+                        return Some(g.to_string());
+                    }
+                }
+            }
+        }
+        let line = text[..cur].rsplit('\n').next().unwrap_or("").trim_start();
+        if line.len() < 5 {
+            return None;
+        }
+        self.hist_lines.iter().find_map(|l| prefix_end(l, line).map(|i| l[i..].to_string()).filter(|g| !g.trim().is_empty()))
+    }
+
+    // ---- reacting to edits ---------------------------------------------
+
+    /// Runs after every input: schedules the dry run and predictions when the
+    /// statement under the cursor changed.
+    fn after_input(&mut self) {
+        let Some(q) = self.q() else { return };
+        let seen = (q.ed.version, q.ed.cur);
+        if seen == q.seen {
+            return;
+        }
+        let edited = seen.0 != q.seen.0;
+        q.seen = seen;
+        let key = dry_key(q);
+        let changed = key != q.dry_key;
+        if changed {
+            q.dry_key = key;
+            q.run_after_dry = false;
+            let empty = q.statement_text().trim().trim_end_matches(';').is_empty();
+            q.dry = if empty { Dry::Idle } else { Dry::Pending };
+            self.dry_at = (!empty).then(|| Instant::now() + Duration::from_millis(280));
+        }
+        if edited {
+            self.queue_save();
+        }
+    }
+
+    /// Recomputes ghost text after typing.
+    pub fn predict(&mut self) {
+        self.ghost_at = None;
+        let Some(q) = self.q() else { return };
+        q.ghost = None;
+        let (stmt, cur) = (q.ed.statement(), q.ed.cur);
+        if q.ed.selection().is_some() || !q.ed.vim.typing() || !q.at_line_end() {
+            return;
+        }
+        let text = q.ed.text().to_string();
+        if let Some(g) = self.history_ghost(&text, stmt.0.min(cur), cur) {
+            self.q().unwrap().ghost = Some((g, true));
+        } else if self.ai_ready && self.cfg.ai.enabled && text[..cur].trim().len() > 5 {
+            self.ghost_at = Some(Instant::now() + Duration::from_millis(self.cfg.ai.debounce_ms));
+        }
+    }
+
+    pub fn suggest(&mut self, manual: bool) {
+        let project = self.project.clone();
+        let Self { tabs, active, cat, .. } = self;
+        let TabKind::Query(q) = &mut tabs[*active].kind else { return };
+        q.popup = None;
+        if !q.ed.vim.typing() || q.ed.selection().is_some() {
+            return;
+        }
+        let Some(c) = sql::complete::complete(q.ed.text(), q.ed.toks(), q.ed.cur, q.ed.statement(), cat, &project, manual) else {
+            return;
+        };
+        let (needs, ds) = (c.needs.clone(), c.needs_tables.clone());
+        // Nothing left to complete once the only match is already typed.
+        let typed = &q.ed.text()[c.range.0..q.ed.cur];
+        let done = c.items.first().is_some_and(|i| i.insert.eq_ignore_ascii_case(typed) || i.label.eq_ignore_ascii_case(typed));
+        if !c.items.is_empty() && (manual || !done) {
+            q.popup = Some(Popup { c, sel: 0, top: 0, touched: false });
+        }
+        for r in needs {
+            self.fetch_table(&r, false);
+        }
+        for (p, d) in ds {
+            self.fetch_tables(&p, &d);
+        }
+    }
+
+    // ---- timers --------------------------------------------------------
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let busy = self.ai_busy.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
+        // Spinners need steady frames; an idle app wakes only for timers.
+        let anim = busy.then(|| Instant::now() + Duration::from_millis(80));
+        [self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
+    }
+
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        let due = |t: &mut Option<Instant>| t.is_some_and(|x| x <= now) && t.take().is_some();
+        if due(&mut self.dry_at) {
+            self.start_dry();
+        }
+        if due(&mut self.ghost_at) {
+            self.start_ghost();
+        }
+        if due(&mut self.peek_at)
+            && let Some(Node::Table(r, ..)) = self.explorer.nodes.get(self.explorer.sel).cloned()
+        {
+            self.fetch_table(&r, false);
+        }
+        if due(&mut self.save_at) {
+            self.save_tabs();
+        }
+        if due(&mut self.detail_at) {
+            self.fetch_job_detail();
+        }
+        if self.toast.as_ref().is_some_and(|t| t.until <= now) {
+            self.toast = None;
+        }
+    }
+
+    // ---- messages ------------------------------------------------------
+
+    pub fn update(&mut self, m: Msg) {
+        match m {
+            Msg::Input(e) => {
+                self.input(e);
+                self.after_input();
+            }
+            Msg::Projects(Ok(mut v)) => {
+                v.sort();
+                self.store.cache_put("projects", &v);
+                self.cat.projects = v;
+                self.explorer.loading.remove("projects");
+                self.rebuild_nodes();
+                // gcloud may still point at a project that was deleted.
+                if self.overlay.is_none() && !self.cat.projects.is_empty() && !self.known_project() {
+                    self.act(Action::Projects);
+                }
+            }
+            Msg::Projects(Err(e)) => {
+                self.explorer.loading.remove("projects");
+                self.toast(Tone::Bad, e.to_string());
+            }
+            Msg::Datasets(p, res) => {
+                self.explorer.loading.remove(&p);
+                match res {
+                    Ok(v) => {
+                        self.explorer.errors.remove(&p);
+                        self.store.cache_put(&format!("ds/{p}"), &(&p, &v));
+                        // Listing tables is free; very large projects load on demand.
+                        let eager = v.len() <= 60;
+                        let ids: Vec<String> = v.iter().map(|d| d.id.clone()).collect();
+                        self.cat.tables.retain(|(tp, td), _| *tp != p || ids.contains(td));
+                        self.cat.datasets.insert(p.clone(), v);
+                        for d in ids {
+                            if eager || self.explorer.open.contains(&format!("{p}.{d}")) {
+                                self.fetch_tables(&p, &d);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.cat.datasets.remove(&p);
+                        self.explorer.errors.insert(p, e.to_string());
+                    }
+                }
+                self.rebuild_nodes();
+            }
+            Msg::Tables(p, d, res) => {
+                let key = format!("{p}.{d}");
+                self.explorer.loading.remove(&key);
+                match res {
+                    Ok(v) => {
+                        self.store.cache_put(&format!("tb/{key}"), &(&p, &d, &v));
+                        self.cat.tables.insert((p, d), v);
+                    }
+                    Err(e) => _ = self.explorer.errors.insert(key, e.to_string()),
+                }
+                self.rebuild_nodes();
+            }
+            Msg::Table(r, res) => {
+                self.requested.remove(&r);
+                match res {
+                    Ok(i) => {
+                        self.store.cache_put(&format!("ti/{}", r.full()), &i);
+                        self.cat.infos.insert(r.clone(), Arc::new(i));
+                        // New columns may belong in the popup that is open now.
+                        let typing = self.focus == Focus::Editor && self.overlay.is_none();
+                        if typing && self.q().is_some_and(|q| q.popup.as_ref().is_some_and(|p| !p.touched) || q.popup.is_none() && q.ed.cur > 0 && q.ed.text()[..q.ed.cur].ends_with('.')) {
+                            self.suggest(false);
+                        }
+                    }
+                    Err(e) => {
+                        for t in &mut self.tabs {
+                            if let TabKind::Table(t) = &mut t.kind
+                                && t.r == r
+                            {
+                                t.error = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Msg::Dry { tab, key, offset, res } => {
+                let Some(q) = self.q_by(tab).filter(|q| q.dry_key == key) else { return };
+                q.dry = match res {
+                    Ok(d) => {
+                        for (n, t) in &d.params {
+                            q.params.entry(n.clone()).or_insert((*t, String::new())).0 = *t;
+                        }
+                        Dry::Ok(Arc::new(d))
+                    }
+                    Err(e) => {
+                        let m = e.to_string();
+                        let stmt = &q.ed.text()[offset.min(q.ed.text().len())..];
+                        let at = sql::error_pos(&m, stmt).map(|p| p + offset);
+                        Dry::Err(m, at)
+                    }
+                };
+                if std::mem::take(&mut q.run_after_dry) && self.tab().id == tab {
+                    self.run(false);
+                }
+            }
+            Msg::Started { tab, run, job } => {
+                let cancel = match self.q_by(tab).filter(|q| q.run_id == run).map(|q| &mut q.state) {
+                    Some(RunState::Running { job: j, cancel, .. }) => {
+                        *j = Some(job.clone());
+                        *cancel
+                    }
+                    _ => false,
+                };
+                if cancel {
+                    self.cancel_run(tab, run, job);
+                }
+            }
+            Msg::Progress { tab, run, job } => {
+                if let Some(RunState::Running { progress, .. }) = self.q_by(tab).filter(|q| q.run_id == run).map(|q| &mut q.state) {
+                    let (d, t) = job.stages.iter().fold((0, 0), |a, s| (a.0 + s.done, a.1 + s.total));
+                    *progress = Some((d, t, job.slot_ms));
+                }
+            }
+            Msg::First { tab, run, job, res } => self.finish_run(tab, run, job, res),
+            Msg::JobInfo { tab, run, job } => {
+                if job.billed > 0 {
+                    let _ = self.store.add_spend(&job.id.id, job.created, job.billed);
+                    self.spend_today = self.store.spend_since(util::midnight_ms());
+                }
+                if let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) {
+                    q.job = Some(job);
+                }
+            }
+            Msg::Rows { tab, gen_id, start, res, last } => {
+                let Some(g) = self.grid_by(tab, gen_id) else { return };
+                match res {
+                    Ok((f, total)) => {
+                        if g.loaded() == start {
+                            g.total = g.total.max(total);
+                            g.sheets[0].append(f);
+                        }
+                        g.loading = !last;
+                        let pending = if last { g.pending.take() } else { None };
+                        if let Some(a) = pending.filter(|_| self.tab().id == tab) {
+                            self.act(a);
+                        }
+                    }
+                    Err(e) => {
+                        g.loading = false;
+                        self.toast(Tone::Bad, format!("Loading rows failed: {e}"));
+                    }
+                }
+            }
+            Msg::Preview { r, res, gen_id } => {
+                let Some(t) = self.tabs.iter_mut().find_map(|t| match &mut t.kind {
+                    TabKind::Table(x) if x.r == r => Some(x),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                match res {
+                    Ok((f, total)) => t.grid = Some(Grid::new(Sheet::new("preview", Kind::Data, Arc::new(f)), Some(Source::Table(r)), total, gen_id)),
+                    Err(e) => t.error = Some(e.to_string()),
+                }
+            }
+            Msg::Jobs { tab, gen_id, append, res } => {
+                let Some(j) = self.tabs.iter_mut().find(|t| t.id == tab).and_then(|t| match &mut t.kind {
+                    TabKind::Jobs(j) if j.gen_id == gen_id => Some(j),
+                    _ => None,
+                }) else {
+                    return;
+                };
+                j.loading = false;
+                match res {
+                    Ok((v, next)) => {
+                        if !append {
+                            j.jobs.clear();
+                        }
+                        j.jobs.extend(v);
+                        j.next = next;
+                        j.error = None;
+                        j.refilter();
+                        self.detail_at = Some(Instant::now());
+                    }
+                    Err(e) => j.error = Some(e.to_string()),
+                }
+            }
+            Msg::JobDetail { tab, job } => {
+                if let Some(TabKind::Jobs(j)) = self.tabs.iter_mut().find(|t| t.id == tab).map(|t| &mut t.kind) {
+                    j.detail = Some(job);
+                }
+            }
+            Msg::Imported(project, jobs) => self.import(&project, jobs),
+            Msg::ImportDone(project, newest) => _ = self.store.set(&format!("imported:{project}"), &newest.to_string()),
+            Msg::Ghost { tab, version, cur, text } => {
+                if let Some(q) = self.q_by(tab)
+                    && q.ed.version == version
+                    && q.ed.cur == cur
+                    && q.ghost.is_none()
+                    && !text.trim().is_empty()
+                {
+                    q.ghost = Some((text, false));
+                }
+            }
+            Msg::Models(m) => {
+                let has = |n: &str| m.iter().any(|x| x == n || x.split(':').next() == Some(n));
+                self.ai_ready = has(&self.cfg.ai.complete_model);
+                self.ask_ready = has(&self.cfg.ai.ask_model);
+                if self.ai_ready {
+                    self.warm_model();
+                }
+            }
+            Msg::AiText { tab, text } => {
+                if let Some(Overlay::Cell { text: t, .. }) = &mut self.overlay
+                    && self.ai_busy == Some(tab)
+                {
+                    t.push_str(&text);
+                }
+            }
+            Msg::AiDone { tab, res, sql } => {
+                self.ai_busy = None;
+                match res {
+                    Ok(s) if sql => {
+                        if let Some(q) = self.q_by(tab) {
+                            let r = q.ed.statement();
+                            // Replaces the statement as one undoable edit.
+                            q.ed.replace(r.0..r.1, &s);
+                            q.popup = None;
+                            q.ghost = None;
+                        }
+                        self.after_input();
+                        self.toast(Tone::Good, "Query ready. Check the dry run before running");
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.toast(Tone::Bad, format!("Local AI: {e}")),
+                }
+            }
+            Msg::ExportProgress(a, b) => self.exporting = Some((a, b)),
+            Msg::ExportDone(res) => {
+                self.exporting = None;
+                match res {
+                    Ok((p, n)) => {
+                        let home = dirs::home_dir().unwrap_or_default();
+                        let shown = p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |r| format!("~/{}", r.display()));
+                        self.toast(Tone::Good, format!("Wrote {} rows to {shown}", util::count(n)));
+                    }
+                    Err(e) => self.toast(Tone::Bad, format!("Export failed: {e}")),
+                }
+            }
+            Msg::Toast(t, s) => self.toast(t, s),
+        }
+    }
+
+    fn grid_by(&mut self, tab: u64, gen_id: u64) -> Option<&mut Grid> {
+        let g = match &mut self.tabs.iter_mut().find(|t| t.id == tab)?.kind {
+            TabKind::Query(q) => q.grid.as_mut()?,
+            TabKind::Table(t) => t.grid.as_mut()?,
+            TabKind::File(g) => g,
+            TabKind::Jobs(_) => return None,
+        };
+        (g.gen_id == gen_id).then_some(g)
+    }
+
+    fn finish_run(&mut self, tab: u64, run: u64, job: JobId, res: Result<FirstPage>) {
+        let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) else { return };
+        let RunState::Running { since, .. } = q.state else { return };
+        q.took = since.elapsed().as_millis() as i64;
+        let mut h = HistoryItem { sql: q.sql.clone(), project: q.project.clone(), at: util::now_ms(), ms: q.took, rows: -1, ..Default::default() };
+        if let Dry::Ok(d) = &q.dry {
+            h.bytes = d.bytes as i64;
+        }
+        match res {
+            Ok(p) => {
+                q.affected = p.affected;
+                h.rows = p.affected.unwrap_or(p.total as i64);
+                q.state = RunState::Done;
+                q.grid = (!p.frame.fields.is_empty())
+                    .then(|| Grid::new(Sheet::new("results", Kind::Data, Arc::new(p.frame)), Some(Source::Job(job.clone())), p.total, run));
+                let ddl = q.grid.is_none();
+                self.fetch_job_info(tab, run, job);
+                self.load_rows(tab, self.cfg.autoload_rows);
+                if ddl {
+                    self.refresh_catalog();
+                }
+            }
+            Err(e) => {
+                let m = e.to_string();
+                h.error = Some(m.clone());
+                q.state = RunState::Failed(m);
+                q.grid = None;
+            }
+        }
+        let _ = self.store.record(&h, false);
+        self.reload_history();
+    }
+
+    /// Adds jobs run outside bqx (web UI, bq CLI) to the searchable history.
+    fn import(&mut self, project: &str, jobs: Vec<Job>) {
+        let mut items = vec![];
+        for j in jobs {
+            if j.billed > 0 {
+                let _ = self.store.add_spend(&j.id.id, j.created, j.billed);
+            }
+            if !j.generated() {
+                items.push(HistoryItem {
+                    ms: j.elapsed(),
+                    sql: j.sql,
+                    project: project.into(),
+                    at: j.created,
+                    bytes: j.bytes,
+                    rows: -1,
+                    error: j.error,
+                    ..Default::default()
+                });
+            }
+        }
+        let _ = self.store.import(&items);
+        self.reload_history();
+    }
+
+    // ---- explorer ------------------------------------------------------
+
+    pub fn rebuild_nodes(&mut self) {
+        let keep = self.explorer.nodes.get(self.explorer.sel).cloned();
+        let e = &mut self.explorer;
+        let mut out = vec![];
+        let mut projects = vec![self.project.clone()];
+        projects.extend(self.cat.projects.iter().chain(&self.cfg.extra_projects).filter(|p| **p != self.project).cloned());
+        projects.dedup();
+        if e.filter.is_empty() {
+            for p in projects.into_iter().filter(|p| !p.is_empty()) {
+                let open = e.open.contains(&p);
+                out.push(Node::Project(p.clone()));
+                if !open {
+                    continue;
+                }
+                if let Some(m) = e.errors.get(&p) {
+                    out.push(Node::Note(m.clone()));
+                }
+                match self.cat.datasets.get(&p) {
+                    Some(v) if v.is_empty() => out.push(Node::Note("no datasets".into())),
+                    Some(v) => {
+                        for d in v {
+                            out.push(Node::Dataset(p.clone(), d.id.clone()));
+                            if !e.open.contains(&format!("{p}.{}", d.id)) {
+                                continue;
+                            }
+                            match self.cat.tables.get(&(p.clone(), d.id.clone())) {
+                                Some(t) if t.is_empty() => out.push(Node::Note("empty".into())),
+                                Some(t) => out.extend(t.iter().map(|t| Node::Table(TableRef::new(&p, &d.id, &t.id), t.kind.clone(), t.partition.clone()))),
+                                None => {}
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        } else {
+            let mut all: Vec<(TableRef, &TableItem)> = self.cat.each_table().collect();
+            // The current project first, then the tables used most.
+            all.sort_by_cached_key(|(r, _)| (r.project != self.project, std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.full()));
+            let names: Vec<String> = all.iter().map(|(r, _)| format!("{}.{}", r.dataset, r.table)).collect();
+            for i in util::Fuzzy::default().rank(&e.filter, names.iter().map(String::as_str)).into_iter().take(500) {
+                let (r, t) = &all[i];
+                out.push(Node::Table(r.clone(), t.kind.clone(), t.partition.clone()));
+            }
+        }
+        e.nodes = out;
+        e.sel = keep.and_then(|k| e.nodes.iter().position(|n| *n == k)).unwrap_or(e.sel).min(e.nodes.len().saturating_sub(1));
+    }
+
+    pub fn toggle_node(&mut self, open: Option<bool>) {
+        let (key, p, d) = match self.explorer.nodes.get(self.explorer.sel).cloned() {
+            Some(Node::Project(p)) => (p.clone(), p, None),
+            Some(Node::Dataset(p, d)) => (format!("{p}.{d}"), p, Some(d)),
+            _ => return,
+        };
+        let want = open.unwrap_or(!self.explorer.open.contains(&key));
+        if !want {
+            self.explorer.open.remove(&key);
+        } else if self.explorer.open.insert(key) {
+            match d {
+                None => self.open_project(&p, false),
+                Some(d) if !self.cat.tables.contains_key(&(p.clone(), d.clone())) => self.fetch_tables(&p, &d),
+                _ => {}
+            }
+        }
+        self.rebuild_nodes();
+    }
+
+    /// Resolves the table name under the editor cursor.
+    pub fn table_at_cursor(&mut self) -> Option<TableRef> {
+        let project = self.project.clone();
+        let q = self.q()?;
+        let c = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project);
+        let cur = q.ed.cur;
+        let word: String = q.ed.toks().iter().filter(|t| t.start <= cur && cur <= t.end).map(|t| t.text(q.ed.text()).replace('`', "")).collect();
+        let tables = c.tables();
+        let rels = c.rels(0..c.toks.len());
+        let by_alias = rels.iter().find(|r| r.alias.eq_ignore_ascii_case(&word)).and_then(|r| match &r.target {
+            sql::scope::Target::Table(t) => Some(t.clone()),
+            _ => None,
+        });
+        by_alias.or_else(|| tables.iter().find(|t| !word.is_empty() && t.full().contains(word.trim_matches('.'))).cloned()).or_else(|| tables.first().cloned())
+    }
+
+    /// Advice from cached schemas: partitioned tables read without a filter.
+    pub fn lint(&self) -> Option<String> {
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
+        let Dry::Ok(d) = &q.dry else { return None };
+        if d.statement != "SELECT" {
+            return None;
+        }
+        let sql = q.statement_text().to_lowercase();
+        d.tables.iter().find_map(|t| {
+            let i = self.cat.infos.get(t)?;
+            let (c, _) = i.partition.as_ref()?;
+            let after = sql.split_once("where").map_or("", |x| x.1);
+            (!after.contains(&c.to_lowercase()) && i.bytes > 0).then(|| format!("{} is partitioned by {c}: filter on it to scan less", t.table))
+        })
+    }
+}
+
+fn tab_busy(t: &Tab) -> bool {
+    match &t.kind {
+        TabKind::Query(q) => matches!(q.state, RunState::Running { .. }) || matches!(q.dry, Dry::Pending) || q.grid.as_ref().is_some_and(|g| g.loading),
+        TabKind::Table(t) => t.grid.as_ref().map_or(t.page == TablePage::Preview && t.error.is_none(), |g| g.loading),
+        TabKind::Jobs(j) => j.loading,
+        TabKind::File(_) => false,
+    }
+}
+
+impl QueryTab {
+    /// Nothing but closing brackets or quotes between the cursor and the end.
+    pub fn at_line_end(&self) -> bool {
+        let l = self.ed.line(self.ed.line_of(self.ed.cur));
+        self.ed.text()[self.ed.cur..l.end].chars().all(|c| ")]'\"` ".contains(c))
+    }
+    /// Selection if any, else the statement under the cursor.
+    pub fn target(&self) -> (usize, usize) {
+        self.ed.selection().map_or_else(|| self.ed.statement(), |r| (r.start, r.end))
+    }
+    pub fn statement_text(&self) -> &str {
+        let (a, b) = self.target();
+        &self.ed.text()[a..b]
+    }
+    pub fn param_list(&self) -> Vec<Param> {
+        let text = self.statement_text();
+        let used: HashSet<String> = sql::lex(text)
+            .iter()
+            .filter(|t| t.kind == sql::Kind::Param && !t.text(text).starts_with("@@"))
+            .map(|t| t.text(text)[1..].to_lowercase())
+            .collect();
+        let mut v: Vec<Param> = self
+            .params
+            .iter()
+            .filter(|(n, _)| used.contains(&n.to_lowercase()))
+            .map(|(n, (ty, v))| Param { name: n.clone(), ty: *ty, value: v.clone() })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+}
+
+pub fn dry_key(q: &QueryTab) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&q.project, q.statement_text()).hash(&mut h);
+    h.finish()
+}
+
+/// Where `typed` ends inside `full`, ignoring case and whitespace differences.
+fn prefix_end(full: &str, typed: &str) -> Option<usize> {
+    let mut f = full.char_indices().peekable();
+    let mut t = typed.chars().peekable();
+    let mut end = 0;
+    while let Some(c) = t.next() {
+        if c.is_whitespace() {
+            while t.peek().is_some_and(|c| c.is_whitespace()) {
+                t.next();
+            }
+            if !f.peek().is_some_and(|(_, c)| c.is_whitespace()) {
+                return None;
+            }
+            while let Some((i, w)) = f.next_if(|(_, c)| c.is_whitespace()) {
+                end = i + w.len_utf8();
+            }
+            continue;
+        }
+        let (i, x) = f.next()?;
+        if !x.eq_ignore_ascii_case(&c) {
+            return None;
+        }
+        end = i + x.len_utf8();
+    }
+    Some(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_matching_ignores_layout() {
+        let q = "SELECT  a\nFROM t WHERE x";
+        assert_eq!(&q[prefix_end(q, "select a from").unwrap()..], " t WHERE x");
+        assert_eq!(&q[prefix_end(q, "select a ").unwrap()..], "FROM t WHERE x");
+        assert_eq!(prefix_end(q, "select b"), None);
+        assert_eq!(prefix_end("ab", "abc"), None);
+    }
+}

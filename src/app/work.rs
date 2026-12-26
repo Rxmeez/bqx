@@ -1,0 +1,577 @@
+//! Everything that leaves the UI thread. Each method spawns a task that sends
+//! a `Msg` when it finishes.
+use super::overlay::{Input, Overlay};
+use super::state::*;
+use super::{App, FIRST_PAGE, Msg, PAGE};
+use crate::ai;
+use crate::bq::client::{RunOpts, Source};
+use crate::bq::types::*;
+use crate::export::{Format, Writer};
+use crate::util;
+use futures::StreamExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+impl App {
+    fn spawn<F>(&self, f: impl FnOnce(std::sync::mpsc::Sender<Msg>) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.rt.spawn(f(self.tx.clone()));
+    }
+
+    pub(super) fn fetch_projects(&mut self) {
+        self.explorer.loading.insert("projects".into());
+        let bq = self.bq.clone();
+        self.spawn(|tx| async move { _ = tx.send(Msg::Projects(bq.projects().await)) });
+    }
+
+    /// Loads a project's datasets, and once per session its recent jobs.
+    pub(super) fn open_project(&mut self, p: &str, history: bool) {
+        if p.is_empty() {
+            return;
+        }
+        if self.explorer.loading.insert(p.into()) {
+            let (bq, p) = (self.bq.clone(), p.to_string());
+            self.spawn(|tx| async move {
+                let r = bq.datasets(&p).await;
+                _ = tx.send(Msg::Datasets(p, r));
+            });
+        }
+        if history && self.imported.insert(p.into()) {
+            let since = self.store.get(&format!("imported:{p}")).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let (bq, p) = (self.bq.clone(), p.to_string());
+            self.spawn(|tx| async move {
+                // Newest first, until enough hand-written queries turned up or
+                // the last import is reached.
+                let (mut page, mut found, mut newest) = (None, 0, since);
+                for _ in 0..12 {
+                    let Ok((jobs, next)) = bq.jobs_since(&p, false, page, 500, since).await else { return };
+                    found += jobs.iter().filter(|j| !j.generated()).count();
+                    newest = jobs.iter().map(|j| j.created).max().unwrap_or(0).max(newest);
+                    _ = tx.send(Msg::Imported(p.clone(), jobs));
+                    page = next;
+                    if page.is_none() || found >= 1000 {
+                        break;
+                    }
+                }
+                _ = tx.send(Msg::ImportDone(p, newest));
+            });
+        }
+    }
+
+    pub(super) fn fetch_tables(&mut self, p: &str, d: &str) {
+        if self.explorer.loading.insert(format!("{p}.{d}")) {
+            let (bq, p, d) = (self.bq.clone(), p.to_string(), d.to_string());
+            self.spawn(|tx| async move {
+                let r = bq.tables(&p, &d).await;
+                _ = tx.send(Msg::Tables(p, d, r));
+            });
+        }
+    }
+
+    pub(super) fn refresh_catalog(&mut self) {
+        self.cat.infos.clear();
+        let p = self.project.clone();
+        self.open_project(&p, false);
+    }
+
+    /// Fetches a schema unless it is cached; `force` refreshes it anyway.
+    pub fn fetch_table(&mut self, r: &TableRef, force: bool) {
+        if (!force && self.cat.infos.contains_key(r)) || !self.requested.insert(r.clone()) {
+            return;
+        }
+        let (bq, r) = (self.bq.clone(), r.clone());
+        self.spawn(|tx| async move {
+            let i = bq.table(&r).await;
+            _ = tx.send(Msg::Table(r, i));
+        });
+    }
+
+    pub(super) fn fetch_preview(&mut self, r: TableRef) {
+        let gen_id = self.id();
+        let bq = self.bq.clone();
+        let known = self.cat.infos.get(&r).cloned();
+        self.spawn(|tx| async move {
+            let res = async {
+                let i = match known {
+                    Some(i) => i,
+                    None => Arc::new(bq.table(&r).await?),
+                };
+                if !i.previewable() {
+                    anyhow::bail!("{} cannot be previewed for free. Press s to query it instead", i.kind.to_lowercase().replace('_', " "));
+                }
+                bq.rows(&Source::Table(r.clone()), &Arc::new(i.fields.clone()), 0, 200).await
+            }
+            .await;
+            _ = tx.send(Msg::Preview { r, res, gen_id });
+        });
+    }
+
+    fn opts(&self, params: Vec<Param>) -> RunOpts {
+        let gb = self.cfg.max_gb_billed;
+        RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then(|| (gb * (1u64 << 30) as f64) as u64) }
+    }
+
+    pub(super) fn start_dry(&mut self) {
+        let tab = self.tab().id;
+        let Some(q) = self.q() else { return };
+        let (key, project) = (q.dry_key, q.project.clone());
+        let (offset, end) = q.target();
+        let text = q.ed.text()[offset..end].to_string();
+        let params: Vec<Param> = q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect();
+        let (bq, o) = (self.bq.clone(), self.opts(params));
+        self.spawn(|tx| async move {
+            let res = bq.dry_run(&project, &text, &o).await;
+            _ = tx.send(Msg::Dry { tab, key, offset, res });
+        });
+        // Schemas of the tables in use power completion and lint.
+        let project = self.project.clone();
+        let Some(q) = self.q() else { return };
+        for t in crate::sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project).tables() {
+            let real = self.cat.tables.get(&(t.project.clone(), t.dataset.clone())).is_some_and(|v| v.iter().any(|x| x.id == t.table));
+            if real {
+                self.fetch_table(&t, false);
+            }
+        }
+    }
+
+    // ---- running -------------------------------------------------------
+
+    /// Runs the current statement once its dry run has passed: parameters are
+    /// filled in and expensive queries are confirmed first.
+    pub fn run(&mut self, forced: bool) {
+        let (usd, limit) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd);
+        let remembered = |s: &crate::store::Store, n: &str| s.get(&format!("param/{n}")).unwrap_or_default();
+        let Some(q) = self.q() else { return };
+        if matches!(q.state, RunState::Running { .. }) {
+            return self.toast(Tone::Info, "Already running. Ctrl+X in results cancels it");
+        }
+        if q.statement_text().trim().trim_end_matches(';').is_empty() {
+            return self.toast(Tone::Info, "Nothing to run");
+        }
+        q.popup = None;
+        q.ghost = None;
+        match q.dry.clone() {
+            Dry::Ok(d) => {
+                // Always offer the values: changing one is the usual reason to rerun.
+                let ready = std::mem::take(&mut q.params_ok);
+                if !forced && !ready && !q.param_list().is_empty() {
+                    let all = q.param_list();
+                    let items = all
+                        .into_iter()
+                        .map(|p| {
+                            let v = if p.value.is_empty() { remembered(&self.store, &p.name) } else { p.value.clone() };
+                            (p, Input::new(v))
+                        })
+                        .collect();
+                    self.overlay = Some(Overlay::Params { items, sel: 0 });
+                    return;
+                }
+                let cost = util::cost(d.bytes, usd);
+                if !forced && cost > limit {
+                    let mut body = vec![format!("Scans {} for about {}.", util::bytes(d.bytes), util::usd(cost))];
+                    body.extend(self.lint());
+                    self.overlay = Some(Overlay::Confirm { title: "Run this query?".into(), body, yes: super::Action::ForceRun });
+                    return;
+                }
+                self.launch();
+            }
+            // Show the problem; a second press runs it regardless.
+            Dry::Err(m, _) => match &q.state {
+                RunState::Failed(p) if *p == m => self.launch(),
+                _ => {
+                    q.state = RunState::Failed(m);
+                    q.grid = None;
+                    q.job = None;
+                }
+            },
+            Dry::Idle | Dry::Pending => {
+                q.run_after_dry = true;
+                q.dry = Dry::Pending;
+                self.dry_at = None;
+                self.start_dry();
+            }
+        }
+    }
+
+    fn launch(&mut self) {
+        let run = self.id();
+        let tab = self.tab().id;
+        let Some(q) = self.q() else { return };
+        q.run_id = run;
+        q.sql = q.statement_text().to_string();
+        q.state = RunState::Running { since: Instant::now(), job: None, cancel: false, progress: None };
+        q.grid = None;
+        q.job = None;
+        q.affected = None;
+        q.show_plan = false;
+        let (sql, project, params) = (q.sql.clone(), q.project.clone(), q.param_list());
+        let (bq, o) = (self.bq.clone(), self.opts(params));
+        self.zoom = false;
+        self.spawn(|tx| async move {
+            let s = match bq.start(&project, &sql, &o, FIRST_PAGE).await {
+                Ok(s) => s,
+                Err(e) => {
+                    _ = tx.send(Msg::First { tab, run, job: JobId::default(), res: Err(e) });
+                    return;
+                }
+            };
+            let job = s.job;
+            if let Some(p) = s.first {
+                _ = tx.send(Msg::First { tab, run, job, res: Ok(p) });
+                return;
+            }
+            _ = tx.send(Msg::Started { tab, run, job: job.clone() });
+            let waited = job.clone();
+            let wait = bq.wait(&waited, FIRST_PAGE);
+            tokio::pin!(wait);
+            let mut every = tokio::time::interval(Duration::from_millis(1200));
+            loop {
+                tokio::select! {
+                    res = &mut wait => {
+                        _ = tx.send(Msg::First { tab, run, job, res });
+                        return;
+                    }
+                    _ = every.tick() => {
+                        let (bq, tx, id) = (bq.clone(), tx.clone(), job.clone());
+                        tokio::spawn(async move {
+                            if let Ok(j) = bq.job(&id).await {
+                                _ = tx.send(Msg::Progress { tab, run, job: j });
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn do_cancel(&mut self) {
+        let tab = self.tab().id;
+        let Some(q) = self.q() else { return };
+        let run = q.run_id;
+        if let RunState::Running { job, cancel, .. } = &mut q.state {
+            *cancel = true;
+            if let Some(j) = job.clone() {
+                self.cancel_run(tab, run, j);
+            }
+        }
+    }
+
+    /// BigQuery can take 20 seconds to stop a job. The tab is free as soon as
+    /// the request is accepted; `finish_run` ignores the late reply. Statements
+    /// that write may still commit, so those wait for the real outcome.
+    pub(super) fn cancel_run(&mut self, tab: u64, run: u64, job: JobId) {
+        let reads = self.q_by(tab).is_some_and(|q| matches!(&q.dry, Dry::Ok(d) if d.statement == "SELECT") && q.statement_text() == q.sql);
+        if !reads {
+            return self.send_cancel(job);
+        }
+        let bq = self.bq.clone();
+        self.spawn(|tx| async move {
+            _ = match bq.cancel(&job).await {
+                Ok(()) => tx.send(Msg::First { tab, run, job, res: Err(anyhow::anyhow!("Query was cancelled")) }),
+                Err(e) => tx.send(Msg::Toast(Tone::Bad, e.to_string())),
+            };
+        });
+    }
+
+    pub fn send_cancel(&self, j: JobId) {
+        let bq = self.bq.clone();
+        self.spawn(|tx| async move {
+            _ = match bq.cancel(&j).await {
+                Ok(()) => tx.send(Msg::Toast(Tone::Info, "Cancel requested".into())),
+                Err(e) => tx.send(Msg::Toast(Tone::Bad, e.to_string())),
+            };
+        });
+    }
+
+    pub(super) fn fetch_job_info(&self, tab: u64, run: u64, job: JobId) {
+        let bq = self.bq.clone();
+        self.spawn(|tx| async move {
+            if let Ok(job) = bq.job(&job).await {
+                _ = tx.send(Msg::JobInfo { tab, run, job });
+            }
+        });
+    }
+
+    /// Extends the root sheet of a tab's grid up to `upto` rows, fetching
+    /// several pages at once and delivering them in order.
+    pub fn load_rows(&mut self, tab: u64, upto: u64) {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
+        let g = match &mut t.kind {
+            TabKind::Query(q) => q.grid.as_mut(),
+            TabKind::Table(t) => t.grid.as_mut(),
+            _ => None,
+        };
+        let Some(g) = g else { return };
+        let (from, to) = (g.loaded(), g.total.min(upto));
+        let Some(src) = g.source.clone().filter(|_| !g.loading && from < to) else { return };
+        g.loading = true;
+        let (gen_id, fields, bq) = (g.gen_id, g.fields.clone(), self.bq.clone());
+        self.spawn(|tx| async move {
+            let mut s = pages(bq, src, fields, from, to);
+            while let Some((start, res)) = s.next().await {
+                let (bad, last) = (res.is_err(), start + PAGE >= to);
+                if tx.send(Msg::Rows { tab, gen_id, start, res, last }).is_err() || bad {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Loads another batch when the cursor nears the end of what is loaded.
+    pub fn maybe_more(&mut self) {
+        let step = self.cfg.autoload_rows.max(PAGE);
+        let id = self.tab().id;
+        let Some(g) = self.grid() else { return };
+        let near = g.sheets.len() == 1 && g.sheets[0].row + 500 >= g.sheets[0].rows.len();
+        if near && !g.loading && !g.complete() {
+            let n = g.loaded() + step;
+            self.load_rows(id, n);
+        }
+    }
+
+    // ---- jobs ----------------------------------------------------------
+
+    pub fn reload_jobs(&mut self) {
+        self.jobs_page(false);
+    }
+
+    pub fn jobs_page(&mut self, append: bool) {
+        let gen_id = self.id();
+        let project = self.project.clone();
+        let bq = self.bq.clone();
+        let tab = self.tab().id;
+        let TabKind::Jobs(j) = &mut self.tab().kind else { return };
+        if append && (j.loading || j.next.is_none()) {
+            return;
+        }
+        if j.project != project {
+            j.jobs.clear();
+            j.refilter();
+        }
+        j.project = project.clone();
+        j.gen_id = gen_id;
+        j.loading = true;
+        let (all, page) = (j.everyone, if append { j.next.clone() } else { None });
+        self.spawn(|tx| async move {
+            let res = bq.jobs(&project, all, page, 200).await;
+            _ = tx.send(Msg::Jobs { tab, gen_id, append, res });
+        });
+    }
+
+    pub(super) fn fetch_job_detail(&mut self) {
+        let bq = self.bq.clone();
+        let tab = self.tab().id;
+        let TabKind::Jobs(j) = &mut self.tab().kind else { return };
+        let Some(id) = j.current().map(|c| c.id.clone()) else { return };
+        if j.detail.as_ref().is_some_and(|d| d.id == id) {
+            return;
+        }
+        self.spawn(|tx| async move {
+            if let Ok(job) = bq.job(&id).await {
+                _ = tx.send(Msg::JobDetail { tab, job });
+            }
+        });
+    }
+
+    // ---- export --------------------------------------------------------
+
+    /// `all` streams the full result from BigQuery (free) without holding it in
+    /// memory; otherwise the current view is written exactly as shown.
+    pub fn export(&mut self, format: Format, all: bool, path: PathBuf) {
+        let bq = self.bq.clone();
+        let Some(g) = self.grid() else { return };
+        let (src, fields, total) = (g.source.clone(), g.fields.clone(), g.total);
+        if let (true, Some(src)) = (all, src) {
+            self.exporting = Some((0, total));
+            self.spawn(|tx| async move {
+                let res = async {
+                    let mut w = Writer::create(&path, format, &fields)?;
+                    let mut n = 0;
+                    let mut s = pages(bq, src, fields, 0, total);
+                    while let Some((_, r)) = s.next().await {
+                        let (f, _) = r?;
+                        n += f.len as u64;
+                        w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
+                        _ = tx.send(Msg::ExportProgress(n, total));
+                    }
+                    w.finish()?;
+                    anyhow::Ok((path, n))
+                }
+                .await;
+                _ = tx.send(Msg::ExportDone(res));
+            });
+            return;
+        }
+        let s = g.top();
+        let (frame, cols, rows) = (s.frame.clone(), s.visible_src(), s.targets());
+        self.exporting = Some((0, rows.len() as u64));
+        let tx = self.tx.clone();
+        self.rt.spawn_blocking(move || {
+            let f = frame.take(&cols, &rows);
+            let res = crate::export::write_file(&path, format, &f).map(|()| (path, f.len as u64));
+            _ = tx.send(Msg::ExportDone(res));
+        });
+    }
+
+    // ---- local AI ------------------------------------------------------
+
+    pub(super) fn fetch_models(&self) {
+        let ai = self.ai.clone();
+        self.spawn(|tx| async move {
+            if let Ok(m) = ai.models().await {
+                _ = tx.send(Msg::Models(m));
+            }
+        });
+    }
+
+    pub(super) fn warm_model(&self) {
+        let (ai, m) = (self.ai.clone(), self.cfg.ai.complete_model.clone());
+        self.spawn(|_| async move { ai.warm(&m).await });
+    }
+
+    /// Schemas of the given tables as compact comments for the model.
+    fn schema_notes(&self, tables: &[TableRef]) -> String {
+        let mut s = String::new();
+        for t in tables.iter().take(8) {
+            if let Some(i) = self.cat.infos.get(t) {
+                let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
+                s += &format!("-- {} ({})", t.sql(&self.project), cols.join(", "));
+                if let Some((c, _)) = &i.partition {
+                    s += &format!(" partitioned by {c}");
+                }
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    pub(super) fn start_ghost(&mut self) {
+        let project = self.project.clone();
+        let tab = self.tab().id;
+        let Some(q) = self.q() else { return };
+        let (version, cur, text) = (q.ed.version, q.ed.cur, q.ed.text().to_string());
+        let (a, b) = q.ed.statement();
+        let (a, b) = (a.min(cur), b.max(cur));
+        let tables = crate::sql::scope::Ctx::new(&text, q.ed.toks(), (a, b), &project).tables();
+        let mut prefix = self.schema_notes(&tables);
+        // Past queries on the same tables teach the model this user's habits.
+        let like = |h: &&crate::store::HistoryItem| h.error.is_none() && h.sql.len() < 1500 && tables.iter().any(|t| h.sql.contains(&t.table));
+        for h in self.history.iter().filter(like).take(2) {
+            prefix += &format!("{}\n;\n", h.sql.trim_end_matches(';'));
+        }
+        prefix += &text[a..cur];
+        let suffix = text[cur..b].to_string();
+        let (ai, m) = (self.ai.clone(), self.cfg.ai.complete_model.clone());
+        self.spawn(|tx| async move {
+            if let Ok(text) = ai.complete(&m, &prefix, &suffix).await {
+                _ = tx.send(Msg::Ghost { tab, version, cur, text });
+            }
+        });
+    }
+
+    /// Writes (or repairs) a query with the local model. The draft is dry-run
+    /// once and any error is fed back, so most answers arrive already valid.
+    pub fn ask(&mut self, request: &str) {
+        if !self.need_ai() {
+            return;
+        }
+        let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2).map(|w| w.trim_end_matches('s').to_string()).collect();
+        let project = self.project.clone();
+        let tab = self.tab().id;
+        let mut tables = vec![];
+        let mut current = String::new();
+        if let Some(q) = self.q() {
+            current = q.statement_text().trim().to_string();
+            tables = crate::sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project).tables();
+        }
+        // Rank the project's tables by name overlap with the request, then use.
+        let mut ranked: Vec<(u32, TableRef)> = self
+            .cat
+            .each_table()
+            .filter(|(r, _)| r.project == project && !tables.contains(r))
+            .map(|(r, _)| {
+                let n = format!("{} {}", r.dataset, r.table).to_lowercase();
+                let hits = words.iter().filter(|w| n.contains(w.as_str())).count() as u32;
+                (hits * 100 + self.cat.usage.get(&r).copied().unwrap_or(0).min(50), r)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+        tables.extend(ranked.into_iter().take(6).map(|x| x.1));
+        let mut user = String::from("Tables:\n");
+        let missing: Vec<TableRef> = tables.iter().filter(|t| !self.cat.infos.contains_key(t)).cloned().collect();
+        let known = self.schema_notes(&tables);
+        if !current.is_empty() {
+            user = format!("Current query:\n```sql\n{current}\n```\n\n{user}");
+        }
+        self.ai_busy = Some(tab);
+        let (ai, bq, m, o) = (self.ai.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
+        let request = request.to_string();
+        self.spawn(|tx| async move {
+            let mut notes = known;
+            for t in missing {
+                if let Ok(i) = bq.table(&t).await {
+                    let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
+                    notes += &format!("-- {} ({})\n", t.sql(&project), cols.join(", "));
+                    _ = tx.send(Msg::Table(t, Ok(i)));
+                }
+            }
+            let user = format!("{user}{notes}\nRequest: {request}");
+            let res = async {
+                let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, |_| {}).await?);
+                if let Err(e) = bq.dry_run(&project, &sql, &o).await {
+                    let retry = format!("{user}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {e}\nReply with the corrected query.");
+                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &retry, |_| {}).await?);
+                }
+                anyhow::Ok(crate::sql::format::format(&sql).trim_end().to_string())
+            }
+            .await;
+            _ = tx.send(Msg::AiDone { tab, res, sql: true });
+        });
+    }
+
+    fn need_ai(&mut self) -> bool {
+        if self.ai_busy.is_some() {
+            self.toast(Tone::Info, "The local model is still working");
+            return false;
+        }
+        if !self.ask_ready {
+            let m = self.cfg.ai.ask_model.clone();
+            self.toast(Tone::Bad, format!("Needs Ollama running with {m}: ollama pull {m}"));
+        }
+        self.ask_ready
+    }
+
+    pub fn explain(&mut self) {
+        if !self.need_ai() {
+            return;
+        }
+        let tab = self.tab().id;
+        let Some(q) = self.q() else { return };
+        let user = format!("Explain what this BigQuery query does in at most 8 short lines, then list any correctness or cost risks.\n\n{}", q.statement_text());
+        self.overlay = Some(Overlay::Cell { title: "Explain".into(), text: String::new(), sql: false, top: 0 });
+        self.ai_busy = Some(tab);
+        let (ai, m) = (self.ai.clone(), self.cfg.ai.ask_model.clone());
+        self.spawn(|tx| async move {
+            let t = tx.clone();
+            let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, |s| _ = t.send(Msg::AiText { tab, text: s.into() })).await;
+            _ = tx.send(Msg::AiDone { tab, res, sql: false });
+        });
+    }
+}
+
+type Page = (u64, anyhow::Result<(crate::grid::frame::Frame, u64)>);
+
+/// Ordered stream of row pages, four requests in flight.
+fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
+    let starts: Vec<u64> = (from..to).step_by(PAGE as usize).collect();
+    futures::stream::iter(starts)
+        .map(move |s| {
+            let (bq, src, fields) = (bq.clone(), src.clone(), fields.clone());
+            async move { (s, bq.rows(&src, &fields, s, PAGE.min(to - s)).await) }
+        })
+        .buffered(4)
+        .boxed()
+}
