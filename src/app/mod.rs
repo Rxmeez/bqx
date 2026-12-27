@@ -414,6 +414,21 @@ impl App {
         }
     }
 
+    /// Starts in a project. Queries written for another one stay there: a tab
+    /// of this project comes to the front, else an empty one.
+    pub fn open_in(&mut self, p: &str) {
+        let mine = |t: &Tab| matches!(&t.kind, TabKind::Query(q) if q.project == p);
+        let empty = |t: &Tab| matches!(&t.kind, TabKind::Query(q) if q.ed.text().trim().is_empty());
+        if !mine(&self.tabs[self.active]) {
+            match self.tabs.iter().rposition(mine).or_else(|| self.tabs.iter().rposition(empty)) {
+                Some(i) => self.active = i,
+                None => self.new_query("", None),
+            }
+        }
+        self.set_project(p);
+        self.toast = None;
+    }
+
     pub fn set_project(&mut self, p: &str) {
         self.project = p.to_string();
         if let Some(q) = self.q() {
@@ -771,6 +786,9 @@ impl App {
                 // gcloud may still point at a project that was deleted.
                 if self.overlay.is_none() && !self.cat.projects.is_empty() && !self.known_project() {
                     self.act(Action::Projects);
+                    if !self.project.is_empty() {
+                        self.toast(Tone::Warn, format!("Your account does not list a project {}. Choose one here", self.project));
+                    }
                 }
             }
             Msg::Projects(Err(e)) => {

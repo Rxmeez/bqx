@@ -2080,3 +2080,32 @@ fn a_missing_cost_is_left_out() {
     assert_eq!(r.app.notices.pop().unwrap().1, "1 row · 30.0s");
     assert!(r.app.ended.is_empty());
 }
+
+#[test]
+fn starting_in_a_project_leaves_other_queries_alone() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select * from shop.orders");
+    let at = |r: &mut Rig| (r.app.project.clone(), r.app.q().unwrap().project.clone(), r.text());
+    r.app.open_in("other");
+    assert_eq!(at(&mut r), ("other".into(), "other".into(), String::new()));
+    assert!(r.screen().contains("◆ other"));
+    // The query of the first project still belongs there, and is found again.
+    r.app.open_in("p");
+    assert_eq!(at(&mut r), ("p".into(), "p".into(), "select * from shop.orders".into()));
+    r.app.open_in("other");
+    assert_eq!((r.app.tabs.len(), r.app.project.as_str()), (2, "other"));
+    // An empty tab is taken over rather than adding one more.
+    r.app.open_in("third");
+    assert_eq!((r.app.tabs.len(), r.app.q().unwrap().project.as_str()), (2, "third"));
+}
+
+#[test]
+fn a_mistyped_project_is_explained() {
+    let mut r = Rig::new(140, 40);
+    r.app.open_in("my-porject");
+    r.app.update(Msg::Projects(Ok(vec!["my-project".into(), "p".into()])));
+    let s = r.screen();
+    assert!(s.contains("does not list a project my-porject") && s.contains("Switch project"), "{s}");
+    r.typed("my-pro\n");
+    assert_eq!(r.app.project, "my-project");
+}

@@ -11,6 +11,7 @@ mod notify;
 mod sql;
 mod store;
 mod ui;
+mod update;
 mod util;
 mod values;
 
@@ -27,8 +28,9 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "bqx: a BigQuery terminal client
 
 Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql]
+       bqx update    install the latest version from the main branch
 
-  -p, --project <id>   start in this project
+  -p, --project=<id>   open in this Google Cloud project
       --config         write a default config file and print its path
   -h, --help           show this help
   -V, --version        show the version and the commit it was built from
@@ -41,9 +43,9 @@ struct Args {
     file: Option<std::path::PathBuf>,
 }
 
-fn args() -> Result<Option<Args>> {
+fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
     let mut a = Args { project: None, file: None };
-    let mut it = std::env::args().skip(1);
+    let project = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty() && !v.starts_with('-')).map(String::from).ok_or_else(|| anyhow::anyhow!("--project needs a project id, as in --project=my-project"));
     while let Some(s) = it.next() {
         match s.as_str() {
             "-h" | "--help" => {
@@ -54,11 +56,16 @@ fn args() -> Result<Option<Args>> {
                 println!("bqx {}", env!("BQX_VERSION"));
                 return Ok(None);
             }
+            "update" => {
+                update::run()?;
+                return Ok(None);
+            }
             "--config" => {
                 println!("{}", config::Config::write_default()?.display());
                 return Ok(None);
             }
-            "-p" | "--project" => a.project = Some(it.next().ok_or_else(|| anyhow::anyhow!("--project needs a value"))?),
+            "-p" | "--project" => a.project = Some(project(it.next().as_deref())?),
+            s if s.starts_with("--project=") || s.starts_with("-p=") => a.project = Some(project(s.split_once('=').map(|x| x.1))?),
             s if s.starts_with('-') => anyhow::bail!("Unknown option {s}\n\n{USAGE}"),
             s => a.file = Some(s.into()),
         }
@@ -67,7 +74,7 @@ fn args() -> Result<Option<Args>> {
 }
 
 fn main() -> Result<()> {
-    let Some(args) = args()? else { return Ok(()) };
+    let Some(args) = args(std::env::args().skip(1))? else { return Ok(()) };
     let cfg = config::Config::load()?;
     let store = store::Store::open(&config::data_dir())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
@@ -75,8 +82,7 @@ fn main() -> Result<()> {
     let mut app = App::new(cfg, store, rt.handle().clone(), tx.clone())?;
     app.use_config_file(config::config_path());
     if let Some(p) = &args.project {
-        app.set_project(p);
-        app.toast = None;
+        app.open_in(p);
     }
     if let Some(f) = &args.file {
         if f.extension().is_some_and(|e| e == "sql") {
@@ -188,4 +194,22 @@ fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     execute!(stdout(), terminal::EndSynchronizedUpdate)?;
     stdout().flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::args;
+
+    #[test]
+    fn a_project_can_be_given_in_every_usual_way() {
+        let of = |s: &str| args(s.split_whitespace().map(String::from));
+        for s in ["--project=my-project", "--project my-project", "-p my-project", "-p=my-project"] {
+            assert_eq!(of(s).unwrap().unwrap().project.as_deref(), Some("my-project"), "{s}");
+        }
+        let a = of("--project=my-project data.csv").unwrap().unwrap();
+        assert!(a.project.is_some() && a.file.is_some());
+        for s in ["--project=", "--project", "-p --config", "--projects=x"] {
+            assert!(of(s).is_err(), "{s}");
+        }
+    }
 }

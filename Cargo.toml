@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A fast, beautiful BigQuery TUI for power users"
 license = "MIT"
+repository = "https://github.com/Rxmeez/bqx"
 default-run = "bqx"
 
 [dependencies]

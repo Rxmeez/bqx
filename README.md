@@ -5,13 +5,46 @@ view, find any query you have run, and slice results without leaving the keyboar
 
 ## Install
 
+On a Mac you need four things once. Skip what you have.
+
+```sh
+xcode-select --install                                            # C compiler and git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # Rust; open a new terminal afterwards
+brew install gh && brew install --cask gcloud-cli                 # GitHub and Google Cloud, with https://brew.sh
+gh auth login && gh auth setup-git                                # this repository is private
+```
+
+Then sign in to Google Cloud, install and start:
+
 ```sh
 gcloud auth application-default login
-cargo install --path .
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git https://github.com/Rxmeez/bqx
 bqx
 ```
 
-`bqx -p my-project` starts in a project. `bqx data.parquet` opens a local CSV, TSV
+The first build takes a few minutes. bqx ends up in `~/.cargo/bin`. If it is not found, open a new
+terminal, or add that directory to your `PATH`.
+
+Settings, open tabs and saved queries stay on each machine. To take your settings along, copy
+`~/.config/bqx/config.toml`. Your recent queries come back by themselves, as bqx reads them from
+BigQuery's job history.
+
+### Update
+
+```sh
+bqx update
+```
+
+This looks for a new commit on `main`, builds it and replaces the installed version. When there is
+none it says so and does nothing. If the build fails, the version you have stays. bqx never looks for
+updates by itself.
+
+From a clone, `git pull && cargo install --locked --path .` does the same.
+
+### Options
+
+`bqx --project=my-project` (or `-p my-project`) opens in that Google Cloud project: at a tab you have
+there, or a new one. Tabs of other projects stay as they are. `bqx data.parquet` opens a local CSV, TSV
 or Parquet file in the same grid. For AI features, run [Ollama](https://ollama.com):
 
 ```sh

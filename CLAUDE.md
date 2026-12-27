@@ -43,6 +43,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/sql/` | GoogleSQL lexer, scopes, completion, formatter |
 | `src/editor/` | text editor and vim mode |
 | `src/grid/` | columnar frames, sheets, frequency, group, describe |
+| `src/update.rs` | `bqx update`: installs the latest commit of `main` with cargo |
 | `src/notify.rs` | desktop notifications: through the terminal, else the system |
 | `src/ui/running.rs` | what a running query is doing: wave, stages, usual time |
 | `src/ui/fx.rs` | short fades (`App::show`): price, new rows, comparison sides, copies |
@@ -88,6 +89,7 @@ and leave the code simpler than you found it. Keep this file true.
 - To watch a long query for free: `cross join` two `unnest(generate_array(..))` of 100,000 rows. Give every test run a fresh `BQX_HOME`, or its tab comes back in normal mode.
 - Notifications go through `App::tell`, never to someone who is looking. Not every terminal reports the focus (`App::focused` is `None`); then ten seconds without input count as away. Text in an escape sequence goes through `notify::clean`.
 - AI work is one `App::ai_work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model.
+- `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
 
