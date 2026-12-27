@@ -357,6 +357,10 @@ fn perf() {
         _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
     });
     r.app.grid().unwrap().sheets.pop();
+    let tab = r.app.tab().id;
+    r.app.theme = crate::ui::theme::Theme::full("midnight");
+    r.app.show(What::Rows(tab));
+    time("frame, rows arriving", 50, || _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap());
     time("filter 1M rows and undo", 3, || r.typed("=u"));
 }
 
@@ -1783,7 +1787,7 @@ fn settings_are_changed_in_the_app_and_kept_in_the_file() {
     r.typed("lj ");
     assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.vim), ("mocha", true));
     assert!(r.app.q().unwrap().ed.vim.on);
-    r.typed("jj\n");
+    r.typed("jjj\n");
     r.ctrl('u');
     r.typed("abc\n");
     assert!(r.screen().contains("A number, 0 or more"));
@@ -1872,4 +1876,93 @@ fn a_draft_shows_what_it_is_doing() {
     r.app.update(Msg::AiDone { id, res: Ok("select town".into()), sql: true, bad: false, note: Default::default() });
     assert!(r.app.ai_work.is_none());
     assert_eq!(r.text(), "select 1");
+}
+
+impl Rig {
+    /// The background or text colour of a cell, by what is written there.
+    fn colour(&mut self, text: &str, bg: bool) -> ratatui::style::Color {
+        let s = self.screen();
+        let (y, l) = s.lines().enumerate().find(|l| l.1.contains(text)).unwrap_or_else(|| panic!("no {text:?} in\n{s}"));
+        let x = l[..l.find(text).unwrap()].chars().count();
+        let c = &self.term.backend().buffer()[(x as u16, y as u16)];
+        if bg { c.bg } else { c.fg }
+    }
+    fn in_colour(mut self) -> Self {
+        self.app.theme = crate::ui::theme::Theme::full("midnight");
+        self
+    }
+    /// Lets effects run out.
+    fn rest(&mut self) {
+        std::thread::sleep(Duration::from_millis(210));
+        self.app.tick();
+        assert!(!self.app.fx.running());
+    }
+}
+
+#[test]
+fn a_changed_price_fades_and_a_key_ends_it() {
+    let mut r = Rig::new(140, 40).in_colour();
+    let t = r.app.theme.clone();
+    r.typed("select * from shop.orders");
+    r.dry(1 << 20, vec![]);
+    assert_eq!(r.colour(" <$0.001 ", true), t.good);
+    r.typed(" ");
+    r.dry(1 << 40, vec![]);
+    let c = r.colour(" $6.25 ", true);
+    assert!(c != t.bad, "it starts from the last colour");
+    assert!(r.app.next_deadline().unwrap() <= Instant::now() + Duration::from_millis(20));
+    r.typed(" ");
+    r.dry(1 << 40, vec![]);
+    assert_eq!(r.colour(" $6.25 ", true), t.bad);
+    // Left alone it ends by itself, and nothing keeps the app awake.
+    r.dry(1, vec![]);
+    r.screen();
+    assert!(r.app.fx.running());
+    r.rest();
+    assert_eq!(r.colour(" <$0.001 ", true), t.good);
+}
+
+#[test]
+fn rows_arrive_and_copies_flash() {
+    let mut r = Rig::with_rows(5).in_colour();
+    let t = r.app.theme.clone();
+    let normal = r.colour("Oslo", false);
+    // Copying lights up the cell, then it looks as before.
+    let cell = r.app.theme.accent;
+    r.app.show(What::Cell);
+    let row = |r: &mut Rig| {
+        r.screen();
+        let hit = r.app.hits.iter().find(|h| h.1 == Hit::GridCell(0, 0)).unwrap().0;
+        r.term.backend().buffer()[(hit.x, hit.y)].bg
+    };
+    assert_ne!(row(&mut r), cell);
+    r.rest();
+    assert_eq!(row(&mut r), cell);
+    // New rows can be read from the first frame on.
+    let tab = r.app.tab().id;
+    r.app.show(What::Rows(tab));
+    let c = r.colour("Oslo", false);
+    assert!(c != normal && c != t.panel);
+    r.typed("j");
+    assert_eq!(r.colour("Oslo", false), normal);
+    // Turned off, nothing moves.
+    r.app.cfg.animations = false;
+    r.app.show(What::Rows(tab));
+    assert!(!r.app.fx.running());
+}
+
+#[test]
+fn a_yank_shows_what_it_took() {
+    let mut r = Rig::vim().in_colour();
+    r.typed("iselect one, two");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    let line = r.colour("select", true);
+    r.typed("0yw");
+    assert_ne!(r.colour("select", true), line);
+    assert_eq!(r.colour("two", true), line, "only the word was taken");
+    r.rest();
+    assert_eq!(r.colour("select", true), line);
+    // Deleting copies too, but there is nothing left to show.
+    r.typed("x");
+    assert!(!r.app.fx.running());
 }

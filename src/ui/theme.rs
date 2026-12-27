@@ -68,6 +68,20 @@ const fn t(s: [u32; 6], x: [u32; 3], a: [u32; 2], g: [u32; 3], y: [u32; 6]) -> T
 
 impl Theme {
     pub fn named(n: &str) -> Self {
+        let mut th = Self::full(n);
+        if !truecolor() {
+            th.each(|c| *c = to_256(*c));
+        }
+        th
+    }
+
+    /// Whether colours between two others can be shown.
+    pub fn blends(&self) -> bool {
+        matches!(self.bg, Color::Rgb(..))
+    }
+
+    /// The theme in true colour, whatever the terminal can show.
+    pub fn full(n: &str) -> Self {
         let mut th = match n {
             "mocha" => t(
                 [0x11111b, 0x1e1e2e, 0x2a2b3d, 0x262637, 0x45475a, 0x313244],
@@ -114,9 +128,6 @@ impl Theme {
         };
         if n == "daylight" {
             th.series = LIGHT.map(c);
-        }
-        if !truecolor() {
-            th.each(|c| *c = to_256(*c));
         }
         th
     }

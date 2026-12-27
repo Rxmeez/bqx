@@ -10,6 +10,7 @@ use crate::bq::types::Field;
 use crate::grid::diff::{self, Side};
 use crate::grid::frame::Frame;
 use crate::grid::sheet::Sheet;
+use crate::ui::fx::What;
 use crate::util;
 use futures::StreamExt;
 use std::collections::VecDeque;
@@ -100,7 +101,8 @@ impl App {
             return self.toast(Tone::Info, "Run a query first. Run it again after a change, and C compares the two results");
         };
         if g.top().diff.is_some() {
-            return g.top().flip();
+            g.top().flip();
+            return self.show(What::Changes);
         }
         let now = Rows::of(g);
         let last = self.q().and_then(|q| q.past.iter().find(|p| p.rows.shares_a_column(&now)).map(|p| p.id));

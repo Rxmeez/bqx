@@ -3,6 +3,7 @@
 mod chart;
 mod editor;
 mod explorer;
+pub mod fx;
 mod grid;
 mod jobs;
 mod overlay;

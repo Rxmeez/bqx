@@ -28,6 +28,7 @@ use crate::grid::frame::Frame;
 use crate::grid::sheet::{Kind, Sheet};
 use crate::sql;
 use crate::store::{HistoryItem, SavedTab, Store};
+use crate::ui::fx::{Fx, What};
 use crate::ui::theme::Theme;
 use crate::util;
 pub use action::Action;
@@ -98,6 +99,7 @@ pub const PAGE: u64 = 5_000;
 
 pub struct App {
     pub cfg: Config,
+    pub fx: Fx,
     /// Where changed settings are written. Tests have none.
     config_file: Option<std::path::PathBuf>,
     pub theme: Theme,
@@ -197,6 +199,7 @@ impl App {
         }
         let mut app = Self {
             theme,
+            fx: Fx::default(),
             store,
             cat,
             bq: Client::new()?,
@@ -685,11 +688,20 @@ impl App {
         let busy = pricing || self.ai_work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let anim = busy.then(|| Instant::now() + Duration::from_millis(80));
-        [self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
+        let fade = self.fx.running().then(|| Instant::now() + crate::ui::fx::FRAME);
+        [fade, self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
+    }
+
+    /// Shows a short effect, unless the user or the terminal is against it.
+    fn show(&mut self, w: What) {
+        if self.cfg.animations && self.theme.blends() {
+            self.fx.start(w);
+        }
     }
 
     pub fn tick(&mut self) {
         let now = Instant::now();
+        self.fx.tick(now);
         let due = |t: &mut Option<Instant>| t.is_some_and(|x| x <= now) && t.take().is_some();
         if due(&mut self.dry_at) {
             self.start_dry();
@@ -919,6 +931,7 @@ impl App {
                 }
             }
             Msg::Preview { r, res, gen_id } => {
+                let here = matches!(&self.tabs[self.active].kind, TabKind::Table(x) if x.r == r) && res.is_ok();
                 let Some(t) = self.tabs.iter_mut().find_map(|t| match &mut t.kind {
                     TabKind::Table(x) if x.r == r => Some(x),
                     _ => None,
@@ -928,6 +941,10 @@ impl App {
                 match res {
                     Ok((f, total)) => t.grid = Some(Grid::new(Sheet::new("preview", Kind::Data, Arc::new(f)), Some(Source::Table(r)), total, gen_id)),
                     Err(e) => t.error = Some(e.to_string()),
+                }
+                if here {
+                    let id = self.tab().id;
+                    self.show(What::Rows(id));
                 }
             }
             Msg::Jobs { tab, gen_id, append, res } => {
@@ -1100,6 +1117,9 @@ impl App {
                 });
                 let none = verdict.is_some() && p.total == 0;
                 let ddl = q.grid.is_none();
+                if !ddl && self.tab().id == tab {
+                    self.show(What::Rows(tab));
+                }
                 self.fetch_job_info(tab, run, job);
                 self.load_rows(tab, self.cfg.autoload_rows);
                 if ddl {

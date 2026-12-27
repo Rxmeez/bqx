@@ -3,6 +3,7 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use crate::bq::types::{Job, Ty};
 use crate::grid::ops::{self, compact};
 use crate::grid::sheet::Kind as SheetKind;
+use crate::ui::fx::What;
 
 /// The lower pane of a query tab: results, progress, error or plan.
 pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
@@ -411,6 +412,9 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         return;
     }
     let mut hits = vec![];
+    let tab = app.tabs[app.active].id;
+    let arriving = app.fx.left(|w| *w == What::Rows(tab));
+    let [flipped, copied, copied_rows] = [What::Changes, What::Cell, What::CopiedRows].map(|k| app.fx.left(|w| *w == k));
     let Some(g) = app.grid() else { return };
     let s = g.top();
     let gutter = (s.rows.len().max(1).to_string().len() as u16).max(2) + 2;
@@ -509,6 +513,12 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
                 let new = !absent && cv.src > 0 && matches!(word, Some("added" | "removed"));
                 (new || d.changed(&s.frame, cv.src, src)).then_some(if d.old { t.bad } else { t.good })
             });
+            if let Some(c) = mark.filter(|_| flipped > 0.0 && !hot) {
+                fx::glow(b, cell, c, flipped * 0.5);
+            }
+            if copied > 0.0 && hot || copied_rows > 0.0 && (s.selected.is_empty() || s.selected.contains(&s.rows[i])) {
+                fx::glow(b, cell, t.accent2, if hot && copied > 0.0 { copied } else { copied_rows * 0.4 });
+            }
             if col.is_null(src) {
                 let st = t.s(if hot { t.bg } else { mark.unwrap_or(t.faint) }).add_modifier(Modifier::ITALIC);
                 // In the table sheet a missing size has not arrived yet.
@@ -587,6 +597,9 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     if s.rows.is_empty() {
         let m = if s.diff.is_some() && s.filters.is_empty() { "No differences" } else if s.filters.is_empty() { "No rows" } else { "No rows match. Press u to remove the last filter" };
         put(b, r.x + gutter, r.y + 2, r.width.saturating_sub(gutter), m, t.s(t.dim));
+    }
+    if arriving > 0.0 {
+        fx::arrive(b, Rect { y: r.y + 1, height: h as u16, ..r }, arriving);
     }
     scrollbar(b, Rect { y: r.y + 1, height: h as u16, ..r }, &t, s.top, s.rows.len());
     if s.rows.len() > h {

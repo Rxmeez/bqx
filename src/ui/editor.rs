@@ -18,6 +18,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
     let run_btn;
+    let (copied, flash) = app.q().map(|q| q.ed.version).map_or((vec![], 0.0), |v| app.fx.copied(v));
     let q = app.q()?;
     {
         let l = q.ed.line_of(q.ed.cur);
@@ -97,6 +98,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         if let Some((_, s)) = block.iter().flatten().find(|x| x.0 == n) {
             mark(b, s.start, s.end, Style::new().bg(t.sel));
+        }
+        for c in copied.iter().filter(|c| c.start <= l.end && c.end >= l.start) {
+            let (x0, x1) = (xs(c.start.max(l.start)), xs(c.end.min(l.end)));
+            fx::glow(b, Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }, t.accent2, flash * 0.6);
         }
         if let Some((p, m)) = pair.filter(|_| focused) {
             for i in [p, m] {
@@ -194,6 +199,8 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
         right = x.saturating_sub(1);
         lint = None;
     }
+    let on = app.cfg.animations && t.blends();
+    let chip = scanned.map(|n| app.fx.chip(tab, t.cost(util::cost(n, usd)), on));
     let Some(q) = app.q() else { return };
     let x = r.x + 2;
     if let Some((step, secs)) = work {
@@ -218,7 +225,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
         }
         Dry::Ok(d) => {
             let c = util::cost(d.bytes, usd);
-            let col = t.cost(c);
+            let col = chip.unwrap_or(t.cost(c));
             // Without values BigQuery reports zero bytes, which is not a cost.
             if !d.params.is_empty() {
                 let v: Vec<_> = d.params.iter().map(|p| format!("@{} {}", p.0, p.1.sql().to_lowercase())).collect();

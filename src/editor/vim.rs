@@ -19,6 +19,7 @@ pub enum Mode {
 pub struct Vim {
     pub on: bool,
     pub mode: Mode,
+    flash: Vec<Range<usize>>,
     count: Option<usize>,
     op: Option<char>,
     /// First key of a two-key command: `g`, `f`, `t`, `r`, `i`, `a`, `z`.
@@ -70,6 +71,10 @@ pub enum Out {
 }
 
 impl Vim {
+    /// The text a yank just took, for showing it once.
+    pub fn flash(&mut self) -> Vec<Range<usize>> {
+        std::mem::take(&mut self.flash)
+    }
     /// What was yanked or deleted last.
     pub fn taken(&self) -> &str {
         self.reg.trim_start_matches(BLOCK)
@@ -391,6 +396,9 @@ impl Editor {
                 let taken: Vec<&str> = rows.iter().map(|r| &self.text[r.1.clone()]).collect();
                 let taken = format!("{BLOCK}{}", taken.join("\n"));
                 let out = Out::Yank(taken[1..].to_string());
+                if matches!(c, 'y' | 'Y') {
+                    self.vim.flash = rows.iter().map(|r| r.1.clone()).collect();
+                }
                 match self.vim.named.take() {
                     Some('_') => {}
                     Some(n) if n.is_alphanumeric() => _ = self.vim.regs.insert(n.to_ascii_lowercase(), (taken.clone(), false)),
@@ -1197,6 +1205,7 @@ impl Editor {
         }
         match op {
             'y' => {
+                self.vim.flash = vec![r.clone()];
                 if was_visual || !line {
                     self.cur = r.start;
                 } else if r.start < self.line(self.line_of(self.cur)).start {

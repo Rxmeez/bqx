@@ -11,6 +11,7 @@ use crate::grid::chart::{self, Spec};
 use crate::grid::ops;
 use crate::grid::remote::{self, Remote};
 use crate::grid::sheet::{Filter, Kind, Sheet};
+use crate::ui::fx::What;
 use crate::util;
 use anyhow::Result;
 use ratatui::crossterm::event::KeyEvent;
@@ -392,6 +393,9 @@ impl App {
                 g.parent = Some(Box::new(parent));
                 self.fetch_job_info(tab, key, job);
                 self.load_rows(tab, auto);
+                if self.tab().id == tab {
+                    self.show(What::Rows(tab));
+                }
             }
             Err(e) => {
                 self.undrill(tab);

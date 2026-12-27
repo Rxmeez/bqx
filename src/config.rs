@@ -25,6 +25,8 @@ pub struct Config {
     /// Modal editing. New tabs start in insert mode either way.
     pub vim: bool,
     pub mouse: bool,
+    /// Short fades that point at what changed.
+    pub animations: bool,
     /// Where exports are written.
     pub export_dir: String,
     pub ai: Ai,
@@ -71,6 +73,7 @@ impl Default for Config {
             theme: "midnight".into(),
             vim: true,
             mouse: true,
+            animations: true,
             export_dir: "~/Downloads".into(),
             ai: Ai::default(),
         }
@@ -126,6 +129,7 @@ pub const SETTINGS: &[Setting] = &[
     s("theme", "Theme", Kind::Choice(crate::ui::theme::NAMES), "Colours of the whole app"),
     s("vim", "Vim keys", Kind::Bool, "Modal editing. New tabs start in insert mode either way"),
     s("mouse", "Mouse", Kind::Bool, "Off leaves the pointer to the terminal, for selecting text"),
+    s("animations", "Animations", Kind::Bool, "Short fades that point at what changed. Off suits slow connections"),
     s("confirm_above_usd", "Ask before runs above", Kind::Number("$", ""), "Queries estimated to cost more than this need a confirmation"),
     s("max_gb_billed", "Hard limit per query", Kind::Number("", " GB"), "BigQuery refuses anything that would bill more. 0 means no limit"),
     s("usd_per_tib", "Price per TiB", Kind::Number("$", ""), "Used for every estimate. On-demand price of your region"),

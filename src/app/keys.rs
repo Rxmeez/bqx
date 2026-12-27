@@ -10,13 +10,18 @@ use crate::export::{Format, to_text};
 use crate::grid::join::Role;
 use crate::grid::ops;
 use crate::grid::sheet::{Filter, Kind, Op, Sheet};
+use crate::ui::fx::What;
 use crate::ui::theme;
 use crate::util;
-use ratatui::crossterm::event::{Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M};
+use ratatui::crossterm::event::{Event, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, MouseEventKind};
 use std::time::{Duration, Instant};
 
 impl App {
     pub(super) fn input(&mut self, e: Event) {
+        // Whoever goes on working has seen enough.
+        if !matches!(&e, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Up(_))) {
+            self.fx.skip();
+        }
         match e {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
             Event::Paste(s) => self.paste(&s),
@@ -606,6 +611,8 @@ impl App {
             A::CopySql => {
                 if let Some(q) = self.q() {
                     util::copy(q.ed.text());
+                    let (all, version) = (0..q.ed.text().len(), q.ed.version);
+                    self.show(What::Text(vec![all], version));
                     self.toast(Tone::Good, "Query copied");
                 }
             }
@@ -760,6 +767,7 @@ impl App {
         let rows = s.targets();
         let n = rows.len();
         util::copy(&to_text(&s.frame.take(&cols, &rows), style));
+        self.show(What::CopiedRows);
         self.toast(Tone::Good, format!("Copied {} rows", util::count(n as u64)));
     }
 
@@ -1372,18 +1380,21 @@ impl App {
             }
         }
         if q.ed.vim.on {
-            match q.ed.vim_key(k) {
-                vim::Out::Pass => {}
-                vim::Out::Handled => {
-                    q.popup = None;
-                    q.ghost = None;
-                    return;
+            let out = q.ed.vim_key(k);
+            let (flash, version) = (q.ed.vim.flash(), q.ed.version);
+            if matches!(out, vim::Out::Handled | vim::Out::Yank(_)) {
+                q.popup = None;
+                q.ghost = None;
+                if !flash.is_empty() {
+                    self.show(What::Text(flash, version));
                 }
-                vim::Out::Yank(s) => {
-                    q.popup = None;
-                    q.ghost = None;
-                    return util::copy(&s);
+                if let vim::Out::Yank(s) = out {
+                    util::copy(&s);
                 }
+                return;
+            }
+            match out {
+                vim::Out::Pass | vim::Out::Handled | vim::Out::Yank(_) => {}
                 vim::Out::Search => return self.act(Action::Find),
                 vim::Out::Go(':') => return self.omni("", true),
                 vim::Out::Go('K') => return self.act(Action::Peek),
@@ -1408,10 +1419,18 @@ impl App {
                 q.ed.vim_key(KeyEvent::from(K::Char(if c == 'c' { 'y' } else { 'd' })));
                 let s = q.ed.vim.taken().to_string();
                 util::copy(&s);
+                let (flash, version) = (q.ed.vim.flash(), q.ed.version);
+                if !flash.is_empty() {
+                    self.show(What::Text(flash, version));
+                    return;
+                }
             }
             K::Char('c') if ctrl => {
                 let s = q.ed.selected().map_or_else(|| q.ed.text()[q.ed.line(q.ed.line_of(q.ed.cur))].to_string() + "\n", Into::into);
                 util::copy(&s);
+                let r = q.ed.selection().unwrap_or_else(|| q.ed.line(q.ed.line_of(q.ed.cur)));
+                let version = q.ed.version;
+                self.show(What::Text(vec![r], version));
                 return self.toast(Tone::Info, "Copied");
             }
             K::Char('x') if ctrl => {
@@ -1961,6 +1980,7 @@ impl App {
             K::Char('y') => {
                 if let Some(c) = s.cell() {
                     util::copy(&c);
+                    self.show(What::Cell);
                     self.toast(Tone::Good, format!("Copied {}", util::one_line(&c, 40)));
                 }
             }
