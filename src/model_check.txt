@@ -1,0 +1,49 @@
+Number of orders per status
+select status, count(*) from orders group by 1
+
+Revenue per month from completed orders
+select date_trunc(date(created_at), month), sum(amount) from orders where status = 'completed' group by 1
+
+Top 5 customers by total amount of completed orders, with their name and total
+select c.name, sum(o.amount) from orders o join customers c using (customer_id) where o.status = 'completed' group by 1 order by 2 desc, 1 limit 5
+
+Names of customers who never placed an order
+select name from customers where customer_id not in (select customer_id from orders)
+
+Average order amount per city, completed orders only
+select c.city, avg(o.amount) from orders o join customers c using (customer_id) where status = 'completed' group by 1
+
+Revenue per month from completed orders, and the change from the month before in percent
+with m as (select date_trunc(date(created_at), month) as month, sum(amount) as r from orders where status = 'completed' group by 1) select month, r, safe_divide(r - lag(r) over (order by month), lag(r) over (order by month)) * 100 from m
+
+Share of orders that were cancelled per city, in percent
+select c.city, 100 * countif(o.status = 'cancelled') / count(*) from orders o join customers c using (customer_id) group by 1
+
+For each category the total quantity and the revenue, where revenue is quantity times unit price
+select category, sum(quantity), sum(quantity * unit_price) from order_items group by 1
+
+The largest single order amount in each city and the order date of the first order with that amount
+select c.city, o.amount, date(o.created_at) from orders o join customers c using (customer_id) qualify row_number() over (partition by c.city order by o.amount desc, o.created_at) = 1
+
+For each customer id the number of days between their first and second order
+with n as (select customer_id, date(created_at) as d, row_number() over (partition by customer_id order by created_at) as n from orders) select a.customer_id, date_diff(b.d, a.d, day) from n a join n b using (customer_id) where a.n = 1 and b.n = 2
+
+Running total of completed revenue per day
+with d as (select date(created_at) as day, sum(amount) as r from orders where status = 'completed' group by 1) select day, sum(r) over (order by day) from d
+
+Customer ids with more than 3 cancelled orders and how many they cancelled
+select customer_id, count(*) from orders where status = 'cancelled' group by 1 having count(*) > 3
+
+Number of orders in the last 30 days of data
+select count(*) from orders where date(created_at) > date_sub((select max(date(created_at)) from orders), interval 30 day)
+select count(*) from orders where date(created_at) >= date_sub((select max(date(created_at)) from orders), interval 30 day)
+select count(*) from orders where created_at >= timestamp_sub((select max(created_at) from orders), interval 30 day)
+
+Orders per day of the week, with the name of the day
+select format_date('%A', date(created_at)), count(*) from orders group by 1
+
+Best selling category by quantity in each city, with the quantity
+select c.city, i.category, sum(i.quantity) as q from order_items i join orders o using (order_id) join customers c using (customer_id) group by 1, 2 qualify rank() over (partition by c.city order by sum(i.quantity) desc) = 1
+
+One row per month with the number of completed, cancelled and pending orders in separate columns
+select date_trunc(date(created_at), month), countif(status = 'completed'), countif(status = 'cancelled'), countif(status = 'pending') from orders group by 1

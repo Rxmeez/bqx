@@ -88,6 +88,7 @@ and leave the code simpler than you found it. Keep this file true.
 - BigQuery updates the plan of a running job every few seconds at best, and many queries stay at 0 of 1 units until they end. Progress must look alive without claiming any.
 - To watch a long query for free: `cross join` two `unnest(generate_array(..))` of 100,000 rows. Give every test run a fresh `BQX_HOME`, or its tab comes back in normal mode.
 - Notifications go through `App::tell`, never to someone who is looking. Not every terminal reports the focus (`App::focused` is `None`); then ten seconds without input count as away. Text in an escape sequence goes through `notify::clean`.
+- Choose models with `model_check` (questions in `src/model_check.txt`), not by reputation: a newer model can be worse at GoogleSQL. Chat requests send `think: false`, or newer models think before every draft.
 - AI work is one `App::ai_work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
@@ -99,6 +100,8 @@ and leave the code simpler than you found it. Keep this file true.
 cargo test                                             # about 10 s, offline
 cargo test --release perf -- --ignored --nocapture     # timings on 1M rows
 cargo test vim_parity -- --ignored --nocapture         # vim mode against the real vim
+# Drafts of several models, judged by the rows they return; free. Run nothing else on the GPU.
+BQX_PROJECT=.. MODELS=a,b cargo test --release model_check -- --ignored --nocapture
 cargo build --release
 scripts/startup.py target/release/bqx                  # time to first frame, set BQX_HOME
 ```

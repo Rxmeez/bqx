@@ -47,7 +47,9 @@ impl Ai {
     /// Streams a chat answer, calling `on` with each piece of text.
     pub async fn chat(&self, model: &str, system: &str, user: &str, temperature: f32, mut on: impl FnMut(&str)) -> Result<String> {
         let body = json!({
-            "model": model, "keep_alive": "20m", "stream": true,
+            // Newer models think for a minute before they write a query. BigQuery
+            // checks the answer anyway. Models that cannot think ignore this.
+            "model": model, "keep_alive": "20m", "stream": true, "think": false,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "options": {"temperature": temperature, "num_ctx": 8192},
         });
@@ -233,6 +235,105 @@ mod tests {
     fn ctes_get_their_own_names() {
         let s = rename_ctes("with rev as (select d, sum(x) as rev from t group by d), b as (select avg(rev) as m from rev) select rev.d, m from rev join b on true");
         assert_eq!(s, "with rev_rows as (select d, sum(x) as rev from t group by d), b_rows as (select avg(rev) as m from rev_rows) select rev_rows.d, m from rev_rows join b_rows on true");
+    }
+
+    /// Drafts from several models, judged by the rows they return. The tables
+    /// exist only inside the queries, so nothing is billed.
+    /// BQX_PROJECT=.. MODELS=a,b [OLLAMA=url] cargo test --release model_check -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs BigQuery and Ollama"]
+    fn model_check() {
+        use crate::bq::client::{Client, RunOpts};
+        use std::time::Instant;
+        const TABLES: &str = "with orders as (select i as order_id, mod(i * 7, 40) as customer_id, ['completed', 'cancelled', 'pending'][offset(if(mod(i, 5) < 3, 0, mod(i, 5) - 2))] as status, cast(10 + mod(i * 37, 190) as numeric) as amount, timestamp_add(timestamp '2026-01-01', interval i * 17 hour) as created_at from unnest(generate_array(1, 500)) i), customers as (select i as customer_id, concat('Customer ', i) as name, ['London', 'Paris', 'Berlin'][offset(mod(i, 3))] as city, date_add(date '2025-06-01', interval i * 5 day) as signup_date from unnest(generate_array(0, 44)) i), order_items as (select i as item_id, 1 + mod(i, 500) as order_id, ['shoes', 'bags', 'hats', 'coats'][offset(mod(div(i, 3), 4))] as category, 1 + mod(i, 4) as quantity, cast(5 + mod(i * 13, 60) as numeric) as unit_price from unnest(generate_array(1, 1200)) i)";
+        const NOTES: &str = "Tables:\n-- `shop.orders` (order_id INT64, customer_id INT64, status STRING, amount NUMERIC, created_at TIMESTAMP)\n-- `shop.customers` (customer_id INT64, name STRING, city STRING, signup_date DATE)\n-- `shop.order_items` (item_id INT64, order_id INT64, category STRING, quantity INT64, unit_price NUMERIC)\nSome values of columns, spelled exactly like this. There may be others:\n  category: 'bags', 'coats', 'hats', 'shoes'\n  city: 'Berlin', 'London', 'Paris'\n  status: 'cancelled', 'completed', 'pending'\n";
+        let (bq, o) = (Client::new().unwrap(), RunOpts { max_bytes: Some(1), ..Default::default() });
+        let project = std::env::var("BQX_PROJECT").unwrap();
+        let ai = Ai::new(&std::env::var("OLLAMA").unwrap_or("http://localhost:11434".into()));
+        let cases: Vec<(&str, &str)> = include_str!("model_check.txt").trim().split("\n\n").map(|c| c.split_once('\n').unwrap()).collect();
+        // Models see names with a dataset, as in the app.
+        let whole = |sql: &str| format!("{TABLES} ({})", sql.trim().trim_end_matches(';').replace("shop.", ""));
+        // Rows as text; numbers rounded, midnight and the first of a month left out.
+        let rows = async |sql: &str| -> Result<Vec<Vec<String>>> {
+            let sql = whole(sql);
+            let dry = bq.dry_run(&project, &sql, &o).await?;
+            anyhow::ensure!(dry.bytes == 0 && !dry.unknown && dry.statement == "SELECT", "not free");
+            let s = bq.start(&project, &sql, &o, 2000).await?;
+            let f = match s.first { Some(f) => f, None => bq.wait(&s.job, 2000).await? }.frame;
+            Ok((0..f.cols.len()).map(|c| (0..f.len).map(|r| {
+                let t = f.text(c, r);
+                t.parse::<f64>().map_or_else(|_| t.trim_end_matches(" UTC").trim_end_matches("00:00:00").trim().trim_end_matches("-01").to_string(), |n| format!("{:.1}", n + 1e-9))
+            }).collect()).collect())
+        };
+        // Extra columns, other names and another order are all fine.
+        fn same(want: &[Vec<String>], got: &[Vec<String>]) -> bool {
+            fn pick(want: &[Vec<String>], got: &[Vec<String>], used: &mut Vec<usize>) -> bool {
+                if used.len() == want.len() {
+                    let sorted = |cols: Vec<&Vec<String>>| {
+                        let mut r: Vec<Vec<String>> = (0..cols[0].len()).map(|i| cols.iter().map(|c| c[i].clone()).collect()).collect();
+                        r.sort();
+                        r
+                    };
+                    return sorted(want.iter().collect()) == sorted(used.iter().map(|&i| &got[i]).collect());
+                }
+                (0..got.len()).any(|i| {
+                    let fits = !used.contains(&i) && got[i].len() == want[used.len()].len();
+                    fits && {
+                        used.push(i);
+                        let ok = pick(want, got, used);
+                        used.pop();
+                        ok
+                    }
+                })
+            }
+            pick(want, got, &mut vec![])
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut want = vec![];
+            for (q, sql) in &cases {
+                // One line for each fair reading of the question.
+                let mut all = vec![];
+                for s in sql.lines() {
+                    all.push(rows(s).await.unwrap_or_else(|e| panic!("{q}: {e}")));
+                    assert!(!all.last().unwrap()[0].is_empty(), "{q}: no rows");
+                }
+                want.push(all);
+            }
+            println!("{} questions, all references run", cases.len());
+            for m in std::env::var("MODELS").unwrap_or_default().split(',').filter(|m| !m.is_empty()) {
+                ai.warm(m).await;
+                let (mut right, mut first, mut valid, mut times, mut firsts) = (0, 0, 0, vec![], vec![]);
+                for ((q, _), want) in cases.iter().zip(&want) {
+                    let (user, t) = (format!("{NOTES}\nRequest: {q}"), Instant::now());
+                    let (mut ask, mut heat, mut tries, mut seen) = (user.clone(), 0.1, 0, None);
+                    let (sql, res) = loop {
+                        let sql = match ai.chat(m, SYSTEM, &ask, heat, |_| _ = seen.get_or_insert(t.elapsed())).await {
+                            Ok(s) => extract_sql(&s),
+                            Err(e) => break (String::new(), Err(e)),
+                        };
+                        tries += 1;
+                        match bq.dry_run(&project, &whole(&sql), &o).await {
+                            Err(e) if tries < 4 => (ask, heat) = if tries == 2 { (user.clone(), 0.7) } else { (repair(&user, &sql, &e.to_string()), 0.1) },
+                            Err(e) => break (sql, Err(e)),
+                            Ok(_) => break (sql.clone(), Ok(sql)),
+                        }
+                    };
+                    let took = t.elapsed().as_secs_f64();
+                    let got = match res { Ok(s) => rows(&s).await, Err(e) => Err(e) };
+                    let ok = got.as_ref().is_ok_and(|g| want.iter().any(|w| same(w, g)));
+                    (right, first, valid) = (right + usize::from(ok), first + usize::from(ok && tries == 1), valid + usize::from(got.is_ok()));
+                    times.push(took);
+                    firsts.extend(seen.map(|s| s.as_secs_f64()));
+                    println!("{m} {} {took:5.1}s {tries}x  {q}", if ok { "right" } else if got.is_ok() { "WRONG" } else { "ERROR" });
+                    if !ok {
+                        println!("{}\n{}", got.err().map_or(String::new(), |e| e.to_string()), sql.lines().map(|l| format!("      {l}\n")).collect::<String>());
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                firsts.sort_by(f64::total_cmp);
+                println!("== {m}: {right}/{} right, {first} at the first try, {valid} valid, median {:.1}s, slowest {:.1}s, first word {:.1}s\n", cases.len(), times[times.len() / 2], times.last().unwrap(), firsts.get(firsts.len() / 2).unwrap_or(&0.0));
+            }
+        });
     }
 
     #[test]
