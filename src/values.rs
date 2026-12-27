@@ -222,6 +222,24 @@ fn unasked(request: &str, sql: &str) -> Vec<String> {
     out
 }
 
+/// A condition that keeps only recent rows although the request says nothing
+/// about time, such as `= date_trunc(current_date(), month)`.
+fn recent(request: &str, sql: &str) -> Option<String> {
+    const TIME: &[&str] = &["today", "yesterday", "tomorrow", "current", "currently", "now", "this", "last", "past", "recent", "recently", "since", "ago", "latest", "next", "upcoming", "until", "date", "overdue", "old", "older", "age", "active", "days", "weeks", "months", "years", "hours"];
+    let low = request.to_lowercase();
+    if low.split(|c: char| !c.is_alphanumeric()).any(|w| TIME.contains(&w)) {
+        return None;
+    }
+    let toks: Vec<_> = lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let text = |i: usize| toks[i].text(sql);
+    (1..toks.len()).filter(|&i| ["current_date", "current_timestamp", "current_datetime"].iter().any(|w| toks[i].is(sql, w))).find_map(|i| {
+        // Back over the functions around it, to what it is compared with.
+        let k = (0..i).rev().find(|&k| text(k) != "(" && !matches!(toks.get(k + 1).map(|t| t.text(sql)), Some("(")))?;
+        let compared = matches!(text(k), "=" | "<" | ">" | "<=" | ">=") || toks[k].is(sql, "between");
+        compared.then(|| format!("{} {}", text(k), text(i).to_lowercase()))
+    })
+}
+
 /// Names and values of the request that the draft does nothing with.
 fn unused(request: &str, sql: &str, cols: &[Column]) -> Vec<String> {
     let tests = tests(sql);
@@ -279,6 +297,9 @@ pub fn complaint(request: &str, sql: &str, cols: &[Column]) -> Option<String> {
             out += &format!("The request does not mention {} = '{}'. Remove that condition. ", t.col, t.val);
         }
     }
+    if let Some(c) = recent(request, sql) {
+        out += &format!("The request says nothing about time, but `{c}()` keeps only recent rows. Remove that condition. ");
+    }
     (!out.is_empty()).then_some(out)
 }
 
@@ -313,7 +334,7 @@ pub fn assumes(request: &str, sql: &str, cols: &[Column]) -> (String, bool) {
             }
         }
     }
-    for s in unasked(request, sql) {
+    for s in unasked(request, sql).into_iter().chain(recent(request, sql).map(|c| format!("only recent rows ({c})"))) {
         if !extra.contains(&s) {
             extra.push(s);
         }
@@ -406,6 +427,18 @@ mod tests_ {
             assert!(doubt && s.contains("Not in your words: city 'L") || s.contains("city 'london'"), "{w}: {s}");
         }
         assert_eq!(tests("select 'x' as city, if(a, 'b', 'c'), format_date('%Y', d) from t").len(), 0);
+    }
+
+    #[test]
+    fn only_this_month_must_be_asked_for() {
+        let q = "select city, count(*) from t where date_trunc(d, month) = date_trunc(current_date(), month) group by 1";
+        assert!(complaint("orders per city", q, &[]).unwrap().contains("nothing about time"));
+        assert!(assumes("orders per city", q, &[]).0.contains("only recent rows"));
+        assert!(complaint("orders per city this month", q, &[]).is_none());
+        assert!(recent("revenue per city", "select 1 from t where d >= date_sub(current_date(), interval 30 day)").is_some());
+        assert!(recent("revenue per city", "select 1 from t where d between '2020-01-01' and current_date()").is_none());
+        // No condition: the date is only shown or subtracted.
+        assert!(recent("tenure of each customer", "select date_diff(current_date(), signup, day) as n from t").is_none());
     }
 
     #[test]

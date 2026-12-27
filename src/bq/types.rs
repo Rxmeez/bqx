@@ -337,7 +337,8 @@ impl Job {
             cache_hit: q["cacheHit"] == true,
             tables: q["referencedTables"].as_array().map_or(vec![], |a| a.iter().map(TableRef::from_api).collect()),
             dest: c["query"]["destinationTable"].is_object().then(|| TableRef::from_api(&c["query"]["destinationTable"])),
-            slice: c["labels"]["bqx"] == "slice",
+            // `model_check` allows its queries one byte, which nobody else does.
+            slice: c["labels"]["bqx"] == "slice" || c["query"]["maximumBytesBilled"] == "1",
             stages: q["queryPlan"].as_array().map_or(vec![], |a| a.iter().map(Stage::from_api).collect()),
         }
     }

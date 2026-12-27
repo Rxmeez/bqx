@@ -1,6 +1,8 @@
 //! Local models through Ollama. Nothing here ever leaves the machine unless
 //! the user points `ai.url` somewhere else.
+use crate::values::{self, Column};
 use anyhow::{Result, bail};
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -137,8 +139,28 @@ Rules that are easy to get wrong in BigQuery:
 - \"Last N days of data\" counts back from the max date in the table, not from today.
 - Ratios: safe_divide(a, b). Every CTE is listed in from before its columns are used.
 - First, second or next of something: number all rows with row_number() in one CTE, then compare number 2 with number 1. Never remove rows before numbering.
-- Add no condition that the request does not ask for. A place, status or other value that the request names stays that value, even when it is not in the sample.
+- Group by exactly what the request names after \"per\", \"each\" or \"in each\", and nothing else: no extra date, id or name. An average per city is one avg() over all its rows, not an average of averages.
+- Add no condition that the request does not ask for: no status, no date, no \"this month\". A place, status or other value that the request names stays that value, even when it is not in the sample.
 - A CTE never has the name of one of its columns: call it daily, not revenue.";
+
+/// How to do what small models get wrong, said only when a request is about it.
+/// A rule that is always there is soon ignored. Any of the words is enough.
+const RECIPES: &[(&[&str], &str)] = &[
+    (&["weekday", "day of the week", "days of the week", "day of week", "day name", "name of the day"], "Name of the weekday: format_date('%A', date(x)). Group by that alone, without the date. Never number or name the days yourself."),
+    (&["second", "third", "fourth", "2nd", "3rd", "next order", "between their", "between the first"], "To compare the first with a later one: number the rows with row_number() over (partition by who order by time) as n in one CTE. Then one row for each who: select who, date_diff(date(max(if(n = 2, time, null))), date(max(if(n = 1, time, null))), day) from it group by who having max(n) >= 2. Use 3 for the third."),
+    (&["never", "without any", "have no ", "has no ", "had no "], "Those without any: select t.name from t where not exists (select 1 from o where o.id = t.id). The inner select has only that one condition: any row at all counts, whatever its status."),
+    (&["percent", "share", "ratio", "proportion", "rate of", " rate"], "Share of rows of a kind: 100 * countif(condition) / count(*) from the table, group by what it is per. One select over all rows: no where, no CTE for each count, no join of two counts."),
+    (&["best", "most", "top", "largest", "biggest", "highest", "lowest", "smallest"], "The best one in each group: first aggregate by group and item only, then in the next CTE keep it with qualify row_number() over (partition by group order by total desc) = 1. For the single row with the largest value, do not aggregate: qualify row_number() over (partition by group order by value desc, time) = 1 keeps its other columns."),
+    (&["running", "cumulative", "so far", "to date"], "Running total: aggregate by day or month in one CTE, then sum(total) over (order by day) in the next."),
+    (&["previous", "month before", "week before", "day before", "year before", "change from", "growth", "compared"], "Change from the one before: aggregate by period in one CTE, then lag(total) over (order by period) as before in the next. The difference or change is total - before. Only if the request says percent or growth: 100 * safe_divide(total - before, before)."),
+];
+
+/// The recipes for a request, to go before it.
+pub fn recipes(request: &str) -> String {
+    let low = request.to_lowercase();
+    let r: Vec<_> = RECIPES.iter().filter(|r| r.0.iter().any(|w| low.contains(w))).map(|r| format!("- {}\n", r.1)).collect();
+    if r.is_empty() { String::new() } else { format!("How to do this in BigQuery:\n{}\n", r.concat()) }
+}
 
 /// What usually helps against an error, in words a small model follows.
 const HINTS: &[(&str, &str)] = &[
@@ -213,6 +235,45 @@ pub fn repair(request: &str, sql: &str, error: &str) -> String {
     format!("{request}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {error}{at}{hint}{}\nReply with the whole corrected query.", like(request, sql, error))
 }
 
+/// Writes a query and corrects it until `check` accepts it. Returns what is
+/// still wrong when it never does. `asked` is all that the user said.
+#[allow(clippy::too_many_arguments)]
+pub async fn draft(ai: &Ai, m: &str, user: &str, asked: &str, values: &[Column], check: impl Fn(String) -> BoxFuture<'static, Result<()>>, step: impl Fn(&str, Option<String>), write: impl Fn(&str)) -> Result<(String, Option<anyhow::Error>)> {
+    step("writing", None);
+    let mut sql = extract_sql(&ai.chat(m, SYSTEM, user, 0.1, &write).await?);
+    step("checking", None);
+    let mut wrong = check(sql.clone()).await.err();
+    // Repair, start afresh, repair: small models repeat their mistakes.
+    for n in 0..3 {
+        if wrong.as_ref().is_some_and(|e| e.to_string().contains("STRUCT<")) {
+            let other = rename_ctes(&sql);
+            if check(other.clone()).await.is_ok() {
+                (sql, wrong) = (other, None);
+            }
+        }
+        let Some(e) = &wrong else { break };
+        let (ask, heat) = if n == 1 { (user.to_string(), 0.7) } else { (repair(user, &sql, &e.to_string()), 0.1) };
+        step(&format!("{}, attempt {}", if n == 1 { "starting over" } else { "repairing" }, n + 2), Some(e.to_string()));
+        sql = extract_sql(&ai.chat(m, SYSTEM, &ask, heat, &write).await?);
+        step("checking", None);
+        wrong = check(sql.clone()).await.err();
+    }
+    if wrong.is_none() {
+        // A value that no row has gives an empty answer, not an error.
+        sql = values::correct(&sql, values);
+        if let Some(e) = values::complaint(asked, &sql, values) {
+            step("correcting a condition", Some(e.clone()));
+            let other = extract_sql(&ai.chat(m, SYSTEM, &revise(user, &sql, &e), 0.1, &write).await?);
+            step("checking", None);
+            let other = values::correct(&other, values);
+            if values::faithful(asked, &sql, &other) && check(other.clone()).await.is_ok() {
+                sql = other;
+            }
+        }
+    }
+    Ok((sql, wrong))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,23 +300,22 @@ mod tests {
 
     /// Drafts from several models, judged by the rows they return. The tables
     /// exist only inside the queries, so nothing is billed.
-    /// BQX_PROJECT=.. MODELS=a,b [OLLAMA=url] cargo test --release model_check -- --ignored --nocapture
+    /// Judge new instructions by new questions, not by those they were written for.
+    /// BQX_PROJECT=.. MODELS=a,b [SET=0] [OLLAMA=url] cargo test --release model_check -- --ignored --nocapture
     #[test]
     #[ignore = "needs BigQuery and Ollama"]
     fn model_check() {
         use crate::bq::client::{Client, RunOpts};
+        use futures::FutureExt;
         use std::time::Instant;
-        const TABLES: &str = "with orders as (select i as order_id, mod(i * 7, 40) as customer_id, ['completed', 'cancelled', 'pending'][offset(if(mod(i, 5) < 3, 0, mod(i, 5) - 2))] as status, cast(10 + mod(i * 37, 190) as numeric) as amount, timestamp_add(timestamp '2026-01-01', interval i * 17 hour) as created_at from unnest(generate_array(1, 500)) i), customers as (select i as customer_id, concat('Customer ', i) as name, ['London', 'Paris', 'Berlin'][offset(mod(i, 3))] as city, date_add(date '2025-06-01', interval i * 5 day) as signup_date from unnest(generate_array(0, 44)) i), order_items as (select i as item_id, 1 + mod(i, 500) as order_id, ['shoes', 'bags', 'hats', 'coats'][offset(mod(div(i, 3), 4))] as category, 1 + mod(i, 4) as quantity, cast(5 + mod(i * 13, 60) as numeric) as unit_price from unnest(generate_array(1, 1200)) i)";
-        const NOTES: &str = "Tables:\n-- `shop.orders` (order_id INT64, customer_id INT64, status STRING, amount NUMERIC, created_at TIMESTAMP)\n-- `shop.customers` (customer_id INT64, name STRING, city STRING, signup_date DATE)\n-- `shop.order_items` (item_id INT64, order_id INT64, category STRING, quantity INT64, unit_price NUMERIC)\nSome values of columns, spelled exactly like this. There may be others:\n  category: 'bags', 'coats', 'hats', 'shoes'\n  city: 'Berlin', 'London', 'Paris'\n  status: 'cancelled', 'completed', 'pending'\n";
         let (bq, o) = (Client::new().unwrap(), RunOpts { max_bytes: Some(1), ..Default::default() });
         let project = std::env::var("BQX_PROJECT").unwrap();
         let ai = Ai::new(&std::env::var("OLLAMA").unwrap_or("http://localhost:11434".into()));
-        let cases: Vec<(&str, &str)> = include_str!("model_check.txt").trim().split("\n\n").map(|c| c.split_once('\n').unwrap()).collect();
         // Models see names with a dataset, as in the app.
-        let whole = |sql: &str| format!("{TABLES} ({})", sql.trim().trim_end_matches(';').replace("shop.", ""));
+        let whole = |tables: &str, sql: &str| format!("{tables} ({})", sql.trim().trim_end_matches(';').replace("shop.", "").replace("support.", "").replace("fleet.", ""));
         // Rows as text; numbers rounded, midnight and the first of a month left out.
-        let rows = async |sql: &str| -> Result<Vec<Vec<String>>> {
-            let sql = whole(sql);
+        let rows = async |tables: &str, sql: &str| -> Result<Vec<Vec<String>>> {
+            let sql = whole(tables, sql);
             let dry = bq.dry_run(&project, &sql, &o).await?;
             anyhow::ensure!(dry.bytes == 0 && !dry.unknown && dry.statement == "SELECT", "not free");
             let s = bq.start(&project, &sql, &o, 2000).await?;
@@ -289,37 +349,49 @@ mod tests {
             pick(want, got, &mut vec![])
         }
         tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for (set, text) in include_str!("model_check.txt").trim().split("\n\n====\n\n").enumerate() {
+            if std::env::var("SET").is_ok_and(|s| s != set.to_string()) {
+                continue;
+            }
+            let mut parts = text.split("\n\n");
+            let (tables, notes) = (parts.next().unwrap(), parts.next().unwrap());
+            let cases: Vec<(&str, &str)> = parts.map(|c| c.split_once('\n').unwrap()).collect();
+            // The same values as the notes give: `  city: 'Berlin', 'London'`.
+            let values: Vec<Column> = notes.lines().filter_map(|l| l.strip_prefix("  ")?.split_once(": ")).map(|(name, v)| {
+                let table = notes.lines().find(|l| l.starts_with("-- ") && l.contains(&format!(" {name} "))).unwrap();
+                Column { table: table[3..].split(' ').next().unwrap().into(), name: name.into(), values: v.split(", ").map(|v| v.trim_matches('\'').into()).collect(), all: true }
+            }).collect();
             let mut want = vec![];
             for (q, sql) in &cases {
                 // One line for each fair reading of the question.
                 let mut all = vec![];
                 for s in sql.lines() {
-                    all.push(rows(s).await.unwrap_or_else(|e| panic!("{q}: {e}")));
+                    all.push(rows(tables, s).await.unwrap_or_else(|e| panic!("{q}: {e}")));
                     assert!(!all.last().unwrap()[0].is_empty(), "{q}: no rows");
                 }
                 want.push(all);
             }
-            println!("{} questions, all references run", cases.len());
+            println!("set {set}: {} questions, all references run", cases.len());
             for m in std::env::var("MODELS").unwrap_or_default().split(',').filter(|m| !m.is_empty()) {
                 ai.warm(m).await;
                 let (mut right, mut first, mut valid, mut times, mut firsts) = (0, 0, 0, vec![], vec![]);
                 for ((q, _), want) in cases.iter().zip(&want) {
-                    let (user, t) = (format!("{NOTES}\nRequest: {q}"), Instant::now());
-                    let (mut ask, mut heat, mut tries, mut seen) = (user.clone(), 0.1, 0, None);
-                    let (sql, res) = loop {
-                        let sql = match ai.chat(m, SYSTEM, &ask, heat, |_| _ = seen.get_or_insert(t.elapsed())).await {
-                            Ok(s) => extract_sql(&s),
-                            Err(e) => break (String::new(), Err(e)),
-                        };
-                        tries += 1;
-                        match bq.dry_run(&project, &whole(&sql), &o).await {
-                            Err(e) if tries < 4 => (ask, heat) = if tries == 2 { (user.clone(), 0.7) } else { (repair(&user, &sql, &e.to_string()), 0.1) },
-                            Err(e) => break (sql, Err(e)),
-                            Ok(_) => break (sql.clone(), Ok(sql)),
-                        }
+                    let (user, t) = (format!("{notes}\n\n{}Request: {q}", recipes(q)), Instant::now());
+                    let (tries, seen) = (std::cell::Cell::new(0), std::cell::Cell::new(None));
+                    let check = |s: String| {
+                        tries.set(tries.get() + 1);
+                        let (bq, project, o, s) = (bq.clone(), project.clone(), o.clone(), whole(tables, &s));
+                        async move { bq.dry_run(&project, &s, &o).await.map(|_| ()) }.boxed()
                     };
+                    let first_word = |_: &str| if seen.get().is_none() { seen.set(Some(t.elapsed())) };
+                    let (sql, res) = match draft(&ai, m, &user, q, &values, check, |_, _| (), first_word).await {
+                        Ok((s, None)) => (s.clone(), Ok(s)),
+                        Ok((s, Some(e))) => (s, Err(e)),
+                        Err(e) => (String::new(), Err(e)),
+                    };
+                    let (tries, seen) = (tries.get(), seen.get());
                     let took = t.elapsed().as_secs_f64();
-                    let got = match res { Ok(s) => rows(&s).await, Err(e) => Err(e) };
+                    let got = match res { Ok(s) => rows(tables, &s).await, Err(e) => Err(e) };
                     let ok = got.as_ref().is_ok_and(|g| want.iter().any(|w| same(w, g)));
                     (right, first, valid) = (right + usize::from(ok), first + usize::from(ok && tries == 1), valid + usize::from(got.is_ok()));
                     times.push(took);
@@ -331,9 +403,19 @@ mod tests {
                 }
                 times.sort_by(f64::total_cmp);
                 firsts.sort_by(f64::total_cmp);
-                println!("== {m}: {right}/{} right, {first} at the first try, {valid} valid, median {:.1}s, slowest {:.1}s, first word {:.1}s\n", cases.len(), times[times.len() / 2], times.last().unwrap(), firsts.get(firsts.len() / 2).unwrap_or(&0.0));
+                println!("== set {set} {m}: {right}/{} right, {first} at the first try, {valid} valid, median {:.1}s, slowest {:.1}s, first word {:.1}s\n", cases.len(), times[times.len() / 2], times.last().unwrap(), firsts.get(firsts.len() / 2).unwrap_or(&0.0));
+            }
             }
         });
+    }
+
+    #[test]
+    fn recipes_come_only_when_asked_for() {
+        assert_eq!(recipes("orders by status"), "");
+        assert!(recipes("Orders per Day of the Week").contains("format_date('%A'"));
+        assert!(recipes("days between their first and second order").contains("row_number()"));
+        // Nothing here is about shares or rankings.
+        assert!(!recipes("running total of revenue").contains("countif"));
     }
 
     #[test]

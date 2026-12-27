@@ -49,7 +49,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/ui/fx.rs` | short fades (`App::show`): price, new rows, comparison sides, copies |
 | `src/ui/` | drawing only; colours live in `theme.rs` |
 | `src/store.rs` | SQLite: history, spend, tabs, caches |
-| `src/ai.rs` | Ollama: ghost text, ask, fix, explain |
+| `src/ai.rs` | Ollama: ghost text, ask, fix, explain; `draft` is the whole way from request to checked query |
 
 ## Things that bite
 
@@ -88,7 +88,8 @@ and leave the code simpler than you found it. Keep this file true.
 - BigQuery updates the plan of a running job every few seconds at best, and many queries stay at 0 of 1 units until they end. Progress must look alive without claiming any.
 - To watch a long query for free: `cross join` two `unnest(generate_array(..))` of 100,000 rows. Give every test run a fresh `BQX_HOME`, or its tab comes back in normal mode.
 - Notifications go through `App::tell`, never to someone who is looking. Not every terminal reports the focus (`App::focused` is `None`); then ten seconds without input count as away. Text in an escape sequence goes through `notify::clean`.
-- Choose models with `model_check` (questions in `src/model_check.txt`), not by reputation: a newer model can be worse at GoogleSQL. Chat requests send `think: false`, or newer models think before every draft.
+- Choose models with `model_check` (questions in `src/model_check.txt`), not by reputation: a newer model can be worse at GoogleSQL. Change instructions by the mistakes in these sets, then judge by a new set nobody tuned to: tuning took set 0 from 9 to 15 of 16, but new questions only from 52 to 55 of 60. The mistakes of all three sets have been read. Scores vary by one or two between runs. Advice about one kind of request goes in `ai::RECIPES`, which are added only when a request is about it, not in `SYSTEM`. Chat requests send `think: false`, or newer models think before every draft.
+- Everything must work without Ollama. A command that needs it goes through `App::need_ai` before the user types anything; that asks the server again, so installing it needs no restart.
 - AI work is one `App::ai_work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".

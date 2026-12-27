@@ -577,6 +577,8 @@ impl App {
                     self.prompt(PromptKind::SaveAs, "Save query as", "Saved queries are starred in history (Ctrl+R)", t);
                 }
             }
+            // Before anything is typed, as it would be lost.
+            A::Ask | A::Fix if !self.need_ai(a) => {}
             A::Ask => {
                 if self.q().is_none() {
                     self.new_query("", None);

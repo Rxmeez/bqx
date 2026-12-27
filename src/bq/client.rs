@@ -333,7 +333,7 @@ impl Client {
             // Query plans dominate the payload; they are loaded per job on demand.
             (
                 "fields",
-                "nextPageToken,jobs(jobReference,state,errorResult,user_email,configuration(jobType,labels,query(query)),\
+                "nextPageToken,jobs(jobReference,state,errorResult,user_email,configuration(jobType,labels,query(query,maximumBytesBilled)),\
                  statistics(creationTime,startTime,endTime,totalBytesProcessed,totalSlotMs,\
                  query(statementType,totalBytesBilled,totalSlotMs,cacheHit,referencedTables)))"
                     .into(),

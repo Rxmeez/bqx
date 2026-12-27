@@ -1,3 +1,14 @@
+with orders as (select i as order_id, mod(i * 7, 40) as customer_id, ['completed', 'cancelled', 'pending'][offset(if(mod(i, 5) < 3, 0, mod(i, 5) - 2))] as status, cast(10 + mod(i * 37, 190) as numeric) as amount, timestamp_add(timestamp '2026-01-01', interval i * 17 hour) as created_at from unnest(generate_array(1, 500)) i), customers as (select i as customer_id, concat('Customer ', i) as name, ['London', 'Paris', 'Berlin'][offset(mod(i, 3))] as city, date_add(date '2025-06-01', interval i * 5 day) as signup_date from unnest(generate_array(0, 44)) i), order_items as (select i as item_id, 1 + mod(i, 500) as order_id, ['shoes', 'bags', 'hats', 'coats'][offset(mod(div(i, 3), 4))] as category, 1 + mod(i, 4) as quantity, cast(5 + mod(i * 13, 60) as numeric) as unit_price from unnest(generate_array(1, 1200)) i)
+
+Tables:
+-- `shop.orders` (order_id INT64, customer_id INT64, status STRING, amount NUMERIC, created_at TIMESTAMP)
+-- `shop.customers` (customer_id INT64, name STRING, city STRING, signup_date DATE)
+-- `shop.order_items` (item_id INT64, order_id INT64, category STRING, quantity INT64, unit_price NUMERIC)
+Some values of columns, spelled exactly like this. There may be others:
+  category: 'bags', 'coats', 'hats', 'shoes'
+  city: 'Berlin', 'London', 'Paris'
+  status: 'cancelled', 'completed', 'pending'
+
 Number of orders per status
 select status, count(*) from orders group by 1
 
@@ -24,6 +35,7 @@ select category, sum(quantity), sum(quantity * unit_price) from order_items grou
 
 The largest single order amount in each city and the order date of the first order with that amount
 select c.city, o.amount, date(o.created_at) from orders o join customers c using (customer_id) qualify row_number() over (partition by c.city order by o.amount desc, o.created_at) = 1
+select c.city, o.amount, o.created_at from orders o join customers c using (customer_id) qualify row_number() over (partition by c.city order by o.amount desc, o.created_at) = 1
 
 For each customer id the number of days between their first and second order
 with n as (select customer_id, date(created_at) as d, row_number() over (partition by customer_id order by created_at) as n from orders) select a.customer_id, date_diff(b.d, a.d, day) from n a join n b using (customer_id) where a.n = 1 and b.n = 2
@@ -47,3 +59,192 @@ select c.city, i.category, sum(i.quantity) as q from order_items i join orders o
 
 One row per month with the number of completed, cancelled and pending orders in separate columns
 select date_trunc(date(created_at), month), countif(status = 'completed'), countif(status = 'cancelled'), countif(status = 'pending') from orders group by 1
+
+====
+
+with tickets as (select i as ticket_id, 1 + mod(i * 11, 12) as agent_id, ['low', 'normal', 'normal', 'urgent'][offset(mod(div(i, 2), 4))] as priority, timestamp_add(timestamp '2025-09-03 06:00:00', interval i * 13 hour) as opened_at, if(mod(i, 9) = 0, null, timestamp_add(timestamp '2025-09-03 06:00:00', interval i * 13 * 60 + 45 + mod(i * 97, 4000) minute)) as closed_at, if(mod(i, 4) = 1, null, 1 + mod(i * 3 + div(i, 7), 5)) as rating from unnest(generate_array(1, 600)) i), agents as (select i as agent_id, concat('Agent ', chr(64 + i)) as name, ['billing', 'technical', 'returns'][offset(mod(i, 3))] as team, date_add(date '2022-02-10', interval i * 71 day) as hired_on from unnest(generate_array(1, 15)) i), messages as (select i as message_id, 1 + mod(i * 7, 580) as ticket_id, if(mod(i, 5) < 2, 'agent', 'customer') as sender, timestamp_add(timestamp '2025-09-04', interval i * 191 minute) as sent_at, 5 + mod(i * 29, 180) as words from unnest(generate_array(1, 2100)) i)
+
+Tables:
+-- `support.tickets` (ticket_id INT64, agent_id INT64, priority STRING, opened_at TIMESTAMP, closed_at TIMESTAMP, rating INT64)
+-- `support.agents` (agent_id INT64, name STRING, team STRING, hired_on DATE)
+-- `support.messages` (message_id INT64, ticket_id INT64, sender STRING, sent_at TIMESTAMP, words INT64)
+Some values of columns, spelled exactly like this. There may be others:
+  priority: 'low', 'normal', 'urgent'
+  sender: 'agent', 'customer'
+  team: 'billing', 'returns', 'technical'
+
+How many tickets does each team have?
+select a.team, count(*) from tickets t join agents a using (agent_id) group by 1
+
+Tickets opened per month
+select date_trunc(date(opened_at), month), count(*) from tickets group by 1
+
+Which agents have never had a ticket? Give their names
+select name from agents where agent_id not in (select agent_id from tickets)
+
+Average rating per team
+select a.team, avg(rating) from tickets t join agents a using (agent_id) group by 1
+
+How many tickets are still open for each priority
+select priority, count(*) from tickets where closed_at is null group by 1
+
+Average hours it takes to close a ticket, per priority
+select priority, avg(timestamp_diff(closed_at, opened_at, minute) / 60) from tickets group by 1
+select priority, avg(timestamp_diff(closed_at, opened_at, hour)) from tickets group by 1
+
+Percentage of tickets that are urgent, per agent name
+select a.name, 100 * countif(priority = 'urgent') / count(*) from tickets t join agents a using (agent_id) group by 1
+
+The 3 agents with the most tickets in each team, with their number of tickets
+select a.team, a.name, count(*) as n from tickets t join agents a using (agent_id) group by 1, 2 qualify row_number() over (partition by a.team order by count(*) desc, a.name) <= 3
+select a.team, a.agent_id, count(*) as n from tickets t join agents a using (agent_id) group by 1, 2 qualify row_number() over (partition by a.team order by count(*) desc, a.agent_id) <= 3
+select a.team, a.name, count(*) as n from tickets t join agents a using (agent_id) group by 1, 2 qualify rank() over (partition by a.team order by count(*) desc) <= 3
+select a.team, a.agent_id, count(*) as n from tickets t join agents a using (agent_id) group by 1, 2 qualify rank() over (partition by a.team order by count(*) desc) <= 3
+
+Tickets opened on weekends versus weekdays
+select if(extract(dayofweek from opened_at) in (1, 7), 'weekend', 'weekday') as k, count(*) from tickets group by 1
+select countif(extract(dayofweek from opened_at) in (1, 7)), countif(extract(dayofweek from opened_at) not in (1, 7)) from tickets
+
+Number of tickets opened per weekday name
+select format_date('%A', date(opened_at)), count(*) from tickets group by 1
+
+How many days after the first ticket did each agent get their third ticket? Show the agent id and the days
+with n as (select agent_id, date(opened_at) as d, row_number() over (partition by agent_id order by opened_at) as n from tickets) select x.agent_id, date_diff(y.d, x.d, day) from n x join n y using (agent_id) where x.n = 1 and y.n = 3
+with n as (select agent_id, opened_at as d, row_number() over (partition by agent_id order by opened_at) as n from tickets) select x.agent_id, timestamp_diff(y.d, x.d, day) from n x join n y using (agent_id) where x.n = 1 and y.n = 3
+
+The ticket with the most messages in each team, with the number of messages
+select a.team, t.ticket_id, count(*) from messages m join tickets t using (ticket_id) join agents a using (agent_id) group by 1, 2 qualify rank() over (partition by a.team order by count(*) desc) = 1
+select a.team, t.ticket_id, count(*) from messages m join tickets t using (ticket_id) join agents a using (agent_id) group by 1, 2 qualify row_number() over (partition by a.team order by count(*) desc, t.ticket_id) = 1
+
+Cumulative number of tickets by month
+with m as (select date_trunc(date(opened_at), month) as month, count(*) as n from tickets group by 1) select month, sum(n) over (order by month) from m
+
+Median number of words of customer messages
+select percentile_cont(words, 0.5) over () from messages where sender = 'customer' limit 1
+select approx_quantiles(words, 100)[offset(50)] from messages where sender = 'customer'
+select approx_quantiles(words, 2)[offset(1)] from messages where sender = 'customer'
+
+Compare the number of tickets per month with the previous month: month, tickets, previous month and difference
+with m as (select date_trunc(date(opened_at), month) as month, count(*) as n from tickets group by 1) select month, n, lag(n) over (order by month), n - lag(n) over (order by month) from m
+
+For every agent the name, the number of tickets and how many of them were rated 4 or higher
+select a.name, count(t.ticket_id), countif(t.rating >= 4) from agents a left join tickets t using (agent_id) group by 1
+select a.name, count(*), countif(t.rating >= 4) from tickets t join agents a using (agent_id) group by 1
+
+====
+
+with trips as (select i as trip_id, 1 + mod(i * 5, 18) as driver_id, ['van', 'car', 'car', 'truck'][offset(mod(div(i, 3), 4))] as vehicle, timestamp_add(timestamp '2024-10-05 07:00:00', interval i * 1130 minute) as started_at, timestamp_add(timestamp '2024-10-05 07:00:00', interval i * 1130 + 20 + mod(i * 53, 400) minute) as ended_at, 3.5 + mod(i * 41, 240) as km, cast(8 + mod(i * 59, 310) as numeric) as fare from unnest(generate_array(1, 700)) i), drivers as (select i as driver_id, concat('Driver ', chr(64 + i)) as name, ['Leeds', 'Bristol', 'Cardiff', 'York'][offset(mod(i, 4))] as city, date_add(date '2021-03-15', interval i * 47 day) as joined_on, mod(i, 6) != 0 as is_active from unnest(generate_array(1, 20)) i), refuels as (select i as refuel_id, 1 + mod(i * 7, 17) as driver_id, date_add(date '2024-10-06', interval i * 2 day) as refuelled_on, 20.0 + mod(i * 13, 45) as litres, cast(30 + mod(i * 31, 70) as numeric) as cost from unnest(generate_array(1, 260)) i)
+
+Tables:
+-- `fleet.trips` (trip_id INT64, driver_id INT64, vehicle STRING, started_at TIMESTAMP, ended_at TIMESTAMP, km FLOAT64, fare NUMERIC)
+-- `fleet.drivers` (driver_id INT64, name STRING, city STRING, joined_on DATE, is_active BOOL)
+-- `fleet.refuels` (refuel_id INT64, driver_id INT64, refuelled_on DATE, litres FLOAT64, cost NUMERIC)
+Some values of columns, spelled exactly like this. There may be others:
+  city: 'Bristol', 'Cardiff', 'Leeds', 'York'
+  vehicle: 'car', 'truck', 'van'
+
+How many trips were made with each vehicle
+select vehicle, count(*) from trips group by 1
+
+Total fare per city of the driver
+select d.city, sum(fare) from trips t join drivers d using (driver_id) group by 1
+
+Number of active drivers in each city
+select city, count(*) from drivers where is_active group by 1
+select city, countif(is_active) from drivers group by 1
+
+Average distance of a trip by vehicle
+select vehicle, avg(km) from trips group by 1
+
+The 10 longest trips by distance, with trip id and km
+select trip_id, km from trips order by km desc, trip_id limit 10
+select trip_id, km from trips order by km desc, trip_id desc limit 10
+select trip_id, km from trips qualify rank() over (order by km desc) <= 10
+
+Total fuel cost per month
+select date_trunc(refuelled_on, month), sum(cost) from refuels group by 1
+
+Drivers who made no trips, by name
+select name from drivers where driver_id not in (select driver_id from trips)
+
+Total fare per kilometre for each vehicle
+select vehicle, sum(fare) / sum(km) from trips group by 1
+
+Average trip duration in minutes per vehicle
+select vehicle, avg(timestamp_diff(ended_at, started_at, minute)) from trips group by 1
+
+Name and city of drivers who joined in 2022
+select name, city from drivers where extract(year from joined_on) = 2022
+
+Number of trips per hour of the day
+select extract(hour from started_at), count(*) from trips group by 1
+
+Total litres refuelled per driver name
+select d.name, sum(litres) from refuels r join drivers d using (driver_id) group by 1
+select d.name, sum(litres) from drivers d left join refuels r using (driver_id) group by 1
+select d.name, coalesce(sum(litres), 0) from drivers d left join refuels r using (driver_id) group by 1
+
+Total fare per year
+select extract(year from started_at), sum(fare) from trips group by 1
+select date_trunc(date(started_at), year), sum(fare) from trips group by 1
+
+How many different drivers made a trip in each month
+select date_trunc(date(started_at), month), count(distinct driver_id) from trips group by 1
+
+The driver with the highest total fare in each city, with name and total
+select d.city, d.name, sum(fare) from trips t join drivers d using (driver_id) group by 1, 2 qualify rank() over (partition by d.city order by sum(fare) desc) = 1
+
+Trips longer than 200 km made with a truck: how many
+select count(*) from trips where km > 200 and vehicle = 'truck'
+
+Total fares per month with one column for each vehicle
+select date_trunc(date(started_at), month), sum(if(vehicle = 'car', fare, 0)), sum(if(vehicle = 'truck', fare, 0)), sum(if(vehicle = 'van', fare, 0)) from trips group by 1
+
+Percentage of all trips made with each vehicle
+select vehicle, 100 * count(*) / sum(count(*)) over () from trips group by 1
+
+Drivers with more than 35 trips: name and number of trips
+select d.name, count(*) from trips t join drivers d using (driver_id) group by 1 having count(*) > 35
+
+Cheapest and most expensive fare for each city
+select d.city, min(fare), max(fare) from trips t join drivers d using (driver_id) group by 1
+
+Total fare and total fuel cost per driver id
+select driver_id, f, c from (select driver_id, sum(fare) as f from trips group by 1) join (select driver_id, sum(cost) as c from refuels group by 1) using (driver_id)
+select driver_id, f, c from (select driver_id, sum(fare) as f from trips group by 1) left join (select driver_id, sum(cost) as c from refuels group by 1) using (driver_id)
+select driver_id, f, coalesce(c, 0) from (select driver_id, sum(fare) as f from trips group by 1) left join (select driver_id, sum(cost) as c from refuels group by 1) using (driver_id)
+select driver_id, f, c from drivers left join (select driver_id, sum(fare) as f from trips group by 1) using (driver_id) left join (select driver_id, sum(cost) as c from refuels group by 1) using (driver_id)
+select driver_id, coalesce(f, 0), coalesce(c, 0) from drivers left join (select driver_id, sum(fare) as f from trips group by 1) using (driver_id) left join (select driver_id, sum(cost) as c from refuels group by 1) using (driver_id)
+
+Date of the most recent trip for each driver name
+select d.name, date(max(started_at)) from trips t join drivers d using (driver_id) group by 1
+select d.name, max(started_at) from trips t join drivers d using (driver_id) group by 1
+select d.name, date(max(started_at)) from drivers d left join trips t using (driver_id) group by 1
+select d.name, max(started_at) from drivers d left join trips t using (driver_id) group by 1
+
+Number of trips per quarter
+select date_trunc(date(started_at), quarter), count(*) from trips group by 1
+select extract(year from started_at), extract(quarter from started_at), count(*) from trips group by 1, 2
+select format('%d-Q%d', extract(year from started_at), extract(quarter from started_at)), count(*) from trips group by 1
+
+Average number of trips per day for each vehicle, counting only days with a trip of that vehicle
+select vehicle, count(*) / count(distinct date(started_at)) from trips group by 1
+
+Month with the highest total fare
+select date_trunc(date(started_at), month) from trips group by 1 order by sum(fare) desc limit 1
+
+Trips per fare band: under 50, 50 to 150, over 150. Give only the three counts in one row
+select countif(fare < 50), countif(fare between 50 and 150), countif(fare > 150) from trips
+
+Total fare per week
+select date_trunc(date(started_at), week), sum(fare) from trips group by 1
+select date_trunc(date(started_at), isoweek), sum(fare) from trips group by 1
+
+Drivers whose average trip distance is above the average over all trips, by name
+select d.name from trips t join drivers d using (driver_id) group by 1 having avg(km) > (select avg(km) from trips)
+
+Days since the previous refuel for every refuel, by driver: driver id, date and days
+select driver_id, refuelled_on, date_diff(refuelled_on, lag(refuelled_on) over (partition by driver_id order by refuelled_on), day) from refuels
+
+Three-month moving average of the monthly total fare, including the month itself
+with m as (select date_trunc(date(started_at), month) as month, sum(fare) as f from trips group by 1) select month, avg(f) over (order by month rows between 2 preceding and current row) from m

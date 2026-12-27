@@ -61,7 +61,8 @@ pub enum Msg {
     ImportDone(String, i64),
     Ghost { tab: u64, version: u64, cur: usize, text: String },
     /// Names of the models at an address.
-    Models(String, Vec<String>),
+    /// What the server at this address has, or `None` when none answers.
+    Models(String, Option<Vec<String>>),
     /// The config file was saved.
     ConfigChanged,
     /// The next piece of what the model is writing.
@@ -115,6 +116,8 @@ pub struct App {
     pub ai: Ai,
     pub ai_ready: bool,
     pub ask_ready: bool,
+    /// What to do once the server says that the model is there.
+    pub ai_want: Option<Action>,
     /// Models the local server has.
     pub models: Vec<String>,
     pub ai_work: Option<AiWork>,
@@ -216,6 +219,7 @@ impl App {
             ai,
             ai_ready: false,
             ask_ready: false,
+            ai_want: None,
             models: vec![],
             config_file: None,
             ai_work: None,
@@ -1039,7 +1043,9 @@ impl App {
             Msg::ConfigChanged => self.reload_config(),
             // An answer of the server used before says nothing about this one.
             Msg::Models(url, _) if url != self.cfg.ai.url || !self.cfg.ai.enabled => {}
-            Msg::Models(_, m) => {
+            Msg::Models(url, m) => {
+                let found = m.is_some();
+                let m = m.unwrap_or_default();
                 let has = |n: &str| m.iter().any(|x| x == n || x.split(':').next() == Some(n));
                 self.ai_ready = has(&self.cfg.ai.complete_model);
                 self.ask_ready = has(&self.cfg.ai.ask_model);
@@ -1047,6 +1053,14 @@ impl App {
                     self.warm_model();
                 }
                 self.models = m;
+                if let Some(a) = self.ai_want.take() {
+                    let m = &self.cfg.ai.ask_model;
+                    match (self.ask_ready, found) {
+                        (true, _) => self.act(a),
+                        (_, true) => self.toast(Tone::Bad, format!("Ollama does not have {m} yet. In a terminal: ollama pull {m}")),
+                        _ => self.toast(Tone::Bad, format!("This needs Ollama, a free program that runs AI on your own machine. None answers at {url}. Get it from ollama.com, then: ollama pull {m}")),
+                    }
+                }
             }
             Msg::AiText { id, text } => {
                 let Some(w) = self.ai_work.as_mut().filter(|w| w.id == id) else { return };

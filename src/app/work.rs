@@ -1,5 +1,6 @@
 //! Everything that leaves the UI thread. Each method spawns a task that sends
 //! a `Msg` when it finishes.
+use super::Action;
 use super::overlay::{Input, Overlay};
 use super::state::*;
 use super::{App, FIRST_PAGE, Msg, PAGE};
@@ -9,7 +10,7 @@ use crate::bq::types::*;
 use crate::export::{Format, Writer};
 use crate::util;
 use crate::values::Column;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -478,9 +479,7 @@ impl App {
     pub(super) fn fetch_models(&self) {
         let (ai, url) = (self.ai.clone(), self.cfg.ai.url.clone());
         self.spawn(|tx| async move {
-            if let Ok(m) = ai.models().await {
-                _ = tx.send(Msg::Models(url, m));
-            }
+            _ = tx.send(Msg::Models(url, ai.models().await.ok()));
         });
     }
 
@@ -531,7 +530,7 @@ impl App {
     /// Writes (or repairs) a query with the local model. The draft is dry-run
     /// and any error is fed back, twice at most; `bad` says it is still wrong.
     pub fn ask(&mut self, request: &str) {
-        if !self.need_ai() {
+        if !self.need_ai(Action::Ask) {
             return;
         }
         let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2 && !["the", "and", "for", "per", "has", "have", "with", "each", "most", "from", "which", "who", "all"].contains(w)).map(|w| w.trim_end_matches('s').to_string()).collect();
@@ -615,7 +614,7 @@ impl App {
             for t in &tables {
                 notes += &schema_note(t, &infos[t], &project);
             }
-            let mut user = format!("Tables:\n{notes}{}\nRequest: {request}", crate::values::notes(&values, &used));
+            let mut user = format!("Tables:\n{notes}{}\n{}Request: {request}", crate::values::notes(&values, &used), ai::recipes(&request));
             // What the query at hand already says counts as asked for.
             let mut asked = request.clone();
             if !current.is_empty() {
@@ -625,38 +624,13 @@ impl App {
             let mut note = Default::default();
             let mut bad = false;
             let res = async {
-                step("writing", None);
-                let mut sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &user, 0.1, write).await?);
-                step("checking", None);
-                let mut wrong = bq.dry_run(&project, &sql, &o).await.err();
-                // Repair, start afresh, repair: small models repeat their mistakes.
-                for n in 0..3 {
-                    if wrong.as_ref().is_some_and(|e| e.to_string().contains("STRUCT<")) {
-                        let other = ai::rename_ctes(&sql);
-                        if bq.dry_run(&project, &other, &o).await.is_ok() {
-                            (sql, wrong) = (other, None);
-                        }
-                    }
-                    let Some(e) = &wrong else { break };
-                    let (ask, heat) = if n == 1 { (user.clone(), 0.7) } else { (ai::repair(&user, &sql, &e.to_string()), 0.1) };
-                    step(&format!("{}, attempt {}", if n == 1 { "starting over" } else { "repairing" }, n + 2), Some(e.to_string()));
-                    sql = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ask, heat, write).await?);
-                    step("checking", None);
-                    wrong = bq.dry_run(&project, &sql, &o).await.err();
-                }
+                let check = |s: String| {
+                    let (bq, project, o) = (bq.clone(), project.clone(), o.clone());
+                    async move { bq.dry_run(&project, &s, &o).await.map(|_| ()) }.boxed()
+                };
+                let (sql, wrong) = ai::draft(&ai, &m, &user, &asked, &values, check, step, write).await?;
                 bad = wrong.is_some();
                 if !bad {
-                    // A value that no row has gives an empty answer, not an error.
-                    sql = crate::values::correct(&sql, &values);
-                    if let Some(e) = crate::values::complaint(&asked, &sql, &values) {
-                        step("correcting a value", Some(e.clone()));
-                        let other = ai::extract_sql(&ai.chat(&m, ai::SYSTEM, &ai::revise(&user, &sql, &e), 0.1, write).await?);
-                        step("checking", None);
-                        let other = crate::values::correct(&other, &values);
-                        if crate::values::faithful(&asked, &sql, &other) && bq.dry_run(&project, &other, &o).await.is_ok() {
-                            sql = other;
-                        }
-                    }
                     note = crate::values::assumes(&asked, &sql, &values);
                 }
                 let sql = sql.trim().trim_end_matches(';').trim_end();
@@ -669,14 +643,20 @@ impl App {
         self.ai_work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version, stop });
     }
 
-    fn need_ai(&mut self) -> bool {
+    /// Whether the model can start. When it was not there the last time, asks
+    /// the server again and then does `then`, or says what is missing.
+    pub(super) fn need_ai(&mut self, then: Action) -> bool {
         if self.ai_work.is_some() {
             self.toast(Tone::Info, "The local model is still working");
             return false;
         }
+        if !self.cfg.ai.enabled {
+            self.toast(Tone::Info, "Local AI is off. Turn it on in the settings: Space ,");
+            return false;
+        }
         if !self.ask_ready {
-            let m = self.cfg.ai.ask_model.clone();
-            self.toast(Tone::Bad, format!("Needs Ollama running with {m}: ollama pull {m}"));
+            self.ai_want = Some(then);
+            self.fetch_models();
         }
         self.ask_ready
     }
@@ -690,7 +670,7 @@ impl App {
     }
 
     pub fn explain(&mut self) {
-        if !self.need_ai() {
+        if !self.need_ai(Action::Explain) {
             return;
         }
         let tab = self.tab().id;

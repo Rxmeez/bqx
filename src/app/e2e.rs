@@ -2109,3 +2109,27 @@ fn a_mistyped_project_is_explained() {
     r.typed("my-pro\n");
     assert_eq!(r.app.project, "my-project");
 }
+
+#[test]
+fn without_ollama_everything_else_works_and_it_says_what_is_missing() {
+    let mut r = Rig::new(150, 40);
+    let url = r.app.cfg.ai.url.clone();
+    r.ctrl('l');
+    // Nothing to type into yet: the text would be lost.
+    assert!(!r.screen().contains("Describe the query"));
+    r.app.update(Msg::Models(url.clone(), None));
+    let s = r.screen();
+    assert!(s.contains("ollama.com") && !s.contains("Describe the query"), "{s}");
+    r.ctrl('l');
+    r.app.update(Msg::Models(url.clone(), Some(vec!["other:1b".into()])));
+    assert!(r.screen().contains("ollama pull"));
+    // Installed meanwhile: no restart, and the same key goes on.
+    let has = vec![r.app.cfg.ai.ask_model.clone()];
+    r.ctrl('l');
+    r.app.update(Msg::Models(url.clone(), Some(has.clone())));
+    assert!(r.screen().contains("Describe the query"));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    // An answer nobody waits for opens nothing.
+    r.app.update(Msg::Models(url, Some(has)));
+    assert!(!r.screen().contains("Describe the query"));
+}
