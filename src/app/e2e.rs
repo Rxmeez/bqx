@@ -199,7 +199,7 @@ fn draws_at_every_size() {
         r.app.run(true);
         r.screen();
         r.answer(50, 50);
-        r.app.show_profile = Some(true);
+        r.app.layout.show_profile = Some(true);
         r.app.focus = Focus::Results;
         for c in "jlsFq A(vq DqiPx_eXz".chars() {
             r.typed(&c.to_string());
@@ -430,7 +430,7 @@ impl Rig {
     }
     fn click(&mut self, b: MouseButton, h: &Hit) {
         self.screen();
-        let r = self.app.hits.iter().rev().find(|x| x.1 == *h).unwrap_or_else(|| panic!("{h:?} is not on screen")).0;
+        let r = self.app.pointer.hits.iter().rev().find(|x| x.1 == *h).unwrap_or_else(|| panic!("{h:?} is not on screen")).0;
         self.mouse(MouseEventKind::Down(b), r.x, r.y);
         self.mouse(MouseEventKind::Up(b), r.x, r.y);
     }
@@ -506,18 +506,18 @@ fn mouse_reaches_everything() {
     assert_eq!(r.app.grid().unwrap().top().rows.len(), 200);
     // The view scrolls; the cursor only follows to stay on screen.
     r.click(MouseButton::Left, &Hit::GridCell(9, 0));
-    let at = r.app.hits.iter().find(|h| h.1 == Hit::GridCell(5, 0)).unwrap().0;
+    let at = r.app.pointer.hits.iter().find(|h| h.1 == Hit::GridCell(5, 0)).unwrap().0;
     r.mouse(MouseEventKind::ScrollDown, at.x, at.y);
     let s = r.app.grid().unwrap().top();
     assert_eq!((s.top, s.row), (3, 9));
     // A fast drag keeps hold of the divider.
     r.screen();
-    let d = r.app.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
+    let d = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
     r.mouse(MouseEventKind::Down(MouseButton::Left), d.x + 5, d.y);
     r.mouse(MouseEventKind::Drag(MouseButton::Left), d.x + 5, 30);
     r.mouse(MouseEventKind::Up(MouseButton::Left), d.x + 5, 30);
     r.screen();
-    let d = r.app.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
+    let d = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
     assert!((29..=31).contains(&d.y), "{}", d.y);
     r.click(MouseButton::Left, &Hit::CloseTab);
     assert_eq!(r.text(), "");
@@ -778,7 +778,7 @@ fn a_chart_works_with_the_mouse_and_in_small_windows() {
     r.typed("t");
     let s = r.screen();
     assert!(s.contains("m revenue") && s.contains("890"), "{s}");
-    let at = r.app.hits.iter().find(|h| h.1 == Hit::Point(0)).unwrap().0;
+    let at = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Point(0)).unwrap().0;
     r.mouse(MouseEventKind::Moved, at.x, at.y + 1);
     assert!(r.screen().contains("Mon 5 Jan 2026"), "the pointer reads a point");
     assert_eq!(r.app.grid().unwrap().top().row, 89, "without moving the cursor");
@@ -882,7 +882,7 @@ fn macros_and_value_hopping() {
     r.typed("A',");
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     r.typed("jq");
-    assert!(r.app.recording.is_none());
+    assert!(r.app.macros.recording.is_none());
     r.typed("@q@@");
     assert_eq!(r.text(), "'a',\n'b',\n'c',");
     r.app.new_query("select 1, 'x' from t where a = 25", None);
@@ -1073,7 +1073,7 @@ fn a_slice_from_a_count_returns_to_the_count() {
 fn filters_stay_visible_when_space_is_short() {
     for w in [80, 100, 120, 200] {
         let mut r = Rig::huge();
-        r.app.show_profile = Some(true);
+        r.app.layout.show_profile = Some(true);
         r.typed("l=j\nh=");
         let g = r.app.grid().unwrap();
         assert!(g.loaded_only && !g.top().filters.is_empty());
@@ -1147,7 +1147,7 @@ fn large_projects_are_searchable_before_their_tables_load() {
     // With this many rows the tree refreshes after a pause, without a key press.
     let ds = r.app.explorer.nodes[r.app.explorer.sel].clone();
     let Node::Dataset(_, id) = ds else { unreachable!() };
-    (r.app.save_at, r.app.dry_at) = (None, None);
+    (r.app.timers.save_at, r.app.timers.dry_at) = (None, None);
     r.app.update(Msg::Tables("big".into(), id, Ok(vec![TableItem { id: "late".into(), ..Default::default() }])));
     assert!(r.app.next_deadline().is_some());
     std::thread::sleep(std::time::Duration::from_millis(160));
@@ -1219,7 +1219,7 @@ fn the_explorer_floats_and_can_be_pinned() {
     // A click outside closes it too.
     r.ctrl('e');
     r.screen();
-    assert_eq!(r.app.hits.iter().rev().find(|(a, _)| a.contains((0, 20).into())).unwrap().1, Hit::Outside);
+    assert_eq!(r.app.pointer.hits.iter().rev().find(|(a, _)| a.contains((0, 20).into())).unwrap().1, Hit::Outside);
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     // Pinned it stays, also after a restart.
     r.ctrl('b');
@@ -1241,7 +1241,7 @@ fn hidden_filters_open_as_a_list() {
     }
     g.top().rebuild();
     assert!(r.screen().contains(" ▼"));
-    assert!(r.app.hits.iter().any(|h| h.1 == Hit::Filters));
+    assert!(r.app.pointer.hits.iter().any(|h| h.1 == Hit::Filters));
     r.app.act(Action::Filters);
     assert!(r.screen().contains("a long value 5"));
     r.typed("6");
@@ -1292,7 +1292,7 @@ fn grid_keys_are_in_the_finder() {
 #[test]
 fn login_errors_are_not_for_the_model() {
     let mut r = Rig::new(140, 40);
-    r.app.ask_ready = true;
+    r.app.ai.ask_ready = true;
     for (m, at, offers) in [("Could not refresh the login", None, false), ("Syntax error: x", Some(0), true)] {
         r.typed("x");
         let q = r.app.q().unwrap();
@@ -1857,7 +1857,7 @@ fn a_draft_shows_what_it_is_doing() {
     r.typed("select 1");
     let (id, tab) = (77, r.app.tab().id);
     let stop = r._rt.spawn(async {}).abort_handle();
-    r.app.ai_work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version: r.app.q().unwrap().ed.version, stop });
+    r.app.ai.work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version: r.app.q().unwrap().ed.version, stop });
     assert!(r.screen().contains("reading tables"));
     let step = |s: &str, why: Option<&str>| Msg::AiStep { id, step: s.into(), why: why.map(Into::into) };
     let text = |s: &str| Msg::AiText { id, text: s.into() };
@@ -1878,7 +1878,7 @@ fn a_draft_shows_what_it_is_doing() {
     // Cancelled: what still arrives is dropped and the text is untouched.
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     r.app.update(Msg::AiDone { id, res: Ok("select town".into()), sql: true, bad: false, note: Default::default() });
-    assert!(r.app.ai_work.is_none());
+    assert!(r.app.ai.work.is_none());
     assert_eq!(r.text(), "select 1");
 }
 
@@ -1936,7 +1936,7 @@ fn rows_arrive_and_copies_flash() {
     r.app.show(What::Cell);
     let row = |r: &mut Rig| {
         r.screen();
-        let hit = r.app.hits.iter().find(|h| h.1 == Hit::GridCell(0, 0)).unwrap().0;
+        let hit = r.app.pointer.hits.iter().find(|h| h.1 == Hit::GridCell(0, 0)).unwrap().0;
         r.term.backend().buffer()[(hit.x, hit.y)].bg
     };
     assert_ne!(row(&mut r), cell);
@@ -2132,4 +2132,103 @@ fn without_ollama_everything_else_works_and_it_says_what_is_missing() {
     // An answer nobody waits for opens nothing.
     r.app.update(Msg::Models(url, Some(has)));
     assert!(!r.screen().contains("Describe the query"));
+}
+
+#[test]
+fn materialize_results_to_table_asks_before_overwriting() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select id, city from shop.orders");
+    r.dry(1000, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    r.answer(5, 5);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    // Open Save to BigQuery table dialog with `W`.
+    r.typed("W");
+    let key = match &r.app.overlay {
+        Some(Overlay::SaveTable(s)) => s.key,
+        _ => panic!("expected SaveTable overlay"),
+    };
+    r.app.update(Msg::SaveTablePriced { key, res: Ok(("select id, city from shop.orders".into(), 20 << 20)) });
+    let s = r.screen();
+    assert!(s.contains("Save results to BigQuery table") && s.contains("Create new") && s.contains("20.0 MB"), "{s}");
+    // Tab switches to Overwrite, which requires a second Enter confirmation.
+    r.key(KeyCode::Tab, KeyModifiers::NONE);
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(r.screen().contains("overwrite"));
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_none());
+    r.app.update(Msg::Materialized { dest: TableRef::new("p", "shop", "query_1_out"), res: Ok(Job::default()) });
+    assert!(r.screen().contains("Saved to p.shop.query_1_out"));
+}
+
+#[test]
+fn script_child_jobs_browse_and_load_results() {
+    let mut r = Rig::new(140, 40);
+    r.typed("declare x int64 default 1;\nselect id, city from shop.orders;");
+    r.dry(1000, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    let tab = r.app.tab().id;
+    let run = r.app.q().unwrap().run_id;
+    r.answer(2, 2);
+    let child1 = Job { id: JobId { project: "p".into(), id: "c1".into(), location: "EU".into() }, statement: "DECLARE".into(), sql: "declare x int64 default 1".into(), state: "DONE".into(), ..Default::default() };
+    let child2 = Job { id: JobId { project: "p".into(), id: "c2".into(), location: "EU".into() }, statement: "SELECT".into(), sql: "select id, city from shop.orders".into(), state: "DONE".into(), billed: 10 << 20, ..Default::default() };
+    r.app.update(Msg::ChildJobs { tab, run, res: Ok(vec![child1, child2.clone()]) });
+    let s = r.screen();
+    assert!(s.contains("2 statements (J)"), "{s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("J");
+    let s = r.screen();
+    assert!(s.contains("Script statements (2)") && s.contains("declare") && s.contains("select"), "{s}");
+    // Step to #2 and press `e` to open its SQL in a new tab.
+    r.typed("je");
+    assert_eq!(r.app.tabs.len(), 2);
+    assert_eq!(r.text(), "select id, city from shop.orders");
+    // Simulate loading a child result back into tab 1.
+    r.app.switch(0);
+    r.app.update(Msg::ChildResult { tab, idx: 1, job: child2, res: Ok(FirstPage { frame: rows(0, 3), total: 3, affected: None }) });
+    let s = r.screen();
+    assert!(s.contains("step 2/2 (J)") && s.contains("3 rows"), "{s}");
+}
+
+#[test]
+fn saved_sql_files_round_trip_and_search_in_omni() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(140, 40);
+    r.app.cfg.queries_dir = dir.path().display().to_string();
+    r.typed("select 42 as answer");
+    r.app.act(Action::SaveFile);
+    assert!(r.screen().contains("Save SQL file"));
+    r.ctrl('u');
+    r.typed("team/answer\n");
+    assert!(dir.path().join("team/answer.sql").exists());
+    // Open a new tab and find it with Ctrl+K using `/` prefix.
+    r.app.act(Action::NewTab);
+    r.ctrl('k');
+    r.typed("/team/ans");
+    assert!(r.screen().contains("team/answer.sql"));
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.text().trim(), "select 42 as answer");
+    // Ctrl+S updates the linked `.sql` file directly on disk.
+    r.app.q().unwrap().ed.set("select 99 as answer");
+    r.ctrl('s');
+    assert_eq!(std::fs::read_to_string(dir.path().join("team/answer.sql")).unwrap().trim(), "select 99 as answer");
+    // External editor action sets the handoff flag cleanly.
+    r.app.act(Action::ExternalEditor);
+    assert!(r.app.edit_external);
+}
+
+#[test]
+fn remote_openai_endpoint_requires_privacy_confirmation() {
+    let mut r = Rig::new(140, 40);
+    r.app.cfg.ai.provider = "openai".into();
+    r.app.cfg.ai.url = "https://api.openai.com/v1".into();
+    r.app.ai.client = crate::ai::Ai::configured(&r.app.cfg.ai.url, "openai", "");
+    r.app.ai.ask_ready = true;
+    r.ctrl('l');
+    let s = r.screen();
+    assert!(s.contains("Send query data to remote AI?") && s.contains("api.openai.com"), "{s}");
+    // Confirming approves the remote URL for this session and proceeds to the Ask prompt.
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.app.ai.confirmed_url.as_deref(), Some("https://api.openai.com/v1"));
+    assert!(r.screen().contains("Describe the query"));
 }

@@ -94,7 +94,7 @@ fn cheaper(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, sel: &mut usize
     if some && inner > 70 {
         put_right(b, cx + 2, right, foot, "each confirmed by a free dry run", t.s(t.faint));
     }
-    app.hits.extend(hits);
+    app.pointer.hits.extend(hits);
 }
 
 /// Every setting with its value, and what the chosen one does.
@@ -135,7 +135,7 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
             Kind::Number("$", _) => (v.parse::<f64>().ok().filter(|_| v.split_once('.').is_none_or(|x| x.1.len() < 2)).map_or(format!("${v}"), |n| format!("${n:.2}")), ""),
             Kind::Number(a, z) => (format!("{a}{v}{z}"), ""),
             Kind::Count => (util::count(v.parse().unwrap_or(0)), ""),
-            Kind::Model if !app.models.is_empty() && !app.models.contains(&v) && !app.models.iter().any(|m| m.split(':').next() == Some(v.as_str())) => (v, "not installed"),
+            Kind::Model if !app.ai.models.is_empty() && !app.ai.models.contains(&v) && !app.ai.models.iter().any(|m| m.split(':').next() == Some(v.as_str())) => (v, "not installed"),
             _ if v.is_empty() => ("automatic".into(), ""),
             _ => (v, ""),
         };
@@ -170,7 +170,7 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
         }
         cx += 3;
     }
-    app.hits.extend(hits);
+    app.pointer.hits.extend(hits);
     caret
 }
 
@@ -190,11 +190,11 @@ fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::a
     }
     let extra = notes.len() as u16 + u16::from(!notes.is_empty());
     let r = card(b, area, t, w, (n as u16).max(1).saturating_add(7 + extra));
-    app.hits.push((r, Hit::Card));
+    app.pointer.hits.push((r, Hit::Card));
     let (x, right) = (r.x + 2, r.right() - 2);
     let name = |s: &str| util::fit(s, 26);
     let e = runs(b, x, r.y + 1, right, &[("Compare  ", t.bold(t.text)), (&name(&v.a.name), t.bold(t.bad)), ("  →  ", t.s(t.dim)), (&name(&v.b.name), t.bold(t.good))]);
-    app.hits.push((Rect { x: x + 9, y: r.y + 1, width: e.saturating_sub(x + 9), height: 1 }, Hit::Press(KeyCode::Char('s'), KeyModifiers::NONE)));
+    app.pointer.hits.push((Rect { x: x + 9, y: r.y + 1, width: e.saturating_sub(x + 9), height: 1 }, Hit::Press(KeyCode::Char('s'), KeyModifiers::NONE)));
     let usd = app.cfg.usd_per_tib;
     let (price, st) = match &v.price {
         None => (format!("{} {}", spin(), if v.cols.is_none() { "reading columns" } else { "pricing" }), t.s(t.dim)),
@@ -229,7 +229,7 @@ fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::a
         let ty = if c.a.type_label() == c.b.type_label() { c.b.type_label() } else { format!("{} → {}", c.a.type_label(), c.b.type_label()) };
         put(b, x + 3 + nw, y, 18, &util::fit(&ty, 18), t.s(t.faint));
         put_right(b, x + 22 + nw, right, y, word, t.s(col));
-        app.hits.push((line, Hit::Role(i)));
+        app.pointer.hits.push((line, Hit::Role(i)));
     }
     scrollbar(b, Rect { x: r.x, y: r.y + 3, width: r.width, height: h as u16 }, t, v.top, n);
     for (i, (l, st)) in notes.iter().enumerate() {
@@ -240,7 +240,7 @@ fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::a
     for (k, l, code) in [("Enter", "run", KeyCode::Enter), ("Space", "change the column", KeyCode::Char(' ')), ("s", "swap sides", KeyCode::Char('s')), ("e", "open the SQL", KeyCode::Char('e')), ("Esc", "cancel", KeyCode::Esc)] {
         let from = cx;
         cx = runs(b, cx, y, right, &[(k, t.s(t.accent)), (" ", t.s(t.dim)), (l, t.s(t.dim))]);
-        app.hits.push((Rect { x: from, y, width: cx - from, height: 1 }, Hit::Press(code, KeyModifiers::NONE)));
+        app.pointer.hits.push((Rect { x: from, y, width: cx - from, height: 1 }, Hit::Press(code, KeyModifiers::NONE)));
         cx += 3;
     }
 }
@@ -294,20 +294,20 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             let part = app.grid().is_some_and(|g| !g.whole());
             let size = app.grid().map_or(0, |g| g.sheets[0].frame.bytes() as u64 / g.loaded().max(1) * *total);
             let r = card(b, area, &t, 78, if *can_all { 10 } else { 8 });
-            app.hits.push((r, Hit::Card));
+            app.pointer.hits.push((r, Hit::Card));
             put(b, r.x + 2, r.y + 1, r.width - 4, "Export", t.bold(t.text));
             let mut x = r.x + 2;
             for (i, f) in Overlay::formats().iter().enumerate() {
                 let st = if i == *format { t.bold(t.bg).bg(t.accent) } else { t.s(t.dim).bg(t.panel) };
                 let l = format!(" {} ", f.ext());
-                app.hits.push((Rect { x, y: r.y + 3, width: width(&l) as u16, height: 1 }, Hit::Format(i)));
+                app.pointer.hits.push((Rect { x, y: r.y + 3, width: width(&l) as u16, height: 1 }, Hit::Format(i)));
                 x = put(b, x, r.y + 3, 12, &l, st) + 1;
             }
             put(b, x + 1, r.y + 3, 12, "Tab", t.s(t.faint));
             let mut y = r.y + 5;
             if *can_all {
-                app.hits.push((Rect { y, height: 1, ..r }, Hit::Rows(true)));
-                app.hits.push((Rect { y: y + 1, height: 1, ..r }, Hit::Rows(false)));
+                app.pointer.hits.push((Rect { y, height: 1, ..r }, Hit::Rows(true)));
+                app.pointer.hits.push((Rect { y: y + 1, height: 1, ..r }, Hit::Rows(false)));
                 for (on, l) in [(*all, format!("All {} rows, streamed from BigQuery (free, about {})", util::count(*total), util::bytes(size))), (!*all, format!("Current view, {} rows{}", util::count(*view_rows as u64), if part { ". Only covers the rows loaded so far" } else { " as filtered and sorted" }))] {
                     put(b, r.x + 2, y, r.width - 4, &format!("{} {l}", if on { "●" } else { "○" }), t.s(if on { t.text } else { t.dim }));
                     y += 1;
@@ -316,7 +316,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
             let c = field(b, Rect { x: r.x + 2, y, width: r.width - 4, height: 1 }, &t, path, true);
             put(b, r.x + 2, y + 1, r.width - 4, if *can_all { "Enter: export   Tab: format   ↑↓: rows   Esc: cancel" } else { "Enter: export   Tab: format   Esc: cancel" }, t.s(t.dim));
-            app.hits.push((Rect { x: r.x + 2, y: y + 1, width: 13, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            app.pointer.hits.push((Rect { x: r.x + 2, y: y + 1, width: 13, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             Some(c)
         }
         Overlay::Peek(tr) => {
@@ -328,7 +328,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 None => _ = put(b, inner.x, inner.y, inner.width, "Loading columns", t.s(t.dim)),
             }
             put(b, r.x + 2, r.bottom() - 1, r.width - 4, "Enter: open   p: preview   s: query it   Esc: close", t.s(t.dim));
-            app.hits.push((r, Hit::Card));
+            app.pointer.hits.push((r, Hit::Card));
             None
         }
         Overlay::Scope(s) => {
@@ -348,7 +348,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 .take(9)
                 .collect();
             let r = card(b, area, &t, 84, 9 + lines.len().max(3) as u16);
-            app.hits.push((r, Hit::Card));
+            app.pointer.hits.push((r, Hit::Card));
             let w = r.width - 4;
             let e = put(b, r.x + 2, r.y + 1, w, &s.title, t.bold(t.accent2));
             put_right(b, e, r.right() - 2, r.y + 1, &format!("{} rows, {} loaded", util::count(s.total), util::count(s.loaded)), t.s(t.dim));
@@ -371,7 +371,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 }
                 put(b, r.x + 2, y, w, &format!("{} {l}", if s.all == all { "●" } else { "○" }), t.s(if s.all == all { t.text } else { t.dim }));
                 put_right(b, r.x + 40, r.right() - 2, y, &v, st);
-                app.hits.push((line, Hit::Rows(all)));
+                app.pointer.hits.push((line, Hit::Rows(all)));
             }
             let y = r.y + 6;
             match &s.price {
@@ -383,9 +383,9 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 put(b, r.x + 2, foot, w, "Above your cost limit. Press Enter again to run it", t.bold(t.warn));
             } else {
                 put(b, r.x + 2, foot, w, "Enter: go   ↑↓: choose   e: edit as a query   Esc: cancel", t.s(t.dim));
-                app.hits.push((Rect { x: r.x + 30, y: foot, width: 18, height: 1 }, Hit::Press(KeyCode::Char('e'), KeyModifiers::NONE)));
+                app.pointer.hits.push((Rect { x: r.x + 30, y: foot, width: 18, height: 1 }, Hit::Press(KeyCode::Char('e'), KeyModifiers::NONE)));
             }
-            app.hits.push((Rect { x: r.x + 2, y: foot, width: 9, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            app.pointer.hits.push((Rect { x: r.x + 2, y: foot, width: 9, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             None
         }
         Overlay::Versus(v) => {
@@ -397,7 +397,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             let h = items.len() as u16 + 2;
             let r = Rect { x: (*x).min(area.right().saturating_sub(w)), y: (*y).min(area.bottom().saturating_sub(h)), width: w, height: h };
             fill(b, r, t.raised);
-            app.hits.push((r, Hit::Card));
+            app.pointer.hits.push((r, Hit::Card));
             for x in r.x..r.right() {
                 put(b, x, r.y, 1, "▔", t.s(t.accent).bg(t.raised));
             }
@@ -408,7 +408,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 }
                 put(b, r.x + 2, line.y, w - 6, &util::fit(&it.label, w as usize - 6), t.s(t.text));
                 put_right(b, r.x + 2, r.right() - 2, line.y, &it.key.to_string(), t.s(t.accent));
-                app.hits.push((line, Hit::PickItem(i)));
+                app.pointer.hits.push((line, Hit::PickItem(i)));
             }
             None
         }
@@ -428,14 +428,15 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             for (i, l) in lines.iter().enumerate() {
                 put(b, r.x + 2, r.y + 2 + i as u16, r.width - 4, l, t.s(if tips.contains(&i) { t.good } else { t.text }));
             }
-            app.hits.push((r, Hit::Card));
+            app.pointer.hits.push((r, Hit::Card));
             if tip.is_some() {
-                app.hits.push((Rect { x: r.x + 32, y: r.bottom() - 2, width: 20, height: 1 }, Hit::Press(KeyCode::Char('c'), KeyModifiers::NONE)));
+                app.pointer.hits.push((Rect { x: r.x + 32, y: r.bottom() - 2, width: 20, height: 1 }, Hit::Press(KeyCode::Char('c'), KeyModifiers::NONE)));
                 runs(b, r.x + 32, r.bottom() - 2, r.right(), &[(" c ", t.bold(t.bg).bg(t.good)), (" make it cheaper", t.s(t.dim))]);
             }
-            app.hits.push((Rect { x: r.x + 2, y: r.bottom() - 2, width: 14, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
-            app.hits.push((Rect { x: r.x + 18, y: r.bottom() - 2, width: 12, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
-            runs(b, r.x + 2, r.bottom() - 2, r.right(), &[(" Enter ", t.bold(t.bg).bg(t.warn)), (" run it   ", t.s(t.dim)), (" Esc ", t.s(t.text).bg(t.panel)), (" cancel", t.s(t.dim))]);
+            app.pointer.hits.push((Rect { x: r.x + 2, y: r.bottom() - 2, width: 14, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            app.pointer.hits.push((Rect { x: r.x + 18, y: r.bottom() - 2, width: 12, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
+            let verb = if *yes == crate::app::action::Action::ConfirmRemoteAi { " approve   " } else { " run it   " };
+            runs(b, r.x + 2, r.bottom() - 2, r.right(), &[(" Enter ", t.bold(t.bg).bg(t.warn)), (verb, t.s(t.dim)), (" Esc ", t.s(t.text).bg(t.panel)), (" cancel", t.s(t.dim))]);
             None
         }
         Overlay::Cell { title, text, sql, top } => {
@@ -455,7 +456,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                     if json { json_line(b, inner.x, inner.y + i as u16, inner.width, &t, l) } else { _ = put(b, inner.x, inner.y + i as u16, inner.width, l, t.s(t.text)) }
                 }
             }
-            if text.is_empty() && app.ai_work.is_some() {
+            if text.is_empty() && app.ai.work.is_some() {
                 put(b, inner.x, inner.y, inner.width, &format!("{} thinking", spin()), t.s(t.dim));
             }
             scrollbar(b, Rect { width: r.width, x: r.x, ..inner }, &t, *top, n);
@@ -464,6 +465,11 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         Overlay::Help { top } => {
             help(b, area, &t, top);
+            None
+        }
+        Overlay::SaveTable(s) => save_table(b, area, app, &t, s),
+        Overlay::ScriptJobs(s) => {
+            script_jobs(b, area, app, &t, s);
             None
         }
     };
@@ -490,7 +496,7 @@ fn json_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, l: &str) {
 
 fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) -> Option<(u16, u16)> {
     let (name, hint) = match p.kind {
-        PickKind::Anything => ("Find anything", "> commands   @ tables and datasets   . columns   # past queries"),
+        PickKind::Anything => ("Find anything", "> commands   @ tables   . columns   / saved .sql   # past queries"),
         PickKind::Commands | PickKind::Keys | PickKind::Next => ("Commands", ""),
         PickKind::Projects => ("Switch project", "The active project is billed for queries"),
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
@@ -499,6 +505,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Versus => ("Compare this query with", "Matched by dimensions, in BigQuery. Any number of rows"),
         PickKind::Compare => ("Compare with", "Earlier results of this tab, and other tabs"),
         PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
+        PickKind::Files => ("Saved SQL files", "Enter: open   Alt+Enter: new tab   Space q S saves the active query"),
         PickKind::Themes => ("Theme", ""),
     };
     let hist = p.kind == PickKind::History;
@@ -510,7 +517,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         _ => (76, 22),
     };
     let r = card(b, area, t, w, h);
-    app.hits.push((r, Hit::Card));
+    app.pointer.hits.push((r, Hit::Card));
     let scope = if hist && app.hist_all { " · all projects" } else { "" };
     put(b, r.x + 2, r.y + 1, r.width - 4, &format!("{name}{scope}"), t.bold(t.text));
     put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} / {}", p.view.len(), p.items.len()), t.s(t.faint));
@@ -542,7 +549,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
             fill(b, line, t.sel);
             put(b, line.x, y, 1, "▌", t.s(t.accent));
         }
-        app.hits.push((line, Hit::PickItem(p.top + row)));
+        app.pointer.hits.push((line, Hit::PickItem(p.top + row)));
         let ic = match it.icon {
             "★" => t.warn,
             "✗" => t.bad,
@@ -651,4 +658,121 @@ fn help(b: &mut Buffer, area: Rect, t: &Theme, top: &mut usize) {
     }
     scrollbar(b, Rect { y: r.y + 3, height: h as u16, ..r }, t, *top, longest);
     put(b, r.x + 2, r.bottom() - 1, r.width - 4, concat!("j/k: scroll   Esc: close   Ctrl+K finds any command by name   bqx ", env!("BQX_VERSION")), t.s(t.dim));
+}
+
+/// Dialog for materializing the current query or result slice into a BigQuery table.
+fn save_table(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &crate::app::materialize::SaveTable) -> Option<(u16, u16)> {
+    use crate::bq::client::WriteDisposition;
+    let r = card(b, area, t, 82, 11);
+    app.pointer.hits.push((r, Hit::Card));
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let e = put(b, x, r.y + 1, r.width - 4, "Save results to BigQuery table", t.bold(t.text));
+    let usd = app.cfg.usd_per_tib;
+    let (price, pst) = match &s.price {
+        None => (format!("{} pricing", spin()), t.s(t.dim)),
+        Some(Err(_)) => ("cannot price".into(), t.s(t.bad)),
+        Some(Ok(0)) => ("free".into(), t.bold(t.good)),
+        Some(Ok(n)) => {
+            let billed = (*n).max(10 << 20);
+            let c = util::cost(billed, usd);
+            (format!("scans {} · {}", util::bytes(billed), util::usd(c)), t.bold(if c > app.cfg.confirm_above_usd { t.warn } else { t.good }))
+        }
+    };
+    put_right(b, e + 2, right, r.y + 1, &price, pst);
+
+    let mut cx = x;
+    for (i, d) in WriteDisposition::ALL.iter().enumerate() {
+        let on = *d == s.disp;
+        let bg = if on && *d == WriteDisposition::Truncate { t.warn } else if on { t.accent } else { t.panel };
+        let st = if on { t.bold(t.bg).bg(bg) } else { t.s(t.dim).bg(t.panel) };
+        let lbl = format!(" {} ", d.label());
+        app.pointer.hits.push((Rect { x: cx, y: r.y + 3, width: width(&lbl) as u16, height: 1 }, Hit::Format(i)));
+        cx = put(b, cx, r.y + 3, 18, &lbl, st) + 1;
+    }
+    put(b, cx + 1, r.y + 3, 12, "Tab", t.s(t.faint));
+
+    put(b, x, r.y + 5, r.width - 4, "Destination (dataset.table or project.dataset.table):", t.s(t.dim));
+    let caret = field(b, Rect { x, y: r.y + 6, width: r.width - 4, height: 1 }, t, &s.dest, true);
+
+    if let Some(note) = &s.note {
+        let st = if s.armed { t.bold(t.warn) } else { t.s(t.bad) };
+        put(b, x, r.y + 8, r.width - 4, &util::fit(note, (r.width - 4) as usize), st);
+    } else if let Some(Err(e)) = &s.price {
+        put(b, x, r.y + 8, r.width - 4, &util::fit(e, (r.width - 4) as usize), t.s(t.bad));
+    } else {
+        put(b, x, r.y + 8, r.width - 4, "Writes directly inside BigQuery (no 8 GiB anonymous-table cap)", t.s(t.faint));
+    }
+    put(b, x, r.bottom() - 2, r.width - 4, "Enter: write table   Tab: mode   Esc: cancel", t.s(t.dim));
+    app.pointer.hits.push((Rect { x, y: r.bottom() - 2, width: 18, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+    Some(caret)
+}
+
+/// Lists child statements of a multi-statement BigQuery SCRIPT with SQL preview.
+fn script_jobs(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut crate::app::script::ScriptJobs) {
+    let w = area.width.saturating_sub(8).min(140);
+    let h = area.height.saturating_sub(4).min(34);
+    let r = card(b, area, t, w, h);
+    app.pointer.hits.push((r, Hit::Card));
+    let (x, right) = (r.x + 2, r.right() - 2);
+    put(b, x, r.y + 1, r.width - 4, &s.title, t.bold(t.text));
+    if s.loading {
+        put(b, x, r.y + 3, r.width - 4, &format!("{} loading child statements…", spin()), t.s(t.dim));
+        put(b, x, r.bottom() - 1, r.width - 4, "Esc: close", t.s(t.dim));
+        return;
+    }
+    if s.jobs.is_empty() {
+        put(b, x, r.y + 3, r.width - 4, "No child statements were reported for this job", t.s(t.dim));
+        put(b, x, r.bottom() - 1, r.width - 4, "Esc: close", t.s(t.dim));
+        return;
+    }
+    let body_h = r.height.saturating_sub(5);
+    let list_h = (body_h * 3 / 5).max(4);
+    let preview_y = r.y + 3 + list_h + 1;
+    let preview_h = r.bottom().saturating_sub(preview_y + 1);
+    let page = list_h as usize;
+    s.sel = s.sel.min(s.jobs.len() - 1);
+    s.top = s.top.clamp((s.sel + 1).saturating_sub(page), s.sel);
+    let usd = app.cfg.usd_per_tib;
+    for (row, (i, j)) in s.jobs.iter().enumerate().skip(s.top).take(page).enumerate() {
+        let y = r.y + 3 + row as u16;
+        let line = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+        if i == s.sel {
+            fill(b, line, t.sel);
+            put(b, line.x, y, 1, "▌", t.s(t.accent));
+        }
+        app.pointer.hits.push((line, Hit::PickItem(i)));
+        let (ic, ic_col) = if j.error.is_some() { ("✗", t.bad) } else if j.running() { ("…", t.warn) } else { ("✓", t.good) };
+        let cost = if j.cache_hit {
+            "cached".into()
+        } else if j.billed > 0 {
+            format!("{} · {}", util::bytes(j.billed as u64), util::usd(util::cost(j.billed as u64, usd)))
+        } else {
+            "free".into()
+        };
+        let meta = format!("{} · {cost}", util::duration(j.elapsed()));
+        let rx = put_right(b, x + 20, right, y, &meta, t.s(t.dim));
+        let kind = j.statement.to_lowercase().replace('_', " ");
+        let head = format!("#{:>2}  {:<14}", i + 1, util::fit(&kind, 14));
+        put(b, x, y, 2, ic, t.s(ic_col));
+        let sx = put(b, x + 2, y, 20, &head, t.s(t.accent2));
+        let room = rx.saturating_sub(sx + 2);
+        let one = util::one_line(crate::sql::skip_comments(&j.sql), room as usize);
+        let toks = crate::sql::lex(&one);
+        sql_line(b, sx + 1, y, room, t, &one, &toks, 0, one.len(), 0);
+    }
+    scrollbar(b, Rect { x: r.x, y: r.y + 3, width: r.width, height: list_h }, t, s.top, s.jobs.len());
+    if preview_h > 0 && let Some(cur) = s.jobs.get(s.sel) {
+        for px in x..right {
+            put(b, px, preview_y - 1, 1, "─", t.s(t.border));
+        }
+        if let Some(err) = &cur.error {
+            put(b, x, preview_y, right - x, &util::one_line(err, (right - x) as usize), t.s(t.bad));
+            if preview_h > 1 {
+                sql_block(b, Rect { x, y: preview_y + 1, width: right - x, height: preview_h - 1 }, t, &cur.sql, 0);
+            }
+        } else {
+            sql_block(b, Rect { x, y: preview_y, width: right - x, height: preview_h }, t, &cur.sql, 0);
+        }
+    }
+    put(b, x, r.bottom() - 1, r.width - 4, "Enter: load statement results   e: open SQL in new tab   y: copy SQL   i: copy job ID   Esc: close", t.s(t.dim));
 }

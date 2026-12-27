@@ -75,6 +75,18 @@ pub enum Action {
     Browse,
     /// Schema next to the query on wide screens.
     Columns,
+    /// Materialize results or slice into a BigQuery destination table.
+    SaveTable,
+    /// Browse child statements of a multi-statement BigQuery script.
+    ScriptJobs,
+    /// Open saved `.sql` files from the configured queries folder.
+    SavedFiles,
+    /// Save the current query to a `.sql` file in `queries_dir`.
+    SaveFile,
+    /// Edit the current query in `$EDITOR`.
+    ExternalEditor,
+    /// Confirm sending SQL/schemas to a non-local AI endpoint.
+    ConfirmRemoteAi,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -111,6 +123,9 @@ pub const SPECS: &[Spec] = &[
     s(A::ExpandStar, "Expand SELECT * into columns", "F9", "qe", "Query"),
     s(A::OpenTableAtCursor, "Open table under cursor", "gd / F4", "qt", "Query"),
     s(A::Save, "Save query with a name", "Ctrl+S", "qs", "Query"),
+    s(A::SaveFile, "Save query to SQL file", "", "qS", "Query"),
+    s(A::SavedFiles, "Open saved SQL file", "", "fq", "Query"),
+    s(A::ExternalEditor, "Edit query in $EDITOR", "Ctrl+X Ctrl+E", "qx", "Query"),
     s(A::Complete, "Suggest completions", "Ctrl+Space", "", "Query"),
     s(A::Cheaper, "Make this query cheaper", "click the cost", "q$", "Query"),
     s(A::Find, "Find in query", "Ctrl+F", "q/", "Query"),
@@ -138,6 +153,8 @@ pub const SPECS: &[Spec] = &[
     s(A::ToggleGhost, "Toggle AI ghost text", "", "ug", "View"),
     s(A::Refresh, "Refresh metadata", "r", "ur", "View"),
     s(A::Export, "Export results to CSV, Parquet or JSON", "e", "de", "Results"),
+    s(A::SaveTable, "Save results to BigQuery table", "W", "dm", "Results"),
+    s(A::ScriptJobs, "Browse script child statements", "J", "ds", "Results"),
     s(A::LoadAll, "Load all rows", "L", "dl", "Results"),
     s(A::Filters, "List filters and remove one", "", "dx", "Results"),
     s(A::Freq, "Frequency table of column", "F", "df", "Results"),
@@ -165,6 +182,11 @@ impl Action {
     pub fn also(self) -> &'static str {
         match self {
             A::Export => "download save file excel xlsx",
+            A::SaveTable => "materialize destination table write persist overwrite append bq",
+            A::ScriptJobs => "script child jobs statements declare temp multi",
+            A::SavedFiles => "snippet sql folder git file open",
+            A::SaveFile => "write sql file git disk snippet",
+            A::ExternalEditor => "vim nvim vscode editor external open",
             A::Freq => "count values distinct histogram unique",
             A::Group => "pivot aggregate sum summarise summarize",
             A::Describe => "statistics stats summary null min max mean",
@@ -219,6 +241,8 @@ pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Grid", "a", "Select all rows", "mark"),
     ("Grid", "o", "Open selected rows as a sheet", "subset"),
     ("Grid", "y", "Copy cell", "yank clipboard"),
+    ("Grid", "W", "Save results to a BigQuery table", "materialize destination write"),
+    ("Grid", "J", "Browse child statements of a script", "script child jobs"),
     ("Chart", "m", "Next measure in the chart", "column number"),
     ("Chart", "a", "Sum, average, lowest or highest", "aggregate mean min max"),
     ("Chart", "x", "Next column along the axis", "dimension category date"),

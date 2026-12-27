@@ -522,7 +522,7 @@ impl Editor {
         let (cur, anchor) = (self.cur, self.anchor);
         self.grouped(|e| e.replace(r, &s));
         let m = |p: usize| if down { p + shift } else { p - shift };
-        self.cur = m(cur);
+        self.cur = if down { cur + shift } else { cur - shift };
         self.anchor = anchor.map(m);
     }
 

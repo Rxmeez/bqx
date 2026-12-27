@@ -248,7 +248,7 @@ impl App {
             Dry::Idle | Dry::Pending => {
                 q.run_after_dry = true;
                 q.dry = Dry::Pending;
-                self.dry_at = None;
+                self.timers.dry_at = None;
                 self.start_dry();
             }
         }
@@ -267,12 +267,14 @@ impl App {
         q.state = RunState::Running { since: Instant::now(), job: None, cancel: false, live: None, usual };
         q.job = None;
         q.job_id = None;
+        q.children.clear();
+        q.active_child = None;
         q.follow = None;
         q.affected = None;
         q.show_plan = false;
         let (sql, project, params) = (q.sql.clone(), q.project.clone(), q.param_list());
         let (bq, o) = (self.bq.clone(), self.opts(params));
-        self.zoom = false;
+        self.layout.zoom = false;
         self.spawn(|tx| async move {
             let s = match bq.start(&project, &sql, &o, FIRST_PAGE).await {
                 Ok(s) => s,
@@ -436,10 +438,13 @@ impl App {
 
     // ---- export --------------------------------------------------------
 
-    /// `all` streams the full result from BigQuery (free) without holding it in
-    /// memory; otherwise the current view is written exactly as shown.
+    /// `all` streams the full result from BigQuery (free via REST, or via the
+    /// optional Storage Read API Arrow stream when enabled) without holding it
+    /// in memory; otherwise the current view is written exactly as shown.
     pub fn export(&mut self, format: Format, all: bool, path: PathBuf) {
         let bq = self.bq.clone();
+        let use_storage = self.cfg.storage_read_api;
+        let billing = self.bill_to();
         let Some(g) = self.grid() else { return };
         let (src, fields, total) = (g.source.clone(), g.fields.clone(), g.total);
         if let (true, Some(src)) = (all, src) {
@@ -448,12 +453,39 @@ impl App {
                 let res = async {
                     let mut w = Writer::create(&path, format, &fields)?;
                     let mut n = 0;
-                    let mut s = pages(bq, src, fields, 0, total);
-                    while let Some((_, r)) = s.next().await {
-                        let (f, _) = r?;
-                        n += f.len as u64;
-                        w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
-                        _ = tx.send(Msg::ExportProgress(n, total));
+                    let mut done_fast = false;
+                    if use_storage {
+                        let table = match &src {
+                            Source::Table(t) => Some(t.clone()),
+                            Source::Job(j) => bq.job(j).await.ok().and_then(|j| j.dest),
+                        };
+                        if let Some(table) = table {
+                            let tx2 = tx.clone();
+                            let fast = bq
+                                .read_table_storage(&billing, &table, &[], None, |f| {
+                                    n += f.len as u64;
+                                    w.write(&f)?;
+                                    _ = tx2.send(Msg::ExportProgress(n, total));
+                                    Ok(())
+                                })
+                                .await;
+                            if fast.is_ok() {
+                                done_fast = true;
+                            } else {
+                                // Fall back cleanly to REST pagination if Storage API isn't enabled/permitted.
+                                n = 0;
+                                w = Writer::create(&path, format, &fields)?;
+                            }
+                        }
+                    }
+                    if !done_fast {
+                        let mut s = pages(bq, src, fields, 0, total);
+                        while let Some((_, r)) = s.next().await {
+                            let (f, _) = r?;
+                            n += f.len as u64;
+                            w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
+                            _ = tx.send(Msg::ExportProgress(n, total));
+                        }
                     }
                     w.finish()?;
                     anyhow::Ok((path, n))
@@ -477,14 +509,14 @@ impl App {
     // ---- local AI ------------------------------------------------------
 
     pub(super) fn fetch_models(&self) {
-        let (ai, url) = (self.ai.clone(), self.cfg.ai.url.clone());
+        let (ai, url) = (self.ai.client.clone(), self.cfg.ai.url.clone());
         self.spawn(|tx| async move {
             _ = tx.send(Msg::Models(url, ai.models().await.ok()));
         });
     }
 
     pub(super) fn warm_model(&self) {
-        let (ai, m) = (self.ai.clone(), self.cfg.ai.complete_model.clone());
+        let (ai, m) = (self.ai.client.clone(), self.cfg.ai.complete_model.clone());
         self.spawn(|_| async move { ai.warm(&m).await });
     }
 
@@ -510,7 +542,7 @@ impl App {
         prefix += &text[a..cur];
         let suffix = text[cur..b].to_string();
         let typed = text[a..cur].to_string();
-        let (ai, m) = (self.ai.clone(), self.cfg.ai.complete_model.clone());
+        let (ai, m) = (self.ai.client.clone(), self.cfg.ai.complete_model.clone());
         let (bq, billing) = (self.bq.clone(), self.bill_to());
         let params = self.q().map(|q| q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect()).unwrap_or_default();
         let o = self.opts(params);
@@ -559,7 +591,7 @@ impl App {
         let mut infos: HashMap<TableRef, Arc<TableInfo>> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone()))).collect();
         let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         let id = self.id();
-        let (ai, bq, m, o) = (self.ai.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
+        let (ai, bq, m, o) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
         let request = request.to_string();
         // Answers follow the keyword case of the query, or of the last one written.
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
@@ -640,30 +672,44 @@ impl App {
             .await;
             _ = tx.send(Msg::AiDone { id, res, sql: true, bad, note });
         });
-        self.ai_work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version, stop });
+        self.ai.work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version, stop });
     }
 
     /// Whether the model can start. When it was not there the last time, asks
     /// the server again and then does `then`, or says what is missing.
+    /// Non-local URLs require an explicit privacy confirmation once per session.
     pub(super) fn need_ai(&mut self, then: Action) -> bool {
-        if self.ai_work.is_some() {
-            self.toast(Tone::Info, "The local model is still working");
+        if self.ai.work.is_some() {
+            self.toast(Tone::Info, "The AI model is still working");
             return false;
         }
         if !self.cfg.ai.enabled {
-            self.toast(Tone::Info, "Local AI is off. Turn it on in the settings: Space ,");
+            self.toast(Tone::Info, "AI is off. Turn it on in the settings: Space ,");
             return false;
         }
-        if !self.ask_ready {
-            self.ai_want = Some(then);
+        if !crate::ai::is_local_url(&self.cfg.ai.url) && self.ai.confirmed_url.as_deref() != Some(self.cfg.ai.url.as_str()) {
+            self.ai.want = Some(then);
+            self.overlay = Some(Overlay::Confirm {
+                title: "Send query data to remote AI?".into(),
+                body: vec![
+                    format!("ai.url points to a non-local endpoint: {}", self.cfg.ai.url),
+                    "SQL, table schemas, and sampled column values will be sent to that server.".into(),
+                    "Approve this endpoint for the current session?".into(),
+                ],
+                yes: Action::ConfirmRemoteAi,
+            });
+            return false;
+        }
+        if !self.ai.ask_ready {
+            self.ai.want = Some(then);
             self.fetch_models();
         }
-        self.ask_ready
+        self.ai.ask_ready
     }
 
     /// Stops the model, which also frees the machine. False without work.
     pub(super) fn stop_ai(&mut self) -> bool {
-        self.ai_work.take().is_some_and(|w| {
+        self.ai.work.take().is_some_and(|w| {
             w.stop.abort();
             true
         })
@@ -678,13 +724,13 @@ impl App {
         let user = format!("Explain what this BigQuery query does in at most 6 short, plain lines. Only describe it: no advice, warnings or risks.\n\n{}", q.statement_text());
         self.overlay = Some(Overlay::Cell { title: "Explain".into(), text: String::new(), sql: false, top: 0 });
         let id = self.id();
-        let (ai, m) = (self.ai.clone(), self.cfg.ai.ask_model.clone());
+        let (ai, m) = (self.ai.client.clone(), self.cfg.ai.ask_model.clone());
         let stop = self.spawn(|tx| async move {
             let t = tx.clone();
             let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { id, text: s.into() })).await;
             _ = tx.send(Msg::AiDone { id, res, sql: false, bad: false, note: Default::default() });
         });
-        self.ai_work = Some(AiWork { id, tab, sql: false, since: Instant::now(), step: "reading the query".into(), why: None, draft: String::new(), waiting: true, version: 0, stop });
+        self.ai.work = Some(AiWork { id, tab, sql: false, since: Instant::now(), step: "reading the query".into(), why: None, draft: String::new(), waiting: true, version: 0, stop });
     }
 }
 

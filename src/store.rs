@@ -2,7 +2,8 @@
 //! History is mirrored in memory by the app, so search never touches the disk.
 use anyhow::Result;
 use rusqlite::{Connection, params};
-use std::hash::{Hash, Hasher};
+
+const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryItem {
@@ -32,12 +33,24 @@ pub struct Store {
 }
 
 /// Queries that differ only in whitespace share one history entry.
+/// Uses deterministic 64-bit FNV-1a so fingerprints stay stable across Rust versions.
 pub fn fingerprint(sql: &str) -> i64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = OFFSET;
+    let mut first = true;
     for w in sql.trim().trim_end_matches(';').split_whitespace() {
-        w.hash(&mut h);
+        if !first {
+            h ^= u64::from(b' ');
+            h = h.wrapping_mul(PRIME);
+        }
+        first = false;
+        for &b in w.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
     }
-    h.finish() as i64
+    h as i64
 }
 
 impl Store {
@@ -66,7 +79,77 @@ impl Store {
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL);",
         )?;
-        Ok(Self { db })
+        let mut s = Self { db };
+        s.migrate()?;
+        Ok(s)
+    }
+
+    /// Applies ordered schema migrations tracked by SQLite's `PRAGMA user_version`.
+    fn migrate(&mut self) -> Result<()> {
+        let mut ver: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if ver < 1 {
+            // Recompute history fingerprints from legacy DefaultHasher to stable FNV-1a,
+            // merging any entries that now collide on (fp, project).
+            let rows: Vec<HistoryItem> = {
+                let mut st = self.db.prepare(
+                    "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name FROM history ORDER BY at ASC",
+                )?;
+                let mapped = st.query_map([], |r| {
+                    Ok(HistoryItem {
+                        id: r.get(0)?,
+                        sql: r.get(1)?,
+                        project: r.get(2)?,
+                        at: r.get(3)?,
+                        ms: r.get::<_, Option<i64>>(4)?.unwrap_or(-1),
+                        bytes: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                        rows: r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
+                        error: r.get(7)?,
+                        runs: r.get(8)?,
+                        starred: r.get(9)?,
+                        name: r.get(10)?,
+                    })
+                })?;
+                mapped.collect::<Result<_, _>>()?
+            };
+            let tx = self.db.transaction()?;
+            if !rows.is_empty() {
+                tx.execute("DELETE FROM history", [])?;
+                for h in &rows {
+                    tx.execute(
+                        "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,runs,starred,name)
+                         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                         ON CONFLICT(fp,project) DO UPDATE SET
+                           sql=CASE WHEN excluded.at >= history.at THEN excluded.sql ELSE history.sql END,
+                           at=MAX(history.at, excluded.at),
+                           ms=CASE WHEN excluded.at >= history.at THEN excluded.ms ELSE history.ms END,
+                           bytes=CASE WHEN excluded.at >= history.at THEN excluded.bytes ELSE history.bytes END,
+                           rows=CASE WHEN excluded.at >= history.at THEN excluded.rows ELSE history.rows END,
+                           error=CASE WHEN excluded.at >= history.at THEN excluded.error ELSE history.error END,
+                           runs=history.runs + excluded.runs,
+                           starred=MAX(history.starred, excluded.starred),
+                           name=COALESCE(excluded.name, history.name)",
+                        params![
+                            fingerprint(&h.sql),
+                            h.project,
+                            h.sql.trim(),
+                            h.at,
+                            h.ms,
+                            h.bytes,
+                            h.rows,
+                            h.error,
+                            h.runs,
+                            h.starred,
+                            h.name
+                        ],
+                    )?;
+                }
+            }
+            tx.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), [])?;
+            tx.commit()?;
+            ver = SCHEMA_VERSION;
+        }
+        let _ = ver;
+        Ok(())
     }
 
     /// Records a run. `imported` rows come from BigQuery's own job list: they
@@ -240,5 +323,29 @@ mod tests {
         s.save_tabs(&[t.clone(), t], 1).unwrap();
         let (v, a) = s.tabs().unwrap();
         assert_eq!((v.len(), a, v[0].cursor), (2, 1, 3));
+    }
+
+    #[test]
+    fn fingerprint_is_deterministic_and_v0_migrates_to_v1() {
+        assert_eq!(fingerprint("select 1"), fingerprint("select\n  1;"));
+        // Constant FNV-1a vector so future toolchains never drift silently.
+        assert_eq!(fingerprint("select 1"), 214_897_735_614_764_786);
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE history(
+               id INTEGER PRIMARY KEY, fp INTEGER NOT NULL, project TEXT NOT NULL, sql TEXT NOT NULL,
+               at INTEGER NOT NULL, ms INTEGER, bytes INTEGER, rows INTEGER, error TEXT,
+               runs INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, name TEXT,
+               UNIQUE(fp, project));
+             INSERT INTO history(fp,project,sql,at,runs,starred,name) VALUES(111,'p','select 1',10,2,1,'keep');
+             INSERT INTO history(fp,project,sql,at,runs,starred,name) VALUES(222,'p','select  1;',20,3,0,NULL);",
+        )
+        .unwrap();
+        let s = Store::init(db).unwrap();
+        let ver: i64 = s.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        let h = s.history().unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].at, h[0].runs, h[0].starred, h[0].name.as_deref()), (20, 5, true, Some("keep")));
     }
 }

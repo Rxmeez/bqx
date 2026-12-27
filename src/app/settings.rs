@@ -111,18 +111,23 @@ impl App {
             self.after_input();
         }
         let (a, z) = (&old.ai, &self.cfg.ai);
-        if (a.enabled, &a.url, &a.complete_model, &a.ask_model) != (z.enabled, &z.url, &z.complete_model, &z.ask_model) {
-            if a.url != z.url {
-                self.ai = crate::ai::Ai::new(&z.url);
-                self.models.clear();
+        if (a.enabled, &a.provider, &a.url, &a.api_key_env, &a.complete_model, &a.ask_model)
+            != (z.enabled, &z.provider, &z.url, &z.api_key_env, &z.complete_model, &z.ask_model)
+        {
+            if (&a.provider, &a.url, &a.api_key_env) != (&z.provider, &z.url, &z.api_key_env) {
+                self.ai.client = crate::ai::Ai::configured(&z.url, &z.provider, &z.api_key_env);
+                self.ai.models.clear();
+                if a.url != z.url {
+                    self.ai.confirmed_url = None;
+                }
             }
-            (self.ai_ready, self.ask_ready) = (false, false);
+            (self.ai.ready, self.ai.ask_ready) = (false, false);
             if self.cfg.ai.enabled {
                 self.fetch_models();
             }
         }
         if !self.cfg.ai.enabled || !self.cfg.ai.ghost {
-            self.ghost_at = None;
+            self.timers.ghost_at = None;
         }
         changed
     }
@@ -168,7 +173,7 @@ impl App {
                 let v = match set.kind {
                     Kind::Bool => Some((now != "true").to_string()),
                     Kind::Choice(v) => turn(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>(), by),
-                    Kind::Model if step => turn(&self.models, by),
+                    Kind::Model if step => turn(&self.ai.models, by),
                     _ => None,
                 };
                 match v {

@@ -1062,9 +1062,7 @@ impl Editor {
                     if i > 0 {
                         z = run(z);
                     }
-                    if around && blank {
-                        z = run(z);
-                    } else if around && z < l.end && class(z) == 0 {
+                    if around && (blank || (z < l.end && class(z) == 0)) {
                         z = run(z);
                     } else if around && i + 1 == n {
                         (a, z) = self.with_space(a, z, &l);

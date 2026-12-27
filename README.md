@@ -29,39 +29,56 @@ Settings, open tabs and saved queries stay on each machine. To take your setting
 `~/.config/bqx/config.toml`. Your recent queries come back by themselves, as bqx reads them from
 BigQuery's job history.
 
-### Update
+### Update & Pre-built Releases
 
 ```sh
 bqx update
 ```
 
-This looks for a new commit on `main`, builds it and replaces the installed version. When there is
-none it says so and does nothing. If the build fails, the version you have stays. bqx never looks for
-updates by itself.
+`bqx update` checks GitHub Releases for a SHA-256 verified binary matching your platform first (taking
+a couple of seconds), and falls back to building the latest commit of `main` with `cargo` (or pass
+`bqx update --source` to force a source build). When a release is published via the Homebrew tap:
+
+```sh
+brew install Rxmeez/tap/bqx
+```
 
 From a clone, `git pull && cargo install --locked --path .` does the same.
 
-### Options
+### Options & Headless CLI / Pipe Mode
 
 `bqx --project=my-project` (or `-p my-project`) opens in that Google Cloud project: at a tab you have
 there, or a new one. Tabs of other projects stay as they are. `bqx data.parquet` opens a local CSV, TSV
-or Parquet file in the same grid. For AI features, run [Ollama](https://ollama.com):
+or Parquet file in the same grid (Parquet files load directly through Arrow `RecordBatch`es).
+
+Run queries non-interactively with the same ADC credentials and cost guard:
+
+```sh
+bqx -e "SELECT 1 AS n" --format=jsonl
+cat query.sql | bqx -p my-project --format=csv > out.csv
+bqx -e "SELECT * FROM shop.orders" --dry-run
+bqx -e "SELECT * FROM shop.orders" --param=day:DATE=2026-01-01 -o out.parquet --yes --storage-api
+```
+
+### AI (Ollama or OpenAI-compatible)
+
+For local AI features, run [Ollama](https://ollama.com) (default, zero config):
 
 ```sh
 ollama pull qwen2.5-coder:1.5b   # ghost text
 ollama pull qwen2.5-coder:7b     # ask, fix, explain
 ```
 
-Everything else works without it. Queries, schemas and, for `Ctrl+L`, a few values of
-columns such as a status or a channel go only to that Ollama address (`ai.url`), which is
-your own machine unless you change it.
+You can also point `ai.provider = "openai"` and `ai.url` (plus `ai.api_key_env`, e.g. `OPENAI_API_KEY`)
+at any OpenAI-compatible server (llama.cpp server, LM Studio, vLLM, or a hosted API). Non-local endpoints
+always ask for explicit confirmation before sending SQL or schemas. Everything else works without AI.
 
 ## Finding your way
 
 Three things are enough to start:
 
 - `Ctrl+K` (or `Ctrl+Shift+P`, or `:`) opens one box that finds everything: commands,
-  tables, columns, projects, tabs and past queries. `>`, `@`, `.` and `#` narrow it down.
+  tables, columns, saved `.sql` files (`/`), projects, tabs and past queries. `>`, `@`, `.`, `/` and `#` narrow it down.
 - `Space`, outside text entry, shows a menu of every command, one key at a time.
 - Right-click anything to see what it can do. Tabs, dividers, columns, scrollbars,
   filters and the hints at the bottom all respond to the mouse.
@@ -86,7 +103,9 @@ New tabs start in insert mode, so you can also just type. `Space u v` turns vim 
 
 In results: `s`/`S` sort, `f` filter, `=`/`-` keep or drop a value, `F` frequency,
 `A` group, `D` describe, `t` chart, `i` column profile, `P` pin, `V` select rows, `C` compare with the last run, `Enter` inspect
-or drill in, `q` undoes the last step, `p` query plan, `e` export to CSV, Parquet or JSON lines.
+or drill in, `q` undoes the last step, `p` query plan, `J` script child statements, `W` save results to a BigQuery table, `e` export to CSV, Parquet or JSON lines.
+
+Saved SQL files in `queries_dir` (`~/.config/bqx/queries` by default, great for a git repo) are searchable via `Ctrl+K` (`/`) or `Space f q`; `Space q S` saves a query to disk, and `Space q x` (or `Ctrl+X Ctrl+E` in normal mode) edits it in `$EDITOR`. Enabling `storage_read_api` streams large exports as Arrow batches via the BigQuery Storage Read API. See [ARCHITECTURE.md](ARCHITECTURE.md) for the codebase layout.
 
 Wide windows show the columns of the tables in your query beside it: click one to
 insert it, `Space u s` hides them. Long lines wrap; `gj` and `gk` move by screen row.

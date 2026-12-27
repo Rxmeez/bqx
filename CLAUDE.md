@@ -26,7 +26,10 @@ and leave the code simpler than you found it. Keep this file true.
 |---|---|
 | `src/main.rs` | arguments, terminal setup, event loop |
 | `src/app/mod.rs` | `App` state, `Msg` handling, dry-run and run logic |
-| `src/app/keys.rs`, `mouse.rs` | input; views register what each region means in `App::hits` |
+| `src/app/keys/` | pane-scoped input handling (`mod.rs`, `global.rs`, `editor.rs`, `grid.rs`, `overlay.rs`) |
+| `src/app/mouse.rs` | mouse input; views register what each region means in `App::pointer.hits` |
+| `src/app/materialize.rs` | save results or a slice to a BigQuery destination table (`W` / `Space d m`) |
+| `src/app/script.rs` | multi-statement BigQuery SCRIPT child-job browser (`J` / `Space d s`) |
 | `src/app/action.rs` | `SPECS`: every command with its key and leader sequence; feeds palette, Space menu, F1 |
 | `src/app/next.rs` | the suggested next step (`Ctrl+N`); edits are dry-run before they show |
 | `src/app/slice.rs`, `src/grid/remote.rs` | grid operations on data that stays in BigQuery |
@@ -37,19 +40,21 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/config.rs`, `src/app/settings.rs` | settings: the file, the dialog, applying changes while running |
 | `src/app/web.rs` | links to the Google Cloud console |
 | `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
-| `src/app/state.rs`, `overlay.rs` | tabs, result grids, pickers, dialogs |
+| `src/app/state.rs`, `overlay.rs` | `Layout`, `AiSession`, `Timers`, `Macros`, `Pointer`, tabs, grids, pickers, dialogs |
 | `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
-| `src/bq/` | credentials, REST client, API types, row decoding |
+| `src/bq/` | credentials, REST client, API types, row decoding, optional Storage Read API (`storage.rs`) |
+| `src/cli.rs` | headless CLI / pipe mode (`-e`, stdin, `--format`, `--dry-run`, `--yes`, `--param`) |
+| `src/queries.rs` | saved `.sql` files under `queries_dir` (git-friendly snippet library) |
 | `src/sql/` | GoogleSQL lexer, scopes, completion, formatter |
 | `src/editor/` | text editor and vim mode |
 | `src/grid/` | columnar frames, sheets, frequency, group, describe |
-| `src/update.rs` | `bqx update`: installs the latest commit of `main` with cargo |
+| `src/update.rs` | `bqx update`: downloads verified release binaries, else builds `main` with cargo |
 | `src/notify.rs` | desktop notifications: through the terminal, else the system |
 | `src/ui/running.rs` | what a running query is doing: wave, stages, usual time |
 | `src/ui/fx.rs` | short fades (`App::show`): price, new rows, comparison sides, copies |
 | `src/ui/` | drawing only; colours live in `theme.rs` |
-| `src/store.rs` | SQLite: history, spend, tabs, caches |
-| `src/ai.rs` | Ollama: ghost text, ask, fix, explain; `draft` is the whole way from request to checked query |
+| `src/store.rs` | SQLite: history (stable FNV-1a fingerprints + `PRAGMA user_version` migrations), spend, tabs, caches |
+| `src/ai.rs` | Ollama (default) & OpenAI-compatible SSE client; `draft` is the whole way from request to checked query |
 
 ## Things that bite
 
@@ -90,7 +95,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Notifications go through `App::tell`, never to someone who is looking. Not every terminal reports the focus (`App::focused` is `None`); then ten seconds without input count as away. Text in an escape sequence goes through `notify::clean`.
 - Choose models with `model_check` (questions in `src/model_check.txt`), not by reputation: a newer model can be worse at GoogleSQL. Change instructions by the mistakes in these sets, then judge by a new set nobody tuned to: tuning took set 0 from 9 to 15 of 16, but new questions only from 52 to 55 of 60. The mistakes of all three sets have been read. Scores vary by one or two between runs. Advice about one kind of request goes in `ai::RECIPES`, which are added only when a request is about it, not in `SYSTEM`. Chat requests send `think: false`, or newer models think before every draft.
 - Everything must work without Ollama. A command that needs it goes through `App::need_ai` before the user types anything; that asks the server again, so installing it needs no restart.
-- AI work is one `App::ai_work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model.
+- AI work is one `App::ai.work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model. Non-local `ai.url` endpoints require explicit session confirmation (`App::ai.confirmed_url`) before sending SQL/schemas or running ghost text.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.

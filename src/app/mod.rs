@@ -4,10 +4,12 @@ pub mod action;
 pub mod chart;
 pub mod compare;
 pub mod keys;
+pub mod materialize;
 pub mod mouse;
 pub mod next;
 pub mod overlay;
 pub mod saver;
+pub mod script;
 pub mod settings;
 pub mod slice;
 pub mod state;
@@ -35,7 +37,6 @@ pub use action::Action;
 use anyhow::Result;
 use overlay::Overlay;
 use ratatui::crossterm::event::Event;
-use ratatui::layout::Rect;
 use state::*;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -92,6 +93,14 @@ pub enum Msg {
     /// Sizes of a project's tables, and its datasets when they were unknown.
     Sizes { project: String, datasets: Option<Vec<Dataset>>, rows: Vec<(String, TableItem)> },
     ExportDone(Result<(std::path::PathBuf, u64)>),
+    /// Dry run result for materializing a query/slice into a BigQuery table.
+    SaveTablePriced { key: u64, res: Result<(String, u64)> },
+    /// Materialize-to-table job completed.
+    Materialized { dest: TableRef, res: Result<Job> },
+    /// Child jobs of a multi-statement BigQuery SCRIPT.
+    ChildJobs { tab: u64, run: u64, res: Result<Vec<Job>> },
+    /// First page of a selected script child job.
+    ChildResult { tab: u64, idx: usize, job: Job, res: Result<FirstPage> },
 }
 
 /// Rows in the first response. Small enough to feel instant, larger than any screen.
@@ -113,14 +122,7 @@ pub struct App {
     pub store: Store,
     pub cat: Catalog,
     pub bq: Client,
-    pub ai: Ai,
-    pub ai_ready: bool,
-    pub ask_ready: bool,
-    /// What to do once the server says that the model is there.
-    pub ai_want: Option<Action>,
-    /// Models the local server has.
-    pub models: Vec<String>,
-    pub ai_work: Option<AiWork>,
+    pub ai: AiSession,
     rt: tokio::runtime::Handle,
     tx: Sender<Msg>,
     pub project: String,
@@ -129,34 +131,14 @@ pub struct App {
     closed: Vec<SavedTab>,
     next_id: u64,
     pub focus: Focus,
-    pub zoom: bool,
-    /// The explorer is a sidebar. Otherwise it floats while it has the focus.
-    pub show_explorer: bool,
-    /// `None` shows the profile whenever the grid leaves room for it.
-    pub show_profile: Option<bool>,
-    /// Whether the last frame had a profile.
-    pub profiling: bool,
-    pub show_columns: bool,
-    /// Statement for which a partition filter turned out to be useless.
+    pub layout: Layout,
     /// Ways to make the current query cheaper, and what single columns weigh.
     pub savings: saver::Savings,
     col_bytes: HashMap<TableRef, Vec<(String, u64)>>,
-    /// Share of the height given to the editor, in percent.
-    pub split: u16,
-    /// The user dragged the divider, so automatic sizing stays out of the way.
-    pub split_set: bool,
-    pub explorer_w: Option<u16>,
-    pub hover: Option<(u16, u16)>,
-    drag: Option<mouse::Drag>,
-    click: Option<(Instant, u16, u16)>,
+    pub pointer: Pointer,
     /// Keys typed so far of a sequence such as `Space f`.
     pub prefix: Option<String>,
-    /// Vim macros by letter, and the one being recorded.
-    macros: HashMap<char, Vec<ratatui::crossterm::event::KeyEvent>>,
-    pub recording: Option<(char, Vec<ratatui::crossterm::event::KeyEvent>)>,
-    last_macro: char,
-    playing: bool,
-    catalog_at: Option<Instant>,
+    pub macros: Macros,
     /// Cursor of the start screen: in the tables or the queries, and the row.
     pub start_sel: (bool, usize),
     pub next: Option<next::Next>,
@@ -170,8 +152,6 @@ pub struct App {
     /// Distinct trimmed lines from past queries, newest first.
     hist_lines: Vec<String>,
     pub exporting: Option<(u64, u64)>,
-    pub hits: Vec<(Rect, Hit)>,
-    pub area: Rect,
     pub spend_today: i64,
     pub hist_all: bool,
     /// Queries offered to compare with, by position in the open picker.
@@ -182,11 +162,11 @@ pub struct App {
     /// Projects whose most used schemas were asked for.
     learned: HashSet<String>,
     imported: HashSet<String>,
-    dry_at: Option<Instant>,
-    ghost_at: Option<Instant>,
-    peek_at: Option<Instant>,
-    save_at: Option<Instant>,
-    detail_at: Option<Instant>,
+    pub timers: Timers,
+    /// Saved `.sql` files discovered under `cfg.queries_dir` (indexed by picker).
+    pub saved_files: Vec<crate::queries::SavedFile>,
+    /// Set by `Action::ExternalEditor` so the main event loop suspends the TUI for `$EDITOR`.
+    pub edit_external: bool,
     pub frame_no: u64,
     pub quit: bool,
 }
@@ -195,7 +175,7 @@ impl App {
     pub fn new(cfg: Config, store: Store, rt: tokio::runtime::Handle, tx: Sender<Msg>) -> Result<Self> {
         let project = store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default();
         let theme = Theme::named(&cfg.theme);
-        let ai = Ai::new(&cfg.ai.url);
+        let ai = Ai::configured(&cfg.ai.url, &cfg.ai.provider, &cfg.ai.api_key_env);
         let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), extra: cfg.extra_projects.clone(), ..Default::default() };
         for (p, d) in store.cache_prefix::<(String, Vec<Dataset>)>("ds/") {
             cat.datasets.insert(p, d);
@@ -216,13 +196,8 @@ impl App {
             store,
             cat,
             bq: Client::new()?,
-            ai,
-            ai_ready: false,
-            ask_ready: false,
-            ai_want: None,
-            models: vec![],
+            ai: AiSession::new(ai),
             config_file: None,
-            ai_work: None,
             rt,
             tx,
             project,
@@ -231,25 +206,12 @@ impl App {
             closed: vec![],
             next_id: 1,
             focus: Focus::Editor,
-            zoom: false,
-            show_explorer: false,
-            show_profile: None,
-            profiling: false,
-            show_columns: true,
+            layout: Layout::default(),
             savings: Default::default(),
             col_bytes: HashMap::new(),
-            split: 45,
-            split_set: false,
-            explorer_w: None,
-            hover: None,
-            drag: None,
-            click: None,
+            pointer: Pointer::default(),
             prefix: None,
-            macros: HashMap::new(),
-            recording: None,
-            last_macro: '@',
-            playing: false,
-            catalog_at: None,
+            macros: Macros::default(),
             start_sel: (false, 0),
             next: None,
             next_key: 0,
@@ -260,8 +222,6 @@ impl App {
             history: vec![],
             hist_lines: vec![],
             exporting: None,
-            hits: vec![],
-            area: Rect::default(),
             spend_today: 0,
             hist_all: false,
             versus_with: vec![],
@@ -269,17 +229,15 @@ impl App {
             waiting: None,
             learned: HashSet::new(),
             imported: HashSet::new(),
-            dry_at: None,
-            ghost_at: None,
-            peek_at: None,
-            save_at: None,
-            detail_at: None,
+            timers: Timers::default(),
+            saved_files: vec![],
+            edit_external: false,
             frame_no: 0,
             quit: false,
             cfg,
         };
-        app.show_explorer = app.store.get("explorer_pinned").is_some_and(|v| v == "1");
-        app.show_columns = app.store.get("columns").is_none_or(|v| v == "1");
+        app.layout.show_explorer = app.store.get("explorer_pinned").is_some_and(|v| v == "1");
+        app.layout.show_columns = app.store.get("columns").is_none_or(|v| v == "1");
         let (saved, active) = app.store.tabs().unwrap_or_default();
         for t in saved {
             app.restore(t);
@@ -364,7 +322,7 @@ impl App {
         self.restore(SavedTab { title, sql: sql.into(), cursor: sql.len(), project: self.project.clone() });
         self.active = self.tabs.len() - 1;
         self.focus = Focus::Editor;
-        self.zoom = false;
+        self.layout.zoom = false;
         self.queue_save();
     }
 
@@ -372,7 +330,7 @@ impl App {
         if i < self.tabs.len() && i != self.active {
             self.active = i;
             self.sync_project();
-            self.zoom = false;
+            self.layout.zoom = false;
             self.focus = match self.tabs[i].kind {
                 TabKind::Query(_) => Focus::Editor,
                 _ => Focus::Results,
@@ -531,7 +489,7 @@ impl App {
     }
 
     fn queue_save(&mut self) {
-        self.save_at.get_or_insert(Instant::now() + Duration::from_millis(1200));
+        self.timers.save_at.get_or_insert(Instant::now() + Duration::from_millis(1200));
     }
 
     pub fn toast(&mut self, tone: Tone, text: impl Into<String>) {
@@ -635,7 +593,7 @@ impl App {
             q.run_after_dry = false;
             let empty = q.statement_text().trim().trim_end_matches(';').is_empty();
             q.dry = if empty { Dry::Idle } else { Dry::Pending };
-            self.dry_at = (!empty).then(|| Instant::now() + Duration::from_millis(280));
+            self.timers.dry_at = (!empty).then(|| Instant::now() + Duration::from_millis(280));
         }
         if edited {
             self.queue_save();
@@ -644,7 +602,7 @@ impl App {
 
     /// Recomputes ghost text after typing.
     pub fn predict(&mut self) {
-        self.ghost_at = None;
+        self.timers.ghost_at = None;
         let Some(q) = self.q() else { return };
         q.ghost = None;
         let (stmt, cur) = (q.ed.statement(), q.ed.cur);
@@ -654,8 +612,14 @@ impl App {
         let text = q.ed.text().to_string();
         if let Some(g) = self.history_ghost(&text, stmt.0.min(cur), cur) {
             self.q().unwrap().ghost = Some((g, true));
-        } else if self.ai_ready && self.cfg.ai.enabled && self.cfg.ai.ghost && text[..cur].trim().len() > 5 && starts_sane(&text[stmt.0.min(cur)..cur]) {
-            self.ghost_at = Some(Instant::now() + Duration::from_millis(self.cfg.ai.debounce_ms));
+        } else if self.ai.ready
+            && self.cfg.ai.enabled
+            && self.cfg.ai.ghost
+            && (crate::ai::is_local_url(&self.cfg.ai.url) || self.ai.confirmed_url.as_deref() == Some(self.cfg.ai.url.as_str()))
+            && text[..cur].trim().len() > 5
+            && starts_sane(&text[stmt.0.min(cur)..cur])
+        {
+            self.timers.ghost_at = Some(Instant::now() + Duration::from_millis(self.cfg.ai.debounce_ms));
         }
     }
 
@@ -712,15 +676,17 @@ impl App {
             Some(overlay::Overlay::Scope(s)) => s.price.is_none(),
             Some(overlay::Overlay::Versus(v)) => v.price.is_none(),
             Some(overlay::Overlay::Cheaper { .. }) => self.savings.list.is_none(),
+            Some(overlay::Overlay::SaveTable(s)) => s.price.is_none(),
+            Some(overlay::Overlay::ScriptJobs(s)) => s.loading,
             _ => false,
         };
-        let busy = pricing || self.ai_work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
+        let busy = pricing || self.ai.work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let wave = self.cfg.animations && matches!(&self.tabs[self.active].kind, TabKind::Query(q) if matches!(q.state, RunState::Running { .. }));
         let anim = busy.then(|| Instant::now() + Duration::from_millis(if wave { 50 } else { 80 }));
         let fade = self.fx.running().then(|| Instant::now() + crate::ui::fx::FRAME);
         let ended = self.ended.iter().map(|e| e.until).min();
-        [fade, ended, self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
+        [fade, ended, self.timers.dry_at, self.timers.ghost_at, self.timers.peek_at, self.timers.save_at, self.timers.detail_at, self.timers.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
     }
 
     /// Shows a short effect, unless the user or the terminal is against it.
@@ -738,26 +704,26 @@ impl App {
             self.tell(e.tab, true, e.facts.join(" · "));
         }
         let due = |t: &mut Option<Instant>| t.is_some_and(|x| x <= now) && t.take().is_some();
-        if due(&mut self.dry_at) {
+        if due(&mut self.timers.dry_at) {
             self.start_dry();
         }
-        if due(&mut self.ghost_at) {
+        if due(&mut self.timers.ghost_at) {
             self.start_ghost();
         }
-        if due(&mut self.peek_at)
+        if due(&mut self.timers.peek_at)
             && let Some(Node::Table(r, ..)) = self.explorer.nodes.get(self.explorer.sel).cloned()
         {
             let r = self.cat.concrete(&r);
             self.fetch_table(&r, false);
         }
-        if due(&mut self.catalog_at) {
+        if due(&mut self.timers.catalog_at) {
             self.rebuild_nodes();
             self.refresh_browse();
         }
-        if due(&mut self.save_at) {
+        if due(&mut self.timers.save_at) {
             self.save_tabs();
         }
-        if due(&mut self.detail_at) {
+        if due(&mut self.timers.detail_at) {
             self.fetch_job_detail();
         }
         if self.toast.as_ref().is_some_and(|t| t.until <= now) {
@@ -940,7 +906,12 @@ impl App {
                 if let Some(g) = self.grid_by(tab, run).filter(|g| g.parent.is_some()) {
                     g.bill = Some((job.billed, job.cache_hit));
                 } else if let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) {
+                    let is_script = job.statement == "SCRIPT" || job.num_child_jobs > 0;
+                    let jid = job.id.clone();
                     q.job = Some(job);
+                    if is_script {
+                        self.fetch_child_jobs(tab, run, &jid);
+                    }
                 }
             }
             Msg::Rows { tab, gen_id, start, res, last } => {
@@ -1008,7 +979,7 @@ impl App {
                         j.refilter();
                         // A page of nothing but hidden jobs is no answer.
                         let short = j.view.len() < 20 && j.hidden() > 0 && j.next.is_some() && j.jobs.len() < 2000;
-                        self.detail_at = Some(Instant::now());
+                        self.timers.detail_at = Some(Instant::now());
                         if short && self.tab().id == tab {
                             self.jobs_page(true);
                         }
@@ -1047,23 +1018,25 @@ impl App {
                 let found = m.is_some();
                 let m = m.unwrap_or_default();
                 let has = |n: &str| m.iter().any(|x| x == n || x.split(':').next() == Some(n));
-                self.ai_ready = has(&self.cfg.ai.complete_model);
-                self.ask_ready = has(&self.cfg.ai.ask_model);
-                if self.ai_ready && self.cfg.ai.ghost {
+                let openai = self.ai.client.provider() == crate::ai::Provider::OpenAi;
+                self.ai.ready = has(&self.cfg.ai.complete_model) || (openai && found && !self.cfg.ai.complete_model.is_empty());
+                self.ai.ask_ready = has(&self.cfg.ai.ask_model) || (openai && found && !self.cfg.ai.ask_model.is_empty());
+                if self.ai.ready && self.cfg.ai.ghost {
                     self.warm_model();
                 }
-                self.models = m;
-                if let Some(a) = self.ai_want.take() {
+                self.ai.models = m;
+                if let Some(a) = self.ai.want.take() {
                     let m = &self.cfg.ai.ask_model;
-                    match (self.ask_ready, found) {
+                    match (self.ai.ask_ready, found) {
                         (true, _) => self.act(a),
-                        (_, true) => self.toast(Tone::Bad, format!("Ollama does not have {m} yet. In a terminal: ollama pull {m}")),
+                        (_, true) => self.toast(Tone::Bad, format!("The AI server does not list {m} yet. For Ollama: ollama pull {m}")),
+                        _ if openai => self.toast(Tone::Bad, format!("No OpenAI-compatible server answered at {url}. Check ai.url and ai.api_key_env in Space ,")),
                         _ => self.toast(Tone::Bad, format!("This needs Ollama, a free program that runs AI on your own machine. None answers at {url}. Get it from ollama.com, then: ollama pull {m}")),
                     }
                 }
             }
             Msg::AiText { id, text } => {
-                let Some(w) = self.ai_work.as_mut().filter(|w| w.id == id) else { return };
+                let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) else { return };
                 if w.sql {
                     if std::mem::take(&mut w.waiting) {
                         w.draft.clear();
@@ -1074,14 +1047,14 @@ impl App {
                 }
             }
             Msg::AiStep { id, step, why } => {
-                if let Some(w) = self.ai_work.as_mut().filter(|w| w.id == id) {
+                if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
                     // The last draft stays up until the next one starts.
                     (w.step, w.why, w.waiting) = (step, why, true);
                 }
             }
             Msg::Samples(t, s) => _ = self.cat.samples.insert(t, s),
             Msg::AiDone { id, res, sql, bad, note } => {
-                let Some(w) = self.ai_work.take_if(|w| w.id == id) else { return };
+                let Some(w) = self.ai.work.take_if(|w| w.id == id) else { return };
                 let tab = w.tab;
                 match res {
                     Ok(s) if sql => {
@@ -1125,6 +1098,10 @@ impl App {
             Msg::Versus { key, res } => self.versus_answer(key, res),
             Msg::Compared { tab, id, res, failed } => self.compared(tab, id, res, failed),
             Msg::NextProof { key, bytes } => self.next_proof(key, bytes),
+            Msg::SaveTablePriced { key, res } => self.save_table_priced(key, res),
+            Msg::Materialized { dest, res } => self.materialized(dest, res),
+            Msg::ChildJobs { tab, run, res } => self.got_child_jobs(tab, run, res),
+            Msg::ChildResult { tab, idx, job, res } => self.got_child_result(tab, idx, job, res),
         }
     }
 
@@ -1185,7 +1162,7 @@ impl App {
                 }
                 // The answer matters here, not the SQL that found it.
                 if verdict.is_some() && self.tab().id == tab && self.focus == Focus::Results {
-                    self.zoom = true;
+                    self.layout.zoom = true;
                 }
                 if none {
                     self.toast(Tone::Good, "No differences: every row has an equal partner");
@@ -1274,9 +1251,9 @@ impl App {
     fn catalog_changed(&mut self) {
         self.learn_schemas();
         let at = Instant::now() + Duration::from_millis(if self.explorer.nodes.len() < 200 && !self.browsing() { 0 } else { 150 });
-        self.catalog_at.get_or_insert(at);
+        self.timers.catalog_at.get_or_insert(at);
         if at <= Instant::now() {
-            self.catalog_at = None;
+            self.timers.catalog_at = None;
             self.rebuild_nodes();
         }
     }
@@ -1570,8 +1547,7 @@ impl App {
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
         let c = Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project);
         let n = c.toks.len();
-        let mut blocks = vec![0..n];
-        blocks.extend((0..n).filter(|&i| c.is(i, "(")).map(|i| i + 1..c.close(i)));
+        let mut blocks: Vec<_> = std::iter::once(0..n).chain((0..n).filter(|&i| c.is(i, "(")).map(|i| i + 1..c.close(i))).collect();
         // Innermost block around the cursor that reads the table, else any.
         blocks.sort_by_key(|b| {
             let holds = c.toks.get(b.start).is_some_and(|t| t.start <= q.ed.cur) && c.toks.get(b.end).is_none_or(|t| q.ed.cur <= t.start);

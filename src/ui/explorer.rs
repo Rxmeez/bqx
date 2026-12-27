@@ -5,7 +5,7 @@ use crate::bq::types::TableInfo;
 /// is under the cursor beside it.
 pub fn float(b: &mut Buffer, body: Rect, app: &mut App) {
     let t = app.theme.clone();
-    app.hits.push((body, Hit::Outside));
+    app.pointer.hits.push((body, Hit::Outside));
     let w = body.width.saturating_sub(if body.width < 90 { 2 } else { 8 }).min(150);
     let h = body.height.saturating_sub(if body.height < 30 { 1 } else { 4 });
     let r = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height - h) / 2, width: w, height: h };
@@ -24,7 +24,7 @@ pub fn float(b: &mut Buffer, body: Rect, app: &mut App) {
     draw(b, Rect { width: lw, ..r }, app, false);
     let side = Rect { x: r.x + lw, width: w - lw, ..r };
     fill(b, side, t.raised);
-    app.hits.push((side, Hit::ExplorerPane));
+    app.pointer.hits.push((side, Hit::ExplorerPane));
     detail(b, Rect { x: side.x + 2, y: side.y + 1, width: side.width.saturating_sub(4), height: side.height.saturating_sub(2) }, &t, app);
 }
 
@@ -129,7 +129,7 @@ fn detail(b: &mut Buffer, r: Rect, t: &Theme, app: &mut App) {
         }
         runs(b, x, foot, r.right(), &[(k, t.bold(t.accent)), (" ", Style::new()), (what, t.s(t.dim))]);
         let key = if *k == "Enter" { KeyCode::Enter } else { KeyCode::Char(k.chars().next().unwrap_or(' ')) };
-        app.hits.push((Rect { x, y: foot, width: w - 2, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+        app.pointer.hits.push((Rect { x, y: foot, width: w - 2, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
         x += w;
     }
 }
@@ -139,7 +139,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
     let t = app.theme.clone();
     let focused = app.focus == Focus::Explorer && app.overlay.is_none();
     fill(b, r, t.panel);
-    app.hits.push((r, Hit::ExplorerPane));
+    app.pointer.hits.push((r, Hit::ExplorerPane));
     let x = title(b, r, &t, "EXPLORER", focused);
     if !app.explorer.loading.is_empty() {
         put(b, x - 1, r.y, 1, spin(), t.s(t.accent));
@@ -176,7 +176,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
         if sel {
             fill(b, line, if focused { t.sel } else { t.line });
         }
-        app.hits.push((line, Hit::Explorer(i)));
+        app.pointer.hits.push((line, Hit::Explorer(i)));
         let right = r.right() - 1;
         let arrow = |open: bool| if open { "▾ " } else { "▸ " };
         match &e.nodes[i] {
@@ -239,7 +239,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
     }
     scrollbar(b, Rect { y, height: h as u16, ..r }, &t, e.top, e.nodes.len());
     if e.nodes.len() > h {
-        app.hits.push((Rect { x: r.right() - 1, y, width: 1, height: h as u16 }, Hit::Bar(Pane::Explorer)));
+        app.pointer.hits.push((Rect { x: r.right() - 1, y, width: 1, height: h as u16 }, Hit::Bar(Pane::Explorer)));
     }
     let e = &app.explorer;
     if e.nodes.is_empty() && flat {

@@ -1,78 +1,214 @@
-//! Local models through Ollama. Nothing here ever leaves the machine unless
-//! the user points `ai.url` somewhere else.
+//! Models through Ollama (local default) or any OpenAI-compatible endpoint
+//! (llama.cpp server, LM Studio, vLLM, or opt-in remote APIs). Nothing ever
+//! leaves the machine unless the user explicitly points `ai.url` elsewhere.
 use crate::values::{self, Column};
 use anyhow::{Result, bail};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Ollama,
+    OpenAi,
+}
+
+impl Provider {
+    pub fn parse(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("openai") { Self::OpenAi } else { Self::Ollama }
+    }
+}
+
+/// True when `url` targets loopback (`localhost`, `127.0.0.1`, `::1`).
+pub fn is_local_url(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    match u.host_str() {
+        Some(h) if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1" || h == "[::1]" => true,
+        Some(h) if h.starts_with("127.") => h.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Ai {
     http: reqwest::Client,
     url: String,
+    provider: Provider,
+    api_key_env: String,
 }
 
 impl Ai {
+    #[cfg(test)]
     pub fn new(url: &str) -> Self {
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(600)).build().unwrap_or_default();
-        Self { http, url: url.trim_end_matches('/').into() }
+        Self::configured(url, "ollama", "")
+    }
+
+    pub fn configured(url: &str, provider: &str, api_key_env: &str) -> Self {
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(1200)).build().unwrap_or_default();
+        Self {
+            http,
+            url: url.trim_end_matches('/').into(),
+            provider: Provider::parse(provider),
+            api_key_env: api_key_env.trim().into(),
+        }
+    }
+
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+
+    fn auth(&self, rq: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if !self.api_key_env.is_empty()
+            && let Ok(key) = std::env::var(&self.api_key_env)
+            && !key.trim().is_empty()
+        {
+            return rq.bearer_auth(key.trim());
+        }
+        rq
+    }
+
+    fn openai_base(&self) -> String {
+        if self.url.ends_with("/v1") { self.url.clone() } else { format!("{}/v1", self.url) }
     }
 
     pub async fn models(&self) -> Result<Vec<String>> {
-        let v: Value = self.http.get(format!("{}/api/tags", self.url)).timeout(Duration::from_secs(2)).send().await?.json().await?;
-        Ok(v["models"].as_array().map_or(vec![], |a| a.iter().filter_map(|m| m["name"].as_str().map(Into::into)).collect()))
+        match self.provider {
+            Provider::Ollama => {
+                let v: Value = self.http.get(format!("{}/api/tags", self.url)).timeout(Duration::from_secs(2)).send().await?.json().await?;
+                Ok(v["models"].as_array().map_or(vec![], |a| a.iter().filter_map(|m| m["name"].as_str().map(Into::into)).collect()))
+            }
+            Provider::OpenAi => {
+                let rq = self.auth(self.http.get(format!("{}/models", self.openai_base())).timeout(Duration::from_secs(4)));
+                let resp = rq.send().await?;
+                if !resp.status().is_success() {
+                    bail!("AI server returned {}", resp.status());
+                }
+                let v: Value = resp.json().await?;
+                Ok(v["data"].as_array().map_or(vec![], |a| a.iter().filter_map(|m| m["id"].as_str().map(Into::into)).collect()))
+            }
+        }
     }
 
     /// Loads a model so the first real completion is not a cold start.
     pub async fn warm(&self, model: &str) {
-        let _ = self.http.post(format!("{}/api/generate", self.url)).json(&json!({"model": model, "keep_alive": "20m"})).send().await;
+        if self.provider == Provider::Ollama {
+            let _ = self.http.post(format!("{}/api/generate", self.url)).json(&json!({"model": model, "keep_alive": "20m"})).send().await;
+        }
     }
 
     /// Fill-in-the-middle: returns text to insert between prefix and suffix.
     pub async fn complete(&self, model: &str, prefix: &str, suffix: &str) -> Result<String> {
-        // Ollama silently switches to the chat template when the suffix is
-        // empty, so models with known FIM tokens are always prompted raw.
-        let raw = ["qwen", "codegemma"].iter().any(|m| model.contains(m));
-        let prompt = if raw { format!("<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>") } else { prefix.to_string() };
-        let tail = if raw { "" } else if suffix.is_empty() { "\n" } else { suffix };
-        let body = json!({
-            "model": model, "prompt": prompt, "suffix": tail, "raw": raw, "stream": false, "keep_alive": "20m",
-            "options": {"num_predict": 40, "temperature": 0, "num_ctx": 4096, "stop": ["\n\n", ";", "--", "```", "<|"]},
-        });
-        let v: Value = self.http.post(format!("{}/api/generate", self.url)).timeout(Duration::from_secs(15)).json(&body).send().await?.json().await?;
-        if let Some(e) = v["error"].as_str() {
-            bail!("{e}");
+        match self.provider {
+            Provider::Ollama => {
+                // Ollama silently switches to the chat template when the suffix is
+                // empty, so models with known FIM tokens are always prompted raw.
+                let raw = ["qwen", "codegemma"].iter().any(|m| model.contains(m));
+                let prompt = if raw { format!("<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>") } else { prefix.to_string() };
+                let tail = if raw { "" } else if suffix.is_empty() { "\n" } else { suffix };
+                let body = json!({
+                    "model": model, "prompt": prompt, "suffix": tail, "raw": raw, "stream": false, "keep_alive": "20m",
+                    "options": {"num_predict": 40, "temperature": 0, "num_ctx": 4096, "stop": ["\n\n", ";", "--", "```", "<|"]},
+                });
+                let v: Value = self.http.post(format!("{}/api/generate", self.url)).timeout(Duration::from_secs(15)).json(&body).send().await?.json().await?;
+                if let Some(e) = v["error"].as_str() {
+                    bail!("{e}");
+                }
+                Ok(clean(v["response"].as_str().unwrap_or(""), prefix, suffix))
+            }
+            Provider::OpenAi => {
+                let mut body = json!({
+                    "model": model, "prompt": prefix, "max_tokens": 40, "temperature": 0,
+                    "stop": ["\n\n", ";", "--", "```"],
+                });
+                if !suffix.is_empty() {
+                    body["suffix"] = suffix.into();
+                }
+                let rq = self.auth(self.http.post(format!("{}/completions", self.openai_base())).timeout(Duration::from_secs(15)).json(&body));
+                let v: Value = rq.send().await?.json().await?;
+                if let Some(e) = v["error"]["message"].as_str().or_else(|| v["error"].as_str()) {
+                    bail!("{e}");
+                }
+                let txt = v["choices"][0]["text"].as_str().unwrap_or("");
+                Ok(clean(txt, prefix, suffix))
+            }
         }
-        Ok(clean(v["response"].as_str().unwrap_or(""), prefix, suffix))
     }
 
     /// Streams a chat answer, calling `on` with each piece of text.
     pub async fn chat(&self, model: &str, system: &str, user: &str, temperature: f32, mut on: impl FnMut(&str)) -> Result<String> {
-        let body = json!({
-            // Newer models think for a minute before they write a query. BigQuery
-            // checks the answer anyway. Models that cannot think ignore this.
-            "model": model, "keep_alive": "20m", "stream": true, "think": false,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "options": {"temperature": temperature, "num_ctx": 8192},
-        });
-        let mut r = self.http.post(format!("{}/api/chat", self.url)).timeout(Duration::from_secs(180)).json(&body).send().await?;
-        let (mut out, mut buf) = (String::new(), Vec::new());
-        while let Some(b) = r.chunk().await? {
-            buf.extend_from_slice(&b);
-            while let Some(i) = buf.iter().position(|&c| c == b'\n') {
-                let line: Vec<u8> = buf.drain(..=i).collect();
-                let v: Value = serde_json::from_slice(&line).unwrap_or_default();
-                if let Some(e) = v["error"].as_str() {
-                    bail!("{e}");
+        match self.provider {
+            Provider::Ollama => {
+                let body = json!({
+                    // Newer models think for a minute before they write a query. BigQuery
+                    // checks the answer anyway. Models that cannot think ignore this.
+                    "model": model, "keep_alive": "20m", "stream": true, "think": false,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    "options": {"temperature": temperature, "num_ctx": 8192},
+                });
+                let mut r = self.http.post(format!("{}/api/chat", self.url)).timeout(Duration::from_secs(180)).json(&body).send().await?;
+                let (mut out, mut buf) = (String::new(), Vec::new());
+                while let Some(b) = r.chunk().await? {
+                    buf.extend_from_slice(&b);
+                    while let Some(i) = buf.iter().position(|&c| c == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=i).collect();
+                        let v: Value = serde_json::from_slice(&line).unwrap_or_default();
+                        if let Some(e) = v["error"].as_str() {
+                            bail!("{e}");
+                        }
+                        if let Some(t) = v["message"]["content"].as_str() {
+                            out.push_str(t);
+                            on(t);
+                        }
+                    }
                 }
-                if let Some(t) = v["message"]["content"].as_str() {
-                    out.push_str(t);
-                    on(t);
+                Ok(out)
+            }
+            Provider::OpenAi => {
+                let body = json!({
+                    "model": model,
+                    "stream": true,
+                    "temperature": temperature,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                });
+                let rq = self.auth(self.http.post(format!("{}/chat/completions", self.openai_base())).timeout(Duration::from_secs(180)).json(&body));
+                let mut r = rq.send().await?;
+                if !r.status().is_success() {
+                    let st = r.status();
+                    let txt = r.text().await.unwrap_or_default();
+                    let v: Value = serde_json::from_str(&txt).unwrap_or_default();
+                    let msg = v["error"]["message"].as_str().unwrap_or(&txt);
+                    bail!("AI server ({st}): {}", msg.trim());
                 }
+                let (mut out, mut buf) = (String::new(), Vec::new());
+                while let Some(b) = r.chunk().await? {
+                    buf.extend_from_slice(&b);
+                    while let Some(i) = buf.iter().position(|&c| c == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=i).collect();
+                        if let Some(tok) = parse_sse_line(&String::from_utf8_lossy(&line))? {
+                            out.push_str(&tok);
+                            on(&tok);
+                        }
+                    }
+                }
+                Ok(out)
             }
         }
-        Ok(out)
     }
+}
+
+/// Parses one Server-Sent Event line from an OpenAI-compatible `/v1/chat/completions` stream.
+pub fn parse_sse_line(line: &str) -> Result<Option<String>> {
+    let line = line.trim();
+    let Some(data) = line.strip_prefix("data:") else { return Ok(None) };
+    let data = data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_str(data).unwrap_or_default();
+    if let Some(e) = v["error"]["message"].as_str().or_else(|| v["error"].as_str()) {
+        bail!("{e}");
+    }
+    Ok(v["choices"][0]["delta"]["content"].as_str().map(String::from))
 }
 
 /// Small models like to echo what is already there; drop those echoes.
@@ -427,5 +563,19 @@ mod tests {
         assert!(s.contains("Columns that exist: city in `d.c`."), "{s}");
         let s = repair("-- `d.c` (id INT64, city STRING) partitioned by x\n", "select day from `d.c`", "Unrecognized name: day at [1:8]");
         assert!(s.contains("`d.c` has no day. It has only: id, city."), "{s}");
+    }
+
+    #[test]
+    fn openai_sse_and_local_url_checks() {
+        assert!(is_local_url("http://localhost:11434"));
+        assert!(is_local_url("http://127.0.0.1:8080/v1"));
+        assert!(is_local_url("http://[::1]:1234"));
+        assert!(!is_local_url("https://api.openai.com/v1"));
+        assert!(!is_local_url("http://gpu-box.internal:11434"));
+
+        assert_eq!(parse_sse_line("data: {\"choices\":[{\"delta\":{\"content\":\"select \"}}]}").unwrap().as_deref(), Some("select "));
+        assert_eq!(parse_sse_line("data: [DONE]").unwrap(), None);
+        assert_eq!(parse_sse_line(": keep-alive").unwrap(), None);
+        assert!(parse_sse_line("data: {\"error\":{\"message\":\"rate limit\"}}").is_err());
     }
 }

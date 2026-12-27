@@ -24,15 +24,15 @@ const DOUBLE: Duration = Duration::from_millis(400);
 
 impl App {
     fn hit(&self, x: u16, y: u16) -> Option<(Rect, Hit)> {
-        self.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())).cloned()
+        self.pointer.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())).cloned()
     }
 
     pub(super) fn mouse(&mut self, m: MouseEvent) {
         let (x, y) = (m.column, m.row);
         match m.kind {
             E::Moved => {
-                let old = self.hover.and_then(|(x, y)| self.hit(x, y));
-                self.hover = Some((x, y));
+                let old = self.pointer.hover.and_then(|(x, y)| self.hit(x, y));
+                self.pointer.hover = Some((x, y));
                 // Repaint only when the pointer reaches something else.
                 self.redraw = old != self.hit(x, y);
             }
@@ -48,12 +48,12 @@ impl App {
                     return self.key(KeyEvent::from(K::Char(c)));
                 }
                 let now = Instant::now();
-                let twice = self.click.is_some_and(|(t, cx, cy)| now - t < DOUBLE && (cx, cy) == (x, y));
-                self.click = (!twice).then_some((now, x, y));
+                let twice = self.pointer.click.is_some_and(|(t, cx, cy)| now - t < DOUBLE && (cx, cy) == (x, y));
+                self.pointer.click = (!twice).then_some((now, x, y));
                 self.press(b, m, twice);
             }
             E::Drag(MouseButton::Left) => self.dragged(m),
-            E::Up(_) => self.drag = None,
+            E::Up(_) => self.pointer.drag = None,
             E::Drag(_) => {}
         }
     }
@@ -89,7 +89,7 @@ impl App {
                 let e = &mut self.explorer;
                 let n = e.nodes.len();
                 slide(&mut e.top, &mut e.sel, e.page, n);
-                self.peek_at = Some(Instant::now() + Duration::from_millis(120));
+                self.timers.peek_at = Some(Instant::now() + Duration::from_millis(120));
             }
             Some(Hit::EditorPane | Hit::Bar(Pane::Editor)) => {
                 if let Some(q) = self.q() {
@@ -109,7 +109,7 @@ impl App {
                         let n = j.view.len();
                         slide(&mut j.top, &mut j.sel, j.page, n);
                         let end = j.top + j.page + 20 >= n && j.next.is_some();
-                        self.detail_at = Some(Instant::now() + Duration::from_millis(200));
+                        self.timers.detail_at = Some(Instant::now() + Duration::from_millis(200));
                         if end {
                             self.jobs_page(true);
                         }
@@ -131,6 +131,7 @@ impl App {
                     match &mut self.overlay {
                         Some(Overlay::Picker(p)) => p.sel = i,
                         Some(Overlay::Menu { sel, .. } | Overlay::Cheaper { sel }) => *sel = i,
+                        Some(Overlay::ScriptJobs(s)) => s.sel = i,
                         // A click elsewhere drops what was being typed.
                         Some(Overlay::Settings(d)) => (d.sel, d.edit) = (i, None),
                         _ => {}
@@ -143,6 +144,10 @@ impl App {
                         for _ in 0..(i + 3 - *format) % 3 {
                             self.overlay_key(KeyEvent::from(K::Tab));
                         }
+                    } else if let Some(Overlay::SaveTable(s)) = &mut self.overlay {
+                        s.disp = crate::bq::client::WriteDisposition::ALL[i % 3];
+                        s.armed = false;
+                        s.note = None;
                     }
                 }
                 Some((_, Hit::Role(i))) => self.versus_role(i, None),
@@ -193,7 +198,7 @@ impl App {
             Hit::Explorer(i) => {
                 self.focus = Focus::Explorer;
                 self.explorer.sel = i;
-                self.peek_at = Some(Instant::now());
+                self.timers.peek_at = Some(Instant::now());
                 if !right {
                     // Folders open on one click, tables on two.
                     let table = matches!(self.explorer.nodes.get(i), Some(Node::Table(..)));
@@ -205,10 +210,10 @@ impl App {
             }
             Hit::ExplorerPane => self.focus = Focus::Explorer,
             Hit::ResultsPane => self.focus = Focus::Results,
-            Hit::ExplorerEdge => return self.drag = Some(Drag::Explorer),
-            Hit::Splitter => return self.drag = Some(Drag::Split),
+            Hit::ExplorerEdge => return self.pointer.drag = Some(Drag::Explorer),
+            Hit::Splitter => return self.pointer.drag = Some(Drag::Split),
             Hit::Bar(p) => {
-                self.drag = Some(Drag::Bar(r, p));
+                self.pointer.drag = Some(Drag::Bar(r, p));
                 return self.dragged(m);
             }
             Hit::EditorPane => {
@@ -222,7 +227,7 @@ impl App {
                     q.ed.go(w.start, false);
                     q.ed.go(w.end, true);
                 }
-                self.drag = Some(Drag::Text(r));
+                self.pointer.drag = Some(Drag::Text(r));
             }
             Hit::GridCell(row, col) => {
                 self.focus = Focus::Results;
@@ -258,7 +263,7 @@ impl App {
                         return s.toggle_width();
                     }
                     let w = s.cols[i].width;
-                    self.drag = Some(Drag::Column(col, m.column, w));
+                    self.pointer.drag = Some(Drag::Column(col, m.column, w));
                 }
                 return;
             }
@@ -286,7 +291,7 @@ impl App {
                     j.sel = i;
                     j.scroll = 0;
                 }
-                self.detail_at = Some(Instant::now());
+                self.timers.detail_at = Some(Instant::now());
                 if twice {
                     return self.key(KeyEvent::from(K::Enter));
                 }
@@ -303,13 +308,13 @@ impl App {
     }
 
     fn dragged(&mut self, m: MouseEvent) {
-        match self.drag {
+        match self.pointer.drag {
             Some(Drag::Split) => {
-                let h = self.area.height.saturating_sub(2).max(1);
-                self.split = (m.row.saturating_sub(1) * 100 / h).clamp(12, 88);
-                self.split_set = true;
+                let h = self.layout.area.height.saturating_sub(2).max(1);
+                self.layout.split = (m.row.saturating_sub(1) * 100 / h).clamp(12, 88);
+                self.layout.split_set = true;
             }
-            Some(Drag::Explorer) => self.explorer_w = Some(m.column.saturating_sub(self.area.x).clamp(18, (self.area.width / 2).max(18))),
+            Some(Drag::Explorer) => self.layout.explorer_w = Some(m.column.saturating_sub(self.layout.area.x).clamp(18, (self.layout.area.width / 2).max(18))),
             Some(Drag::Column(col, x0, w)) => {
                 if let Some(g) = self.grid() {
                     let s = g.top();
@@ -431,6 +436,7 @@ impl App {
                         ("View row", 'v', Key('v')),
                         ("Copy cell", 'y', Key('y')),
                         ("Export…", 'e', Key('e')),
+                        ("Save to BigQuery table…", 'W', Act(Action::SaveTable)),
                     ]);
                 } else {
                     v.push(("Open in web console", 'o', Act(Action::WebConsole)));
@@ -438,8 +444,8 @@ impl App {
             }
         }
         let (x, y) = at.unwrap_or_else(|| {
-            let near = self.hits.iter().find(|h| Some(&h.1) == want.as_ref()).map(|h| (h.0.x + h.0.width.min(12), h.0.y + 1));
-            near.unwrap_or((self.area.width / 3, self.area.height / 3))
+            let near = self.pointer.hits.iter().find(|h| Some(&h.1) == want.as_ref()).map(|h| (h.0.x + h.0.width.min(12), h.0.y + 1));
+            near.unwrap_or((self.layout.area.width / 3, self.layout.area.height / 3))
         });
         let items = v.into_iter().map(|(label, key, what)| MenuItem { label: label.into(), key, what }).collect();
         self.overlay = Some(Overlay::Menu { x, y, items, sel: 0 });
@@ -447,7 +453,7 @@ impl App {
 
     /// Every filter of the grid in full; choosing one removes it.
     pub(super) fn filter_menu(&mut self, at: Option<(u16, u16)>) {
-        let (x, y) = at.unwrap_or((self.area.width / 3, self.area.height / 3));
+        let (x, y) = at.unwrap_or((self.layout.area.width / 3, self.layout.area.height / 3));
         let Some(g) = self.grid() else { return };
         let s = g.top();
         let items: Vec<MenuItem> = (0..s.filters.len().min(35)).map(|i| MenuItem { label: format!("× {}", s.filter_label(i, 200)), key: char::from_digit(i as u32 + 1, 36).unwrap_or(' '), what: MenuDo::Drop(i) }).collect();

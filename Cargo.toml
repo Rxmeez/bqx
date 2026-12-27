@@ -11,12 +11,14 @@ default-run = "bqx"
 anyhow = "1"
 arboard = { version = "3", default-features = false }
 arrow-array = "60"
+arrow-ipc = "60"
 arrow-schema = "60"
 base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 csv = "1"
 dirs = "6"
+flate2 = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 mimalloc = { version = "3", default-features = false }
 nucleo-matcher = "0.3"
@@ -26,6 +28,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 toml = "1"
 toml_edit = "0.25.22"

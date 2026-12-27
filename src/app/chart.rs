@@ -116,7 +116,7 @@ impl App {
     pub(super) fn chart_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(M::CONTROL);
         // The keyboard takes over from a pointer that rests on the chart.
-        self.hover = None;
+        self.pointer.hover = None;
         let Some(g) = self.grid() else { return };
         let s = g.top();
         let page = (s.page as isize).max(10);

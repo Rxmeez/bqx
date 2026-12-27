@@ -14,7 +14,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let ln = app.q().map_or(0, |q| q.ed.line_count());
     let gw = ln.to_string().len().max(2) as u16 + 3;
     let body = Rect { x: r.x + gw, y: r.y + 1, width: r.width.saturating_sub(gw + 1), height: r.height.saturating_sub(2) };
-    app.hits.push((body, Hit::EditorPane));
+    app.pointer.hits.push((body, Hit::EditorPane));
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
     let run_btn;
@@ -159,9 +159,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     if let Some(q) = app.q() {
         q.ed.rows = rows;
     }
-    app.hits.push(run_btn);
+    app.pointer.hits.push(run_btn);
     if long {
-        app.hits.push((Rect { x: r.right() - 1, width: 1, ..body }, Hit::Bar(Pane::Editor)));
+        app.pointer.hits.push((Rect { x: r.right() - 1, width: 1, ..body }, Hit::Bar(Pane::Editor)));
     }
     caret.filter(|_| focused)
 }
@@ -171,7 +171,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let usd = app.cfg.usd_per_tib;
     let lint = app.lint();
     let tab = app.tabs[app.active].id;
-    let work = app.ai_work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| (w.step.clone(), w.since.elapsed().as_secs()));
+    let work = app.ai.work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| (w.step.clone(), w.since.elapsed().as_secs()));
     let ai_busy = work.is_some();
     let mut right = r.right() - 1;
     let mut lint = lint;
@@ -195,7 +195,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
         let w = (width(&l) + width(&save) + 9) as u16;
         let x = right.saturating_sub(w);
         runs(b, x, r.y, right, &[(" Ctrl+N ", t.bold(t.accent2).bg(t.raised)), (&l, t.s(t.text).bg(t.raised)), (&save, t.bold(t.good).bg(t.raised)), (" ", t.s(t.dim).bg(t.raised))]);
-        app.hits.push((Rect { x, y: r.y, width: w, height: 1 }, Hit::Do(Action::Next)));
+        app.pointer.hits.push((Rect { x, y: r.y, width: w, height: 1 }, Hit::Do(Action::Next)));
         right = x.saturating_sub(1);
         lint = None;
     }
@@ -206,7 +206,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     if let Some((step, secs)) = work {
         let e = runs(b, x, r.y, right, &[(spin(), t.s(t.accent2)), (" local model: ", t.s(t.dim)), (&step, t.s(t.text)), (&format!(" · {secs}s"), t.s(t.dim))]);
         let end = runs(b, e + 3, r.y, right, &[("Esc", t.s(t.accent)), (" cancels", t.s(t.dim))]);
-        app.hits.push((Rect { x: e + 3, y: r.y, width: end.saturating_sub(e + 3), height: 1 }, Hit::Do(Action::Cancel)));
+        app.pointer.hits.push((Rect { x: e + 3, y: r.y, width: end.saturating_sub(e + 3), height: 1 }, Hit::Do(Action::Cancel)));
         return;
     }
     let sig = signature_at(q.ed.text(), q.ed.toks(), q.ed.cur);
@@ -265,7 +265,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
                     put_right(b, x + 2, right, r.y, &s, t.s(t.dim));
                 }
             }
-            app.hits.push((chip, Hit::Do(Action::Cheaper)));
+            app.pointer.hits.push((chip, Hit::Do(Action::Cheaper)));
             return;
         }
     }
@@ -282,7 +282,7 @@ pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
     if app.focus != Focus::Editor || app.overlay.is_some() {
         return;
     }
-    let Some((body, _)) = app.hits.iter().find(|h| h.1 == Hit::EditorPane).cloned() else { return };
+    let Some((body, _)) = app.pointer.hits.iter().find(|h| h.1 == Hit::EditorPane).cloned() else { return };
     let Some(q) = app.q() else { return };
     let ed = &q.ed;
     let Some(p) = &mut q.popup else { return };

@@ -183,8 +183,7 @@ impl<'a> Ctx<'a> {
     /// Every real table the statement reads or writes.
     pub fn tables(&self) -> Vec<TableRef> {
         let mut out: Vec<TableRef> = vec![];
-        let mut blocks = vec![0..self.toks.len()];
-        blocks.extend((0..self.toks.len()).filter(|&i| self.is(i, "(")).map(|i| i + 1..self.close(i)));
+        let blocks = std::iter::once(0..self.toks.len()).chain((0..self.toks.len()).filter(|&i| self.is(i, "(")).map(|i| i + 1..self.close(i)));
         for b in blocks {
             for r in self.rels(b) {
                 if let Target::Table(t) = r.target

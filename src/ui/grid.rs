@@ -10,7 +10,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme.clone();
     let tab = app.tabs[app.active].id;
     if app.focus == Focus::Editor
-        && let Some(w) = app.ai_work.as_ref().filter(|w| w.sql && w.tab == tab)
+        && let Some(w) = app.ai.work.as_ref().filter(|w| w.sql && w.tab == tab)
     {
         return draft(b, r, &t, w, &app.cfg.ai.ask_model);
     }
@@ -64,7 +64,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
                     Some(n) => {
                         let l = format!(" Ctrl+N  {} ", n.label);
                         let e = put(b, r.x + 4, y + 1, r.width - 5, &l, t.bold(t.bg).bg(t.accent2));
-                        app.hits.push((Rect { x: r.x + 4, y: y + 1, width: e - r.x - 4, height: 1 }, Hit::Do(crate::app::Action::Next)));
+                        app.pointer.hits.push((Rect { x: r.x + 4, y: y + 1, width: e - r.x - 4, height: 1 }, Hit::Do(crate::app::Action::Next)));
                     }
                     None if !placed => {}
                     None => _ = put(b, r.x + 4, y + 1, r.width - 5, "The failing token is underlined in the editor", t.s(t.dim)),
@@ -72,6 +72,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             }
         }
         RunState::Done if q.grid.is_none() => {
+            let children = q.children.len();
             title(b, r, &t, "DONE", focused);
             let what = q.job.as_ref().map(|j| j.statement.to_lowercase().replace('_', " ")).unwrap_or_default();
             let s = match q.affected {
@@ -79,6 +80,12 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
                 None => format!("✓ {} finished in {}", if what.is_empty() { "statement" } else { &what }, util::duration(q.took)),
             };
             put(b, r.x + (r.width.saturating_sub(width(&s) as u16)) / 2, mid, r.width, &s, t.bold(t.good));
+            if children > 0 && mid + 2 < r.bottom() {
+                let btn = format!(" J  Browse {children} script statements ");
+                let bx = r.x + (r.width.saturating_sub(width(&btn) as u16)) / 2;
+                let e = put(b, bx, mid + 2, r.width, &btn, t.bold(t.bg).bg(t.accent2));
+                app.pointer.hits.push((Rect { x: bx, y: mid + 2, width: e.saturating_sub(bx), height: 1 }, Hit::Do(crate::app::Action::ScriptJobs)));
+            }
         }
         RunState::Done => draw(b, r, app, "RESULTS", false),
     }
@@ -149,7 +156,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             let e = put_right(b, side.x + 4, side.right() - 2, y, &tag, t.s(t.dim)).saturating_sub(1);
             let name = util::fit_mid(&tr.table, e.saturating_sub(side.x + 4) as usize);
             runs(b, side.x + 2, y, e, &[("▦ ", t.s(t.func)), (&name, t.s(t.text)), ("  ", Style::new()), (&tr.dataset, t.s(t.faint))]);
-            app.hits.push((line, Hit::Used(tr.clone())));
+            app.pointer.hits.push((line, Hit::Used(tr.clone())));
         }
     }
     let x = title(b, r, &t, "RECENT QUERIES", focused && !on_tables);
@@ -176,7 +183,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             None => r.x + 4,
         };
         sql_line(b, sx, y, e.saturating_sub(sx + 1), &t, &s, &toks, 0, s.len(), 0);
-        app.hits.push((line, Hit::Recent(i)));
+        app.pointer.hits.push((line, Hit::Recent(i)));
     }
 }
 
@@ -185,9 +192,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     let t = app.theme.clone();
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
-    let want = app.show_profile;
+    let want = app.layout.show_profile;
     let x = title(b, r, &t, name, focused);
-    let run = app.q().map(|q| (q.took, q.job.as_ref().map(|j| (j.billed, j.cache_hit))));
+    let run = app.q().map(|q| (q.took, q.job.as_ref().map(|j| (j.billed, j.cache_hit)), q.children.len(), q.active_child));
     let Some(g) = app.grid() else { return };
 
     // Heading: breadcrumb and filters on the left, run facts on the right.
@@ -205,7 +212,13 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     facts += if g.top().frame.len == 1 { " row" } else { " rows" };
     if g.sheets.len() > 1 && loaded < total {
         facts += &format!(" from the first {} of {}", util::count(loaded), util::count(total));
-    } else if let (Some((took, info)), false, false) = (run, plain, g.parent.is_some()) {
+    } else if let (Some((took, info, children, active_child)), false, false) = (run, plain, g.parent.is_some()) {
+        if children > 0 {
+            match active_child {
+                Some(i) => facts += &format!(" · step {}/{children} (J)", i + 1),
+                None => facts += &format!(" · {children} statements (J)"),
+            }
+        }
         facts += &format!(" · {}", util::duration(took));
         match info {
             Some((_, true)) => facts += " · cached, free",
@@ -325,7 +338,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     }
     let mut body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
     if g.top().chart.is_some() {
-        app.hits.extend(chips);
+        app.pointer.hits.extend(chips);
         return super::chart::draw(b, body, app, focused);
     }
     let s = g.top();
@@ -340,8 +353,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         profile(b, Rect { x: body.right(), width: w, ..body }, &t, g);
     }
     let on = show_profile && s_kind == SheetKind::Data;
-    app.profiling = on;
-    app.hits.extend(chips);
+    app.layout.profiling = on;
+    app.pointer.hits.extend(chips);
     table(b, body, app, focused);
 }
 
@@ -585,7 +598,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     if s.rows.len() > h {
         hits.push((Rect { x: r.right() - 1, y: r.y + 1, width: 1, height: h as u16 }, Hit::Bar(Pane::Grid)));
     }
-    app.hits.extend(hits);
+    app.pointer.hits.extend(hits);
 }
 
 /// Live profile of the current column.

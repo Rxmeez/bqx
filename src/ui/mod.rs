@@ -153,8 +153,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         o.loaded = n;
     }
     let area = f.area();
-    app.area = area;
-    app.hits.clear();
+    app.layout.area = area;
+    app.pointer.hits.clear();
     app.frame_no += 1;
     let b = f.buffer_mut();
     fill(b, area, app.theme.bg);
@@ -166,11 +166,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut main = body;
     // Pinned and with room for it the explorer is a sidebar; otherwise it
     // floats over the page for as long as it has the focus.
-    let docked = app.show_explorer && area.width >= 100 && !app.zoom;
+    let docked = app.layout.show_explorer && area.width >= 100 && !app.layout.zoom;
     if docked {
-        let w = app.explorer_w.unwrap_or((area.width / 5).clamp(28, 44)).min(area.width / 2);
+        let w = app.layout.explorer_w.unwrap_or((area.width / 5).clamp(28, 44)).min(area.width / 2);
         explorer::draw(b, Rect { width: w, ..body }, app, true);
-        app.hits.push((Rect { x: body.x + w, width: 1, ..body }, Hit::ExplorerEdge));
+        app.pointer.hits.push((Rect { x: body.x + w, width: 1, ..body }, Hit::ExplorerEdge));
         main = Rect { x: body.x + w + 1, width: body.width.saturating_sub(w + 1), ..body };
     }
     let mut caret = None;
@@ -182,7 +182,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             TabKind::File(_) | TabKind::Catalog(_) => {
                 fill(b, main, app.theme.panel);
                 let name = if matches!(app.tab().kind, TabKind::File(_)) { "FILE" } else { "TABLES" };
-                app.hits.push((main, Hit::ResultsPane));
+                app.pointer.hits.push((main, Hit::ResultsPane));
                 grid::draw(b, main, app, name, true);
             }
         }
@@ -209,8 +209,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 /// Lights up whatever a click would act on.
 fn hover(b: &mut Buffer, app: &App) {
-    let Some((x, y)) = app.hover else { return };
-    let Some((r, h)) = app.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())) else { return };
+    let Some((x, y)) = app.pointer.hover else { return };
+    let Some((r, h)) = app.pointer.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())) else { return };
     let t = &app.theme;
     match h {
         Hit::EditorPane | Hit::ResultsPane | Hit::ExplorerPane | Hit::Card | Hit::GridCell(..) | Hit::Bar(_) => {}
@@ -268,7 +268,7 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
         let (cx, cy) = (r.x + 2 + (i as u16 / rows) * cw, r.y + 2 + i as u16 % rows);
         let k = if *c == ' ' { "␣".to_string() } else { c.to_string() };
         runs(b, cx, cy, (cx + cw - 1).min(r.right()), &[(&k, t.bold(if *group { t.accent2 } else { t.accent })), ("  ", Style::new()), (n, t.s(if *group { t.accent2 } else { t.text }))]);
-        app.hits.push((Rect { x: cx, y: cy, width: cw - 2, height: 1 }, Hit::Leader(*c)));
+        app.pointer.hits.push((Rect { x: cx, y: cy, width: cw - 2, height: 1 }, Hit::Leader(*c)));
     }
 }
 
@@ -276,13 +276,13 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme.clone();
     let (mut top, mut bottom) = (r, Rect::default());
     let has = app.q().is_some_and(|q| !matches!(q.state, RunState::Idle));
-    if app.zoom && app.focus == Focus::Results {
+    if app.layout.zoom && app.focus == Focus::Results {
         (top, bottom) = (Rect::default(), r);
-    } else if !app.zoom {
+    } else if !app.layout.zoom {
         // Until something has run, the editor gets most of the room.
-        let share = if has || app.split_set { app.split } else { 60 };
+        let share = if has || app.layout.split_set { app.layout.split } else { 60 };
         let mut h = r.height * share / 100;
-        if has && !app.split_set {
+        if has && !app.layout.split_set {
             // Short queries hand their unused lines to the results.
             let lines = app.q().map_or(0, |q| q.ed.height(200)) as u16;
             h = h.min((lines + 4).max(8));
@@ -294,7 +294,7 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let mut caret = None;
     if top.height > 0 {
         // Wide screens have room for the columns next to the query.
-        let side = if top.width >= 120 && top.height >= 6 && app.show_columns { app.scope_tables() } else { vec![] };
+        let side = if top.width >= 120 && top.height >= 6 && app.layout.show_columns { app.scope_tables() } else { vec![] };
         if !side.is_empty() {
             let w = 38;
             top.width -= w;
@@ -314,11 +314,11 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             for x in bottom.x..bottom.right() {
                 b[(x, bottom.y)].set_symbol("▀").set_fg(t.bg).set_bg(t.panel);
             }
-            app.hits.push((Rect { height: 1, ..bottom }, Hit::Splitter));
+            app.pointer.hits.push((Rect { height: 1, ..bottom }, Hit::Splitter));
             bottom.y += 1;
             bottom.height -= 1;
         }
-        app.hits.push((bottom, Hit::ResultsPane));
+        app.pointer.hits.push((bottom, Hit::ResultsPane));
         grid::results(b, bottom, app);
     }
     // The popup may extend over the results pane, so it is painted last.
@@ -381,7 +381,7 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
             y += 1;
         }
     }
-    app.hits.extend(hits);
+    app.pointer.hits.extend(hits);
 }
 
 fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
@@ -391,13 +391,13 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let browse = if r.width >= 90 { " ≡ Explore " } else { " ≡ " };
     let bx = x;
     x = put(b, x, r.y, r.width, browse, if on { t.bold(t.bg).bg(t.accent) } else { t.s(t.accent) });
-    app.hits.push((Rect { x: bx, width: x - bx, ..r }, Hit::Do(crate::app::action::Action::FocusExplorer)));
+    app.pointer.hits.push((Rect { x: bx, width: x - bx, ..r }, Hit::Do(crate::app::action::Action::FocusExplorer)));
     x += 1;
     let proj = format!(" ◆ {} ", if app.project.is_empty() { "choose a project" } else { &app.project });
     let pw = width(&proj) as u16;
     let px = r.right().saturating_sub(pw + 1);
     put(b, px, r.y, pw, &proj, t.bold(t.bg).bg(t.accent));
-    app.hits.push((Rect { x: px, width: pw, ..r }, Hit::Project));
+    app.pointer.hits.push((Rect { x: px, width: pw, ..r }, Hit::Project));
 
     let right = px.saturating_sub(1);
     let label = |i: usize, tab: &Tab| {
@@ -448,16 +448,16 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
                 b[(x + 2 + (i + 1).to_string().len() as u16, r.y)].set_fg(c);
             }
         }
-        app.hits.push((Rect { x, width: w, ..r }, Hit::Tab(i)));
+        app.pointer.hits.push((Rect { x, width: w, ..r }, Hit::Tab(i)));
         if shut {
-            app.hits.push((Rect { x: x + w, width: 2, ..r }, Hit::CloseTab));
+            app.pointer.hits.push((Rect { x: x + w, width: 2, ..r }, Hit::CloseTab));
             x += 2;
         }
         x += w + 1;
     }
     if x + 3 < right {
         put(b, x, r.y, 3, " + ", t.s(t.faint));
-        app.hits.push((Rect { x, width: 3, ..r }, Hit::NewTab));
+        app.pointer.hits.push((Rect { x, width: 3, ..r }, Hit::NewTab));
     }
 }
 
@@ -472,15 +472,15 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         let m = format!(" {} ", q.ed.vim.label());
         x = put(b, x, r.y, 10, &m, t.bold(t.bg).bg(t.accent2)) + 1;
     }
-    if let Some((c, _)) = &app.recording {
+    if let Some((c, _)) = &app.macros.recording {
         x = put(b, x, r.y, 16, &format!(" ● recording {c} "), t.bold(t.bg).bg(t.bad)) + 1;
     }
     let mut right = r.right() - 1;
     let spend = util::cost(app.spend_today.max(0) as u64, app.cfg.usd_per_tib);
     let s = if app.spend_today > 0 { format!("today {} · {}", util::bytes(app.spend_today as u64), util::usd(spend)) } else { "today $0".into() };
     right = put_right(b, x, right, r.y, &s, t.s(t.dim)).saturating_sub(2);
-    if app.ai_ready {
-        let (m, c) = if app.ai_work.is_some() { (format!("{} AI", spin()), t.warn) } else { ("✦ AI".into(), if app.cfg.ai.enabled { t.accent2 } else { t.faint }) };
+    if app.ai.ready {
+        let (m, c) = if app.ai.work.is_some() { (format!("{} AI", spin()), t.warn) } else { ("✦ AI".into(), if app.cfg.ai.enabled { t.accent2 } else { t.faint }) };
         right = put_right(b, x, right, r.y, &m, t.s(c)).saturating_sub(2);
     }
     if let Some((a, z)) = app.exporting {
@@ -492,7 +492,7 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
             break;
         }
         if let Some((c, m)) = key_of(k) {
-            app.hits.push((Rect { x: x.saturating_sub(1), width: w, ..r }, Hit::Press(c, m)));
+            app.pointer.hits.push((Rect { x: x.saturating_sub(1), width: w, ..r }, Hit::Press(c, m)));
         }
         x = runs(b, x, r.y, right, &[(k, t.s(t.accent)), (" ", Style::new()), (v, t.s(t.dim)), ("  ", Style::new())]);
     }

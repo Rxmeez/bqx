@@ -459,8 +459,7 @@ mod tests {
     use std::sync::Arc;
 
     fn cat() -> Catalog {
-        let mut c = Catalog::default();
-        c.projects = vec!["p".into(), "other-proj".into()];
+        let mut c = Catalog { projects: vec!["p".into(), "other-proj".into()], ..Default::default() };
         c.datasets.insert("p".into(), vec![Dataset { id: "shop".into(), location: "EU".into() }]);
         let item = |id: &str| TableItem { id: id.into(), kind: "TABLE".into(), ..Default::default() };
         c.tables.insert(("p".into(), "shop".into()), vec![item("orders"), item("customers"), item("order_items")]);

@@ -8,10 +8,99 @@ use crate::sql::complete::Completion;
 use super::compare::Past;
 use super::slice::{Slice, Slicing};
 use crate::grid::remote::Remote;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Pane geometry, visibility and split settings owned by the UI thread.
+pub struct Layout {
+    pub zoom: bool,
+    /// The explorer is a sidebar. Otherwise it floats while it has the focus.
+    pub show_explorer: bool,
+    /// `None` shows the profile whenever the grid leaves room for it.
+    pub show_profile: Option<bool>,
+    /// Whether the last frame had a profile.
+    pub profiling: bool,
+    pub show_columns: bool,
+    /// Share of the height given to the editor, in percent.
+    pub split: u16,
+    /// The user dragged the divider, so automatic sizing stays out of the way.
+    pub split_set: bool,
+    pub explorer_w: Option<u16>,
+    pub area: Rect,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            zoom: false,
+            show_explorer: false,
+            show_profile: None,
+            profiling: false,
+            show_columns: true,
+            split: 45,
+            split_set: false,
+            explorer_w: None,
+            area: Rect::default(),
+        }
+    }
+}
+
+/// Model client, capability flags and in-flight AI task.
+pub struct AiSession {
+    pub client: crate::ai::Ai,
+    pub ready: bool,
+    pub ask_ready: bool,
+    /// What to do once the server says that the model is there.
+    pub want: Option<super::Action>,
+    /// Models the server reports.
+    pub models: Vec<String>,
+    pub work: Option<AiWork>,
+    /// Non-local endpoint URL the user explicitly approved sending schemas to.
+    pub confirmed_url: Option<String>,
+}
+
+impl AiSession {
+    pub fn new(client: crate::ai::Ai) -> Self {
+        Self { client, ready: false, ask_ready: false, want: None, models: vec![], work: None, confirmed_url: None }
+    }
+}
+
+/// Debounce and background-refresh deadlines.
+#[derive(Default)]
+pub struct Timers {
+    pub dry_at: Option<Instant>,
+    pub ghost_at: Option<Instant>,
+    pub peek_at: Option<Instant>,
+    pub save_at: Option<Instant>,
+    pub detail_at: Option<Instant>,
+    pub catalog_at: Option<Instant>,
+}
+
+/// Vim macro registers and active recording/playback state.
+pub struct Macros {
+    pub regs: HashMap<char, Vec<KeyEvent>>,
+    pub recording: Option<(char, Vec<KeyEvent>)>,
+    pub last: char,
+    pub playing: bool,
+}
+
+impl Default for Macros {
+    fn default() -> Self {
+        Self { regs: HashMap::new(), recording: None, last: '@', playing: false }
+    }
+}
+
+/// Pointer hover, drag, double-click tracking and the last frame's hit map.
+#[derive(Default)]
+pub struct Pointer {
+    pub hover: Option<(u16, u16)>,
+    pub drag: Option<super::mouse::Drag>,
+    pub click: Option<(Instant, u16, u16)>,
+    pub hits: Vec<(Rect, Hit)>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -216,6 +305,12 @@ pub struct QueryTab {
     pub took: i64,
     pub job: Option<Job>,
     pub job_id: Option<JobId>,
+    /// Child jobs of a multi-statement SCRIPT, in execution order.
+    pub children: Vec<Job>,
+    /// Currently viewed child statement index, if any.
+    pub active_child: Option<usize>,
+    /// Linked `.sql` file on disk, when opened from or saved to `queries_dir`.
+    pub file_path: Option<std::path::PathBuf>,
     /// The query that followed this one last time.
     pub follow: Option<String>,
     pub show_plan: bool,

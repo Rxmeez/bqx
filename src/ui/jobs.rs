@@ -4,10 +4,10 @@ use crate::bq::types::Job;
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme.clone();
     fill(b, r, t.panel);
-    app.hits.push((r, Hit::ResultsPane));
+    app.pointer.hits.push((r, Hit::ResultsPane));
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
-    let zoom = app.zoom;
+    let zoom = app.layout.zoom;
     let mut hits = vec![];
     let TabKind::Jobs(j) = &mut app.tab().kind else { return };
     let x = title(b, r, &t, "JOBS", focused);
@@ -126,7 +126,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
             sql_block(b, area, &t, &crate::sql::readable(&full.sql, area.width as usize), j.scroll);
         }
     }
-    app.hits.extend(hits);
+    app.pointer.hits.extend(hits);
 }
 
 fn status(j: &Job, t: &Theme) -> (&'static str, Color) {

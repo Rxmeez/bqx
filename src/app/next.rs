@@ -94,7 +94,7 @@ impl App {
 
     pub(super) fn ai_fix(&mut self) -> Option<Next> {
         let broken = self.q().is_some_and(|q| matches!(&q.dry, Dry::Err(m, at) if at.is_some() || m.starts_with("Not found: ")) && matches!(q.state, RunState::Failed(_)));
-        (broken && self.ask_ready).then(|| Next { label: "Fix this with the local model".into(), what: Do::Act(Action::Fix), bytes: None, ready: true, kind: "ai", since: Instant::now() })
+        (broken && self.ai.ask_ready).then(|| Next { label: "Fix this with the local model".into(), what: Do::Act(Action::Fix), bytes: None, ready: true, kind: "ai", since: Instant::now() })
     }
 
     /// Remembers, on this machine only, whether a kind of advice is taken.
@@ -287,8 +287,7 @@ pub(super) fn recent_days(i: &TableInfo, days: u32) -> Option<String> {
 /// ANDs `cond` into the query block that reads `t`, creating WHERE if needed.
 pub(super) fn add_where(c: &Ctx, t: &TableRef, cond: &str) -> Option<(Range<usize>, String)> {
     let n = c.toks.len();
-    let mut blocks = vec![0..n];
-    blocks.extend((0..n).filter(|&i| c.is(i, "(")).map(|i| i + 1..c.close(i)));
+    let blocks: Vec<_> = std::iter::once(0..n).chain((0..n).filter(|&i| c.is(i, "(")).map(|i| i + 1..c.close(i))).collect();
     let (b, alias, many) = blocks.into_iter().find_map(|b| {
         let rels = c.rels(b.clone());
         let r = rels.iter().find(|r| r.target == Target::Table(t.clone()))?;

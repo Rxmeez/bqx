@@ -89,8 +89,10 @@ pub enum PickKind {
     Versus,
     Columns,
     Datasets,
-    /// A column of any table with a known schema.
+    /// Columns of any table with a known schema.
     Fields,
+    /// Saved `.sql` files from `queries_dir`.
+    Files,
     Themes,
 }
 
@@ -142,6 +144,7 @@ impl Picker {
                 Some('@') => (Some(PickKind::Tables), text[1..].trim()),
                 Some('.') => (Some(PickKind::Fields), text[1..].trim()),
                 Some('#') => (Some(PickKind::History), text[1..].trim()),
+                Some('/') => (Some(PickKind::Files), text[1..].trim()),
                 _ => (None, text),
             };
             let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k || (k == PickKind::Tables && self.items[i].kind == PickKind::Datasets) || (k == PickKind::Commands && self.items[i].kind == PickKind::Keys))).collect();
@@ -210,6 +213,7 @@ pub enum PromptKind {
     Replace,
     Rename,
     SaveAs,
+    SaveFile,
     Ask,
 }
 
@@ -231,8 +235,12 @@ pub enum Overlay {
     Cheaper { sel: usize },
     /// What to match and what to compare in two queries.
     Versus(Box<super::versus::Versus>),
-    /// Actions for the thing under the pointer or cursor.
+    /// Actions for the thing under the cursor.
     Menu { x: u16, y: u16, items: Vec<MenuItem>, sel: usize },
+    /// Save results or slice to a BigQuery destination table.
+    SaveTable(Box<super::materialize::SaveTable>),
+    /// Browse child jobs of a multi-statement BigQuery script.
+    ScriptJobs(Box<super::script::ScriptJobs>),
 }
 
 pub struct MenuItem {

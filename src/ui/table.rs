@@ -4,7 +4,7 @@ use crate::bq::types::{Field, TableInfo};
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme.clone();
     fill(b, r, t.panel);
-    app.hits.push((r, Hit::ResultsPane));
+    app.pointer.hits.push((r, Hit::ResultsPane));
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let TabKind::Table(tab) = &app.tab().kind else { return };
     let (tr, page) = (tab.r.clone(), tab.page);
@@ -21,7 +21,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
         let on = p == page;
         let l = format!(" {} {n} ", i + 1);
         let st = if on { t.bold(t.bg).bg(t.accent) } else { t.s(t.dim).bg(t.raised) };
-        app.hits.push((Rect { x, y: r.y + 1, width: width(&l) as u16, height: 1 }, Hit::TablePage(p)));
+        app.pointer.hits.push((Rect { x, y: r.y + 1, width: width(&l) as u16, height: 1 }, Hit::TablePage(p)));
         x = put(b, x, r.y + 1, 20, &l, st) + 1;
     }
     let body = Rect { y: r.y + 3, height: r.height.saturating_sub(3), ..r };

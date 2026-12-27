@@ -29,6 +29,10 @@ pub struct Config {
     pub animations: bool,
     /// Where exports are written.
     pub export_dir: String,
+    /// Folder of `.sql` files searchable in Ctrl+K and suitable for git.
+    pub queries_dir: String,
+    /// Use the BigQuery Storage Read API (Arrow stream) for large exports.
+    pub storage_read_api: bool,
     /// Seconds a query has to take to be worth a notification. 0 turns them off.
     pub notify_after_s: u32,
     pub ai: Ai,
@@ -41,7 +45,11 @@ pub struct Ai {
     pub enabled: bool,
     /// Suggestions while typing.
     pub ghost: bool,
+    /// `"ollama"` (default) or `"openai"` for any OpenAI-compatible endpoint.
+    pub provider: String,
     pub url: String,
+    /// Environment variable holding a Bearer token for OpenAI-compatible servers.
+    pub api_key_env: String,
     /// Fill-in-the-middle model for ghost text. Smaller is better here.
     pub complete_model: String,
     /// Instruct model for "ask" and "fix".
@@ -54,7 +62,9 @@ impl Default for Ai {
         Self {
             enabled: true,
             ghost: true,
+            provider: "ollama".into(),
             url: "http://localhost:11434".into(),
+            api_key_env: String::new(),
             complete_model: "qwen2.5-coder:1.5b".into(),
             ask_model: "qwen2.5-coder:7b".into(),
             debounce_ms: 220,
@@ -77,6 +87,8 @@ impl Default for Config {
             mouse: true,
             animations: true,
             export_dir: "~/Downloads".into(),
+            queries_dir: "~/.config/bqx/queries".into(),
+            storage_read_api: false,
             notify_after_s: 10,
             ai: Ai::default(),
         }
@@ -140,10 +152,14 @@ pub const SETTINGS: &[Setting] = &[
     s("extra_projects", "Extra projects", Kind::List, "Projects to browse that your account does not list, separated by commas"),
     s("autoload_rows", "Rows loaded at once", Kind::Count, "Scrolling or L loads more"),
     s("export_dir", "Export folder", Kind::Text, "Where exports are written"),
+    s("queries_dir", "Saved SQL folder", Kind::Text, "Folder of .sql files searchable in Ctrl+K (great for a git repo)"),
+    s("storage_read_api", "Storage Read API", Kind::Bool, "Stream large exports as Arrow batches via BigQuery Storage Read API"),
     s("notify_after_s", "Notify after seconds", Kind::Count, "Tells you when a query that took this long ends while you are elsewhere. 0 turns it off"),
-    s("ai.enabled", "Local AI", Kind::Bool, "Off: nothing talks to a model"),
+    s("ai.enabled", "AI enabled", Kind::Bool, "Off: nothing talks to a model"),
     s("ai.ghost", "AI ghost text", Kind::Bool, "Suggestions from the model while you type"),
-    s("ai.url", "Ollama address", Kind::Url, "Queries and schemas are sent here and nowhere else"),
+    s("ai.provider", "AI provider", Kind::Choice(&["ollama", "openai"]), "ollama (local default) or openai for OpenAI-compatible servers"),
+    s("ai.url", "AI server address", Kind::Url, "Queries and schemas are sent here and nowhere else"),
+    s("ai.api_key_env", "AI API key env var", Kind::Text, "Name of the env var holding the Bearer token (e.g. OPENAI_API_KEY)"),
     s("ai.complete_model", "Model for ghost text", Kind::Model, "Small and fast is better here"),
     s("ai.ask_model", "Model for drafts", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
     s("ai.debounce_ms", "Pause before ghost text", Kind::Count, "Milliseconds without typing before the model is asked"),
@@ -290,7 +306,7 @@ mod tests {
         assert_eq!(Config::parse(&Config::template()).unwrap(), Config::default(), "{}", Config::template());
         for s in SETTINGS {
             let v = Config::default().get(s.key);
-            assert!(!v.is_empty() || s.key == "location", "{} is not in the config", s.key);
+            assert!(!v.is_empty() || matches!(s.key, "location" | "ai.api_key_env"), "{} is not in the config", s.key);
         }
     }
 }

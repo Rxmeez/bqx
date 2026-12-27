@@ -34,6 +34,37 @@ pub struct FirstPage {
     pub affected: Option<i64>,
 }
 
+/// How materializing query results into a destination table handles existing data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriteDisposition {
+    #[default]
+    Empty,
+    Truncate,
+    Append,
+}
+
+impl WriteDisposition {
+    pub const ALL: [Self; 3] = [Self::Empty, Self::Truncate, Self::Append];
+    pub fn api(self) -> &'static str {
+        match self {
+            Self::Empty => "WRITE_EMPTY",
+            Self::Truncate => "WRITE_TRUNCATE",
+            Self::Append => "WRITE_APPEND",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "Create new",
+            Self::Truncate => "Overwrite",
+            Self::Append => "Append",
+        }
+    }
+    pub fn next(self, step: isize) -> Self {
+        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0) as isize;
+        Self::ALL[(i + step).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct RunOpts {
     pub params: Vec<Param>,
@@ -343,6 +374,75 @@ impl Client {
         let v = self.json(Method::GET, &format!("projects/{}/jobs", seg(project)), &q, None).await?;
         let jobs = v["jobs"].as_array().map_or(vec![], |a| a.iter().map(Job::from_api).collect());
         Ok((jobs, v["nextPageToken"].as_str().filter(|s| !s.is_empty()).map(Into::into)))
+    }
+
+    /// Lists child jobs of a multi-statement SCRIPT job (free API), in execution order.
+    pub async fn child_jobs(&self, project: &str, parent_job_id: &str) -> Result<Vec<Job>> {
+        let q = [
+            ("parentJobId", parent_job_id.to_string()),
+            ("projection", "full".to_string()),
+            ("maxResults", "200".to_string()),
+        ];
+        let v = self.json(Method::GET, &format!("projects/{}/jobs", seg(project)), &q, None).await?;
+        let mut jobs: Vec<Job> = v["jobs"].as_array().map_or(vec![], |a| a.iter().map(Job::from_api).collect());
+        jobs.sort_by_key(|j| (j.created, j.started));
+        Ok(jobs)
+    }
+
+    /// Materializes `sql` into `dest` with the chosen write disposition and waits for completion.
+    pub async fn materialize(&self, billing: &str, sql: &str, dest: &TableRef, disp: WriteDisposition, o: &RunOpts) -> Result<Job> {
+        let mut query = json!({
+            "query": sql,
+            "useLegacySql": false,
+            "destinationTable": {
+                "projectId": dest.project,
+                "datasetId": dest.dataset,
+                "tableId": dest.table,
+            },
+            "writeDisposition": disp.api(),
+            "createDisposition": "CREATE_IF_NEEDED",
+        });
+        if !o.params.is_empty() {
+            query["parameterMode"] = "NAMED".into();
+            query["queryParameters"] = params_json(&o.params);
+        }
+        if let Some(m) = o.max_bytes {
+            query["maximumBytesBilled"] = m.to_string().into();
+        }
+        let mut body = json!({
+            "configuration": {
+                "query": query,
+                "labels": {"client": "bqx"},
+            }
+        });
+        if let Some(l) = &o.location {
+            body["jobReference"] = json!({"projectId": billing, "location": l});
+        }
+        let v = self.json(Method::POST, &format!("projects/{}/jobs", seg(billing)), &[], Some(&body)).await?;
+        let mut job = Job::from_api(&v);
+        if let Some(e) = &job.error {
+            return Err(anyhow!("{e}"));
+        }
+        while job.running() {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            job = self.job(&job.id).await?;
+        }
+        if let Some(e) = &job.error {
+            return Err(anyhow!("{e}"));
+        }
+        Ok(job)
+    }
+
+    /// Streams rows of `table` via the BigQuery Storage Read API (Arrow IPC over gRPC).
+    pub async fn read_table_storage(
+        &self,
+        billing: &str,
+        table: &TableRef,
+        selected_fields: &[String],
+        limit: Option<u64>,
+        on_batch: impl FnMut(Frame) -> Result<()>,
+    ) -> Result<u64> {
+        super::storage::read_table(&self.http, &self.auth, billing, table, selected_fields, limit, on_batch).await
     }
 }
 

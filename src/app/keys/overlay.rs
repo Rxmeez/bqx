@@ -1,0 +1,518 @@
+//! Modal overlay key handling: pickers, prompts, parameter/export/versus/scope dialogs.
+use super::super::App;
+use super::super::action::{Action, PANE_KEYS, SPECS};
+use super::super::overlay::*;
+use super::super::slice::Slice;
+use super::super::state::*;
+use crate::bq::types::*;
+use crate::editor::vim;
+use crate::export::Format;
+use crate::grid::join::Role;
+use crate::grid::sheet::Filter;
+use crate::ui::theme;
+use crate::util;
+use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
+
+impl App {
+    pub(crate) fn overlay_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(M::CONTROL);
+        if k.code == K::Char('q') && ctrl {
+            self.quit = true;
+            return;
+        }
+        let Some(mut o) = self.overlay.take() else { return };
+        if let Overlay::Settings(d) = &mut o
+            && k.code == K::Esc
+            && d.edit.take().is_some()
+        {
+            d.error = None;
+            return self.overlay = Some(o);
+        }
+        if k.code == K::Esc || (k.code == K::Char('c') && ctrl) {
+            if let Overlay::Picker(p) = &o
+                && p.kind == PickKind::Themes
+            {
+                self.theme = theme::Theme::named(&self.cfg.theme);
+            }
+            if matches!(&o, Overlay::Cell { title, .. } if title == "Explain") {
+                self.stop_ai();
+            }
+            if matches!(&o, Overlay::Scope(_)) {
+                let tab = self.tab().id;
+                self.undrill(tab);
+            }
+            return;
+        }
+        match &mut o {
+            Overlay::Picker(p) => {
+                match k.code {
+                    K::Down => p.step(1),
+                    K::Up => p.step(-1),
+                    K::Char('n' | 'j') if ctrl => p.step(1),
+                    K::Char('p' | 'k') if ctrl => p.step(-1),
+                    K::PageDown => p.step(p.page as isize),
+                    K::PageUp => p.step(-(p.page as isize)),
+                    // VS Code habits: `>` in any list finds commands.
+                    K::Char('>') if p.input.text.is_empty() && p.kind != PickKind::Anything => return self.omni(">", false),
+                    K::Backspace if p.input.text.is_empty() && p.kind != PickKind::Anything => return self.omni("", false),
+                    K::Enter if p.ex && self.ex(&p.input.text.clone()) => return,
+                    K::Enter => {
+                        let alt = !(k.modifiers & (M::ALT | M::SHIFT | M::CONTROL)).is_empty();
+                        let hit = p.current().cloned();
+                        let kind = if p.kind == PickKind::Anything { hit.as_ref().map_or(p.kind, |i| i.kind) } else { p.kind };
+                        if let Some(i) = hit {
+                            self.picked(kind, i, alt);
+                        }
+                        return;
+                    }
+                    // Tab digits jump straight away.
+                    K::Char(c @ '1'..='9') if p.kind == PickKind::Tabs && p.input.text.is_empty() => {
+                        return self.switch(c as usize - '1' as usize);
+                    }
+                    K::Tab if p.kind == PickKind::History => {
+                        self.hist_all = !self.hist_all;
+                        let q = p.input.text.clone();
+                        return self.history_picker(&q);
+                    }
+                    K::Char('s') if ctrl && p.kind == PickKind::History => {
+                        if let Some(id) = p.current().map(|i| i.id) {
+                            let h = &mut self.history[id];
+                            h.starred = !h.starred;
+                            let _ = self.store.star(h.id, h.starred);
+                            let on = h.starred;
+                            let i = p.view[p.sel];
+                            p.items[i].icon = if on { "★" } else { "·" };
+                        }
+                    }
+                    K::Char('d') if ctrl && p.kind == PickKind::History => {
+                        if let Some(id) = p.current().map(|i| i.id) {
+                            let _ = self.store.delete(self.history[id].id);
+                            let i = p.view.remove(p.sel);
+                            p.items[i].label.clear();
+                            p.sel = p.sel.min(p.view.len().saturating_sub(1));
+                        }
+                    }
+                    K::Char('y') if ctrl => {
+                        if let Some(i) = p.current() {
+                            let s = match i.kind {
+                                PickKind::History => self.history[i.id].sql.clone(),
+                                PickKind::Tables => i.detail.clone(),
+                                _ => i.label.clone(),
+                            };
+                            util::copy(&s);
+                            self.toast(Tone::Good, "Copied");
+                            return;
+                        }
+                    }
+                    _ => {
+                        if p.input.key(k) {
+                            p.refresh();
+                        }
+                    }
+                }
+                if p.kind == PickKind::Themes
+                    && let Some(i) = p.current()
+                {
+                    self.theme = theme::Theme::named(&i.label);
+                }
+            }
+            Overlay::Prompt { kind, input, .. } => {
+                if k.code == K::Enter {
+                    let (kind, text) = (*kind, input.text.clone());
+                    return self.submit(kind, &text, k.modifiers.contains(M::SHIFT));
+                }
+                let changed = input.key(k);
+                let text = input.text.clone();
+                if changed {
+                    match kind {
+                        PromptKind::Find => {
+                            if let Some(q) = self.q() {
+                                q.ed.search = text;
+                                q.ed.find(false, true);
+                            }
+                        }
+                        PromptKind::SearchGrid => {
+                            if let Some(g) = self.grid() {
+                                g.top().search = text;
+                                g.top().find(false, true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Overlay::Params { items, sel } => match k.code {
+                K::Enter if *sel + 1 == items.len() || ctrl => {
+                    let vals: Vec<(Param, String)> = items.iter().map(|(p, i)| (p.clone(), i.text.clone())).collect();
+                    if let Some(i) = vals.iter().position(|v| v.1.is_empty()) {
+                        *sel = i;
+                        self.toast(Tone::Info, format!("@{} needs a value", vals[i].0.name));
+                    } else if let Some(i) = vals.iter().position(|(p, v)| !p.ty.accepts(v)) {
+                        *sel = i;
+                        self.toast(Tone::Bad, format!("@{} is {}, and {} is not", vals[i].0.name, vals[i].0.ty.sql(), util::fit(&vals[i].1, 24)));
+                    } else {
+                        for (p, v) in &vals {
+                            self.store.set(&format!("param/{}", p.name), v);
+                        }
+                        if let Some(q) = self.q() {
+                            for (p, v) in vals {
+                                q.params.insert(p.name, (p.ty, v));
+                            }
+                            q.params_ok = true;
+                            q.run_after_dry = true;
+                            q.dry = Dry::Pending;
+                        }
+                        self.start_dry();
+                        return;
+                    }
+                }
+                K::Enter | K::Down | K::Tab => *sel = (*sel + 1) % items.len(),
+                K::Up | K::BackTab => *sel = (*sel + items.len() - 1) % items.len(),
+                K::Char('t') if ctrl => {
+                    let p = &mut items[*sel].0;
+                    let i = PARAM_TYPES.iter().position(|t| *t == p.ty).unwrap_or(0);
+                    p.ty = PARAM_TYPES[(i + 1) % PARAM_TYPES.len()];
+                }
+                _ => _ = items[*sel].1.key(k),
+            },
+            Overlay::Export { format, all, can_all, path, .. } => match k.code {
+                K::Enter => {
+                    let (f, all, p) = (Format::ALL[*format], *all, util::expand_home(path.text.trim()));
+                    self.export(f, all, p);
+                    return;
+                }
+                K::Tab | K::BackTab => {
+                    *format = (*format + if k.code == K::Tab { 1 } else { 2 }) % 3;
+                    let stem = path.text.rsplit_once('.').map_or(path.text.as_str(), |x| x.0).to_string();
+                    *path = Input::new(format!("{stem}.{}", Format::ALL[*format].ext()));
+                }
+                K::Up | K::Down if *can_all => *all = !*all,
+                _ => _ = path.key(k),
+            },
+            Overlay::Confirm { yes, .. } => match k.code {
+                K::Enter | K::Char('y') => {
+                    let a = *yes;
+                    return self.act(a);
+                }
+                K::Char('n' | 'q') => return,
+                K::Char('c') if *yes == Action::ForceRun && self.best_saving().is_some() => return self.cheaper(),
+                _ => {}
+            },
+            Overlay::Settings(d) if d.edit.is_none() && k.code == K::Char('q') => return,
+            Overlay::Settings(d) => self.settings_key(k, d),
+            Overlay::Cheaper { sel } => {
+                let n = self.found().and_then(|f| f.list.as_ref()).map_or(0, |l| l.len());
+                match k.code {
+                    K::Down | K::Char('j') | K::Tab => *sel = (*sel + 1).min(n.saturating_sub(1)),
+                    K::Up | K::Char('k') => *sel = sel.saturating_sub(1),
+                    K::Char('q') => return,
+                    K::Enter if n > 0 => {
+                        let i = *sel;
+                        return self.use_saving(i);
+                    }
+                    _ => {}
+                }
+            }
+            Overlay::Cell { text, top, .. } => match k.code {
+                K::Down | K::Char('j') => *top += 1,
+                K::Up | K::Char('k') => *top = top.saturating_sub(1),
+                K::PageDown | K::Char(' ') => *top += 15,
+                K::PageUp => *top = top.saturating_sub(15),
+                K::Char('g') => *top = 0,
+                K::Char('y') => {
+                    util::copy(text);
+                    self.toast(Tone::Good, "Copied");
+                }
+                K::Char('q') | K::Enter => return,
+                _ => {}
+            },
+            Overlay::Scope(s) => {
+                match k.code {
+                    K::Up | K::Down | K::Tab | K::Char('j' | 'k') => (s.all, s.go, s.armed) = (!s.all, false, false),
+                    _ => {}
+                }
+                self.overlay = Some(o);
+                match k.code {
+                    K::Enter => self.accept_scope(),
+                    K::Char('e') => self.scope_as_query(),
+                    _ => {}
+                }
+                return;
+            }
+            Overlay::Versus(v) => {
+                let n = v.cols.as_ref().map_or(0, |c| c.len());
+                match k.code {
+                    K::Down | K::Char('j') => v.sel = (v.sel + 1).min(n.saturating_sub(1)),
+                    K::Up | K::Char('k') => v.sel = v.sel.saturating_sub(1),
+                    K::PageDown => v.sel = (v.sel + 10).min(n.saturating_sub(1)),
+                    K::PageUp => v.sel = v.sel.saturating_sub(10),
+                    K::Char('g') | K::Home => v.sel = 0,
+                    K::Char('G') | K::End => v.sel = n.saturating_sub(1),
+                    _ => {}
+                }
+                let i = v.sel;
+                self.overlay = Some(o);
+                match k.code {
+                    K::Char(' ') | K::Tab => self.versus_role(i, None),
+                    K::Char('m') => self.versus_role(i, Some(Role::Match)),
+                    K::Char('c') => self.versus_role(i, Some(Role::Compare)),
+                    K::Char('x') => self.versus_role(i, Some(Role::Skip)),
+                    K::Char('s') => self.versus_swap(),
+                    K::Enter => self.versus_go(true),
+                    K::Char('e') => self.versus_go(false),
+                    _ => {}
+                }
+                return;
+            }
+            Overlay::Peek(r) => {
+                let r = r.clone();
+                match k.code {
+                    K::Enter => self.open_table(r, TablePage::Schema),
+                    K::Char('p') => self.open_table(r, TablePage::Preview),
+                    K::Char('s') => self.select_from(&r),
+                    _ => {}
+                }
+                return;
+            }
+            Overlay::Menu { items, sel, .. } => {
+                let n = items.len();
+                let go = match k.code {
+                    K::Down | K::Char('j') if !items.iter().any(|i| i.key == 'j') => {
+                        *sel = (*sel + 1) % n;
+                        None
+                    }
+                    K::Up | K::Char('k') if !items.iter().any(|i| i.key == 'k') => {
+                        *sel = (*sel + n - 1) % n;
+                        None
+                    }
+                    K::Enter => Some(*sel),
+                    K::Char(c) => match items.iter().position(|i| i.key == c) {
+                        Some(i) => Some(i),
+                        None => return,
+                    },
+                    _ => None,
+                };
+                if let Some(i) = go {
+                    let d = items[i].what.clone();
+                    return self.menu_do(d);
+                }
+            }
+            Overlay::Help { top } => match k.code {
+                K::Down | K::Char('j') => *top += 1,
+                K::Up | K::Char('k') => *top = top.saturating_sub(1),
+                K::PageDown | K::Char(' ') => *top += 15,
+                K::PageUp => *top = top.saturating_sub(15),
+                K::Char('q' | '?') | K::Enter | K::F(1) => return,
+                _ => {}
+            },
+            Overlay::SaveTable(_) => {
+                self.overlay = Some(o);
+                return self.save_table_key(k);
+            }
+            Overlay::ScriptJobs(_) => {
+                self.overlay = Some(o);
+                return self.script_jobs_key(k);
+            }
+        }
+        // A command above may have opened its own overlay; keep the newer one.
+        if self.overlay.is_none() {
+            self.overlay = Some(o);
+        }
+    }
+
+    fn picked(&mut self, kind: PickKind, i: PickItem, alt: bool) {
+        match kind {
+            PickKind::Anything => {}
+            PickKind::Next => self.do_next(),
+            PickKind::Commands => self.act(SPECS[i.id].action),
+            PickKind::Keys => {
+                let (pane, label, ..) = PANE_KEYS[i.id];
+                let Some((c, m)) = crate::ui::key_of(label) else { return };
+                let k = KeyEvent::new(c, m);
+                if pane == "Editor" {
+                    // In normal mode Ctrl+D and others scroll, so vim steps aside.
+                    let vim = self.q().is_some_and(|q| q.ed.vim.on);
+                    let plain = label != ".";
+                    if let Some(q) = self.q().filter(|_| plain) {
+                        q.ed.plain_selection();
+                        q.ed.vim.on = false;
+                    }
+                    self.editor_key(k);
+                    if let Some(q) = self.q() {
+                        q.ed.vim.on = vim;
+                        if vim && label == "Ctrl+A" {
+                            q.ed.vim.mode = vim::Mode::VisualLine;
+                        }
+                    }
+                    return;
+                }
+                if self.focus != Focus::Explorer {
+                    self.focus = Focus::Results;
+                }
+                self.pane_key(k);
+            }
+            PickKind::Projects => self.set_project(&i.label),
+            PickKind::Tabs => self.switch(i.id),
+            PickKind::Compare => self.compare_with(i.id as u64),
+            PickKind::Versus => self.versus_with(i.id),
+            PickKind::Themes => {
+                self.theme = theme::Theme::named(&i.label);
+                self.change("theme", &i.label, &format!("Theme {}", i.label));
+            }
+            PickKind::Columns => {
+                if let Some(g) = self.grid() {
+                    g.top().goto_src(i.id);
+                    self.focus = Focus::Results;
+                }
+            }
+            PickKind::Datasets => {
+                if let Some((p, d)) = i.detail.rsplit_once('.') {
+                    self.reveal(p, d);
+                }
+            }
+            PickKind::Fields => {
+                let Some(r) = crate::sql::scope::parse_path(&i.detail, &self.project) else { return };
+                if self.scope_tables().iter().any(|t| *t == r || self.cat.concrete(t) == r) {
+                    self.insert_column(&r, &i.label);
+                } else {
+                    self.open_table(r, TablePage::Schema);
+                }
+            }
+            PickKind::Tables => {
+                let Some(r) = crate::sql::scope::parse_path(&i.detail, &self.project) else { return };
+                if alt { self.insert_name(&r) } else { self.open_table(r, TablePage::Schema) }
+            }
+            PickKind::Files => {
+                if let Some(f) = self.saved_files.get(i.id).cloned() {
+                    match std::fs::read_to_string(&f.path) {
+                        Ok(sql) => {
+                            let title = f.rel.trim_end_matches(".sql").to_string();
+                            let empty = self.q().is_some_and(|q| q.ed.text().trim().is_empty());
+                            if empty && !alt {
+                                if let Some(q) = self.q() {
+                                    q.ed.set(&sql);
+                                    q.file_path = Some(f.path.clone());
+                                    q.named = true;
+                                }
+                                self.tab().title = title;
+                            } else {
+                                self.new_query(&sql, Some(title));
+                                if let Some(q) = self.q() {
+                                    q.file_path = Some(f.path.clone());
+                                    q.named = true;
+                                }
+                            }
+                            self.focus = Focus::Editor;
+                        }
+                        Err(e) => self.toast(Tone::Bad, format!("Cannot read {}: {e}", f.rel)),
+                    }
+                }
+            }
+            PickKind::History => {
+                self.open_history(i.id, alt);
+            }
+        }
+    }
+
+    /// Reopens a past query ready to edit: long one-liners are laid out, and
+    /// the cursor waits on the first literal, the part that usually changes.
+    pub(crate) fn open_history(&mut self, i: usize, new_tab: bool) {
+        let Some(h) = self.history.get(i).cloned() else { return };
+        let long = h.sql.lines().any(|l| util::width(l) > 90) && h.sql.len() < 20_000;
+        let sql = if long { crate::sql::format::format(h.sql.trim()).trim_end().to_string() } else { h.sql.trim_end().to_string() };
+        // An empty tab is reused; anything else is left untouched.
+        let empty = self.q().is_some_and(|q| q.ed.text().trim().is_empty());
+        if empty && !new_tab {
+            self.q().unwrap().ed.set(&sql);
+        } else {
+            self.new_query(&sql, None);
+        }
+        let on = self.cfg.vim;
+        if let Some(q) = self.q() {
+            q.project = h.project.clone();
+            q.named = h.name.is_some();
+            let lit = q.ed.toks().iter().find(|t| matches!(t.kind, crate::sql::Kind::Str | crate::sql::Kind::Number)).map_or(0, |t| t.start);
+            q.ed.go(lit, false);
+            if on {
+                q.ed.vim.mode = vim::Mode::Normal;
+            }
+        }
+        if let Some(n) = h.name {
+            self.tab().title = n;
+        }
+        self.sync_project();
+        self.focus = Focus::Editor;
+    }
+
+    pub(super) fn submit(&mut self, kind: PromptKind, text: &str, back: bool) {
+        match kind {
+            PromptKind::Filter => {
+                if let Some(g) = self.grid()
+                    && let Some(c) = g.top().src()
+                    && let Some(f) = Filter::parse(c, text)
+                {
+                    self.slice(Slice::Filter(vec![f]));
+                }
+            }
+            PromptKind::SearchGrid => {}
+            PromptKind::Find => {
+                if let Some(q) = self.q() {
+                    q.ed.search = text.into();
+                    q.ed.find(back, false);
+                }
+                self.act(Action::Find);
+                if let Some(Overlay::Prompt { input, .. }) = &mut self.overlay {
+                    *input = Input::new(text);
+                }
+            }
+            PromptKind::Replace => match text.split_once("=>") {
+                Some((a, b)) if !a.trim().is_empty() => {
+                    let n = self.q().map_or(0, |q| q.ed.replace_all(a.trim(), b.trim()));
+                    self.toast(if n > 0 { Tone::Good } else { Tone::Info }, format!("Replaced {n}"));
+                }
+                _ => self.toast(Tone::Info, "Write it as: old => new"),
+            },
+            PromptKind::Rename if !text.trim().is_empty() => {
+                self.tab().title = text.trim().into();
+                if let Some(q) = self.q() {
+                    q.named = true;
+                }
+                self.queue_save();
+            }
+            PromptKind::SaveAs if !text.trim().is_empty() => {
+                let Some(q) = self.q() else { return };
+                q.named = true;
+                let (p, s) = (q.project.clone(), q.ed.text().to_string());
+                let r = self.store.save_named(&p, &s, text.trim());
+                self.tab().title = text.trim().into();
+                self.reload_history();
+                self.queue_save();
+                match r {
+                    Ok(()) => self.toast(Tone::Good, "Saved. Find it with Ctrl+R"),
+                    Err(e) => self.toast(Tone::Bad, e.to_string()),
+                }
+            }
+            PromptKind::SaveFile if !text.trim().is_empty() => {
+                let Some(q) = self.q() else { return };
+                let sql = q.ed.text().to_string();
+                let dir = util::expand_home(&self.cfg.queries_dir);
+                match crate::queries::save(&dir, text.trim(), &sql) {
+                    Ok(path) => {
+                        let rel = path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                        let title = rel.trim_end_matches(".sql").to_string();
+                        if let Some(q) = self.q() {
+                            q.file_path = Some(path);
+                            q.named = true;
+                        }
+                        self.tab().title = title;
+                        self.queue_save();
+                        self.toast(Tone::Good, format!("Saved {rel} in queries_dir"));
+                    }
+                    Err(e) => self.toast(Tone::Bad, e.to_string()),
+                }
+            }
+            PromptKind::Ask if !text.trim().is_empty() => self.ask(text),
+            _ => {}
+        }
+    }
+}

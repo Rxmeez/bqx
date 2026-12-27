@@ -44,7 +44,7 @@ fn full(v: f64) -> String {
 
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let t = app.theme.clone();
-    let hover = app.hover.filter(|_| app.overlay.is_none());
+    let hover = app.pointer.hover.filter(|_| app.overlay.is_none());
     let mut hits = vec![];
     let Some(g) = app.grid() else { return };
     let s = g.top();
@@ -65,7 +65,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         controls(b, Rect { y: r.bottom() - 1, height: 1, ..r }, &t, &c, focused, &mut hits);
     }
     s.chart = Some(c);
-    app.hits.extend(hits);
+    app.pointer.hits.extend(hits);
 }
 
 fn value(s: &Sheet, series: usize, point: usize) -> Option<f64> {
