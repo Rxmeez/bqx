@@ -7,6 +7,7 @@ mod config;
 mod editor;
 mod export;
 mod grid;
+mod notify;
 mod sql;
 mod store;
 mod ui;
@@ -102,7 +103,7 @@ fn enter(mouse: bool) -> Result<()> {
         leave();
         hook(i);
     }));
-    execute!(stdout(), event::EnableBracketedPaste, terminal::SetTitle("bqx"))?;
+    execute!(stdout(), event::EnableBracketedPaste, event::EnableFocusChange, terminal::SetTitle("bqx"))?;
     if mouse {
         execute!(stdout(), event::EnableMouseCapture)?;
     }
@@ -113,7 +114,7 @@ fn enter(mouse: bool) -> Result<()> {
 }
 
 fn leave() {
-    let _ = execute!(stdout(), event::PopKeyboardEnhancementFlags, event::DisableMouseCapture, event::DisableBracketedPaste);
+    let _ = execute!(stdout(), event::PopKeyboardEnhancementFlags, event::DisableMouseCapture, event::DisableFocusChange, event::DisableBracketedPaste);
 }
 
 /// Says so when the config file changed. Looking twice a second is cheap, needs
@@ -173,6 +174,9 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
         if app.redraw {
             draw(term, app)?;
             app.redraw = false;
+        }
+        for (title, body) in app.notices.drain(..) {
+            notify::send(&title, &body);
         }
     }
     Ok(())

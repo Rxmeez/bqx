@@ -2007,3 +2007,76 @@ fn a_running_query_shows_its_stages() {
     r.answer(5, 5);
     assert!(r.screen().contains("5 rows"));
 }
+
+impl Rig {
+    /// Runs a query that BigQuery needs `secs` for.
+    fn long_run(&mut self, secs: u64, res: Result<FirstPage>) -> (u64, u64) {
+        self.dry(10, vec![]);
+        self.key(KeyCode::F(5), KeyModifiers::NONE);
+        let tab = self.app.tab().id;
+        let q = self.app.q().unwrap();
+        let run = q.run_id;
+        if let RunState::Running { since, .. } = &mut q.state {
+            *since = Instant::now() - Duration::from_secs(secs);
+        }
+        self.app.update(Msg::Input(Event::FocusLost));
+        self.app.update(Msg::First { tab, run, job: JobId::default(), res });
+        (tab, run)
+    }
+}
+
+#[test]
+fn long_queries_say_when_they_end() {
+    let page = |total| Ok(FirstPage { frame: rows(0, 5), total, affected: None });
+    let info = |tab, run| Msg::JobInfo { tab, run, job: Job { billed: 1 << 36, ..Default::default() } };
+    let mut r = Rig::new(140, 40);
+    r.typed("select * from shop.orders");
+    // The cost comes a moment after the rows, and belongs in the message.
+    let (tab, run) = r.long_run(72, page(1_200_000));
+    assert!(r.app.notices.is_empty() && r.app.next_deadline().is_some());
+    r.app.update(info(tab, run));
+    let (title, text) = r.app.notices.pop().unwrap();
+    assert_eq!(title, "query 1 finished");
+    assert!(text.starts_with("1.2M rows · $0.3") && text.ends_with(" · 1m12s"), "{text}");
+    // Quick ones are not worth it, nor is anything while the user is looking.
+    let (tab, run) = r.long_run(3, page(5));
+    r.app.update(info(tab, run));
+    r.app.update(Msg::Input(Event::FocusGained));
+    let (tab, run) = r.long_run(60, page(5));
+    r.app.update(Msg::Input(Event::FocusGained));
+    r.app.update(info(tab, run));
+    assert!(r.app.notices.is_empty() && r.app.toast.is_none());
+    // Someone in another tab is told inside the app.
+    let (tab, run) = r.long_run(60, page(5));
+    r.app.update(Msg::Input(Event::FocusGained));
+    r.app.new_query("", None);
+    r.app.update(info(tab, run));
+    assert!(r.app.notices.is_empty());
+    let s = r.screen();
+    assert!(s.contains("query 1 finished: 5 rows"), "{s}");
+}
+
+#[test]
+fn failures_are_told_and_cancelled_ones_are_not() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select * from shop.orders");
+    r.long_run(30, Err(anyhow::anyhow!("Resources exceeded\nduring query execution")));
+    let (title, text) = r.app.notices.pop().unwrap();
+    assert_eq!((title.as_str(), text.as_str()), ("query 1 failed", "Resources exceeded during query execution"));
+    r.long_run(30, Err(anyhow::anyhow!("Job execution was cancelled: User requested cancellation")));
+    assert!(r.app.notices.is_empty());
+    r.app.cfg.notify_after_s = 0;
+    r.long_run(30, Err(anyhow::anyhow!("Resources exceeded")));
+    assert!(r.app.notices.is_empty());
+}
+
+#[test]
+fn a_missing_cost_is_left_out() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select * from shop.orders");
+    r.long_run(30, Ok(FirstPage { frame: rows(0, 1), total: 1, affected: None }));
+    r.app.ended[0].until = Instant::now();
+    r.app.tick();
+    assert_eq!(r.app.notices.pop().unwrap().1, "1 row · 30.0s");
+    assert!(r.app.ended.is_empty());
+}

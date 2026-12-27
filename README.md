@@ -145,6 +145,8 @@ that file works too: bqx follows it while it runs. A mistake in it is reported a
 While a query runs you see its stages at work, the rows going through each of them, and how long
 it usually takes. Short fades point at what changed: the price, new rows, differing cells, copied text. Any key ends
 them, and the setting "Animations" turns them off.
+A query that takes 10 seconds or longer sends a desktop notification when it ends while you are in
+another window: rows, cost and time, or the error. "Notify after seconds" changes or stops that.
 `bqx --config` writes the file with every default and what it does. `bqx --version` names the
 commit it was built from.
 History and open tabs live in `~/.local/share/bqx`. Search covers the

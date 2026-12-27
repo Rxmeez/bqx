@@ -29,6 +29,8 @@ pub struct Config {
     pub animations: bool,
     /// Where exports are written.
     pub export_dir: String,
+    /// Seconds a query has to take to be worth a notification. 0 turns them off.
+    pub notify_after_s: u32,
     pub ai: Ai,
 }
 
@@ -75,6 +77,7 @@ impl Default for Config {
             mouse: true,
             animations: true,
             export_dir: "~/Downloads".into(),
+            notify_after_s: 10,
             ai: Ai::default(),
         }
     }
@@ -137,6 +140,7 @@ pub const SETTINGS: &[Setting] = &[
     s("extra_projects", "Extra projects", Kind::List, "Projects to browse that your account does not list, separated by commas"),
     s("autoload_rows", "Rows loaded at once", Kind::Count, "Scrolling or L loads more"),
     s("export_dir", "Export folder", Kind::Text, "Where exports are written"),
+    s("notify_after_s", "Notify after seconds", Kind::Count, "Tells you when a query that took this long ends while you are elsewhere. 0 turns it off"),
     s("ai.enabled", "Local AI", Kind::Bool, "Off: nothing talks to a model"),
     s("ai.ghost", "AI ghost text", Kind::Bool, "Suggestions from the model while you type"),
     s("ai.url", "Ollama address", Kind::Url, "Queries and schemas are sent here and nowhere else"),

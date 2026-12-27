@@ -100,6 +100,12 @@ pub const PAGE: u64 = 5_000;
 pub struct App {
     pub cfg: Config,
     pub fx: Fx,
+    /// Title and text of notifications that are due.
+    pub notices: Vec<(String, String)>,
+    ended: Vec<Ended>,
+    /// Whether the terminal has the focus, once it has said so.
+    focused: Option<bool>,
+    touched: Instant,
     /// Where changed settings are written. Tests have none.
     config_file: Option<std::path::PathBuf>,
     pub theme: Theme,
@@ -200,6 +206,10 @@ impl App {
         let mut app = Self {
             theme,
             fx: Fx::default(),
+            notices: vec![],
+            ended: vec![],
+            focused: None,
+            touched: Instant::now(),
             store,
             cat,
             bq: Client::new()?,
@@ -690,7 +700,8 @@ impl App {
         let wave = self.cfg.animations && matches!(&self.tabs[self.active].kind, TabKind::Query(q) if matches!(q.state, RunState::Running { .. }));
         let anim = busy.then(|| Instant::now() + Duration::from_millis(if wave { 50 } else { 80 }));
         let fade = self.fx.running().then(|| Instant::now() + crate::ui::fx::FRAME);
-        [fade, self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
+        let ended = self.ended.iter().map(|e| e.until).min();
+        [fade, ended, self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
     }
 
     /// Shows a short effect, unless the user or the terminal is against it.
@@ -703,6 +714,10 @@ impl App {
     pub fn tick(&mut self) {
         let now = Instant::now();
         self.fx.tick(now);
+        while let Some(i) = self.ended.iter().position(|e| e.until <= now) {
+            let e = self.ended.remove(i);
+            self.tell(e.tab, true, e.facts.join(" · "));
+        }
         let due = |t: &mut Option<Instant>| t.is_some_and(|x| x <= now) && t.take().is_some();
         if due(&mut self.dry_at) {
             self.start_dry();
@@ -891,6 +906,11 @@ impl App {
             }
             Msg::First { tab, run, job, res } => self.finish_run(tab, run, job, res),
             Msg::JobInfo { tab, run, job } => {
+                if let Some(i) = self.ended.iter().position(|e| (e.tab, e.run) == (tab, run)) {
+                    let mut e = self.ended.remove(i);
+                    e.facts.insert(1, if job.cache_hit { "cached, free".into() } else { util::usd(util::cost(job.billed.max(0) as u64, self.cfg.usd_per_tib)) });
+                    self.tell(tab, true, e.facts.join(" · "));
+                }
                 if job.billed > 0 {
                     let _ = self.store.add_spend(&job.id.id, job.created, job.billed);
                     self.spend_today = self.store.spend_since(util::midnight_ms());
@@ -1093,7 +1113,7 @@ impl App {
         let ran = self.q_by(tab).map(|q| q.sql.clone());
         let follow = ran.and_then(|s| self.follow(&s));
         let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) else { return };
-        let RunState::Running { since, .. } = q.state else { return };
+        let RunState::Running { since, cancel, .. } = q.state else { return };
         q.follow = follow;
         if !job.id.is_empty() {
             q.job_id = Some(job.clone());
@@ -1120,6 +1140,12 @@ impl App {
                 if !ddl && self.tab().id == tab {
                     self.show(What::Rows(tab));
                 }
+                let facts = match p.affected {
+                    Some(n) => format!("{} rows changed", util::short_count(n.max(0) as u64)),
+                    None if ddl => "done".into(),
+                    None => format!("{} row{}", util::short_count(p.total), if p.total == 1 { "" } else { "s" }),
+                };
+                self.ended_well(tab, run, facts, h.ms);
                 self.fetch_job_info(tab, run, job);
                 self.load_rows(tab, self.cfg.autoload_rows);
                 if ddl {
@@ -1138,8 +1164,11 @@ impl App {
             Err(e) => {
                 let m = e.to_string();
                 h.error = Some(m.clone());
-                q.state = RunState::Failed(m);
+                q.state = RunState::Failed(m.clone());
                 q.grid = None;
+                if self.long(h.ms) && !cancel && !m.contains("was cancelled") {
+                    self.tell(tab, false, util::one_line(&m, 160));
+                }
             }
         }
         let _ = self.store.record(&h, false);
@@ -1155,6 +1184,32 @@ impl App {
         let mut ms: Vec<i64> = like.take(5).map(|h| h.ms).collect();
         ms.sort_unstable();
         Some(Usual { ms: *ms.get(ms.len() / 2)?, runs: ms.len() })
+    }
+
+    /// Whether something that took this long is worth telling.
+    fn long(&self, ms: i64) -> bool {
+        self.cfg.notify_after_s > 0 && ms >= i64::from(self.cfg.notify_after_s) * 1000
+    }
+
+    /// A long query ended well. Its cost arrives a moment later.
+    fn ended_well(&mut self, tab: u64, run: u64, facts: String, ms: i64) {
+        if self.long(ms) {
+            self.ended.push(Ended { tab, run, facts: vec![facts, util::duration(ms)], until: Instant::now() + Duration::from_secs(3) });
+        }
+    }
+
+    /// Says how a query ended: on the desktop to someone who is elsewhere, in
+    /// the app to someone in another tab, and not at all to who is looking.
+    fn tell(&mut self, tab: u64, good: bool, facts: String) {
+        let Some(name) = self.tabs.iter().find(|t| t.id == tab).map(|t| t.title.clone()) else { return };
+        // Not every terminal reports the focus; then silence has to do.
+        let away = self.focused.map_or_else(|| self.touched.elapsed() >= Duration::from_secs(10), |f| !f);
+        let title = format!("{name} {}", if good { "finished" } else { "failed" });
+        if away {
+            self.notices.push((title, facts));
+        } else if self.tab().id != tab {
+            self.toast(if good { Tone::Good } else { Tone::Bad }, format!("{title}: {facts}"));
+        }
     }
 
     /// Adds jobs run outside bqx (web UI, bq CLI) to the searchable history.

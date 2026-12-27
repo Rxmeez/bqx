@@ -71,6 +71,15 @@ impl Live {
     }
 }
 
+/// A long query that ended, until its cost is known as well.
+pub struct Ended {
+    pub tab: u64,
+    pub run: u64,
+    pub facts: Vec<String>,
+    /// Without an answer by then the cost is left out.
+    pub until: Instant,
+}
+
 /// How long runs of a query took before.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Usual {

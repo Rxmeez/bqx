@@ -347,8 +347,10 @@ impl App {
         let auto = self.cfg.autoload_rows;
         let Some(g) = self.slicing_grid(tab, key) else { return };
         let Some(s) = g.slicing.take() else { return };
+        let ms = s.since.elapsed().as_millis() as i64;
         match res {
             Ok((job, p)) => {
+                let facts = format!("{}: {} row{}", s.what, util::short_count(p.total), if p.total == 1 { "" } else { "s" });
                 let (mut remote, title, kind, cut) = s.child;
                 if let Some(spec) = s.chart {
                     let took = s.since.elapsed().as_millis() as i64;
@@ -361,6 +363,7 @@ impl App {
                     (child.took, child.truncated, child.remote) = (took, cut && p.total >= remote::TOP, Some(remote));
                     let parent = std::mem::replace(g, child);
                     g.parent = Some(Box::new(parent));
+                    self.ended_well(tab, key, facts, ms);
                     return self.fetch_job_info(tab, key, job);
                 }
                 let aggregate = kind != Kind::Data;
@@ -391,6 +394,7 @@ impl App {
                 let Some(g) = self.tab_grid(tab) else { return };
                 let parent = std::mem::replace(g, child);
                 g.parent = Some(Box::new(parent));
+                self.ended_well(tab, key, facts, ms);
                 self.fetch_job_info(tab, key, job);
                 self.load_rows(tab, auto);
                 if self.tab().id == tab {
@@ -400,6 +404,9 @@ impl App {
             Err(e) => {
                 self.undrill(tab);
                 self.toast(Tone::Bad, e.to_string());
+                if self.long(ms) && !s.cancel {
+                    self.tell(tab, false, util::one_line(&e.to_string(), 160));
+                }
             }
         }
     }

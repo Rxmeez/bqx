@@ -18,6 +18,14 @@ use std::time::{Duration, Instant};
 
 impl App {
     pub(super) fn input(&mut self, e: Event) {
+        match e {
+            Event::FocusGained => return self.focused = Some(true),
+            Event::FocusLost => return self.focused = Some(false),
+            // Input proves it, whatever was reported last.
+            Event::Key(_) => self.focused = self.focused.map(|_| true),
+            _ => {}
+        }
+        self.touched = Instant::now();
         // Whoever goes on working has seen enough.
         if !matches!(&e, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Up(_))) {
             self.fx.skip();
