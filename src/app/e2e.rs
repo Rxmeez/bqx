@@ -361,6 +361,10 @@ fn perf() {
     r.app.theme = crate::ui::theme::Theme::full("midnight");
     r.app.show(What::Rows(tab));
     time("frame, rows arriving", 50, || _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap());
+    let was = std::mem::replace(&mut r.app.q().unwrap().state, RunState::Running { since: Instant::now() - Duration::from_secs(9), job: None, cancel: false, live: None, usual: None });
+    time("frame, query running", 200, || _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap());
+    r.app.q().unwrap().state = was;
+    time("how long a query usually takes", 20, || _ = r.app.usual("select * from shop.orders where id = 3", "p"));
     time("filter 1M rows and undo", 3, || r.typed("=u"));
 }
 
@@ -1965,4 +1969,41 @@ fn a_yank_shows_what_it_took() {
     // Deleting copies too, but there is nothing left to show.
     r.typed("x");
     assert!(!r.app.fx.running());
+}
+
+#[test]
+fn a_running_query_shows_its_stages() {
+    use crate::bq::types::Stage;
+    let mut r = Rig::new(140, 40);
+    let past = |sql: &str, ms, created| Job { kind: "QUERY".into(), sql: sql.into(), created, started: created, ended: created + ms, ..Default::default() };
+    r.app.update(Msg::Imported("p".into(), vec![past("select * from shop.orders where id = 1", 8000, 10), past("select * from shop.orders where id = 2", 9000, 20), past("select 1", 60_000, 30)]));
+    r.typed("select * from shop.orders where id = 3");
+    r.dry(10, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    let set = |r: &mut Rig, secs| if let RunState::Running { since, .. } = &mut r.app.q().unwrap().state { *since = Instant::now() - Duration::from_millis(secs) };
+    // The first moment stays quiet: most answers are quick.
+    let s = r.screen();
+    assert!(s.contains("RUNNING") && !s.contains("Sending"), "{s}");
+    set(&mut r, 2000);
+    let s = r.screen();
+    assert!(s.contains("Sending the query") && s.contains("usually 9.0s"), "{s}");
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::Started { tab, run, job: JobId::default() });
+    r.app.update(Msg::Progress { tab, run, job: Job { state: "PENDING".into(), ..Default::default() } });
+    assert!(r.screen().contains("no free slots"));
+    let stage = |name: &str, status: &str, done, step: &str| Stage { name: name.into(), status: status.into(), start: i64::from(status != "PENDING"), done, total: 10, read: 1_500_000, written: 20_000, steps: vec![step.into()], ..Default::default() };
+    let stages = vec![stage("S00: Input", "COMPLETE", 10, "READ $1; FROM p.shop.orders"), stage("S01: Join+", "RUNNING", 4, "READ $1; FROM __stage00_output"), stage("S02: Output", "PENDING", 0, "")];
+    r.app.update(Msg::Progress { tab, run, job: Job { state: "RUNNING".into(), slot_ms: 61_000, stages, ..Default::default() } });
+    let s = r.screen();
+    for w in ["✓ Input orders", "Join ", "4/10", "1.5M → 20k rows", "· Output", "14/30 units · 1m01s slot time"] {
+        assert!(s.contains(w), "{w} is missing in\n{s}");
+    }
+    // Without animations the same facts, and no wave.
+    let waves = |s: &str| s.chars().filter(|c| ('\u{2801}'..='\u{28ff}').contains(c)).count();
+    assert!(waves(&s) > 60);
+    r.app.cfg.animations = false;
+    let s = r.screen();
+    assert!(waves(&s) < 5 && s.contains("4/10"), "{s}");
+    r.answer(5, 5);
+    assert!(r.screen().contains("5 rows"));
 }

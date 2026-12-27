@@ -687,7 +687,8 @@ impl App {
         };
         let busy = pricing || self.ai_work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
-        let anim = busy.then(|| Instant::now() + Duration::from_millis(80));
+        let wave = self.cfg.animations && matches!(&self.tabs[self.active].kind, TabKind::Query(q) if matches!(q.state, RunState::Running { .. }));
+        let anim = busy.then(|| Instant::now() + Duration::from_millis(if wave { 50 } else { 80 }));
         let fade = self.fx.running().then(|| Instant::now() + crate::ui::fx::FRAME);
         [fade, self.dry_at, self.ghost_at, self.peek_at, self.save_at, self.detail_at, self.catalog_at, self.toast.as_ref().map(|t| t.until), anim].into_iter().flatten().min()
     }
@@ -884,9 +885,8 @@ impl App {
                 }
             }
             Msg::Progress { tab, run, job } => {
-                if let Some(RunState::Running { progress, .. }) = self.q_by(tab).filter(|q| q.run_id == run).map(|q| &mut q.state) {
-                    let (d, t) = job.stages.iter().fold((0, 0), |a, s| (a.0 + s.done, a.1 + s.total));
-                    *progress = Some((d, t, job.slot_ms));
+                if let Some(RunState::Running { live, .. }) = self.q_by(tab).filter(|q| q.run_id == run).map(|q| &mut q.state) {
+                    *live = Some(Live::new(job, live.as_ref()));
                 }
             }
             Msg::First { tab, run, job, res } => self.finish_run(tab, run, job, res),
@@ -1144,6 +1144,17 @@ impl App {
         }
         let _ = self.store.record(&h, false);
         self.reload_history();
+    }
+
+    /// What earlier runs of a query took, whatever its literals were. Quick
+    /// ones say nothing: they came from the cache or are not worth a word.
+    fn usual(&self, sql: &str, project: &str) -> Option<Usual> {
+        let near = |h: &&HistoryItem| h.ms >= 1000 && h.error.is_none() && h.project == project && h.sql.len().abs_diff(sql.len()) <= 40;
+        let shape = sql::shape(sql);
+        let like = self.history.iter().take(5000).filter(near).take(200).filter(|h| sql::shape(&h.sql) == shape);
+        let mut ms: Vec<i64> = like.take(5).map(|h| h.ms).collect();
+        ms.sort_unstable();
+        Some(Usual { ms: *ms.get(ms.len() / 2)?, runs: ms.len() })
     }
 
     /// Adds jobs run outside bqx (web UI, bq CLI) to the searchable history.

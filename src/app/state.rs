@@ -39,11 +39,43 @@ pub enum RunState {
         since: Instant,
         job: Option<JobId>,
         cancel: bool,
-        /// `(done, total)` work units, and slot milliseconds so far.
-        progress: Option<(i64, i64, i64)>,
+        /// The job as BigQuery last described it.
+        live: Option<Live>,
+        usual: Option<Usual>,
     },
     Done,
     Failed(String),
+}
+
+/// A running job. The share that is done moves there instead of jumping.
+pub struct Live {
+    pub job: Box<Job>,
+    from: f32,
+    at: Instant,
+}
+
+impl Live {
+    pub fn new(job: Job, before: Option<&Self>) -> Self {
+        Self { job: Box::new(job), from: before.map_or(0.0, Self::shown), at: Instant::now() }
+    }
+
+    /// Finished and planned units of work, over all stages.
+    pub fn units(j: &Job) -> (i64, i64) {
+        j.stages.iter().fold((0, 0), |a, s| (a.0 + s.done, a.1 + s.total))
+    }
+
+    pub fn shown(&self) -> f32 {
+        let (done, total) = Self::units(&self.job);
+        let to = done as f32 / total.max(1) as f32;
+        self.from + (to - self.from) * (self.at.elapsed().as_secs_f32() / 0.8).min(1.0)
+    }
+}
+
+/// How long runs of a query took before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usual {
+    pub ms: i64,
+    pub runs: usize,
 }
 
 /// A stack of sheets plus where further rows come from.

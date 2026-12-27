@@ -270,6 +270,7 @@ pub struct JobId {
 #[derive(Clone, Debug, Default)]
 pub struct Stage {
     pub name: String,
+    pub status: String,
     pub start: i64,
     pub end: i64,
     pub slot_ms: i64,
@@ -352,6 +353,10 @@ impl Job {
 }
 
 impl Stage {
+    pub fn complete(&self) -> bool {
+        self.status == "COMPLETE"
+    }
+
     fn from_api(v: &Value) -> Self {
         let steps = v["steps"].as_array().map_or(vec![], |a| {
             a.iter()
@@ -363,6 +368,7 @@ impl Stage {
         });
         Self {
             name: str_of(&v["name"]),
+            status: str_of(&v["status"]),
             start: num(&v["startMs"]),
             end: num(&v["endMs"]),
             slot_ms: num(&v["slotMs"]),

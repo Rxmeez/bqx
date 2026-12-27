@@ -7,6 +7,7 @@ pub mod fx;
 mod grid;
 mod jobs;
 mod overlay;
+mod running;
 mod table;
 pub mod theme;
 

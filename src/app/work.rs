@@ -260,7 +260,10 @@ impl App {
         q.retire();
         q.run_id = run;
         q.sql = q.statement_text().to_string();
-        q.state = RunState::Running { since: Instant::now(), job: None, cancel: false, progress: None };
+        let (sql, project) = (q.sql.clone(), q.project.clone());
+        let usual = self.usual(&sql, &project);
+        let Some(q) = self.q() else { return };
+        q.state = RunState::Running { since: Instant::now(), job: None, cancel: false, live: None, usual };
         q.job = None;
         q.job_id = None;
         q.follow = None;

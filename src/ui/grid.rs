@@ -16,6 +16,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
     }
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
+    let moving = app.cfg.animations;
     let Some(q) = app.q() else { return };
     if q.show_plan {
         title(b, r, &t, "QUERY PLAN", focused);
@@ -34,30 +35,9 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
         RunState::Idle => {
             start(b, r, app, focused);
         }
-        RunState::Running { since, progress, cancel, .. } => {
-            title(b, r, &t, "RUNNING", focused);
+        RunState::Running { since, live, cancel, job, usual } => {
             let ms = since.elapsed().as_millis() as i64;
-            let head = if *cancel { "Cancelling".into() } else { format!("{} {}", spin(), util::duration(ms)) };
-            put(b, r.x + (r.width.saturating_sub(width(&head) as u16)) / 2, mid.saturating_sub(1), r.width, &head, t.bold(t.text));
-            let w = (r.width / 2).clamp(10, 50);
-            let x = r.x + (r.width - w) / 2;
-            match progress {
-                Some((d, n, slot)) if *n > 0 => {
-                    let frac = *d as f64 / *n as f64;
-                    put(b, x, mid, w, &"━".repeat(w as usize), t.s(t.border));
-                    put(b, x, mid, (f64::from(w) * frac) as u16, &"━".repeat(w as usize), t.s(t.accent));
-                    let s = format!("{d}/{n} units · {} slot time", util::duration(*slot));
-                    put(b, r.x + (r.width.saturating_sub(width(&s) as u16)) / 2, mid + 1, r.width, &s, t.s(t.dim));
-                }
-                _ => {
-                    // Indeterminate: a short bar gliding back and forth.
-                    let span = u32::from(w.saturating_sub(8)).max(1);
-                    let p = (ms as u32 / 25) % (span * 2);
-                    let at = if p < span { p } else { span * 2 - p } as u16;
-                    put(b, x, mid, w, &"━".repeat(w as usize), t.s(t.border));
-                    put(b, x + at, mid, 8, "━━━━━━━━", t.s(t.accent));
-                }
-            }
+            running::draw(b, r, &t, &running::Run { ms, cancel: *cancel, sent: job.is_some(), live: live.as_ref(), usual: *usual, moving }, focused);
         }
         RunState::Failed(m) if m.contains("was cancelled") => {
             title(b, r, &t, "CANCELLED", focused);
