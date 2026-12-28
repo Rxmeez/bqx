@@ -4096,3 +4096,93 @@ fn large_sql_paste_collapses_to_chip_and_hover_shows_formatted_sql() {
     assert_eq!(inp.text, "[[ paste1 ]]");
     assert_eq!(inp.expanded(), big_notes);
 }
+
+#[test]
+fn vim_modes_render_distinct_colors_for_normal_insert_visual() {
+    use crate::editor::vim::Mode;
+
+    // 1. Every theme must assign three distinct colours to Normal, Insert, and Visual.
+    for name in crate::ui::theme::NAMES {
+        let th = crate::ui::theme::Theme::full(name);
+        let cn = th.vim_mode(Mode::Normal);
+        let ci = th.vim_mode(Mode::Insert);
+        let cv = th.vim_mode(Mode::Visual);
+        assert_ne!(cn, ci, "theme {name}: NORMAL and INSERT colours must differ");
+        assert_ne!(ci, cv, "theme {name}: INSERT and VISUAL colours must differ");
+        assert_ne!(cn, cv, "theme {name}: NORMAL and VISUAL colours must differ");
+        assert_eq!(cv, th.vim_mode(Mode::VisualLine));
+        assert_eq!(cv, th.vim_mode(Mode::VisualBlock));
+    }
+
+    let dump_dir = std::env::var("BQX_DUMP_VIM_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(112, 24).in_colour();
+    r.app.cfg.vim = true;
+    r.app.project = "analytics-prod".into();
+    if let Some(q) = r.app.q() {
+        q.project = "analytics-prod".into();
+        q.ed.vim.on = true;
+        q.ed.vim.mode = Mode::Normal;
+        let sql = "SELECT\n  DATE(created_at) AS day,\n  country,\n  COUNT(*) AS orders,\n  SUM(revenue_usd) AS revenue\nFROM `analytics-prod.core.orders`\nWHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)\nGROUP BY 1, 2\nORDER BY 1 DESC";
+        q.ed.replace(0..0, sql);
+        q.ed.cur = sql.find("country").unwrap();
+    }
+
+    let th = r.app.theme;
+    let status_badge_bg = |r: &mut Rig| {
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        buf[(2, buf.area.height - 1)].bg
+    };
+    let header_bar_fg = |r: &mut Rig| {
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        // Editor pane sits directly beneath the 1-row top bar (`y = 1`).
+        buf[(0, 1)].fg
+    };
+
+    // Normal mode (accent / blue)
+    let sn = r.screen();
+    assert!(sn.contains(" NORMAL "), "{sn}");
+    assert_eq!(status_badge_bg(&mut r), th.vim_mode(Mode::Normal));
+    assert_eq!(header_bar_fg(&mut r), th.vim_mode(Mode::Normal));
+    dump_buf(&mut r, "01_vim_normal");
+
+    // Switch to Insert mode (`i`) -> green
+    r.typed("i");
+    let si = r.screen();
+    assert!(si.contains(" INSERT "), "{si}");
+    assert_eq!(status_badge_bg(&mut r), th.vim_mode(Mode::Insert));
+    assert_eq!(header_bar_fg(&mut r), th.vim_mode(Mode::Insert));
+    dump_buf(&mut r, "02_vim_insert");
+
+    // Back to Normal (`Esc`), then Visual Line (`V`) and extend 2 lines (`jj`) -> amber/gold
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("Vjj");
+    let sv = r.screen();
+    assert!(sv.contains(" V-LINE "), "{sv}");
+    assert_eq!(status_badge_bg(&mut r), th.vim_mode(Mode::VisualLine));
+    assert_eq!(header_bar_fg(&mut r), th.vim_mode(Mode::VisualLine));
+    dump_buf(&mut r, "03_vim_visual");
+}

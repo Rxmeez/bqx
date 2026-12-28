@@ -10,7 +10,15 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let foot = Rect { y: r.bottom() - 1, height: 1, ..r };
     footer(b, foot, app, &t);
     let title_s = app.tab().title.to_uppercase();
-    let x = title(b, r, &t, &title_s, focused && app.overlay.is_none());
+    let vim_ui = app.q().filter(|q| q.ed.vim.on).map(|q| (q.ed.vim.mode, q.ed.vim.label(), t.vim_mode(q.ed.vim.mode)));
+    let ed_active = focused && app.overlay.is_none();
+    let mode_color = vim_ui.filter(|_| ed_active).map_or(t.accent, |(_, _, c)| c);
+    let mut x = title_colored(b, r, &t, &title_s, ed_active, mode_color);
+    if let Some((_, lbl, mc)) = vim_ui.filter(|_| ed_active && r.width >= 68) {
+        let badge = format!(" {lbl} ");
+        let bw = width(&badge) as u16;
+        x = put(b, x, r.y, bw, &badge, t.bold(t.bg).bg(mc)) + 2;
+    }
     let zoomed = app.layout.zoom && app.focus == Focus::Editor;
     let ln = app.q().map_or(0, |q| q.ed.line_count());
     let gw = ln.to_string().len().max(2) as u16 + 3;
@@ -95,7 +103,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
                 rx = px.saturating_sub(1);
             }
         }
-        put_right(b, x, rx, r.y, &pos, t.s(t.faint));
+        let pos_st = if q.ed.vim.on && q.ed.vim.visual() && ed_active { t.bold(mode_color) } else { t.s(t.faint) };
+        put_right(b, x, rx, r.y, &pos, pos_st);
     }
     q.ed.scroll(body.height as usize, body.width as usize);
     let ed = &q.ed;
@@ -131,9 +140,19 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         rows.push(l.clone());
         if lit && focused {
             tint(b, Rect { x: r.x, y, width: r.width, height: 1 }, t.line);
+            if ed.vim.on && ed_active {
+                put(b, r.x, y, 1, "▎", t.s(mode_color).bg(t.line));
+            }
         }
         if i == 0 {
-            put_right(b, r.x + 1, r.x + gw - 2, y, &(n + 1).to_string(), t.s(if lit { t.text } else { t.faint }));
+            let num_st = if lit && ed_active && ed.vim.on {
+                t.bold(mode_color)
+            } else if lit {
+                t.s(t.text)
+            } else {
+                t.s(t.faint)
+            };
+            put_right(b, r.x + 1, r.x + gw - 2, y, &(n + 1).to_string(), num_st);
         }
         // Marks the statement that would run.
         if multi && l.end > stmt.0 && l.start < stmt.1 {

@@ -2,6 +2,10 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.12.0 — Color-Coded Vim Modes (Normal, Insert, Visual) & Cursor Shape
+- **Distinct Vim Mode Colors Across All 6 Themes**: `NORMAL` (blue/accent), `INSERT` (green), and `VISUAL` / `V-LINE` / `V-BLOCK` (amber/gold) now color-code the bottom status pill, the editor header accent bar (`▌`) + inline mode badge, the active line gutter indicator (`▎`) and line number, the Visual selection count (`N selected`), and the Widget Studio SQL editor.
+- **Terminal Cursor Shape**: Automatically switches between a solid block cursor (`SteadyBlock`) in Normal/Visual mode and a bar cursor (`SteadyBar`) in Insert mode (and restores the terminal's default cursor shape on exit).
+
 ## v0.11.0 — Public Release, Visual README & Homebrew Tap
 - **Public Open-Source Release (MIT)**: Made `Rxmeez/bqx` public with repository topics and full showcase documentation.
 - **Visual `README.md` with Screenshots**: Added verified TUI screenshots (`docs/screenshots/`) covering Mini-Dashboards, AI Connection Studio, `[[ query1 ]]` paste chip hover preview, JSON/`STRUCT` path extractor, Checkbox Facet Filter, and Named Workspaces, plus a feature comparison table and collapsible keybinding reference.

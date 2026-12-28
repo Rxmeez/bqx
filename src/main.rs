@@ -24,7 +24,7 @@ mod values;
 
 use anyhow::Result;
 use app::{App, Msg};
-use ratatui::crossterm::{event, execute, terminal};
+use ratatui::crossterm::{cursor, event, execute, terminal};
 use std::io::{IsTerminal, Read, Write, stdout};
 use std::sync::mpsc;
 use std::time::Instant;
@@ -584,7 +584,14 @@ fn enter(mouse: bool) -> Result<()> {
 }
 
 fn leave() {
-    let _ = execute!(stdout(), event::PopKeyboardEnhancementFlags, event::DisableMouseCapture, event::DisableFocusChange, event::DisableBracketedPaste);
+    let _ = execute!(
+        stdout(),
+        cursor::SetCursorStyle::DefaultUserShape,
+        event::PopKeyboardEnhancementFlags,
+        event::DisableMouseCapture,
+        event::DisableFocusChange,
+        event::DisableBracketedPaste
+    );
 }
 
 /// Says so when the config file changed. Looking every 1.5s is cheap, needs
@@ -786,13 +793,20 @@ fn open_external_editor(term: &mut ratatui::DefaultTerminal, app: &mut App) -> R
     res
 }
 
+fn cursor_style_for(app: &mut App) -> cursor::SetCursorStyle {
+    let block = app.overlay.is_none()
+        && app.focus == app::state::Focus::Editor
+        && app.q().is_some_and(|q| q.ed.vim.on && !q.ed.vim.typing());
+    if block { cursor::SetCursorStyle::SteadyBlock } else { cursor::SetCursorStyle::SteadyBar }
+}
+
 fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     let mut out = stdout().lock();
     execute!(out, terminal::BeginSynchronizedUpdate)?;
     drop(out);
     term.draw(|f| ui::draw(f, app))?;
     let mut out = stdout().lock();
-    execute!(out, terminal::EndSynchronizedUpdate)?;
+    execute!(out, cursor_style_for(app), terminal::EndSynchronizedUpdate)?;
     out.flush()?;
     Ok(())
 }

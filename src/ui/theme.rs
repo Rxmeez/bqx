@@ -160,6 +160,17 @@ impl Theme {
             self.bad
         }
     }
+
+    /// Distinct accent colour for each Vim mode so Normal, Insert, and Visual
+    /// can be told apart at a glance across all themes.
+    pub fn vim_mode(&self, mode: crate::editor::vim::Mode) -> Color {
+        use crate::editor::vim::Mode;
+        match mode {
+            Mode::Normal => self.accent,
+            Mode::Insert => self.good,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.warn,
+        }
+    }
 }
 
 fn truecolor() -> bool {

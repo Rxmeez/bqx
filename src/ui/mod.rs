@@ -249,8 +249,13 @@ pub fn tint(b: &mut Buffer, r: Rect, bg: Color) {
 
 /// Pane heading: an accent bar when focused, then the title.
 pub fn title(b: &mut Buffer, r: Rect, t: &Theme, name: &str, focused: bool) -> u16 {
+    title_colored(b, r, t, name, focused, t.accent)
+}
+
+/// Pane heading with a custom focused accent bar colour (e.g. Vim mode).
+pub fn title_colored(b: &mut Buffer, r: Rect, t: &Theme, name: &str, focused: bool, bar_color: Color) -> u16 {
     let (bar, st) = if focused { ("▌", t.bold(t.text)) } else { (" ", t.s(t.dim)) };
-    put(b, r.x, r.y, 1, bar, t.s(t.accent));
+    put(b, r.x, r.y, 1, bar, t.s(bar_color));
     put(b, r.x + 1, r.y, r.width.saturating_sub(2), name, st) + 2
 }
 
@@ -814,7 +819,9 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         && editing
     {
         let m = format!(" {} ", q.ed.vim.label());
-        x = put(b, x, r.y, 10, &m, t.bold(t.bg).bg(t.accent2)) + 1;
+        let mw = width(&m) as u16;
+        let mc = t.vim_mode(q.ed.vim.mode);
+        x = put(b, x, r.y, mw, &m, t.bold(t.bg).bg(mc)) + 1;
     }
     if let Some((c, _)) = &app.macros.recording {
         x = put(b, x, r.y, 16, &format!(" ● recording {c} "), t.bold(t.bg).bg(t.bad)) + 1;
