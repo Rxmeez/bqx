@@ -444,6 +444,19 @@ impl Client {
     ) -> Result<u64> {
         super::storage::read_table(&self.http, &self.auth, billing, table, selected_fields, limit, on_batch).await
     }
+
+    /// Streams raw Arrow `RecordBatch`es of `table` via the BigQuery Storage Read API
+    /// (zero-copy fast path for Parquet exports).
+    pub async fn read_table_storage_batches(
+        &self,
+        billing: &str,
+        table: &TableRef,
+        selected_fields: &[String],
+        limit: Option<u64>,
+        on_batch: impl FnMut(Arc<arrow_schema::Schema>, arrow_array::RecordBatch) -> Result<()>,
+    ) -> Result<u64> {
+        super::storage::read_table_batches(&self.http, &self.auth, billing, table, selected_fields, limit, on_batch).await
+    }
 }
 
 async fn parse_first(b: bytes::Bytes, project: &str) -> Result<Started> {

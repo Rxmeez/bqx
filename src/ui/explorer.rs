@@ -4,7 +4,7 @@ use crate::bq::types::TableInfo;
 /// The explorer over the page: the tree with room for full names, and what
 /// is under the cursor beside it.
 pub fn float(b: &mut Buffer, body: Rect, app: &mut App) {
-    let t = app.theme.clone();
+    let t = app.theme;
     app.pointer.hits.push((body, Hit::Outside));
     let w = body.width.saturating_sub(if body.width < 90 { 2 } else { 8 }).min(150);
     let h = body.height.saturating_sub(if body.height < 30 { 1 } else { 4 });
@@ -136,7 +136,7 @@ fn detail(b: &mut Buffer, r: Rect, t: &Theme, app: &mut App) {
 
 /// The tree. `look` adds details of the current row below it.
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let focused = app.focus == Focus::Explorer && app.overlay.is_none();
     fill(b, r, t.panel);
     app.pointer.hits.push((r, Hit::ExplorerPane));

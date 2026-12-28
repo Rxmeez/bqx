@@ -8,26 +8,33 @@ use super::auth::Auth;
 use super::types::TableRef;
 use crate::grid::frame::Frame;
 use anyhow::{Context, Result, anyhow, bail};
+use arrow_array as aa;
+use arrow_schema::Schema;
+use bytes::BytesMut;
 use futures::StreamExt;
+#[cfg(test)]
 use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const ENDPOINT: &str = "https://bigquerystorage.googleapis.com";
 const CREATE_SESSION: &str = "/google.cloud.bigquery.storage.v1.BigQueryRead/CreateReadSession";
 const READ_ROWS: &str = "/google.cloud.bigquery.storage.v1.BigQueryRead/ReadRows";
 
-/// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API.
-/// Streams Arrow IPC record batches straight into `on_batch`.
-pub async fn read_table(
+/// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API,
+/// streaming raw Arrow `RecordBatch`es concurrently across up to 4 gRPC streams.
+pub async fn read_table_batches(
     http: &reqwest::Client,
     auth: &Auth,
     billing_project: &str,
     table: &TableRef,
     selected_fields: &[String],
     limit: Option<u64>,
-    mut on_batch: impl FnMut(Frame) -> Result<()>,
+    mut on_batch: impl FnMut(Arc<Schema>, aa::RecordBatch) -> Result<()>,
 ) -> Result<u64> {
     let token = auth.token().await?;
-    let req_bytes = encode_create_session(billing_project, table, selected_fields, 1);
+    let max_streams = if limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
+    let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
     let resp = http
         .post(format!("{ENDPOINT}{CREATE_SESSION}"))
         .bearer_auth(&token)
@@ -45,53 +52,169 @@ pub async fn read_table(
         return Ok(0);
     }
 
-    let mut total_rows = 0u64;
-    for stream_name in &session.streams {
-        let token = auth.token().await?;
-        let req = encode_read_rows(stream_name, 0);
-        let resp = http
-            .post(format!("{ENDPOINT}{READ_ROWS}"))
-            .bearer_auth(&token)
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(grpc_frame(&req))
-            .send()
-            .await
-            .context("Storage Read API: ReadRows failed")?;
-        check_grpc_http(&resp)?;
+    let arrow_schema = Arc::new(session.arrow_schema);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Arc<Schema>, aa::RecordBatch)>>(8);
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicU64::new(0));
+    let http = http.clone();
+    let auth_token = token;
+    let streams = session.streams;
+    let concurrency = streams.len().min(4);
 
-        let mut buf: Vec<u8> = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            buf.extend_from_slice(&chunk);
-            while buf.len() >= 5 {
-                let compressed = buf[0];
-                let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-                if buf.len() < 5 + len {
-                    break;
+    let stop_prod = stop.clone();
+    let prod = tokio::spawn(async move {
+        let mut tasks = futures::stream::iter(streams.into_iter().map(|stream_name| {
+            let (http, token, schema_bytes, tx, stop, seen) = (
+                http.clone(),
+                auth_token.clone(),
+                arrow_schema.clone(),
+                tx.clone(),
+                stop_prod.clone(),
+                seen.clone(),
+            );
+            async move {
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
-                let frame_data: Vec<u8> = buf.drain(..5 + len).skip(5).collect();
-                if compressed != 0 {
-                    bail!("Storage Read API: compressed gRPC frames are not supported");
+                let res = read_one_stream(&http, &token, &stream_name, &schema_bytes, &tx, &stop, &seen, limit).await;
+                if let Err(e) = res {
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = tx.send(Err(e)).await;
                 }
-                let msg = decode_read_rows_resp(&frame_data)?;
-                if msg.arrow_batch.is_empty() {
-                    continue;
-                }
-                let frame = decode_arrow_ipc_batch(&session.arrow_schema, &msg.arrow_batch)?;
-                let got = frame.len as u64;
+            }
+        }))
+        .buffer_unordered(concurrency);
+        while tasks.next().await.is_some() {}
+    });
+
+    let mut total_rows = 0u64;
+    let mut err: Option<anyhow::Error> = None;
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok((schema, batch)) => {
+                let got = batch.num_rows() as u64;
                 if got > 0 {
-                    on_batch(frame)?;
+                    if let Err(e) = on_batch(schema, batch) {
+                        stop.store(true, Ordering::Relaxed);
+                        err = Some(e);
+                        break;
+                    }
                     total_rows += got;
                     if limit.is_some_and(|m| total_rows >= m) {
-                        return Ok(total_rows);
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    drop(rx);
+    let _ = prod.await;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(total_rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_one_stream(
+    http: &reqwest::Client,
+    token: &str,
+    stream_name: &str,
+    schema_bytes: &[u8],
+    tx: &tokio::sync::mpsc::Sender<Result<(Arc<Schema>, aa::RecordBatch)>>,
+    stop: &AtomicBool,
+    seen: &AtomicU64,
+    limit: Option<u64>,
+) -> Result<()> {
+    let req = encode_read_rows(stream_name, 0);
+    let resp = http
+        .post(format!("{ENDPOINT}{READ_ROWS}"))
+        .bearer_auth(token)
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(grpc_frame(&req))
+        .send()
+        .await
+        .context("Storage Read API: ReadRows failed")?;
+    check_grpc_http(&resp)?;
+
+    // Seed an incremental Arrow IPC StreamDecoder once with the session schema
+    // so every subsequent record batch decodes with zero schema re-parsing.
+    let mut decoder = arrow_ipc::reader::StreamDecoder::new();
+    let mut sb = aa::builder::BufferBuilder::<u8>::new(schema_bytes.len());
+    sb.append_slice(schema_bytes);
+    let mut sbuf = sb.finish();
+    while !sbuf.is_empty() {
+        let _ = decoder.decode(&mut sbuf).context("Storage Read API: invalid Arrow schema")?;
+    }
+
+    let mut buf = BytesMut::with_capacity(256 * 1024);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let chunk = chunk?;
+        buf.extend_from_slice(&chunk);
+        while buf.len() >= 5 {
+            let compressed = buf[0];
+            let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+            if buf.len() < 5 + len {
+                break;
+            }
+            let frame_bytes = buf.split_to(5 + len);
+            if compressed != 0 {
+                bail!("Storage Read API: compressed gRPC frames are not supported");
+            }
+            let batch_slice = decode_read_rows_batch_slice(&frame_bytes[5..])?;
+            if batch_slice.is_empty() {
+                continue;
+            }
+            let mut bb = aa::builder::BufferBuilder::<u8>::new(batch_slice.len());
+            bb.append_slice(batch_slice);
+            let mut bbuf = bb.finish();
+            while !bbuf.is_empty() {
+                if let Some(batch) = decoder.decode(&mut bbuf).context("Storage Read API: failed to decode Arrow batch")? {
+                    let rows = batch.num_rows() as u64;
+                    if rows > 0 {
+                        let schema = batch.schema();
+                        if tx.send(Ok((schema, batch))).await.is_err() {
+                            return Ok(());
+                        }
+                        if limit.is_some_and(|m| seen.fetch_add(rows, Ordering::Relaxed) + rows >= m) {
+                            stop.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
                     }
                 }
             }
         }
     }
-    Ok(total_rows)
+    Ok(())
+}
+
+/// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API.
+/// Streams Arrow IPC record batches straight into `on_batch` as columnar `Frame`s.
+pub async fn read_table(
+    http: &reqwest::Client,
+    auth: &Auth,
+    billing_project: &str,
+    table: &TableRef,
+    selected_fields: &[String],
+    limit: Option<u64>,
+    mut on_batch: impl FnMut(Frame) -> Result<()>,
+) -> Result<u64> {
+    read_table_batches(http, auth, billing_project, table, selected_fields, limit, |schema, batch| {
+        let mut frame = crate::export::frame_from_arrow_schema(&schema);
+        crate::export::append_arrow_batch(&mut frame, &batch);
+        on_batch(frame)
+    })
+    .await
 }
 
 fn check_grpc_http(resp: &reqwest::Response) -> Result<()> {
@@ -108,6 +231,7 @@ fn check_grpc_http(resp: &reqwest::Response) -> Result<()> {
 }
 
 /// Decodes a BigQuery Storage Arrow schema message + record batch message into a `Frame`.
+#[cfg(test)]
 pub fn decode_arrow_ipc_batch(schema_bytes: &[u8], batch_bytes: &[u8]) -> Result<Frame> {
     // Arrow IPC StreamReader expects: [schema message] [record batch message] [EOS 0xFFFFFFFF 0x00000000]
     let mut ipc = Vec::with_capacity(schema_bytes.len() + batch_bytes.len() + 8);
@@ -297,14 +421,8 @@ fn decode_read_session(buf: &[u8]) -> Result<ReadSession> {
     Ok(out)
 }
 
-struct ReadRowsMsg {
-    arrow_batch: Vec<u8>,
-}
-
-/// Decodes `ReadRowsResponse`:
-/// - arrow_record_batch (4): message { serialized_record_batch (1): bytes }
-fn decode_read_rows_resp(buf: &[u8]) -> Result<ReadRowsMsg> {
-    let mut arrow_batch = vec![];
+/// Zero-copy protobuf slice extractor for `ReadRowsResponse.arrow_record_batch.serialized_record_batch`.
+fn decode_read_rows_batch_slice(buf: &[u8]) -> Result<&[u8]> {
     let mut pos = 0;
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)?;
@@ -320,8 +438,7 @@ fn decode_read_rows_resp(buf: &[u8]) -> Result<ReadRowsMsg> {
                     match ((st >> 3) as u32, (st & 7) as u32) {
                         (1, 2) => {
                             let sl = read_varint(sub, &mut sp)? as usize;
-                            arrow_batch = sub.get(sp..sp + sl).ok_or_else(|| anyhow!("truncated batch bytes"))?.to_vec();
-                            sp += sl;
+                            return sub.get(sp..sp + sl).ok_or_else(|| anyhow!("truncated batch bytes"));
                         }
                         (_, w) => skip_field(sub, &mut sp, w)?,
                     }
@@ -330,7 +447,19 @@ fn decode_read_rows_resp(buf: &[u8]) -> Result<ReadRowsMsg> {
             (_, w) => skip_field(buf, &mut pos, w)?,
         }
     }
-    Ok(ReadRowsMsg { arrow_batch })
+    Ok(&[])
+}
+
+#[cfg(test)]
+struct ReadRowsMsg {
+    arrow_batch: Vec<u8>,
+}
+
+/// Decodes `ReadRowsResponse`:
+/// - arrow_record_batch (4): message { serialized_record_batch (1): bytes }
+#[cfg(test)]
+fn decode_read_rows_resp(buf: &[u8]) -> Result<ReadRowsMsg> {
+    Ok(ReadRowsMsg { arrow_batch: decode_read_rows_batch_slice(buf)?.to_vec() })
 }
 
 #[cfg(test)]

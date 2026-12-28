@@ -68,39 +68,83 @@ impl Filter {
         crate::util::fit(&format!("{}{rest}", crate::util::fit_mid(n, room)), w)
     }
 
-    /// Returns a predicate with the needle prepared once for the whole scan.
-    fn compile<'a>(&'a self, f: &'a Frame) -> Box<dyn Fn(usize) -> bool + 'a> {
-        let c = &f.cols[self.col];
-        let lower = self.val.to_lowercase();
-        let num = (f.fields[self.col].ty.numeric() && !f.fields[self.col].repeated).then(|| self.val.replace(',', "").parse::<f64>().ok()).flatten();
-        let ord = move |r: usize| -> Option<std::cmp::Ordering> {
-            if c.is_null(r) {
-                return None;
+    /// Compiles the filter into a `Sync`, allocation-free per-row matcher.
+    fn compile<'a>(&'a self, f: &'a Frame) -> CompiledFilter<'a> {
+        let col = &f.cols[self.col];
+        let numeric = f.fields[self.col].ty.numeric() && !f.fields[self.col].repeated;
+        let clean_num = numeric.then(|| self.val.replace(',', ""));
+        let num_i64 = clean_num.as_deref().and_then(|s| s.parse::<i64>().ok());
+        let num_f64 = clean_num.as_deref().and_then(|s| s.parse::<f64>().ok());
+        CompiledFilter {
+            col,
+            op: self.op.clone(),
+            val: &self.val,
+            lower: self.val.to_lowercase(),
+            num_i64,
+            num_f64,
+        }
+    }
+}
+
+struct CompiledFilter<'a> {
+    col: &'a super::frame::Col,
+    op: Op,
+    val: &'a str,
+    lower: String,
+    num_i64: Option<i64>,
+    num_f64: Option<f64>,
+}
+
+impl CompiledFilter<'_> {
+    #[inline]
+    fn ord(&self, r: usize, buf: &mut String) -> Option<std::cmp::Ordering> {
+        use super::frame::Data;
+        if self.col.is_null(r) {
+            return None;
+        }
+        match (&self.col.data, self.num_i64, self.num_f64) {
+            (Data::Int(v), Some(n), _) => Some(v[r].cmp(&n)),
+            (Data::Int(v), None, Some(n)) => (v[r] as f64).partial_cmp(&n),
+            (Data::Float(v), _, Some(n)) => v[r].partial_cmp(&n),
+            (_, _, Some(n)) => self.col.num(r).and_then(|x| x.partial_cmp(&n)),
+            (Data::Text(t), _, None) => Some(t.get(r).cmp(self.val)),
+            _ => {
+                buf.clear();
+                self.col.write(r, buf);
+                Some(buf.as_str().cmp(self.val))
             }
-            match num {
-                Some(n) => c.num(r).and_then(|x| x.partial_cmp(&n)),
-                None => Some(match c.str(r) {
-                    Some(s) => s.cmp(self.val.as_str()),
-                    None => f.text(self.col, r).as_str().cmp(self.val.as_str()),
-                }),
+        }
+    }
+
+    #[inline]
+    fn has(&self, r: usize, buf: &mut String) -> bool {
+        match self.col.str(r) {
+            Some(s) => contains_ci(s, &self.lower),
+            None => {
+                if self.col.is_null(r) {
+                    return false;
+                }
+                buf.clear();
+                self.col.write(r, buf);
+                contains_ci(buf, &self.lower)
             }
-        };
-        let has = move |r: usize| match c.str(r) {
-            Some(s) => contains_ci(s, &lower),
-            None => !c.is_null(r) && contains_ci(&f.text(self.col, r), &lower),
-        };
+        }
+    }
+
+    #[inline]
+    fn matches(&self, r: usize, buf: &mut String) -> bool {
         match self.op {
-            Op::Contains => Box::new(has),
-            Op::NotContains => Box::new(move |r| !has(r)),
-            Op::Null => Box::new(move |r| c.is_null(r)),
-            Op::NotNull => Box::new(move |r| !c.is_null(r)),
-            Op::Eq => Box::new(move |r| ord(r).is_some_and(|o| o.is_eq())),
+            Op::Contains => self.has(r, buf),
+            Op::NotContains => !self.has(r, buf),
+            Op::Null => self.col.is_null(r),
+            Op::NotNull => !self.col.is_null(r),
+            Op::Eq => self.ord(r, buf).is_some_and(|o| o.is_eq()),
             // Rows with a null are kept: "not this value" should not hide them.
-            Op::Ne => Box::new(move |r| !ord(r).is_some_and(|o| o.is_eq())),
-            Op::Lt => Box::new(move |r| ord(r).is_some_and(|o| o.is_lt())),
-            Op::Le => Box::new(move |r| ord(r).is_some_and(|o| o.is_le())),
-            Op::Gt => Box::new(move |r| ord(r).is_some_and(|o| o.is_gt())),
-            Op::Ge => Box::new(move |r| ord(r).is_some_and(|o| o.is_ge())),
+            Op::Ne => !self.ord(r, buf).is_some_and(|o| o.is_eq()),
+            Op::Lt => self.ord(r, buf).is_some_and(|o| o.is_lt()),
+            Op::Le => self.ord(r, buf).is_some_and(|o| o.is_le()),
+            Op::Gt => self.ord(r, buf).is_some_and(|o| o.is_gt()),
+            Op::Ge => self.ord(r, buf).is_some_and(|o| o.is_ge()),
         }
     }
 }
@@ -125,17 +169,37 @@ pub enum Kind {
     Record,
 }
 
-/// How two rows compare under a list of sorts.
+/// How two rows compare under a list of sorts. Pre-parses NUMERIC text columns
+/// once in O(N) instead of parsing floats twice per O(N log N) comparison.
 fn order<'a>(f: &'a Frame, sorts: &[(usize, bool)]) -> impl Fn(&u32, &u32) -> std::cmp::Ordering + Sync + use<'a> {
-    let keys: Vec<_> = sorts.iter().map(|&(c, d)| (&f.cols[c], d, f.numeric_text(c))).collect();
+    let keys: Vec<_> = sorts
+        .iter()
+        .map(|&(c, d)| {
+            let col = &f.cols[c];
+            let parsed = f
+                .numeric_text(c)
+                .then(|| (0..f.len).map(|r| col.num(r).unwrap_or(f64::NAN)).collect::<Vec<f64>>());
+            (col, d, parsed)
+        })
+        .collect();
     move |&a, &b| {
-        keys.iter()
-            .map(|(c, desc, nt)| {
-                let o = c.cmp(a as usize, b as usize, *nt);
-                if *desc { o.reverse() } else { o }
-            })
-            .find(|o| o.is_ne())
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let (ai, bi) = (a as usize, b as usize);
+        for (c, desc, parsed) in &keys {
+            let o = match parsed {
+                Some(nums) => match (c.is_null(ai), c.is_null(bi)) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => nums[ai].total_cmp(&nums[bi]),
+                },
+                None => c.cmp(ai, bi, false),
+            };
+            let o = if *desc { o.reverse() } else { o };
+            if o.is_ne() {
+                return o;
+            }
+        }
+        std::cmp::Ordering::Equal
     }
 }
 
@@ -307,8 +371,43 @@ impl Sheet {
 
     fn matching(&self, from: usize) -> Vec<u32> {
         let f = &*self.frame;
+        if self.filters.is_empty() {
+            return (from..f.len).map(|r| r as u32).collect();
+        }
         let preds: Vec<_> = self.filters.iter().map(|x| x.compile(f)).collect();
-        (from..f.len).filter(|&r| preds.iter().all(|p| p(r))).map(|r| r as u32).collect()
+        let total = f.len.saturating_sub(from);
+        let nt = super::threads(total);
+        if nt == 1 {
+            let mut buf = String::new();
+            return (from..f.len).filter(|&r| preds.iter().all(|p| p.matches(r, &mut buf))).map(|r| r as u32).collect();
+        }
+        let chunk = total.div_ceil(nt);
+        let parts: Vec<Vec<u32>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..nt)
+                .map(|t| {
+                    let a = from + t * chunk;
+                    let z = (a + chunk).min(f.len);
+                    let preds = &preds;
+                    s.spawn(move || {
+                        let mut buf = String::new();
+                        let mut out = Vec::new();
+                        for r in a..z {
+                            if preds.iter().all(|p| p.matches(r, &mut buf)) {
+                                out.push(r as u32);
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().expect("filter scan does not panic")).collect()
+        });
+        let cap: usize = parts.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(cap);
+        for p in parts {
+            out.extend(p);
+        }
+        out
     }
 
     /// Puts new rows where the sort wants them, keeping the cursor on its row.

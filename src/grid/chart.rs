@@ -4,9 +4,9 @@
 use super::diff::measure;
 use super::frame::{Data, Frame};
 use super::sheet::{Filter, Kind, Op, Sheet};
+use super::{FxHashMap, FxHashSet};
 use crate::bq::types::{Field, Ty};
 use chrono::{Datelike, NaiveDate};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const HOUR: i64 = 3_600_000_000;
@@ -236,7 +236,30 @@ pub fn suggest(s: &Sheet) -> Option<Spec> {
 /// Columns with few enough values to give each a colour.
 pub fn splits(s: &Sheet, x: usize) -> Vec<usize> {
     let f = &s.frame;
-    let few = |c: usize| (0..f.len.min(2000)).map(|r| f.text(c, r)).collect::<std::collections::HashSet<_>>().len();
+    let few = |c: usize| {
+        let col = &f.cols[c];
+        let lim = f.len.min(2000);
+        match &col.data {
+            Data::Bool(v) => {
+                let (mut t, mut fa, mut n) = (false, false, false);
+                for (r, &b) in v.iter().enumerate().take(lim) {
+                    if col.is_null(r) { n = true; } else if b { t = true; } else { fa = true; }
+                }
+                usize::from(t) + usize::from(fa) + usize::from(n)
+            }
+            Data::Text(_) => {
+                let mut seen: FxHashSet<Option<&str>> = FxHashSet::default();
+                for r in 0..lim {
+                    seen.insert(col.str(r));
+                    if seen.len() > 60 {
+                        return 61;
+                    }
+                }
+                seen.len()
+            }
+            _ => 0,
+        }
+    };
     s.visible_src().into_iter().filter(|&c| c != x && !f.fields[c].repeated && matches!(f.fields[c].ty, Ty::String | Ty::Bool) && !temporal(f, c) && (2..=60).contains(&few(c))).collect()
 }
 
@@ -292,7 +315,7 @@ pub fn build(s: &Sheet, spec: &Spec) -> Option<Sheet> {
 
     // Which bucket each row belongs to, in the order they are drawn later.
     let mut times: Vec<i64> = vec![];
-    let mut place: HashMap<i64, u32> = HashMap::new();
+    let mut place: FxHashMap<i64, u32> = FxHashMap::default();
     let mut at: Vec<Option<u32>> = Vec::with_capacity(rows.len());
     let mut firsts: Vec<u32> = vec![];
     let mut grain = spec.grain.unwrap_or(Grain::Day);
@@ -326,9 +349,20 @@ pub fn build(s: &Sheet, spec: &Spec) -> Option<Sheet> {
             let step = if grain == Grain::Week || grain == Grain::Month { 1 } else { 31 };
             partial = (lo - grain.floor(lo) >= step * DAY, end - hi > step * DAY && !known.iter().all(|&t| Grain::Month.floor(t) == t || grain.floor(t) == t));
         }
+    } else if matches!(f.cols[spec.x].data, Data::Text(_)) {
+        let col = &f.cols[spec.x];
+        let mut names: FxHashMap<Option<&str>, u32> = FxHashMap::default();
+        for &r in &rows {
+            let key = col.str(r as usize);
+            let i = *names.entry(key).or_insert_with(|| {
+                firsts.push(r);
+                firsts.len() as u32 - 1
+            });
+            at.push(Some(i));
+        }
     } else {
         let col = &f.cols[spec.x];
-        let mut names: HashMap<String, u32> = HashMap::new();
+        let mut names: FxHashMap<String, u32> = FxHashMap::default();
         let mut name = String::new();
         for &r in &rows {
             name.clear();
@@ -358,13 +392,36 @@ pub fn build(s: &Sheet, spec: &Spec) -> Option<Sheet> {
     let mut parts: Vec<String> = vec![];
     let keep = spec.split.filter(|_| time || spec.agg.adds());
     if let Some(c) = keep {
-        let mut ids: HashMap<String, u32> = HashMap::new();
-        for (p, &r) in part.iter_mut().zip(&rows) {
-            let v = if f.cols[c].is_null(r as usize) { "null".into() } else { f.text(c, r as usize) };
-            *p = *ids.entry(v).or_insert_with_key(|v| {
-                parts.push(v.clone());
-                parts.len() as u32 - 1
-            });
+        let col = &f.cols[c];
+        if matches!(col.data, Data::Text(_)) {
+            let mut ids: FxHashMap<&str, u32> = FxHashMap::default();
+            for (p, &r) in part.iter_mut().zip(&rows) {
+                let v = col.str(r as usize).unwrap_or("null");
+                *p = *ids.entry(v).or_insert_with(|| {
+                    parts.push(v.to_string());
+                    parts.len() as u32 - 1
+                });
+            }
+        } else {
+            let mut ids: FxHashMap<String, u32> = FxHashMap::default();
+            let mut buf = String::new();
+            for (p, &r) in part.iter_mut().zip(&rows) {
+                buf.clear();
+                if col.is_null(r as usize) {
+                    buf.push_str("null");
+                } else {
+                    col.write(r as usize, &mut buf);
+                }
+                *p = match ids.get(&buf) {
+                    Some(&i) => i,
+                    None => {
+                        let i = parts.len() as u32;
+                        parts.push(buf.clone());
+                        ids.insert(buf.clone(), i);
+                        i
+                    }
+                };
+            }
         }
     }
     let n = parts.len().max(1);
@@ -379,7 +436,7 @@ pub fn build(s: &Sheet, spec: &Spec) -> Option<Sheet> {
     };
     let mut total = vec![Acc::NEW; n];
     let mut single = spec.rows.is_none();
-    let mut seen = HashMap::new();
+    let mut seen: FxHashMap<(u32, u32), (Acc, u32)> = FxHashMap::default();
     for ((&r, b), &p) in rows.iter().zip(&at).zip(&part) {
         if let (Some(b), Some(v)) = (b, value(r as usize)) {
             total[p as usize].merge(&v);
@@ -513,7 +570,6 @@ pub fn build_multi(s: &Sheet, x: usize, ys: &[usize], split: Option<usize>, agg:
         Grain::Day
     };
 
-    let mut buckets_map: HashMap<String, usize> = HashMap::new();
     let mut times: Vec<i64> = vec![];
     let mut firsts: Vec<usize> = vec![];
     let mut cells: Vec<Vec<Acc>> = vec![]; // [bucket][series]
@@ -521,10 +577,10 @@ pub fn build_multi(s: &Sheet, x: usize, ys: &[usize], split: Option<usize>, agg:
     let mut single = true;
 
     if time {
+        let mut tmap: FxHashMap<i64, usize> = FxHashMap::default();
         for (r, t) in keys {
             let b_t = grain.floor(t);
-            let k = b_t.to_string();
-            let bi = *buckets_map.entry(k).or_insert_with(|| {
+            let bi = *tmap.entry(b_t).or_insert_with(|| {
                 let i = times.len();
                 times.push(b_t);
                 firsts.push(r);
@@ -540,16 +596,47 @@ pub fn build_multi(s: &Sheet, x: usize, ys: &[usize], split: Option<usize>, agg:
                 }
             }
         }
-    } else {
+    } else if matches!(f.cols[x].data, Data::Text(_)) {
+        let col = &f.cols[x];
+        let mut smap: FxHashMap<Option<&str>, usize> = FxHashMap::default();
         for &r in &s.rows {
             let r = r as usize;
-            let k = if f.cols[x].is_null(r) { "\0".into() } else { f.text(x, r) };
-            let bi = *buckets_map.entry(k).or_insert_with(|| {
+            let bi = *smap.entry(col.str(r)).or_insert_with(|| {
                 let i = firsts.len();
                 firsts.push(r);
                 cells.push(vec![Acc::NEW; width]);
                 i
             });
+            for (si, &yc) in ys.iter().enumerate() {
+                if let Some(v) = f.cols[yc].num(r) {
+                    if cells[bi][si].n > 0.0 {
+                        single = false;
+                    }
+                    cells[bi][si].merge(&Acc::of(v));
+                }
+            }
+        }
+    } else {
+        let mut buckets_map: FxHashMap<String, usize> = FxHashMap::default();
+        let mut buf = String::new();
+        for &r in &s.rows {
+            let r = r as usize;
+            buf.clear();
+            if f.cols[x].is_null(r) {
+                buf.push('\0');
+            } else {
+                f.cols[x].write(r, &mut buf);
+            }
+            let bi = match buckets_map.get(&buf) {
+                Some(&i) => i,
+                None => {
+                    let i = firsts.len();
+                    firsts.push(r);
+                    cells.push(vec![Acc::NEW; width]);
+                    buckets_map.insert(buf.clone(), i);
+                    i
+                }
+            };
             for (si, &yc) in ys.iter().enumerate() {
                 if let Some(v) = f.cols[yc].num(r) {
                     if cells[bi][si].n > 0.0 {

@@ -11,7 +11,7 @@ const SPARK: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"
 /// Draws a `TabKind::Dashboard` tab: either a zoomed widget grid/chart, or
 /// the responsive header + KPI strip + scrollable bento grid.
 pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
-    let t = app.theme.clone();
+    let t = app.theme;
     fill(b, area, t.bg);
     if matches!(&app.tabs[app.active].kind, TabKind::Dashboard(d) if d.zoomed.is_some()) {
         fill(b, area, t.panel);

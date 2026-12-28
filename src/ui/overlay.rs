@@ -246,7 +246,7 @@ fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::a
 }
 
 pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
-    let t = app.theme.clone();
+    let t = app.theme;
     let mut o = app.overlay.take()?;
     let small = matches!(&o, Overlay::Prompt { kind: PromptKind::Find | PromptKind::Replace | PromptKind::SearchGrid | PromptKind::Filter, .. });
     // Live search and theme preview need the page behind them in full colour.

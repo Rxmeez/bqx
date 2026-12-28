@@ -7,48 +7,143 @@ pub mod ops;
 pub mod remote;
 pub mod sheet;
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic hasher (FxHash + SplitMix64 avalanche) for internal,
+/// non-adversarial grid grouping, diffing, profiling, and charting.
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Avalanche high bits down into low bits so inputs with trailing zeros
+        // (e.g. f64::to_bits() or day-aligned timestamps) spread evenly across
+        // HashMap buckets instead of colliding on low bits.
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.mix(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.mix(u64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap())));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.mix(u64::from(u16::from_ne_bytes(bytes[..2].try_into().unwrap())));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.mix(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.mix(i as u64);
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
 /// How many threads a job over `n` rows deserves.
-fn threads(n: usize) -> usize {
+pub(crate) fn threads(n: usize) -> usize {
     if n < 50_000 { 1 } else { std::thread::available_parallelism().map_or(1, |p| p.get().min(8)) }
 }
 
 /// Work on more rows than this happens on another thread.
 pub const BIG: usize = 100_000;
 
-/// A stable sort on several threads: sorted runs, then merges in pairs.
+/// A stable sort on several threads using a single ping-pong scratch buffer.
 fn par_sort(v: &mut Vec<u32>, cmp: &(dyn Fn(&u32, &u32) -> std::cmp::Ordering + Sync)) {
     let n = threads(v.len());
     if n == 1 {
         return v.sort_by(cmp);
     }
-    let size = v.len().div_ceil(n);
-    std::thread::scope(|s| v.chunks_mut(size).for_each(|c| _ = s.spawn(move || c.sort_by(cmp))));
-    let mut runs: Vec<Vec<u32>> = v.chunks(size).map(<[u32]>::to_vec).collect();
-    while runs.len() > 1 {
-        runs = std::thread::scope(|s| {
-            let jobs: Vec<_> = runs.chunks(2).map(|p| s.spawn(move || if let [a, b] = p { merge(a, b, cmp) } else { p[0].clone() })).collect();
-            jobs.into_iter().map(|j| j.join().expect("comparisons do not panic")).collect()
+    let len = v.len();
+    let mut run = len.div_ceil(n);
+    std::thread::scope(|s| v.chunks_mut(run).for_each(|c| _ = s.spawn(move || c.sort_by(cmp))));
+    let mut scratch = vec![0u32; len];
+    let mut in_v = true;
+    while run < len {
+        let step = run * 2;
+        let (src, dst): (&[u32], &mut [u32]) = if in_v { (v.as_slice(), scratch.as_mut_slice()) } else { (scratch.as_slice(), v.as_mut_slice()) };
+        std::thread::scope(|s| {
+            for (src_pair, dst_pair) in src.chunks(step).zip(dst.chunks_mut(step)) {
+                s.spawn(move || {
+                    if src_pair.len() <= run {
+                        dst_pair.copy_from_slice(src_pair);
+                    } else {
+                        let (a, b) = src_pair.split_at(run);
+                        merge_into(a, b, dst_pair, cmp);
+                    }
+                });
+            }
         });
+        in_v = !in_v;
+        run = step;
     }
-    *v = runs.pop().unwrap_or_default();
+    if !in_v {
+        *v = scratch;
+    }
 }
 
-fn merge(a: &[u32], b: &[u32], cmp: &(dyn Fn(&u32, &u32) -> std::cmp::Ordering + Sync)) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
+fn merge_into(a: &[u32], b: &[u32], out: &mut [u32], cmp: &(dyn Fn(&u32, &u32) -> std::cmp::Ordering + Sync)) {
+    let (mut i, mut j, mut k) = (0, 0, 0);
     while i < a.len() && j < b.len() {
         // Equal rows keep their order: the left run came first.
         if cmp(&b[j], &a[i]).is_lt() {
-            out.push(b[j]);
+            out[k] = b[j];
             j += 1;
         } else {
-            out.push(a[i]);
+            out[k] = a[i];
             i += 1;
         }
+        k += 1;
     }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    out
+    if i < a.len() {
+        out[k..k + (a.len() - i)].copy_from_slice(&a[i..]);
+    } else if j < b.len() {
+        out[k..k + (b.len() - j)].copy_from_slice(&b[j..]);
+    }
 }
 
 #[cfg(test)]
@@ -62,5 +157,17 @@ mod sort_tests {
         super::par_sort(&mut v, &cmp);
         w.sort_by(cmp);
         assert_eq!(v, w);
+    }
+
+    #[test]
+    fn fx_hasher_avalanches_high_bits_into_low_buckets() {
+        use std::hash::{Hash, Hasher};
+        let mut buckets = [false; 64];
+        for i in 1..=200 {
+            let mut h = super::FxHasher::default();
+            (i as f64).to_bits().hash(&mut h);
+            buckets[(h.finish() & 63) as usize] = true;
+        }
+        assert!(buckets.iter().filter(|&&b| b).count() > 48, "f64 bits should spread across low buckets");
     }
 }

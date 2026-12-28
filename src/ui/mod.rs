@@ -123,10 +123,47 @@ pub fn sql_block(b: &mut Buffer, r: Rect, t: &Theme, sql: &str, top: usize) -> u
 /// Paints bytes `a..z` of one line, skipping the first `skip` columns.
 #[allow(clippy::too_many_arguments)]
 pub fn sql_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, sql: &str, toks: &[Token], a: usize, z: usize, skip: usize) {
-    use unicode_segmentation::UnicodeSegmentation;
+    if a >= z || w == 0 {
+        return;
+    }
+    let slice = &sql[a..z];
     let mut i = toks.partition_point(|k| k.end <= a);
+    // Fast path: 99.9% of SQL lines are pure ASCII, so batch contiguous token/gap
+    // runs into one `put()` call instead of per-character grapheme segmentation.
+    if slice.is_ascii() {
+        let vis_a = a + skip.min(z - a);
+        let vis_z = (vis_a + w as usize).min(z);
+        if vis_a >= vis_z {
+            return;
+        }
+        while i < toks.len() && toks[i].end <= vis_a {
+            i += 1;
+        }
+        let mut p = vis_a;
+        let plain = t.s(t.text);
+        while p < vis_z {
+            let (end, st) = match toks.get(i) {
+                Some(k) if k.start <= p => {
+                    let e = k.end.min(vis_z);
+                    if k.end <= vis_z {
+                        i += 1;
+                    }
+                    (e, token_style(t, k.kind))
+                }
+                Some(k) => (k.start.min(vis_z), plain),
+                None => (vis_z, plain),
+            };
+            if end > p {
+                let cx = (p - vis_a) as u16;
+                put(b, x + cx, y, (end - p) as u16, &sql[p..end], st);
+                p = end;
+            }
+        }
+        return;
+    }
+    use unicode_segmentation::UnicodeSegmentation;
     let mut col = 0usize;
-    for (o, g) in sql[a..z].grapheme_indices(true) {
+    for (o, g) in slice.grapheme_indices(true) {
         let p = a + o;
         while i < toks.len() && toks[i].end <= p {
             i += 1;
@@ -190,7 +227,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     if app.focus == Focus::Explorer && !docked {
-        overlay::shade(b, &app.theme.clone());
+        overlay::shade(b, &app.theme);
         caret = None;
         explorer::float(b, body, app);
     }
@@ -241,7 +278,7 @@ fn hover(b: &mut Buffer, app: &App) {
 /// The keys that can follow Space, grouped like a menu.
 fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
     use crate::app::action::{LEADERS, SPECS};
-    let t = app.theme.clone();
+    let t = app.theme;
     let mut v: Vec<(char, String, bool)> = vec![];
     for s in SPECS.iter().filter(|s| !s.leader.is_empty() && s.leader.starts_with(typed)) {
         let rest = &s.leader[typed.len()..];
@@ -275,7 +312,7 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
 }
 
 fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
-    let t = app.theme.clone();
+    let t = app.theme;
     let (mut top, mut bottom) = (r, Rect::default());
     let has = app.q().is_some_and(|q| !matches!(q.state, RunState::Idle));
     if app.layout.zoom && app.focus == Focus::Results {
@@ -332,12 +369,20 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
 
 /// The tables of the current statement with their columns; a click inserts one.
 fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::TableRef]) {
-    let t = app.theme.clone();
+    let t = app.theme;
     fill(b, r, t.panel);
     for y in r.y..r.bottom() {
         put(b, r.x, y, 1, "│", t.s(t.border));
     }
-    let used: std::collections::HashSet<String> = app.q().map_or_else(Default::default, |q| q.ed.toks().iter().map(|k| k.text(q.ed.text()).trim_matches('`').to_lowercase()).collect());
+    let tab_id = app.tabs[app.active].id;
+    let ver = app.q().map_or(0, |q| q.ed.version);
+    if app.layout.cols_used.0 != tab_id || app.layout.cols_used.1 != ver {
+        let used = app.q().map_or_else(Default::default, |q| {
+            q.ed.toks().iter().map(|k| k.text(q.ed.text()).trim_matches('`').to_lowercase()).collect()
+        });
+        app.layout.cols_used = (tab_id, ver, used);
+    }
+    let used = &app.layout.cols_used.2;
     let mut hits = vec![];
     let (x, right) = (r.x + 2, r.right() - 1);
     // Short tables hand the rows they do not need to longer ones.
@@ -387,7 +432,7 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
 }
 
 fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let mut x = runs(b, r.x + 1, r.y, r.right(), &[("▰", t.s(t.accent2)), ("▰ ", t.s(t.accent)), ("bqx", t.bold(t.text)), (" ", Style::new())]);
     let on = app.focus == Focus::Explorer;
     let browse = if r.width >= 90 { " ≡ Explore " } else { " ≡ " };
@@ -465,7 +510,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
 }
 
 fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let mut x = r.x + 1;
     let editing = app.focus == Focus::Editor;
     if let Some(q) = app.q()

@@ -222,7 +222,7 @@ fn leave() {
     let _ = execute!(stdout(), event::PopKeyboardEnhancementFlags, event::DisableMouseCapture, event::DisableFocusChange, event::DisableBracketedPaste);
 }
 
-/// Says so when the config file changed. Looking twice a second is cheap, needs
+/// Says so when the config file changed. Looking every 1.5s is cheap, needs
 /// no system service, and works however an editor replaces the file.
 fn watch(path: std::path::PathBuf, tx: mpsc::Sender<Msg>) {
     let look = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
@@ -230,7 +230,7 @@ fn watch(path: std::path::PathBuf, tx: mpsc::Sender<Msg>) {
     let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
     std::thread::spawn(move || {
         loop {
-            nap(500);
+            nap(1500);
             let now = look(&path);
             if now == seen {
                 continue;
@@ -260,7 +260,7 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 continue;
             }
-            if !event::poll(std::time::Duration::from_millis(50)).unwrap_or(false) {
+            if !event::poll(std::time::Duration::from_millis(200)).unwrap_or(false) {
                 continue;
             }
             if paused_r.load(std::sync::atomic::Ordering::Relaxed) {
@@ -291,7 +291,7 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
         app.tick();
         if std::mem::take(&mut app.edit_external) {
             paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            std::thread::sleep(std::time::Duration::from_millis(210));
             let err = open_external_editor(term, app);
             paused.store(false, std::sync::atomic::Ordering::SeqCst);
             // Drain any stray events that arrived right around suspension.
@@ -365,10 +365,13 @@ fn open_external_editor(term: &mut ratatui::DefaultTerminal, app: &mut App) -> R
 }
 
 fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
-    execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
+    let mut out = stdout().lock();
+    execute!(out, terminal::BeginSynchronizedUpdate)?;
+    drop(out);
     term.draw(|f| ui::draw(f, app))?;
-    execute!(stdout(), terminal::EndSynchronizedUpdate)?;
-    stdout().flush()?;
+    let mut out = stdout().lock();
+    execute!(out, terminal::EndSynchronizedUpdate)?;
+    out.flush()?;
     Ok(())
 }
 

@@ -110,11 +110,15 @@ pub enum Msg {
     StudioPreview { run_id: u64, res: Result<FirstPage> },
     /// Dropdown choices fetched by `options_sql` for a dashboard filter.
     DashFilterOptions { tab: u64, idx: usize, res: Result<Vec<String>> },
+    /// Cached table schemas loaded asynchronously after the first frame draws.
+    CachedSchemas(Vec<TableInfo>),
 }
 
 /// Rows in the first response. Small enough to feel instant, larger than any screen.
 pub const FIRST_PAGE: u64 = 500;
-pub const PAGE: u64 = 5_000;
+/// BigQuery caps each REST response at 10 MB, so requesting 20k rows fetches
+/// 4x fewer round trips on narrow tables while wide tables self-throttle cleanly.
+pub const PAGE: u64 = 20_000;
 
 pub struct App {
     pub cfg: Config,
@@ -194,8 +198,12 @@ impl App {
         for (p, d, t) in store.cache_prefix::<(String, String, Vec<TableItem>)>("tb/") {
             cat.tables.insert((p, d), t);
         }
-        for i in store.cache_prefix::<TableInfo>("ti/") {
-            cat.infos.insert(i.r.clone(), Arc::new(i));
+        // On-disk stores defer deserializing potentially thousands of cached table
+        // schemas (`ti/`) to `boot()` on a background thread so frame 1 is instant.
+        if store.path().is_none() {
+            for i in store.cache_prefix::<TableInfo>("ti/") {
+                cat.infos.insert(i.r.clone(), Arc::new(i));
+            }
         }
         let mut app = Self {
             theme,
@@ -267,6 +275,15 @@ impl App {
 
     /// Starts background refreshes. Called after the first frame is on screen.
     pub fn boot(&mut self) {
+        if let Some(path) = self.store.path().map(std::path::Path::to_path_buf) {
+            let tx = self.tx.clone();
+            self.rt.spawn_blocking(move || {
+                let infos = Store::cache_prefix_readonly::<TableInfo>(&path, "ti/");
+                if !infos.is_empty() {
+                    let _ = tx.send(Msg::CachedSchemas(infos));
+                }
+            });
+        }
         self.fetch_projects();
         self.open_project(&self.project.clone(), true);
         if self.cfg.ai.enabled {
@@ -1121,6 +1138,11 @@ impl App {
             Msg::DashResult { tab, idx, run_id, took, res } => self.got_dash_result(tab, idx, run_id, took, res),
             Msg::StudioPreview { run_id, res } => self.got_studio_preview(run_id, res),
             Msg::DashFilterOptions { tab, idx, res } => self.got_dash_filter_options(tab, idx, res),
+            Msg::CachedSchemas(infos) => {
+                for i in infos {
+                    self.cat.infos.entry(i.r.clone()).or_insert_with(|| Arc::new(i));
+                }
+            }
         }
     }
 
@@ -1199,8 +1221,43 @@ impl App {
                 }
             }
         }
-        let _ = self.store.record(&h, false);
-        self.reload_history();
+        self.record_run(h);
+    }
+
+    /// Incrementally records a completed query run into SQLite and in-memory
+    /// history/usage/line caches without re-reading 100k SQLite rows.
+    fn record_run(&mut self, mut h: HistoryItem) {
+        h.sql = h.sql.trim().to_string();
+        let id = self.store.record(&h, false).unwrap_or(0);
+        if matches!(&self.overlay, Some(Overlay::Picker(p)) if matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything)) {
+            self.reload_history();
+            return;
+        }
+        let fp = crate::store::fingerprint(&h.sql);
+        if let Some(pos) = self.history.iter().position(|x| x.project == h.project && crate::store::fingerprint(&x.sql) == fp) {
+            let mut prev = self.history.remove(pos);
+            prev.id = if id > 0 { id } else { prev.id };
+            prev.sql = h.sql.clone();
+            prev.at = h.at;
+            prev.ms = h.ms;
+            prev.bytes = h.bytes;
+            prev.rows = h.rows;
+            prev.error = h.error.clone();
+            prev.runs += 1;
+            self.history.insert(0, prev);
+        } else {
+            h.id = id;
+            h.runs = 1;
+            self.history.insert(0, h.clone());
+        }
+        if h.error.is_none() {
+            self.cat.note_usage(&h.sql, &h.project, 1);
+            for l in h.sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300) {
+                if self.hist_lines.len() < 20_000 && !self.hist_lines.iter().take(64).any(|x| x.eq_ignore_ascii_case(l)) {
+                    self.hist_lines.insert(0, l.to_string());
+                }
+            }
+        }
     }
 
     /// What earlier runs of a query took, whatever its literals were. Quick
@@ -1408,7 +1465,8 @@ impl App {
             // The current project first, then the tables used most.
             all.sort_by_cached_key(|(r, _)| (r.project != self.project, std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.full()));
             let names: Vec<String> = all.iter().map(|(r, _)| format!("{}.{}", r.dataset, r.table)).collect();
-            for i in util::Fuzzy::default().rank(&e.filter, names.iter().map(String::as_str)).into_iter().take(500) {
+            let filter = self.explorer.filter.clone();
+            for i in self.explorer.fuzzy.rank(&filter, names.iter().map(String::as_str)).into_iter().take(500) {
                 let (r, t) = &all[i];
                 out.push(Node::Table(r.clone(), t.clone().into_owned(), true));
             }

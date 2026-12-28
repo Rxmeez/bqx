@@ -38,6 +38,8 @@ enum Sink {
 pub struct Writer {
     sink: Sink,
     fields: Vec<Field>,
+    json_keys: Vec<String>,
+    scratch: String,
 }
 
 impl Writer {
@@ -46,38 +48,66 @@ impl Writer {
             std::fs::create_dir_all(d)?;
         }
         let file = File::create(path).with_context(|| format!("Cannot write {}", path.display()))?;
+        let mut json_keys = Vec::new();
         let sink = match format {
             Format::Csv => {
                 let mut w = csv::Writer::from_writer(file);
                 w.write_record(fields.iter().map(|f| f.name.as_str()))?;
                 Sink::Csv(Box::new(w))
             }
-            Format::Jsonl => Sink::Jsonl(BufWriter::new(file)),
+            Format::Jsonl => {
+                json_keys = precompute_json_keys(fields);
+                Sink::Jsonl(BufWriter::with_capacity(64 * 1024, file))
+            }
             Format::Parquet => {
                 let schema = Arc::new(Schema::new(fields.iter().map(|f| AField::new(&f.name, arrow_type(f), true)).collect::<Vec<_>>()));
                 let props = parquet::file::properties::WriterProperties::builder().set_compression(parquet::basic::Compression::SNAPPY).build();
                 Sink::Parquet(Box::new(ArrowWriter::try_new(file, schema.clone(), Some(props))?), schema)
             }
         };
-        Ok(Self { sink, fields: fields.to_vec() })
+        Ok(Self { sink, fields: fields.to_vec(), json_keys, scratch: String::with_capacity(1024) })
+    }
+
+    /// Creates a Parquet writer directly from an Arrow schema (for zero-copy Storage API exports).
+    pub fn create_parquet_arrow(path: &Path, schema: Arc<Schema>) -> Result<Self> {
+        if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(d)?;
+        }
+        let file = File::create(path).with_context(|| format!("Cannot write {}", path.display()))?;
+        let props = parquet::file::properties::WriterProperties::builder().set_compression(parquet::basic::Compression::SNAPPY).build();
+        let w = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
+        Ok(Self { sink: Sink::Parquet(Box::new(w), schema), fields: vec![], json_keys: vec![], scratch: String::new() })
+    }
+
+    /// Writes an Arrow `RecordBatch` straight to Parquet without converting through `Frame`.
+    pub fn write_arrow_batch(&mut self, batch: &aa::RecordBatch) -> Result<()> {
+        match &mut self.sink {
+            Sink::Parquet(w, _) => {
+                w.write(batch)?;
+                Ok(())
+            }
+            _ => bail!("write_arrow_batch is only supported for Parquet writers"),
+        }
     }
 
     pub fn write(&mut self, f: &Frame) -> Result<()> {
         match &mut self.sink {
             Sink::Csv(w) => {
-                let mut buf = String::new();
                 for r in 0..f.len {
                     for c in &f.cols {
-                        buf.clear();
-                        c.write(r, &mut buf);
-                        w.write_field(&buf)?;
+                        self.scratch.clear();
+                        c.write(r, &mut self.scratch);
+                        w.write_field(&self.scratch)?;
                     }
                     w.write_record(None::<&[u8]>)?;
                 }
             }
             Sink::Jsonl(w) => {
                 for r in 0..f.len {
-                    writeln!(w, "{}", json_row(f, r))?;
+                    self.scratch.clear();
+                    write_json_row_keys(f, r, &self.json_keys, &mut self.scratch);
+                    self.scratch.push('\n');
+                    w.write_all(self.scratch.as_bytes())?;
                 }
             }
             Sink::Parquet(w, schema) => {
@@ -98,30 +128,139 @@ impl Writer {
     }
 }
 
-/// Integers beyond 2^53 stay exact: they are written as JSON integers.
-pub fn json_row(f: &Frame, r: usize) -> String {
-    let mut m = serde_json::Map::new();
-    for (field, c) in f.fields.iter().zip(&f.cols) {
-        let v = if c.is_null(r) {
-            serde_json::Value::Null
-        } else {
-            match &c.data {
-                Data::Int(v) => v[r].into(),
-                Data::Float(v) => v[r].into(),
-                Data::Bool(v) => v[r].into(),
-                Data::Text(t) if field.repeated || matches!(field.ty, Ty::Record | Ty::Json) => {
-                    serde_json::from_str(t.get(r)).unwrap_or_else(|_| t.get(r).into())
+/// Appends `s` as a JSON-quoted string into `out` without intermediate allocations.
+pub fn push_json_str(s: &str, out: &mut String) {
+    use std::fmt::Write;
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
                 }
-                _ => {
-                    let mut s = String::new();
-                    c.write(r, &mut s);
-                    s.into()
+                let _ = write!(out, "\\u{b:04x}");
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+fn precompute_json_keys(fields: &[Field]) -> Vec<String> {
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut s = String::with_capacity(f.name.len() + 4);
+            if i > 0 {
+                s.push(',');
+            }
+            push_json_str(&f.name, &mut s);
+            s.push(':');
+            s
+        })
+        .collect()
+}
+
+#[inline]
+fn push_i64(n: i64, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        out.push('-');
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+/// Formats one row as a JSON object using pre-escaped column keys.
+fn write_json_row_keys(f: &Frame, r: usize, keys: &[String], out: &mut String) {
+    use std::fmt::Write;
+    out.push('{');
+    let mut ts_buf = String::new();
+    for (idx, (field, c)) in f.fields.iter().zip(&f.cols).enumerate() {
+        if let Some(k) = keys.get(idx) {
+            out.push_str(k);
+        } else {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_json_str(&field.name, out);
+            out.push(':');
+        }
+        if c.is_null(r) {
+            out.push_str("null");
+            continue;
+        }
+        match &c.data {
+            Data::Int(v) => push_i64(v[r], out),
+            Data::Float(v) => {
+                if v[r].is_finite() {
+                    _ = write!(out, "{}", v[r]);
+                } else {
+                    out.push_str("null");
                 }
             }
-        };
-        m.insert(field.name.clone(), v);
+            Data::Bool(v) => out.push_str(if v[r] { "true" } else { "false" }),
+            Data::Text(t) if field.repeated || matches!(field.ty, Ty::Record | Ty::Json) => {
+                let raw = t.get(r);
+                if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() {
+                    out.push_str(raw);
+                } else {
+                    push_json_str(raw, out);
+                }
+            }
+            Data::Text(t) => push_json_str(t.get(r), out),
+            Data::Ts(v) => {
+                ts_buf.clear();
+                ts_buf.push_str(&crate::grid::frame::fmt_ts(v[r]));
+                push_json_str(&ts_buf, out);
+            }
+        }
     }
-    serde_json::Value::Object(m).to_string()
+    out.push('}');
+}
+
+/// Formats one row as a JSON object directly into `out` with zero per-cell heap allocations.
+pub fn write_json_row(f: &Frame, r: usize, out: &mut String) {
+    write_json_row_keys(f, r, &[], out);
+}
+
+/// Integers beyond 2^53 stay exact: they are written as JSON integers.
+pub fn json_row(f: &Frame, r: usize) -> String {
+    let mut out = String::with_capacity(f.cols.len() * 24);
+    write_json_row(f, r, &mut out);
+    out
 }
 
 fn arrow_type(f: &Field) -> DataType {
@@ -179,17 +318,20 @@ fn list_array<'a>(ty: Ty, rows: impl Iterator<Item = Option<&'a str>>) -> aa::Ar
 fn arrow_array(f: &Frame, i: usize) -> aa::ArrayRef {
     let (c, field) = (&f.cols[i], &f.fields[i]);
     let n = f.len;
-    let null = |r: usize| c.is_null(r);
-    macro_rules! typed {
-        ($v:expr) => {
-            (0..n).map(|r| (!null(r)).then(|| $v[r]))
-        };
-    }
+    let nulls = || {
+        c.has_nulls().then(|| {
+            let mut b = aa::builder::NullBufferBuilder::new(n);
+            for r in 0..n {
+                b.append(!c.is_null(r));
+            }
+            b.finish()
+        }).flatten()
+    };
     match &c.data {
-        Data::Int(v) => Arc::new(typed!(v).collect::<aa::Int64Array>()),
-        Data::Float(v) => Arc::new(typed!(v).collect::<aa::Float64Array>()),
-        Data::Bool(v) => Arc::new(typed!(v).collect::<aa::BooleanArray>()),
-        Data::Ts(v) => Arc::new(typed!(v).collect::<aa::TimestampMicrosecondArray>().with_timezone("UTC")),
+        Data::Int(v) => Arc::new(aa::Int64Array::new(v.clone().into(), nulls())),
+        Data::Float(v) => Arc::new(aa::Float64Array::new(v.clone().into(), nulls())),
+        Data::Bool(v) => Arc::new(aa::BooleanArray::new(v.iter().copied().collect(), nulls())),
+        Data::Ts(v) => Arc::new(aa::TimestampMicrosecondArray::new(v.clone().into(), nulls()).with_timezone("UTC")),
         Data::Text(_) => {
             let s = |r: usize| c.str(r);
             if field.repeated && !matches!(field.ty, Ty::Record | Ty::Json) {
@@ -222,8 +364,16 @@ fn arrow_array(f: &Frame, i: usize) -> aa::ArrayRef {
                 }
                 Ty::Bytes => {
                     use base64::Engine;
-                    let d: Vec<Option<Vec<u8>>> = (0..n).map(|r| s(r).and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())).collect();
-                    Arc::new(d.iter().map(Option::as_deref).collect::<aa::BinaryArray>())
+                    let mut b = aa::builder::BinaryBuilder::with_capacity(n, n * 16);
+                    let mut dec = Vec::new();
+                    for r in 0..n {
+                        dec.clear();
+                        match s(r).and_then(|v| base64::engine::general_purpose::STANDARD.decode_vec(v, &mut dec).ok()) {
+                            Some(()) => b.append_value(&dec),
+                            None => b.append_null(),
+                        }
+                    }
+                    Arc::new(b.finish())
                 }
                 _ => Arc::new((0..n).map(s).collect::<aa::StringArray>()),
             }
@@ -260,18 +410,42 @@ fn read_csv(path: &Path, delim: u8) -> Result<Frame> {
     let mut rd = csv::ReaderBuilder::new().delimiter(delim).flexible(true).from_path(path).with_context(|| format!("Cannot open {}", path.display()))?;
     let head = rd.headers()?.clone();
     let rows: Vec<csv::StringRecord> = rd.records().collect::<Result<_, _>>()?;
-    let ty = |i: usize| {
-        let vals = || rows.iter().filter_map(|r| r.get(i)).filter(|s| !s.is_empty());
-        // Codes such as `00123` must keep their leading zeros.
-        let plain = |s: &str| s.len() < 2 || !s.starts_with('0') || s.starts_with("0.");
-        match vals().next() {
-            None => Ty::String,
-            _ if vals().all(|s| plain(s) && s.parse::<i64>().is_ok()) => Ty::Int,
-            _ if vals().all(|s| plain(s) && s.parse::<f64>().is_ok()) => Ty::Float,
-            _ => Ty::String,
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Empty,
+        Int,
+        Float,
+        Str,
+    }
+    let plain = |s: &str| s.len() < 2 || !s.starts_with('0') || s.starts_with("0.");
+    let mut kinds = vec![Kind::Empty; head.len()];
+    for r in &rows {
+        for (i, k) in kinds.iter_mut().enumerate() {
+            if *k == Kind::Str {
+                continue;
+            }
+            let Some(s) = r.get(i).filter(|s| !s.is_empty()) else { continue };
+            *k = match *k {
+                Kind::Empty | Kind::Int if plain(s) && s.parse::<i64>().is_ok() => Kind::Int,
+                Kind::Empty | Kind::Int | Kind::Float if plain(s) && s.parse::<f64>().is_ok() => Kind::Float,
+                _ => Kind::Str,
+            };
         }
-    };
-    let mut f = Frame::new(head.iter().enumerate().map(|(i, h)| Field::new(h, ty(i))).collect());
+    }
+    let fields = head
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let ty = match kinds[i] {
+                Kind::Int => Ty::Int,
+                Kind::Float => Ty::Float,
+                Kind::Empty | Kind::Str => Ty::String,
+            };
+            Field::new(h, ty)
+        })
+        .collect();
+    let mut f = Frame::new(fields);
+    f.reserve(rows.len());
     for r in &rows {
         for (i, c) in f.cols.iter_mut().enumerate() {
             match r.get(i) {
@@ -537,15 +711,41 @@ pub fn to_text(f: &Frame, style: &str) -> String {
         // Ready to paste after WHERE x IN.
         "in" => {
             let q = f.fields[0].ty.numeric();
-            let mut v: Vec<String> = vec![];
-            for r in (0..f.len).filter(|&r| !f.cols[0].is_null(r)) {
-                let s = f.text(0, r);
-                let s = if q { s } else { format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n")) };
-                if !v.contains(&s) {
-                    v.push(s);
+            let mut seen = std::collections::HashSet::with_capacity(f.len.min(1024));
+            let mut out = String::with_capacity(f.len * 8);
+            out.push('(');
+            let mut buf = String::new();
+            let mut first = true;
+            for r in 0..f.len {
+                if f.cols[0].is_null(r) {
+                    continue;
+                }
+                buf.clear();
+                f.cols[0].write(r, &mut buf);
+                if !seen.insert(buf.clone()) {
+                    continue;
+                }
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                if q {
+                    out.push_str(&buf);
+                } else {
+                    out.push('\'');
+                    for ch in buf.chars() {
+                        match ch {
+                            '\\' => out.push_str("\\\\"),
+                            '\'' => out.push_str("\\'"),
+                            '\n' => out.push_str("\\n"),
+                            _ => out.push(ch),
+                        }
+                    }
+                    out.push('\'');
                 }
             }
-            format!("({})", v.join(", "))
+            out.push(')');
+            out
         }
         _ => {
             let clean = |s: String| s.replace(['\t', '\n'], " ");

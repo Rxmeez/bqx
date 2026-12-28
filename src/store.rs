@@ -30,6 +30,7 @@ pub struct SavedTab {
 
 pub struct Store {
     db: Connection,
+    path: Option<std::path::PathBuf>,
 }
 
 /// Queries that differ only in whitespace share one history entry.
@@ -56,7 +57,26 @@ pub fn fingerprint(sql: &str) -> i64 {
 impl Store {
     pub fn open(dir: &std::path::Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
-        Self::init(Connection::open(dir.join("bqx.db"))?)
+        let path = dir.join("bqx.db");
+        let mut s = Self::init(Connection::open(&path)?)?;
+        s.path = Some(path);
+        Ok(s)
+    }
+
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    /// Reads cached entries for `prefix` on a separate read-only connection
+    /// (used by background startup preloading so the UI thread never blocks).
+    pub fn cache_prefix_readonly<T: serde::de::DeserializeOwned>(path: &std::path::Path, prefix: &str) -> Vec<T> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let Ok(db) = Connection::open_with_flags(path, flags) else { return vec![] };
+        let _ = db.busy_timeout(std::time::Duration::from_millis(500));
+        let Ok(mut st) = db.prepare("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
+        let hi = format!("{prefix}\u{10FFFF}");
+        let Ok(rows) = st.query_map([prefix, &hi], |r| r.get::<_, String>(0)) else { return vec![] };
+        rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
     }
 
     #[cfg(test)]
@@ -74,12 +94,14 @@ impl Store {
                runs INTEGER NOT NULL DEFAULT 1, starred INTEGER NOT NULL DEFAULT 0, name TEXT,
                UNIQUE(fp, project));
              CREATE INDEX IF NOT EXISTS history_at ON history(at DESC);
+             CREATE INDEX IF NOT EXISTS history_starred ON history(starred, at DESC);
              CREATE TABLE IF NOT EXISTS spend(job TEXT PRIMARY KEY, at INTEGER NOT NULL, bytes INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS spend_at ON spend(at);
              CREATE TABLE IF NOT EXISTS tabs(pos INTEGER PRIMARY KEY, title TEXT, sql TEXT, cursor INTEGER, project TEXT);
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL);",
         )?;
-        let mut s = Self { db };
+        let mut s = Self { db, path: None };
         s.migrate()?;
         Ok(s)
     }
@@ -152,9 +174,10 @@ impl Store {
         Ok(())
     }
 
-    /// Records a run. `imported` rows come from BigQuery's own job list: they
-    /// must not overwrite a newer local entry or inflate its run count.
-    pub fn record(&self, h: &HistoryItem, imported: bool) -> Result<()> {
+    /// Records a run and returns its history row id. `imported` rows come from
+    /// BigQuery's own job list: they must not overwrite a newer local entry or
+    /// inflate its run count.
+    pub fn record(&self, h: &HistoryItem, imported: bool) -> Result<i64> {
         let sql = if imported {
             "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(fp,project) DO UPDATE SET at=excluded.at, ms=excluded.ms, bytes=excluded.bytes, error=excluded.error
@@ -164,10 +187,19 @@ impl Store {
              ON CONFLICT(fp,project) DO UPDATE SET sql=excluded.sql, at=excluded.at, ms=excluded.ms, bytes=excluded.bytes,
              rows=excluded.rows, error=excluded.error, runs=history.runs+1"
         };
+        let fp = fingerprint(&h.sql);
         self.db.prepare_cached(sql)?.execute(params![
-            fingerprint(&h.sql), h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error
+            fp, h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error
         ])?;
-        Ok(())
+        if imported {
+            return Ok(0);
+        }
+        let id = self
+            .db
+            .prepare_cached("SELECT id FROM history WHERE fp=?1 AND project=?2")?
+            .query_row(params![fp, h.project], |r| r.get(0))
+            .unwrap_or_else(|_| self.db.last_insert_rowid());
+        Ok(id)
     }
 
     pub fn import(&mut self, items: &[HistoryItem]) -> Result<()> {
@@ -203,33 +235,35 @@ impl Store {
     }
 
     pub fn star(&self, id: i64, on: bool) -> Result<()> {
-        self.db.execute("UPDATE history SET starred=?2 WHERE id=?1", params![id, on])?;
+        self.db.prepare_cached("UPDATE history SET starred=?2 WHERE id=?1")?.execute(params![id, on])?;
         Ok(())
     }
 
     pub fn delete(&self, id: i64) -> Result<()> {
-        self.db.execute("DELETE FROM history WHERE id=?1", [id])?;
+        self.db.prepare_cached("DELETE FROM history WHERE id=?1")?.execute([id])?;
         Ok(())
     }
 
     /// Saves a query under a name (starred), creating the entry if it never ran.
     pub fn save_named(&self, project: &str, sql: &str, name: &str) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO history(fp,project,sql,at,runs,starred,name) VALUES(?1,?2,?3,?4,0,1,?5)
-             ON CONFLICT(fp,project) DO UPDATE SET name=excluded.name, starred=1",
-            params![fingerprint(sql), project, sql.trim(), crate::util::now_ms(), name],
-        )?;
+        self.db
+            .prepare_cached(
+                "INSERT INTO history(fp,project,sql,at,runs,starred,name) VALUES(?1,?2,?3,?4,0,1,?5)
+                 ON CONFLICT(fp,project) DO UPDATE SET name=excluded.name, starred=1",
+            )?
+            .execute(params![fingerprint(sql), project, sql.trim(), crate::util::now_ms(), name])?;
         Ok(())
     }
 
     pub fn add_spend(&self, job: &str, at: i64, bytes: i64) -> Result<()> {
-        self.db.execute("INSERT OR REPLACE INTO spend VALUES(?1,?2,?3)", params![job, at, bytes])?;
+        self.db.prepare_cached("INSERT OR REPLACE INTO spend VALUES(?1,?2,?3)")?.execute(params![job, at, bytes])?;
         Ok(())
     }
 
     pub fn spend_since(&self, at: i64) -> i64 {
         self.db
-            .query_row("SELECT COALESCE(SUM(bytes),0) FROM spend WHERE at>=?1", [at], |r| r.get(0))
+            .prepare_cached("SELECT COALESCE(SUM(bytes),0) FROM spend WHERE at>=?1")
+            .and_then(|mut st| st.query_row([at], |r| r.get(0)))
             .unwrap_or(0)
     }
 
@@ -259,30 +293,32 @@ impl Store {
     }
 
     pub fn get(&self, k: &str) -> Option<String> {
-        self.db.query_row("SELECT v FROM kv WHERE k=?1", [k], |r| r.get(0)).ok()
+        self.db.prepare_cached("SELECT v FROM kv WHERE k=?1").ok()?.query_row([k], |r| r.get(0)).ok()
     }
 
     pub fn set(&self, k: &str, v: &str) {
-        let _ = self.db.execute("INSERT OR REPLACE INTO kv VALUES(?1,?2)", [k, v]);
+        if let Ok(mut st) = self.db.prepare_cached("INSERT OR REPLACE INTO kv VALUES(?1,?2)") {
+            let _ = st.execute([k, v]);
+        }
     }
 
     pub fn cache_get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
-        let s: String = self.db.query_row("SELECT v FROM cache WHERE k=?1", [k], |r| r.get(0)).ok()?;
+        let s: String = self.db.prepare_cached("SELECT v FROM cache WHERE k=?1").ok()?.query_row([k], |r| r.get(0)).ok()?;
         serde_json::from_str(&s).ok()
     }
 
     pub fn cache_prefix<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
-        let Ok(mut st) = self.db.prepare("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
+        let Ok(mut st) = self.db.prepare_cached("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
         let hi = format!("{prefix}\u{10FFFF}");
         let Ok(rows) = st.query_map([prefix, &hi], |r| r.get::<_, String>(0)) else { return vec![] };
         rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
     }
 
     pub fn cache_put<T: serde::Serialize>(&self, k: &str, v: &T) {
-        if let Ok(s) = serde_json::to_string(v) {
-            let _ = self
-                .db
-                .execute("INSERT OR REPLACE INTO cache VALUES(?1,?2,?3)", params![k, s, crate::util::now_ms()]);
+        if let Ok(s) = serde_json::to_string(v)
+            && let Ok(mut st) = self.db.prepare_cached("INSERT OR REPLACE INTO cache VALUES(?1,?2,?3)")
+        {
+            let _ = st.execute(params![k, s, crate::util::now_ms()]);
         }
     }
 }

@@ -4,7 +4,7 @@ use crate::app::overlay::{Overlay, PromptKind};
 use crate::sql::complete::{ItemKind, signature_at};
 
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
-    let t = app.theme.clone();
+    let t = app.theme;
     let focused = app.focus == Focus::Editor;
     fill(b, r, t.panel);
     let foot = Rect { y: r.bottom() - 1, height: 1, ..r };
@@ -278,7 +278,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
 }
 
 pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
-    let t = app.theme.clone();
+    let t = app.theme;
     if app.focus != Focus::Editor || app.overlay.is_some() {
         return;
     }

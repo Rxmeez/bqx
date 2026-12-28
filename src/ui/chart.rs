@@ -43,7 +43,7 @@ fn full(v: f64) -> String {
 }
 
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let hover = app.pointer.hover.filter(|_| app.overlay.is_none());
     let mut hits = vec![];
     let Some(g) = app.grid() else { return };

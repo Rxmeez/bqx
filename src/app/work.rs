@@ -460,16 +460,59 @@ impl App {
                             Source::Job(j) => bq.job(j).await.ok().and_then(|j| j.dest),
                         };
                         if let Some(table) = table {
-                            let tx2 = tx.clone();
-                            let fast = bq
-                                .read_table_storage(&billing, &table, &[], None, |f| {
+                            let fast = if format == Format::Parquet {
+                                // Direct Arrow RecordBatch -> Parquet writer on a dedicated blocking thread
+                                // so network streaming and Snappy compression overlap with zero Frame round-trip.
+                                let (btx, brx) = std::sync::mpsc::sync_channel::<(Arc<arrow_schema::Schema>, arrow_array::RecordBatch)>(8);
+                                let p2 = path.clone();
+                                let tx2 = tx.clone();
+                                let writer_task = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+                                    let mut pw: Option<Writer> = None;
+                                    let mut written = 0u64;
+                                    while let Ok((schema, batch)) = brx.recv() {
+                                        let w = match pw.as_mut() {
+                                            Some(w) => w,
+                                            None => pw.insert(Writer::create_parquet_arrow(&p2, schema)?),
+                                        };
+                                        w.write_arrow_batch(&batch)?;
+                                        written += batch.num_rows() as u64;
+                                        _ = tx2.send(Msg::ExportProgress(written, total));
+                                    }
+                                    if let Some(w) = pw {
+                                        w.finish()?;
+                                    }
+                                    Ok(written)
+                                });
+                                let stream_res = bq
+                                    .read_table_storage_batches(&billing, &table, &[], None, |schema, batch| {
+                                        btx.send((schema, batch)).map_err(|_| anyhow::anyhow!("Parquet writer stopped"))
+                                    })
+                                    .await;
+                                drop(btx);
+                                match (stream_res, writer_task.await) {
+                                    (Ok(_), Ok(Ok(written))) => {
+                                        n = written;
+                                        done_fast = true;
+                                        Ok(written)
+                                    }
+                                    (Err(e), _) => Err(e),
+                                    (_, Ok(Err(e))) => Err(e),
+                                    (_, Err(e)) => Err(e.into()),
+                                }
+                            } else {
+                                let tx2 = tx.clone();
+                                bq.read_table_storage(&billing, &table, &[], None, |f| {
                                     n += f.len as u64;
                                     w.write(&f)?;
                                     _ = tx2.send(Msg::ExportProgress(n, total));
                                     Ok(())
                                 })
-                                .await;
+                                .await
+                            };
                             if fast.is_ok() {
+                                if format == Format::Parquet {
+                                    return anyhow::Ok((path, n));
+                                }
                                 done_fast = true;
                             } else {
                                 // Fall back cleanly to REST pagination if Storage API isn't enabled/permitted.
@@ -736,7 +779,7 @@ impl App {
 
 type Page = (u64, anyhow::Result<(crate::grid::frame::Frame, u64)>);
 
-/// Ordered stream of row pages, four requests in flight.
+/// Ordered stream of row pages, six requests in flight.
 pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
     let starts: Vec<u64> = (from..to).step_by(PAGE as usize).collect();
     futures::stream::iter(starts)
@@ -744,7 +787,7 @@ pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>,
             let (bq, src, fields) = (bq.clone(), src.clone(), fields.clone());
             async move { (s, bq.rows(&src, &fields, s, PAGE.min(to - s)).await) }
         })
-        .buffered(4)
+        .buffered(6)
         .boxed()
 }
 

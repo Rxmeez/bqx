@@ -144,19 +144,39 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     OutFormat::Parquet => Format::Parquet,
                     OutFormat::Tsv => unreachable!(),
                 };
-                let mut w = Writer::create(&path, fmt, &fields)?;
                 if use_storage && let Ok(job) = bq.job(&started.job).await && let Some(dest) = job.dest {
-                    let res = bq.read_table_storage(&project, &dest, &[], None, |f| w.write(&f)).await;
-                    if res.is_ok() {
-                        w.finish()?;
-                        return Ok(());
+                    if fmt == Format::Parquet {
+                        let mut pw: Option<Writer> = None;
+                        let res = bq
+                            .read_table_storage_batches(&project, &dest, &[], None, |schema, batch| {
+                                let w = match pw.as_mut() {
+                                    Some(w) => w,
+                                    None => pw.insert(Writer::create_parquet_arrow(&path, schema)?),
+                                };
+                                w.write_arrow_batch(&batch)
+                            })
+                            .await;
+                        if res.is_ok() {
+                            if let Some(w) = pw {
+                                w.finish()?;
+                            }
+                            return Ok(());
+                        }
+                    } else {
+                        let mut w = Writer::create(&path, fmt, &fields)?;
+                        let res = bq.read_table_storage(&project, &dest, &[], None, |f| w.write(&f)).await;
+                        if res.is_ok() {
+                            w.finish()?;
+                            return Ok(());
+                        }
                     }
                 }
+                let mut w = Writer::create(&path, fmt, &fields)?;
                 let mut have = first.frame.len as u64;
                 w.write(&first.frame)?;
                 let src = Source::Job(started.job);
                 while have < total {
-                    let (f, _) = bq.rows(&src, &fields, have, 10_000.min(total - have)).await?;
+                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(total - have)).await?;
                     if f.len == 0 {
                         break;
                     }
@@ -182,7 +202,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 write_stream_rows(&mut out, &first.frame, exec.format)?;
                 let src = Source::Job(started.job);
                 while have < total {
-                    let (f, _) = bq.rows(&src, &fields, have, 10_000.min(total - have)).await?;
+                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(total - have)).await?;
                     if f.len == 0 {
                         break;
                     }
@@ -215,7 +235,7 @@ fn write_header(out: &mut dyn Write, fields: &[crate::bq::types::Field], fmt: Ou
 pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Result<()> {
     match fmt {
         OutFormat::Csv => {
-            let mut w = csv::WriterBuilder::new().from_writer(vec![]);
+            let mut w = csv::WriterBuilder::new().from_writer(out);
             let mut buf = String::new();
             for r in 0..f.len {
                 for c in &f.cols {
@@ -225,7 +245,7 @@ pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Resu
                 }
                 w.write_record(None::<&[u8]>)?;
             }
-            out.write_all(&w.into_inner()?)?;
+            w.flush()?;
         }
         OutFormat::Tsv => {
             let mut buf = String::new();
@@ -236,15 +256,23 @@ pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Resu
                     }
                     buf.clear();
                     c.write(r, &mut buf);
-                    let clean = buf.replace(['\t', '\n', '\r'], " ");
-                    out.write_all(clean.as_bytes())?;
+                    if buf.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+                        let clean = buf.replace(['\t', '\n', '\r'], " ");
+                        out.write_all(clean.as_bytes())?;
+                    } else {
+                        out.write_all(buf.as_bytes())?;
+                    }
                 }
                 out.write_all(b"\n")?;
             }
         }
         OutFormat::Jsonl => {
+            let mut buf = String::with_capacity(f.cols.len() * 24);
             for r in 0..f.len {
-                writeln!(out, "{}", crate::export::json_row(f, r))?;
+                buf.clear();
+                crate::export::write_json_row(f, r, &mut buf);
+                buf.push('\n');
+                out.write_all(buf.as_bytes())?;
             }
         }
         OutFormat::Parquet => bail!("Parquet cannot stream to stdout"),

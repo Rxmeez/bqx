@@ -1906,7 +1906,7 @@ impl Rig {
 #[test]
 fn a_changed_price_fades_and_a_key_ends_it() {
     let mut r = Rig::new(140, 40).in_colour();
-    let t = r.app.theme.clone();
+    let t = r.app.theme;
     r.typed("select * from shop.orders");
     r.dry(1 << 20, vec![]);
     assert_eq!(r.colour(" <$0.001 ", true), t.good);
@@ -1929,7 +1929,7 @@ fn a_changed_price_fades_and_a_key_ends_it() {
 #[test]
 fn rows_arrive_and_copies_flash() {
     let mut r = Rig::with_rows(5).in_colour();
-    let t = r.app.theme.clone();
+    let t = r.app.theme;
     let normal = r.colour("Oslo", false);
     // Copying lights up the cell, then it looks as before.
     let cell = r.app.theme.accent;
@@ -2357,4 +2357,92 @@ fn mini_dashboard_and_studio_are_responsive_at_every_size() {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
     }
+}
+
+#[test]
+#[ignore]
+fn perf_bench() {
+    use crate::grid::{chart, diff, ops};
+    use std::time::Instant;
+
+    let build_frame = |n: usize| {
+        let fields = vec![
+            Field::new("day", Ty::Date),
+            Field::new("region", Ty::String),
+            Field::new("channel", Ty::String),
+            Field::new("user_id", Ty::Int),
+            Field::new("revenue", Ty::Float),
+            Field::new("amount", Ty::Numeric),
+        ];
+        let mut f = Frame::new(fields);
+        f.reserve(n);
+        let regions = ["AMER", "EMEA", "APAC", "LATAM"];
+        let channels = ["web", "ios", "android", "pos"];
+        for i in 0..n {
+            f.cols[0].push_str(&format!("2026-12-{:02}", (i % 28) + 1));
+            f.cols[1].push_str(regions[i % 4]);
+            f.cols[2].push_str(channels[(i / 4) % 4]);
+            f.cols[3].push_int((i as i64 * 2_654_435_761) & 0xFFFF_FFFF);
+            f.cols[4].push_float(((i % 1000) as f64) * 1.37);
+            f.cols[5].push_str(&format!("{}.{:02}", (i * 37) % 100_000, i % 100));
+            f.len += 1;
+        }
+        Arc::new(f)
+    };
+
+    let f100 = build_frame(100_000);
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. JSONL export (100k rows)
+    let t0 = Instant::now();
+    crate::export::write_file(&tmp.path().join("out.jsonl"), crate::export::Format::Jsonl, &f100).unwrap();
+    eprintln!("BENCH jsonl_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 2. Parquet export (100k rows)
+    let t0 = Instant::now();
+    crate::export::write_file(&tmp.path().join("out.parquet"), crate::export::Format::Parquet, &f100).unwrap();
+    eprintln!("BENCH parquet_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 3. Clipboard IN (...) (15k rows)
+    let f15 = build_frame(15_000);
+    let t0 = Instant::now();
+    let _in_s = crate::export::to_text(&f15.take(&[3], &(0..15_000u32).collect::<Vec<_>>()), "in");
+    eprintln!("BENCH to_text_in_15k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 4. NUMERIC sort (100k rows)
+    let mut s = Sheet::new("t", Kind::Data, f100.clone());
+    s.col = 5;
+    let t0 = Instant::now();
+    s.sort(false, false);
+    eprintln!("BENCH numeric_sort_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 5. ops::describe (100k rows x 6 cols)
+    let s = Sheet::new("t", Kind::Data, f100.clone());
+    let t0 = Instant::now();
+    let _d = ops::describe(&s);
+    eprintln!("BENCH describe_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 6. diff::compare (50k rows x 6 cols, multi-key discovery)
+    let fa = build_frame(50_000);
+    let fb = build_frame(50_000);
+    let sa = diff::Side { name: "a".into(), frame: fa, total: 50_000 };
+    let sb = diff::Side { name: "b".into(), frame: fb, total: 50_000 };
+    let t0 = Instant::now();
+    let _cmp = diff::compare(&sa, &sb, &[]).unwrap();
+    eprintln!("BENCH diff_compare_50k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 7. chart::build + splits (100k rows)
+    let s = Sheet::new("t", Kind::Data, f100.clone());
+    let spec = chart::Spec { x: 0, y: Some(4), split: Some(1), agg: chart::Agg::Sum, grain: None, bars: false, rows: None };
+    let t0 = Instant::now();
+    let _sp = chart::splits(&s, 0);
+    let _ch = chart::build(&s, &spec).unwrap();
+    eprintln!("BENCH chart_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 8. Filter numeric & contains (100k rows)
+    let mut s = Sheet::new("t", Kind::Data, f100.clone());
+    let t0 = Instant::now();
+    s.add_filter(crate::grid::sheet::Filter::parse(3, ">1000000").unwrap());
+    s.add_filter(crate::grid::sheet::Filter::parse(1, "em").unwrap());
+    eprintln!("BENCH filter_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
 }

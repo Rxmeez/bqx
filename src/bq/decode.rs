@@ -80,6 +80,7 @@ pub struct RowsPage<'a> {
 pub fn into_frame(fields: &[Field], rows: &[RawRow]) -> Frame {
     let mut f = Frame::new(fields.to_vec());
     f.reserve(rows.len());
+    let mut scratch = String::new();
     for (i, field) in fields.iter().enumerate() {
         for r in rows {
             match r.f.get(i).map(|c| &c.v) {
@@ -87,9 +88,9 @@ pub fn into_frame(fields: &[Field], rows: &[RawRow]) -> Frame {
                 Some(Raw::Str(s)) if field.repeated || field.ty == Ty::Record => f.cols[i].push_str(s),
                 Some(Raw::Str(s)) => f.cols[i].push_api(s),
                 Some(Raw::Nested(v)) => {
-                    let mut s = String::new();
-                    nested(field, v, field.repeated, &mut s);
-                    f.cols[i].push_str(&s);
+                    scratch.clear();
+                    nested(field, v, field.repeated, &mut scratch);
+                    f.cols[i].push_str(&scratch);
                 }
             }
         }
@@ -137,7 +138,7 @@ fn nested(f: &Field, v: &Value, repeated: bool, out: &mut String) {
 }
 
 fn quote(s: &str, out: &mut String) {
-    out.push_str(&serde_json::to_string(s).unwrap_or_default());
+    crate::export::push_json_str(s, out);
 }
 
 #[cfg(test)]

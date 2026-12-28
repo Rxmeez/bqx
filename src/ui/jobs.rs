@@ -2,7 +2,7 @@ use super::*;
 use crate::bq::types::Job;
 
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
-    let t = app.theme.clone();
+    let t = app.theme;
     fill(b, r, t.panel);
     app.pointer.hits.push((r, Hit::ResultsPane));
     let focused = app.focus == Focus::Results && app.overlay.is_none();

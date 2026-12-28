@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 #[derive(Deserialize)]
 struct Adc {
@@ -26,7 +26,7 @@ struct Token {
 
 pub struct Auth {
     http: reqwest::Client,
-    cached: Mutex<Option<(String, Instant)>>,
+    cached: RwLock<Option<(String, Instant)>>,
 }
 
 fn adc_path() -> PathBuf {
@@ -56,13 +56,22 @@ pub fn gcloud_project() -> Option<String> {
 
 impl Auth {
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http, cached: Mutex::new(None) }
+        Self { http, cached: RwLock::new(None) }
     }
 
-    /// Returns a valid token. The lock is held across the refresh so a burst of
-    /// requests at startup triggers exactly one.
+    /// Returns a valid token. Concurrent callers share a read lock on the
+    /// cached fast path; a write lock serializes refreshes so a startup burst
+    /// triggers at most one OAuth exchange.
     pub async fn token(&self) -> Result<String> {
-        let mut c = self.cached.lock().await;
+        {
+            let c = self.cached.read().await;
+            if let Some((t, exp)) = &*c
+                && Instant::now() < *exp
+            {
+                return Ok(t.clone());
+            }
+        }
+        let mut c = self.cached.write().await;
         if let Some((t, exp)) = &*c
             && Instant::now() < *exp
         {
@@ -75,7 +84,7 @@ impl Auth {
     }
 
     pub async fn invalidate(&self) {
-        *self.cached.lock().await = None;
+        *self.cached.write().await = None;
     }
 
     async fn fetch(&self) -> Result<Token> {

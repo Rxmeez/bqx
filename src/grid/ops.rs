@@ -1,8 +1,8 @@
 //! Derived sheets and column profiles.
 use super::frame::{Data, Frame, fmt_ts};
 use super::sheet::{Kind, Sheet};
+use super::{FxHashMap, FxHashSet};
 use crate::bq::types::{Field, Ty};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn key(f: &Frame, cols: &[usize], r: usize, buf: &mut String) {
@@ -18,7 +18,7 @@ fn key(f: &Frame, cols: &[usize], r: usize, buf: &mut String) {
 }
 
 fn grouped<K: std::hash::Hash + Eq>(rows: &[u32], key: impl Fn(usize) -> K) -> Vec<(u32, Vec<u32>)> {
-    let mut idx: HashMap<K, usize> = HashMap::new();
+    let mut idx: FxHashMap<K, usize> = FxHashMap::default();
     let mut out: Vec<(u32, Vec<u32>)> = vec![];
     for &r in rows {
         let i = *idx.entry(key(r as usize)).or_insert(out.len());
@@ -44,7 +44,7 @@ fn groups(s: &Sheet, cols: &[usize]) -> Vec<(u32, Vec<u32>)> {
             Data::Text(_) => grouped(&rows, |r| col.str(r)),
         };
     }
-    let mut idx: HashMap<String, usize> = HashMap::new();
+    let mut idx: FxHashMap<String, usize> = FxHashMap::default();
     let mut out: Vec<(u32, Vec<u32>)> = vec![];
     let mut k = String::new();
     for r in s.targets() {
@@ -137,8 +137,18 @@ pub fn describe(s: &Sheet) -> Sheet {
     let tys = [Ty::String, Ty::String, Ty::Int, Ty::Float, Ty::Int, Ty::String, Ty::String, Ty::Float, Ty::Float];
     let mut f = Frame::new(names.iter().zip(tys).map(|(n, t)| Field::new(n, t)).collect());
     let rows = s.targets();
-    for c in s.visible_src() {
-        let p = profile(&s.frame, c, &rows);
+    let cols = s.visible_src();
+    let profiles: Vec<Profile> = if rows.len() >= 10_000 && cols.len() > 1 {
+        let frame = &s.frame;
+        let rows = &rows;
+        std::thread::scope(|sc| {
+            let jobs: Vec<_> = cols.iter().map(|&c| sc.spawn(move || profile(frame, c, rows))).collect();
+            jobs.into_iter().map(|j| j.join().expect("profile does not panic")).collect()
+        })
+    } else {
+        cols.iter().map(|&c| profile(&s.frame, c, &rows)).collect()
+    };
+    for (c, p) in cols.into_iter().zip(profiles) {
         let field = &s.frame.fields[c];
         f.cols[0].push_str(&field.name);
         f.cols[1].push_str(&field.type_label());
@@ -209,67 +219,157 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
     let col = &f.cols[c];
     let field = &f.fields[c];
     let mut p = Profile { rows: rows.len(), ..Default::default() };
-    let live: Vec<usize> = rows.iter().map(|&r| r as usize).filter(|&r| !col.is_null(r)).collect();
-    p.nulls = rows.len() - live.len();
-    if live.is_empty() {
-        return p;
-    }
-    let nt = f.numeric_text(c);
-    let lo = *live.iter().min_by(|&&a, &&b| col.cmp(a, b, nt)).unwrap();
-    let hi = *live.iter().max_by(|&&a, &&b| col.cmp(a, b, nt)).unwrap();
-    p.min = f.text(c, lo);
-    p.max = f.text(c, hi);
     let is_ts = matches!(col.data, Data::Ts(_));
     if !field.repeated && (field.ty.numeric() || is_ts) {
-        let mut v: Vec<f64> = live.iter().filter_map(|&r| col.num(r)).filter(|x| x.is_finite()).collect();
-        v.sort_unstable_by(f64::total_cmp);
-        p.distinct = 1 + v.windows(2).filter(|w| w[0] != w[1]).count();
-        if v.is_empty() {
-            return p;
-        }
-        let n = v.len() as f64;
-        if !is_ts {
-            let sum: f64 = v.iter().sum();
-            let mean = sum / n;
-            p.sum = Some(sum);
-            p.mean = Some(mean);
-            p.median = Some((v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0);
-            p.stddev = Some((v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt());
-        }
-        // A handful of distinct values reads better as a list than as bins.
-        if p.distinct > 12 {
-            let (a, b) = (v[0], v[v.len() - 1]);
-            let step = (b - a) / 12.0;
-            let mut bins = [0usize; 12];
-            for x in &v {
-                bins[(((x - a) / step) as usize).min(11)] += 1;
+        let mut v: Vec<f64> = Vec::with_capacity(rows.len());
+        let mut seen: FxHashSet<u64> = FxHashSet::default();
+        let mut lo_row: Option<(usize, f64)> = None;
+        let mut hi_row: Option<(usize, f64)> = None;
+        let mut sum = 0.0f64;
+        let mut live = 0usize;
+        for &r in rows {
+            let r = r as usize;
+            if col.is_null(r) {
+                continue;
             }
-            p.histogram = true;
-            p.bins = bins
-                .iter()
-                .enumerate()
-                .map(|(i, &n)| {
-                    let x = a + step * i as f64;
-                    (if is_ts { fmt_ts(x as i64).chars().take(16).collect() } else { compact(x) }, n)
-                })
-                .collect();
+            live += 1;
+            if let Some(x) = col.num(r)
+                && x.is_finite()
+            {
+                let bits = if x == 0.0 { 0u64 } else { x.to_bits() };
+                seen.insert(bits);
+                if lo_row.is_none_or(|(_, m)| x < m) {
+                    lo_row = Some((r, x));
+                }
+                if hi_row.is_none_or(|(_, m)| x > m) {
+                    hi_row = Some((r, x));
+                }
+                sum += x;
+                v.push(x);
+            }
+        }
+        p.nulls = rows.len() - live;
+        if live == 0 {
             return p;
         }
+        if let (Some((lo, a)), Some((hi, b))) = (lo_row, hi_row) {
+            p.min = f.text(c, lo);
+            p.max = f.text(c, hi);
+            p.distinct = seen.len();
+            if v.is_empty() {
+                return p;
+            }
+            let n = v.len() as f64;
+            if !is_ts {
+                let mean = sum / n;
+                p.sum = Some(sum);
+                p.mean = Some(mean);
+                p.stddev = Some((v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt());
+                // O(N) median via quickselect instead of O(N log N) full sort.
+                let vlen = v.len();
+                let (left, &mut m2, _) = v.select_nth_unstable_by(vlen / 2, f64::total_cmp);
+                let m1 = if vlen % 2 == 1 {
+                    m2
+                } else {
+                    left.iter().copied().max_by(f64::total_cmp).unwrap_or(m2)
+                };
+                p.median = Some((m1 + m2) / 2.0);
+            }
+            // A handful of distinct values reads better as a list than as bins.
+            if p.distinct > 12 {
+                let step = (b - a) / 12.0;
+                let mut bins = [0usize; 12];
+                for x in &v {
+                    bins[(((x - a) / step) as usize).min(11)] += 1;
+                }
+                p.histogram = true;
+                p.bins = bins
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| {
+                        let x = a + step * i as f64;
+                        (if is_ts { fmt_ts(x as i64).chars().take(16).collect() } else { compact(x) }, n)
+                    })
+                    .collect();
+                return p;
+            }
+        }
+        // Few distinct numeric values: fall through to top-values count using typed map.
+        let mut counts: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
+        for &r in rows {
+            let r = r as usize;
+            if let Some(x) = col.num(r) {
+                let bits = if x == 0.0 { 0u64 } else { x.to_bits() };
+                counts.entry(bits).and_modify(|e| e.1 += 1).or_insert((r, 1));
+            }
+        }
+        let mut top: Vec<(String, usize)> = counts.into_values().map(|(r, n)| (f.text(c, r), n)).collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(12);
+        p.bins = top;
+        return p;
     }
-    let mut m: HashMap<String, usize> = HashMap::new();
-    let mut buf = String::new();
-    for &r in &live {
-        buf.clear();
-        col.write(r, &mut buf);
-        match m.get_mut(&buf) {
-            Some(n) => *n += 1,
-            None => _ = m.insert(buf.clone(), 1),
+
+    // Text / Bool fast path: borrow `&str` with zero per-row String allocations.
+    if let Data::Text(_) = &col.data {
+        let mut m: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut lo: Option<&str> = None;
+        let mut hi: Option<&str> = None;
+        let mut live = 0usize;
+        for &r in rows {
+            let Some(s) = col.str(r as usize) else { continue };
+            live += 1;
+            if lo.is_none_or(|cur| s < cur) {
+                lo = Some(s);
+            }
+            if hi.is_none_or(|cur| s > cur) {
+                hi = Some(s);
+            }
+            *m.entry(s).or_insert(0) += 1;
+        }
+        p.nulls = rows.len() - live;
+        if live == 0 {
+            return p;
+        }
+        p.min = lo.unwrap_or("").to_string();
+        p.max = hi.unwrap_or("").to_string();
+        p.distinct = m.len();
+        let mut top: Vec<(String, usize)> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(12);
+        p.bins = top;
+        return p;
+    }
+
+    // Bool fallback (at most 2 distinct values).
+    let (mut t_cnt, mut f_cnt, mut nulls) = (0usize, 0usize, 0usize);
+    if let Data::Bool(v) = &col.data {
+        for &r in rows {
+            let r = r as usize;
+            if col.is_null(r) {
+                nulls += 1;
+            } else if v[r] {
+                t_cnt += 1;
+            } else {
+                f_cnt += 1;
+            }
         }
     }
-    p.distinct = m.len();
-    let mut top: Vec<_> = m.into_iter().collect();
+    p.nulls = nulls;
+    if t_cnt + f_cnt == 0 {
+        return p;
+    }
+    p.min = if f_cnt > 0 { "false".into() } else { "true".into() };
+    p.max = if t_cnt > 0 { "true".into() } else { "false".into() };
+    p.distinct = usize::from(t_cnt > 0) + usize::from(f_cnt > 0);
+    let mut top = vec![];
+    if f_cnt > 0 {
+        top.push(("false".to_string(), f_cnt));
+    }
+    if t_cnt > 0 {
+        top.push(("true".to_string(), t_cnt));
+    }
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    top.truncate(12);
     p.bins = top;
     p
 }

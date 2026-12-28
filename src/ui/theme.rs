@@ -1,7 +1,7 @@
 //! Colour palettes. Views use these roles, never literal colours.
 use ratatui::style::{Color, Modifier, Style};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Theme {
     /// Gaps between panes.
     pub bg: Color,

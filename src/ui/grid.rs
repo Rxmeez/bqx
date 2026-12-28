@@ -7,7 +7,7 @@ use crate::ui::fx::What;
 
 /// The lower pane of a query tab: results, progress, error or plan.
 pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let tab = app.tabs[app.active].id;
     if app.focus == Focus::Editor
         && let Some(w) = app.ai.work.as_ref().filter(|w| w.sql && w.tab == tab)
@@ -120,7 +120,7 @@ fn draft(b: &mut Buffer, r: Rect, t: &Theme, w: &crate::app::state::AiWork, mode
 
 /// Before anything has run: past queries one key away.
 fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let recent = app.recent();
     if recent.is_empty() {
         title(b, r, &t, "RESULTS", focused);
@@ -189,7 +189,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
 
 /// A grid with its heading, optional profile panel and column summary.
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
-    let t = app.theme.clone();
+    let t = app.theme;
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
     let want = app.layout.show_profile;
@@ -400,7 +400,7 @@ fn sides(t: &Theme, d: &crate::grid::diff::Diff, filters: &[crate::grid::sheet::
 }
 
 fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
-    let t = app.theme.clone();
+    let t = app.theme;
     if r.height < 2 {
         return;
     }

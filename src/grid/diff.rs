@@ -3,8 +3,9 @@
 //! cursor, the scroll, the filters and the sorts stay as they are.
 use super::frame::{Col, Data, Frame};
 use super::sheet::{Filter, Kind, Op, Sheet};
+use super::{FxHashMap, FxHashSet, FxHasher};
 use crate::bq::types::{Field, Ty, Unit};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -128,10 +129,10 @@ fn hashes(c: &Col, n: usize, text: bool) -> Vec<u64> {
     let mut buf = String::new();
     (0..n)
         .map(|r| {
-            let mut h = std::hash::DefaultHasher::new();
             if c.is_null(r) {
                 return 1;
             }
+            let mut h = FxHasher::default();
             match &c.data {
                 Data::Int(v) | Data::Ts(v) if !text => v[r].hash(&mut h),
                 Data::Text(t) => t.get(r).hash(&mut h),
@@ -151,8 +152,8 @@ fn mix(into: &mut [u64], with: &[u64]) {
 }
 
 /// The keys as a set, or nothing when one comes twice.
-fn unique(keys: &[u64]) -> Option<HashSet<u64>> {
-    let mut seen = HashSet::new();
+fn unique(keys: &[u64]) -> Option<FxHashSet<u64>> {
+    let mut seen = FxHashSet::with_capacity_and_hasher(keys.len(), Default::default());
     keys.iter().all(|k| seen.insert(*k)).then_some(seen)
 }
 
@@ -164,19 +165,36 @@ struct Match<'a> {
     b: &'a Frame,
     /// Columns both have, in the order of the new result.
     both: Vec<(usize, usize)>,
+    /// Cached per-column hashes so multi-column key search never hashes a column twice.
+    cache: RefCell<Vec<Option<Keys>>>,
 }
 
 impl Match<'_> {
+    fn new<'a>(a: &'a Frame, b: &'a Frame, both: Vec<(usize, usize)>) -> Match<'a> {
+        let cache = RefCell::new(vec![None; both.len()]);
+        Match { a, b, both, cache }
+    }
+
     fn hash(&self, i: usize) -> Keys {
+        if let Some(k) = &self.cache.borrow()[i] {
+            return k.clone();
+        }
         let (a, b) = self.both[i];
         let text = self.a.fields[a].ty != self.b.fields[b].ty || self.a.fields[a].repeated != self.b.fields[b].repeated;
-        [hashes(&self.a.cols[a], self.a.len, text), hashes(&self.b.cols[b], self.b.len, text)]
+        let k = [hashes(&self.a.cols[a], self.a.len, text), hashes(&self.b.cols[b], self.b.len, text)];
+        self.cache.borrow_mut()[i] = Some(k.clone());
+        k
     }
 
     fn hash_all(&self, by: impl IntoIterator<Item = usize>) -> Keys {
         let mut k = [vec![7; self.a.len], vec![7; self.b.len]];
         for i in by {
-            let h = self.hash(i);
+            // Ensure cached, then mix directly without cloning the whole Keys pair.
+            if self.cache.borrow()[i].is_none() {
+                let _ = self.hash(i);
+            }
+            let c = self.cache.borrow();
+            let h = c[i].as_ref().unwrap();
             mix(&mut k[0], &h[0]);
             mix(&mut k[1], &h[1]);
         }
@@ -261,7 +279,7 @@ pub fn measure(f: &Field) -> Option<bool> {
 
 /// Partners by key. Equal keys pair up in order: first with first.
 fn partners(k: &Keys) -> Vec<Option<u32>> {
-    let mut first: HashMap<u64, u32> = HashMap::with_capacity(k[0].len());
+    let mut first: FxHashMap<u64, u32> = FxHashMap::with_capacity_and_hasher(k[0].len(), Default::default());
     let mut next = vec![u32::MAX; k[0].len()];
     for (i, h) in k[0].iter().enumerate().rev() {
         if let Some(n) = first.insert(*h, i as u32) {
@@ -291,7 +309,7 @@ pub fn compare(old: &Side, new: &Side, pins: &[String]) -> Result<Sheet, String>
     if both.is_empty() {
         return Err("These two results have no column in common".into());
     }
-    let m = Match { a, b, both };
+    let m = Match::new(a, b, both);
     let pinned: Vec<usize> = (0..m.both.len()).filter(|&i| pins.contains(&b.fields[m.both[i].1].name)).collect();
 
     let named = |key: &[usize]| By::Columns(key.iter().map(|&i| b.fields[m.both[i].1].name.clone()).collect());
