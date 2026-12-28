@@ -487,19 +487,20 @@ impl App {
             return;
         }
         let r = t.r.clone();
-        let next = |d: usize| [TablePage::Schema, TablePage::Preview, TablePage::Details][(t.page as usize + d) % 3];
+        let next = |d: usize| [TablePage::Schema, TablePage::Preview, TablePage::Details, TablePage::Lineage][(t.page as usize + d) % 4];
         match k.code {
             K::Tab | K::Right | K::Char('l') => {
                 let p = next(1);
                 self.set_page(p);
             }
             K::BackTab | K::Left | K::Char('h') => {
-                let p = next(2);
+                let p = next(3);
                 self.set_page(p);
             }
             K::Char('1') => self.set_page(TablePage::Schema),
             K::Char('2') => self.set_page(TablePage::Preview),
             K::Char('3') => self.set_page(TablePage::Details),
+            K::Char('4') => self.set_page(TablePage::Lineage),
             K::Down | K::Char('j') => t.sel += 1,
             K::Up | K::Char('k') => t.sel = t.sel.saturating_sub(1),
             K::Char('d') if k.modifiers.contains(M::CONTROL) => t.sel += 10,

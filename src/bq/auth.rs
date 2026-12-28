@@ -27,6 +27,8 @@ struct Token {
 pub struct Auth {
     http: reqwest::Client,
     cached: RwLock<Option<(String, Instant)>>,
+    #[cfg(test)]
+    test_tokens: Option<std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
 
 fn adc_path() -> PathBuf {
@@ -56,7 +58,21 @@ pub fn gcloud_project() -> Option<String> {
 
 impl Auth {
     pub fn new(http: reqwest::Client) -> Self {
-        Self { http, cached: RwLock::new(None) }
+        Self {
+            http,
+            cached: RwLock::new(None),
+            #[cfg(test)]
+            test_tokens: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn mock(http: reqwest::Client, tokens: Vec<&str>) -> Self {
+        Self {
+            http,
+            cached: RwLock::new(None),
+            test_tokens: Some(std::sync::Mutex::new(tokens.into_iter().map(String::from).collect())),
+        }
     }
 
     /// Returns a valid token. Concurrent callers share a read lock on the
@@ -88,6 +104,15 @@ impl Auth {
     }
 
     async fn fetch(&self) -> Result<Token> {
+        #[cfg(test)]
+        if let Some(q) = &self.test_tokens {
+            let tok = q
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "test-token".into());
+            return Ok(Token { access_token: tok, expires_in: 3600 });
+        }
         let path = adc_path();
         let text = std::fs::read_to_string(&path)
             .context("No Google credentials found. Run: gcloud auth application-default login")?;

@@ -2321,10 +2321,10 @@ fn mini_dashboard_and_studio_are_responsive_at_every_size() {
             DashFilter { name: "platform".into(), ty: "STRING".into(), value: String::new(), options: vec![], options_sql: String::new() },
         ],
         widgets: vec![
-            WidgetDef { id: "k1".into(), title: "Orders".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None },
-            WidgetDef { id: "k2".into(), title: "Revenue".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None },
-            WidgetDef { id: "c1".into(), title: "Revenue by region".into(), kind: WidgetKind::Chart, width: CardWidth::Half, sql: "select 1".into(), chart: Some(ChartCfg { bars: false, x: "day".into(), y: vec!["rev".into()], split: Some("region".into()), agg: "sum".into(), grain: "auto".into() }) },
-            WidgetDef { id: "t1".into(), title: "Top endpoints".into(), kind: WidgetKind::Table, width: CardWidth::Half, sql: "select 1".into(), chart: None },
+            WidgetDef { id: "k1".into(), title: "Orders".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None, ..Default::default() },
+            WidgetDef { id: "k2".into(), title: "Revenue".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None, ..Default::default() },
+            WidgetDef { id: "c1".into(), title: "Revenue by region".into(), kind: WidgetKind::Chart, width: CardWidth::Half, sql: "select 1".into(), chart: Some(ChartCfg { bars: false, x: "day".into(), y: vec!["rev".into()], split: Some("region".into()), agg: "sum".into(), grain: "auto".into() }), ..Default::default() },
+            WidgetDef { id: "t1".into(), title: "Top endpoints".into(), kind: WidgetKind::Table, width: CardWidth::Half, sql: "select 1".into(), chart: None, ..Default::default() },
         ],
     };
     let path = save_new(dir.path(), &def).unwrap();
@@ -2848,6 +2848,7 @@ fn ai_dashboard_blueprint_preview_edit_and_open() {
             width: crate::dashboard::CardWidth::Half,
             sql: "SELECT COUNT(*) AS orders FROM `p.shop.orders`".into(),
             chart: None,
+            ..Default::default()
         }],
     };
     let dry = DryRun { bytes: 8_388_608, precise: true, statement: "SELECT".into(), ..Default::default() };
@@ -2975,6 +2976,7 @@ fn dashboard_mouse_filters_studio_and_blueprint_work() {
                 width: crate::dashboard::CardWidth::Half,
                 sql: "SELECT 42 AS rev".into(),
                 chart: None,
+                ..Default::default()
             }],
         },
     )
@@ -3158,6 +3160,7 @@ fn dashboard_card_quick_actions_reorder_and_markdown_snapshot() {
                 width: crate::dashboard::CardWidth::Half,
                 sql: "SELECT 1420 AS orders".into(),
                 chart: None,
+                ..Default::default()
             },
             crate::dashboard::WidgetDef {
                 id: "w2".into(),
@@ -3166,6 +3169,7 @@ fn dashboard_card_quick_actions_reorder_and_markdown_snapshot() {
                 width: crate::dashboard::CardWidth::Full,
                 sql: "SELECT '2026-12-22' AS day, 142 AS orders".into(),
                 chart: None,
+                ..Default::default()
             },
         ],
     };
@@ -3207,4 +3211,86 @@ fn dashboard_card_quick_actions_reorder_and_markdown_snapshot() {
     assert!(r.app.toast.as_ref().unwrap().text.contains("Copied Markdown snapshot"));
     let md = crate::dashboard::snapshot_markdown(&def, &[Some(&f1), Some(&f2)]);
     assert!(md.contains("# Sales") && md.contains("1,420") && md.contains("2026-12-22") && md.contains("@status: Complete"), "{md}");
+}
+
+#[test]
+fn local_file_upload_dialog_table_lineage_page_and_dashboard_alert() {
+    // 1. Opening a local CSV file and pressing W opens the BigQuery upload dialog.
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("metrics.csv");
+    std::fs::write(&csv_path, "day,orders\n2026-12-28,42\n").unwrap();
+    let mut r = Rig::new(140, 40);
+    r.app.open_file(&csv_path).unwrap();
+    r.app.focus = Focus::Results;
+    r.typed("W");
+    let s_up = r.screen();
+    assert!(s_up.contains("Upload local file to BigQuery table") && s_up.contains("free load"), "{s_up}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 2. Table tab page 4 (Lineage) displays upstream tables, downstream views, and frequent queries.
+    let tr = TableRef::new("p", "shop", "orders");
+    r.app.cat.infos.insert(
+        tr.clone(),
+        Arc::new(TableInfo {
+            r: tr.clone(),
+            kind: "TABLE".into(),
+            fields: vec![Field::new("id", Ty::Int)],
+            ..Default::default()
+        }),
+    );
+    r.app.open_table(tr.clone(), TablePage::Schema);
+    r.typed("4");
+    r.app.update(Msg::TableLineage(
+        tr,
+        Ok(crate::bq::client::TableLineage {
+            table: "p.shop.orders".into(),
+            kind: "TABLE".into(),
+            upstream_tables: vec!["p.raw.events".into()],
+            downstream_views: vec![crate::bq::client::LineageView {
+                table: "p.shop.v_daily_orders".into(),
+                snippet: "SELECT * FROM shop.orders".into(),
+            }],
+            frequent_queries: vec![crate::bq::client::LineageQuery {
+                runs: 12,
+                bytes_billed: 50 << 20,
+                sample_sql: "SELECT status, COUNT(*) FROM shop.orders GROUP BY 1".into(),
+                users: vec!["alice@ex.com".into()],
+            }],
+        }),
+    ));
+    let s_lin = r.screen();
+    assert!(
+        s_lin.contains("4 Lineage")
+            && s_lin.contains("p.raw.events")
+            && s_lin.contains("p.shop.v_daily_orders")
+            && s_lin.contains("12×"),
+        "{s_lin}"
+    );
+
+    // 3. Dashboard KPI alert (`warn_below`) highlights card with `! ... < warn_below ...`.
+    let board_path = dir.path().join("alerts.toml");
+    let def = crate::dashboard::DashboardDef {
+        name: "Alerts".into(),
+        project: "p".into(),
+        date_range: "7d".into(),
+        filters: vec![],
+        widgets: vec![crate::dashboard::WidgetDef {
+            id: "w1".into(),
+            title: "Daily Orders".into(),
+            kind: crate::dashboard::WidgetKind::Tile,
+            width: crate::dashboard::CardWidth::Half,
+            sql: "SELECT 42 AS orders".into(),
+            chart: None,
+            warn_below: Some(100.0),
+            warn_above: None,
+        }],
+    };
+    crate::dashboard::save_at(&board_path, &def).unwrap();
+    r.app.open_dashboard_path(board_path);
+    let mut f = Frame::new(vec![Field::new("orders", Ty::Int)]);
+    f.cols[0].push_int(42);
+    f.len = 1;
+    r.app.active_dash().unwrap().widgets[0].frame = Some(Arc::new(f));
+    let s_al = r.screen();
+    assert!(s_al.contains("warn_below 100"), "expected alert badge on KPI card:\n{s_al}");
 }

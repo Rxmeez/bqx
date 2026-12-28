@@ -803,16 +803,22 @@ fn save_table(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &crate::a
     let r = card(b, area, t, 82, 11);
     app.pointer.hits.push((r, Hit::Card));
     let (x, right) = (r.x + 2, r.right() - 2);
-    let e = put(b, x, r.y + 1, r.width - 4, "Save results to BigQuery table", t.bold(t.text));
+    let heading = if s.source_file.is_some() { "Upload local file to BigQuery table" } else { "Save results to BigQuery table" };
+    let e = put(b, x, r.y + 1, r.width - 4, heading, t.bold(t.text));
     let usd = app.cfg.usd_per_tib;
-    let (price, pst) = match &s.price {
-        None => (format!("{} pricing", spin()), t.s(t.dim)),
-        Some(Err(_)) => ("cannot price".into(), t.s(t.bad)),
-        Some(Ok(0)) => ("free".into(), t.bold(t.good)),
-        Some(Ok(n)) => {
-            let billed = (*n).max(10 << 20);
-            let c = util::cost(billed, usd);
-            (format!("scans {} · {}", util::bytes(billed), util::usd(c)), t.bold(if c > app.cfg.confirm_above_usd { t.warn } else { t.good }))
+    let (price, pst) = if let Some(p) = &s.source_file {
+        let sz = std::fs::metadata(p).map(|m| util::bytes(m.len())).unwrap_or_default();
+        (format!("free load · {sz}"), t.bold(t.good))
+    } else {
+        match &s.price {
+            None => (format!("{} pricing", spin()), t.s(t.dim)),
+            Some(Err(_)) => ("cannot price".into(), t.s(t.bad)),
+            Some(Ok(0)) => ("free".into(), t.bold(t.good)),
+            Some(Ok(n)) => {
+                let billed = (*n).max(10 << 20);
+                let c = util::cost(billed, usd);
+                (format!("scans {} · {}", util::bytes(billed), util::usd(c)), t.bold(if c > app.cfg.confirm_above_usd { t.warn } else { t.good }))
+            }
         }
     };
     put_right(b, e + 2, right, r.y + 1, &price, pst);

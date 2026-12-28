@@ -122,6 +122,8 @@ pub enum Msg {
     AiDashStep { id: u64, idx: usize, step: String, bytes: Option<u64>, err: Option<String> },
     /// Final generated AI Mini-Dashboard definition + dry-run estimates.
     AiDashDone { id: u64, res: Result<(crate::dashboard::DashboardDef, Vec<Option<DryRun>>)> },
+    /// Upstream/downstream table lineage loaded for a `TabKind::Table` tab.
+    TableLineage(TableRef, Result<crate::bq::client::TableLineage>),
 }
 
 /// Rows in the first response. Small enough to feel instant, larger than any screen.
@@ -460,7 +462,18 @@ impl App {
         let found = self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Table(x) if x.r == r));
         let i = found.unwrap_or_else(|| {
             let id = self.id();
-            let t = TableTab { r: r.clone(), page, grid: None, error: None, sel: 0, top: 0, filter: String::new(), filtering: false };
+            let t = TableTab {
+                r: r.clone(),
+                page,
+                grid: None,
+                error: None,
+                lineage: None,
+                lineage_loading: false,
+                sel: 0,
+                top: 0,
+                filter: String::new(),
+                filtering: false,
+            };
             self.tabs.push(Tab { id, title: r.table.clone(), kind: TabKind::Table(Box::new(t)) });
             self.tabs.len() - 1
         });
@@ -476,6 +489,13 @@ impl App {
         let r = t.r.clone();
         if page == TablePage::Preview && t.grid.is_none() && t.error.is_none() {
             self.fetch_preview(r);
+        } else if page == TablePage::Lineage && t.lineage.is_none() && !t.lineage_loading {
+            t.lineage_loading = true;
+            let (bq, billing) = (self.bq.clone(), self.bill_to());
+            self.spawn(|tx| async move {
+                let res = bq.table_lineage(&billing, &r, 14).await;
+                _ = tx.send(Msg::TableLineage(r, res));
+            });
         }
     }
 
@@ -515,7 +535,8 @@ impl App {
         let name = path.file_name().map_or("file".into(), |n| n.to_string_lossy().into_owned());
         let id = self.id();
         let total = f.len as u64;
-        let g = Grid::new(Sheet::new("data", Kind::Data, Arc::new(f)), None, total, id);
+        let mut g = Grid::new(Sheet::new("data", Kind::Data, Arc::new(f)), None, total, id);
+        g.source_file = Some(path.to_path_buf());
         self.tabs.push(Tab { id, title: name, kind: TabKind::File(Box::new(g)) });
         self.switch(self.tabs.len() - 1);
         Ok(())
@@ -1087,6 +1108,17 @@ impl App {
             Msg::AiDashBlueprint { id, res } => self.on_ai_dash_blueprint(id, res),
             Msg::AiDashStep { id, idx, step, bytes, err } => self.on_ai_dash_step(id, idx, step, bytes, err),
             Msg::AiDashDone { id, res } => self.on_ai_dash_done(id, res),
+            Msg::TableLineage(r, res) => {
+                let res = res.map_err(|e| e.to_string());
+                for tab in &mut self.tabs {
+                    if let TabKind::Table(t) = &mut tab.kind
+                        && t.r == r
+                    {
+                        t.lineage_loading = false;
+                        t.lineage = Some(res.clone());
+                    }
+                }
+            }
             // An answer of the server used before says nothing about this one.
             Msg::Models(url, _) if url != self.cfg.ai.url || !self.cfg.ai.enabled => {}
             Msg::Models(url, m) => {

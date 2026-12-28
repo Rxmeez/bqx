@@ -1002,6 +1002,8 @@ bqx show project.dataset.table --ddl        # print view SQL
 bqx show --job <job_id> --json              # inspect job stages, slot_ms, SQL
 bqx head project.dataset.table -n 20 --json # zero-cost preview rows
 
+# Inspect upstream tables, downstream views, and frequent queries ($0 scan):
+bqx lineage project.dataset.table --days 14 --json
 # Profile column nulls, distinct counts, min/max, and top enum values ($0 scan)
 bqx profile project.dataset.table --sample 500 --json
 ```

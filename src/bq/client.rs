@@ -10,11 +10,67 @@ use std::time::Duration;
 
 const BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
 const UPLOAD_BASE: &str = "https://bigquery.googleapis.com/upload/bigquery/v2";
+/// BigQuery multipart uploads cap at 5 MB; stream via resumable upload above 4 MB.
+const RESUMABLE_THRESHOLD: u64 = 4 << 20;
+
+/// Sanitizes a string for BigQuery job labels (lowercase ASCII letters, digits, `-`, `_`, max 63 chars).
+pub fn label_value(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(63)
+        .collect()
+}
+
+/// Standard BigQuery job labels attached to every `bqx` job for cost & job discovery.
+pub fn job_labels(slice: bool) -> Value {
+    let mut m = json!({
+        "client": "bqx",
+        "app": "bqx",
+        "app_version": label_value(env!("CARGO_PKG_VERSION")),
+    });
+    if slice {
+        m["bqx"] = "slice".into();
+    }
+    m
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LineageView {
+    pub table: String,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LineageQuery {
+    pub runs: usize,
+    pub bytes_billed: u64,
+    pub sample_sql: String,
+    pub users: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct TableLineage {
+    pub table: String,
+    pub kind: String,
+    pub upstream_tables: Vec<String>,
+    pub downstream_views: Vec<LineageView>,
+    pub frequent_queries: Vec<LineageQuery>,
+}
 
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     auth: Arc<Auth>,
+    base: String,
+    upload_base: String,
+    resumable_threshold: u64,
 }
 
 /// Anything whose rows can be paged for free.
@@ -104,14 +160,35 @@ impl Client {
             .pool_idle_timeout(Duration::from_secs(120))
             .http2_adaptive_window(true)
             .build()?;
-        Ok(Self { auth: Arc::new(Auth::new(http.clone())), http })
+        Ok(Self {
+            auth: Arc::new(Auth::new(http.clone())),
+            http,
+            base: BASE.into(),
+            upload_base: UPLOAD_BASE.into(),
+            resumable_threshold: RESUMABLE_THRESHOLD,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_mock(base: &str, tokens: Vec<&str>, resumable_threshold: u64) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        Self {
+            auth: Arc::new(Auth::mock(http.clone(), tokens)),
+            http,
+            base: format!("{base}/bigquery/v2"),
+            upload_base: format!("{base}/upload/bigquery/v2"),
+            resumable_threshold,
+        }
     }
 
     async fn call(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>) -> Result<bytes::Bytes> {
         let mut attempt = 0;
         loop {
             let token = self.auth.token().await?;
-            let mut rq = self.http.request(method.clone(), format!("{BASE}/{path}")).bearer_auth(token).query(query);
+            let mut rq = self.http.request(method.clone(), format!("{}/{path}", self.base)).bearer_auth(token).query(query);
             if let Some(b) = body {
                 rq = rq.json(b);
             }
@@ -242,7 +319,7 @@ impl Client {
             query["parameterMode"] = "NAMED".into();
             query["queryParameters"] = params_json(&o.params);
         }
-        let mut body = json!({"configuration": {"dryRun": true, "query": query}});
+        let mut body = json!({"configuration": {"dryRun": true, "query": query, "labels": job_labels(o.slice)}});
         if let Some(l) = &o.location {
             body["jobReference"] = json!({"projectId": project, "location": l});
         }
@@ -270,11 +347,8 @@ impl Client {
     pub async fn start(&self, project: &str, sql: &str, o: &RunOpts, page: u64) -> Result<Started> {
         let mut body = json!({
             "query": sql, "useLegacySql": false, "maxResults": page, "timeoutMs": 800,
-            "requestId": request_id(), "formatOptions": {"useInt64Timestamp": true}, "labels": {"client": "bqx"},
+            "requestId": request_id(), "formatOptions": {"useInt64Timestamp": true}, "labels": job_labels(o.slice),
         });
-        if o.slice {
-            body["labels"]["bqx"] = "slice".into();
-        }
         if !o.params.is_empty() {
             body["parameterMode"] = "NAMED".into();
             body["queryParameters"] = params_json(&o.params);
@@ -425,7 +499,7 @@ impl Client {
         let mut body = json!({
             "configuration": {
                 "query": query,
-                "labels": {"client": "bqx"},
+                "labels": job_labels(o.slice),
             }
         });
         if let Some(l) = &o.location {
@@ -446,8 +520,9 @@ impl Client {
         Ok(job)
     }
 
-    /// Loads a local Parquet, CSV, TSV, or JSONL file into `dest` via BigQuery
-    /// multipart upload (`uploadType=multipart`) and waits for completion.
+    /// Loads a local Parquet, CSV, TSV, or JSONL file into `dest`.
+    /// Uses `uploadType=multipart` for files <= 4 MB and streaming `uploadType=resumable`
+    /// for larger files so big Parquet/CSV uploads never buffer completely in RAM.
     pub async fn load_file(
         &self,
         billing: &str,
@@ -458,7 +533,10 @@ impl Client {
         location: Option<&str>,
     ) -> Result<Job> {
         let (source_format, field_delim) = load_format_for(path)?;
-        let file_bytes = tokio::fs::read(path).await.with_context(|| format!("Could not read {}", path.display()))?;
+        let file_len = tokio::fs::metadata(path)
+            .await
+            .with_context(|| format!("Could not stat {}", path.display()))?
+            .len();
         let mut load_cfg = json!({
             "destinationTable": {
                 "projectId": dest.project,
@@ -483,41 +561,47 @@ impl Client {
         let mut meta = json!({
             "configuration": {
                 "load": load_cfg,
-                "labels": {"client": "bqx"},
+                "labels": job_labels(false),
             }
         });
         if let Some(l) = location {
             meta["jobReference"] = json!({"projectId": billing, "location": l});
         }
-        let boundary = format!("bqx_load_{}", request_id());
-        let body = build_multipart(&boundary, &meta, &file_bytes);
-        let url = format!("{UPLOAD_BASE}/projects/{}/jobs?uploadType=multipart", seg(billing));
 
-        let mut attempt = 0;
-        let v: Value = loop {
-            let token = self.auth.token().await?;
-            attempt += 1;
-            let resp = self
-                .http
-                .post(&url)
-                .bearer_auth(token)
-                .header(reqwest::header::CONTENT_TYPE, format!("multipart/related; boundary={boundary}"))
-                .body(body.clone())
-                .send()
-                .await
-                .map_err(|e| anyhow!("Upload error: {}", e.without_url()))?;
-            let status = resp.status();
-            let raw = resp.bytes().await?;
-            if status.is_success() {
-                break serde_json::from_slice(&raw)?;
+        let v: Value = if file_len > self.resumable_threshold {
+            self.load_resumable(billing, &meta, path, file_len).await?
+        } else {
+            let file_bytes = tokio::fs::read(path).await.with_context(|| format!("Could not read {}", path.display()))?;
+            let boundary = format!("bqx_load_{}", request_id());
+            let body = build_multipart(&boundary, &meta, &file_bytes);
+            let url = format!("{}/projects/{}/jobs?uploadType=multipart", self.upload_base, seg(billing));
+
+            let mut attempt = 0;
+            loop {
+                let token = self.auth.token().await?;
+                attempt += 1;
+                let resp = self
+                    .http
+                    .post(&url)
+                    .bearer_auth(token)
+                    .header(reqwest::header::CONTENT_TYPE, format!("multipart/related; boundary={boundary}"))
+                    .body(body.clone())
+                    .send()
+                    .await
+                    .map_err(|e| anyhow!("Upload error: {}", e.without_url()))?;
+                let status = resp.status();
+                let raw = resp.bytes().await?;
+                if status.is_success() {
+                    break serde_json::from_slice(&raw)?;
+                }
+                if status == StatusCode::UNAUTHORIZED && attempt == 1 {
+                    self.auth.invalidate().await;
+                    continue;
+                }
+                let err_v: Value = serde_json::from_slice(&raw).unwrap_or_default();
+                let msg = err_v["error"]["message"].as_str().map_or_else(|| format!("BigQuery load returned {status}"), Into::into);
+                return Err(anyhow!(msg));
             }
-            if status == StatusCode::UNAUTHORIZED && attempt == 1 {
-                self.auth.invalidate().await;
-                continue;
-            }
-            let err_v: Value = serde_json::from_slice(&raw).unwrap_or_default();
-            let msg = err_v["error"]["message"].as_str().map_or_else(|| format!("BigQuery load returned {status}"), Into::into);
-            return Err(anyhow!(msg));
         };
 
         let mut job = Job::from_api(&v);
@@ -532,6 +616,149 @@ impl Client {
             return Err(anyhow!("{e}"));
         }
         Ok(job)
+    }
+
+    async fn load_resumable(&self, billing: &str, meta: &Value, path: &std::path::Path, file_len: u64) -> Result<Value> {
+        let init_url = format!("{}/projects/{}/jobs?uploadType=resumable", self.upload_base, seg(billing));
+        let mut attempt = 0;
+        let session_uri = loop {
+            let token = self.auth.token().await?;
+            attempt += 1;
+            let resp = self
+                .http
+                .post(&init_url)
+                .bearer_auth(token)
+                .header("X-Upload-Content-Type", "application/octet-stream")
+                .header("X-Upload-Content-Length", file_len.to_string())
+                .json(meta)
+                .send()
+                .await
+                .map_err(|e| anyhow!("Resumable upload init failed: {}", e.without_url()))?;
+            let status = resp.status();
+            if status.is_success() {
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from)
+                    .ok_or_else(|| anyhow!("BigQuery resumable upload did not return a Location header"))?;
+                break loc;
+            }
+            if status == StatusCode::UNAUTHORIZED && attempt == 1 {
+                self.auth.invalidate().await;
+                continue;
+            }
+            let raw = resp.bytes().await?;
+            let err_v: Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let msg = err_v["error"]["message"].as_str().map_or_else(|| format!("BigQuery resumable init returned {status}"), Into::into);
+            return Err(anyhow!(msg));
+        };
+
+        let file = tokio::fs::File::open(path).await.with_context(|| format!("Could not open {}", path.display()))?;
+        let resp = self
+            .http
+            .put(&session_uri)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(reqwest::header::CONTENT_LENGTH, file_len.to_string())
+            .body(reqwest::Body::from(file))
+            .send()
+            .await
+            .map_err(|e| anyhow!("Resumable upload stream failed: {}", e.without_url()))?;
+        let status = resp.status();
+        let raw = resp.bytes().await?;
+        if !status.is_success() {
+            let err_v: Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let msg = err_v["error"]["message"].as_str().map_or_else(|| format!("BigQuery resumable PUT returned {status}"), Into::into);
+            return Err(anyhow!(msg));
+        }
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    /// Computes upstream tables (for views), downstream views in the same dataset,
+    /// and frequent recent queries reading `tr` (using free `jobs_since` metadata).
+    pub async fn table_lineage(&self, billing: &str, tr: &TableRef, days: u64) -> Result<TableLineage> {
+        let info = self.table(tr).await?;
+        let mut upstream_tables = vec![];
+        if let Some(vsql) = &info.view_sql {
+            let toks = crate::sql::lex(vsql);
+            let refs = crate::sql::scope::Ctx::new(vsql, &toks, (0, vsql.len()), &tr.project).tables();
+            for r in refs {
+                let full = r.full();
+                if full != tr.full() && !upstream_tables.contains(&full) {
+                    upstream_tables.push(full);
+                }
+            }
+        }
+
+        // Downstream views in the same dataset referencing this table.
+        let mut downstream_views = vec![];
+        if let Ok(items) = self.tables(&tr.project, &tr.dataset).await {
+            let needle_full = tr.full().to_ascii_lowercase();
+            let needle_short = format!("{}.{}", tr.dataset, tr.table).to_ascii_lowercase();
+            let views: Vec<TableRef> = items
+                .into_iter()
+                .filter(|t| matches!(t.kind.as_str(), "VIEW" | "MATERIALIZED_VIEW") && !t.id.eq_ignore_ascii_case(&tr.table))
+                .take(40)
+                .map(|t| TableRef::new(&tr.project, &tr.dataset, &t.id))
+                .collect();
+            for vr in views {
+                if let Ok(vi) = self.table(&vr).await
+                    && let Some(vsql) = &vi.view_sql
+                {
+                    let lo = vsql.to_ascii_lowercase();
+                    if lo.contains(&needle_full) || lo.contains(&needle_short) {
+                        downstream_views.push(LineageView {
+                            table: vr.full(),
+                            snippet: crate::util::one_line(vsql, 120),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Frequent queries reading this table from free recent `jobs_since` history.
+        let since = crate::util::now_ms().saturating_sub((days.max(1) as i64) * 86_400_000);
+        let mut by_shape: std::collections::HashMap<u64, LineageQuery> = std::collections::HashMap::new();
+        let mut page = None;
+        for _ in 0..4 {
+            let Ok((jobs, next)) = self.jobs_since(billing, true, page, 500, since).await else { break };
+            for j in jobs {
+                if j.slice || j.sql.trim().is_empty() {
+                    continue;
+                }
+                let matches = j.tables.iter().any(|t| t.full().eq_ignore_ascii_case(&tr.full()));
+                if !matches {
+                    continue;
+                }
+                let shape = crate::sql::shape(&j.sql);
+                let e = by_shape.entry(shape).or_insert_with(|| LineageQuery {
+                    runs: 0,
+                    bytes_billed: 0,
+                    sample_sql: crate::util::one_line(crate::sql::skip_comments(&j.sql), 120),
+                    users: vec![],
+                });
+                e.runs += 1;
+                e.bytes_billed += j.billed.max(0) as u64;
+                if !j.user.is_empty() && !e.users.contains(&j.user) {
+                    e.users.push(j.user);
+                }
+            }
+            page = next;
+            if page.is_none() {
+                break;
+            }
+        }
+        let mut frequent_queries: Vec<LineageQuery> = by_shape.into_values().collect();
+        frequent_queries.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| b.bytes_billed.cmp(&a.bytes_billed)));
+        frequent_queries.truncate(15);
+
+        Ok(TableLineage {
+            table: tr.full(),
+            kind: info.kind,
+            upstream_tables,
+            downstream_views,
+            frequent_queries,
+        })
     }
 
     /// Streams rows of `table` via the BigQuery Storage Read API (Arrow IPC over gRPC).
@@ -615,9 +842,75 @@ pub fn build_multipart(boundary: &str, meta: &Value, payload: &[u8]) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Minimal HTTP/1.1 mock server capturing `(method_path, headers, body)` per request.
+    async fn spawn_mock(
+        handler: impl Fn(usize, &str, &str, &str) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen_bg = seen.clone();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let k = sock.read(&mut tmp).await.unwrap_or(0);
+                    if k == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..k]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_s = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_s.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(he) = header_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..he]).to_string();
+                let req_line = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&buf[he..he + content_len]).to_string();
+                seen_bg.lock().unwrap().push((req_line.clone(), head.clone(), body.clone()));
+                let (code, extra_hdrs, resp_body) = handler(n, &req_line, &head, &body);
+                n += 1;
+                let mut resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    resp_body.len()
+                );
+                for (k, v) in extra_hdrs {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(&resp_body);
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
 
     #[test]
-    fn detects_load_formats_and_builds_multipart() {
+    fn detects_load_formats_builds_multipart_and_sanitizes_labels() {
         assert_eq!(load_format_for(std::path::Path::new("a.parquet")).unwrap(), ("PARQUET", None));
         assert_eq!(load_format_for(std::path::Path::new("a.jsonl")).unwrap(), ("NEWLINE_DELIMITED_JSON", None));
         assert_eq!(load_format_for(std::path::Path::new("a.csv")).unwrap(), ("CSV", None));
@@ -627,5 +920,82 @@ mod tests {
         let body = build_multipart("bnd", &json!({"a": 1}), b"hello");
         let s = String::from_utf8(body).unwrap();
         assert!(s.starts_with("--bnd\r\nContent-Type: application/json") && s.contains("hello\r\n--bnd--\r\n"));
+
+        let labels = job_labels(false);
+        assert_eq!(labels["client"], "bqx");
+        assert_eq!(labels["app"], "bqx");
+        assert_eq!(labels["app_version"], label_value(env!("CARGO_PKG_VERSION")));
+        assert!(labels["app_version"].as_str().unwrap().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'));
+    }
+
+    #[tokio::test]
+    async fn mock_http_start_sends_labels_and_retries_401_and_503() {
+        let (base, seen) = spawn_mock(|n, _req, _hdr, _body| match n {
+            0 => (401, vec![], r#"{"error":{"message":"expired"}}"#.into()),
+            1 => (503, vec![], r#"{"error":{"message":"backendError","errors":[{"reason":"backendError"}]}}"#.into()),
+            _ => (
+                200,
+                vec![],
+                r#"{"jobComplete":true,"jobReference":{"projectId":"p","jobId":"j1","location":"US"},"schema":{"fields":[{"name":"x","type":"INT64"}]},"rows":[{"f":[{"v":"42"}]}],"totalRows":"1"}"#.into(),
+            ),
+        })
+        .await;
+
+        let bq = Client::with_mock(&base, vec!["tok1", "tok2"], RESUMABLE_THRESHOLD);
+        let started = bq
+            .start("p", "SELECT 42 AS x", &RunOpts { no_cache: true, ..Default::default() }, 10)
+            .await
+            .unwrap();
+        assert_eq!(started.job.id, "j1");
+        assert_eq!(started.first.unwrap().frame.text(0, 0), "42");
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "expected 401 -> 503 -> 200");
+        assert!(reqs[0].1.contains("Bearer tok1"));
+        assert!(reqs[1].1.contains("Bearer tok2"));
+        let sent: Value = serde_json::from_str(&reqs[2].2).unwrap();
+        assert_eq!(sent["labels"]["client"], "bqx");
+        assert_eq!(sent["labels"]["app"], "bqx");
+        assert_eq!(sent["labels"]["app_version"], label_value(env!("CARGO_PKG_VERSION")));
+        assert_eq!(sent["useQueryCache"], false);
+    }
+
+    #[tokio::test]
+    async fn mock_http_load_exercises_both_multipart_and_resumable_streaming() {
+        let base_holder: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
+        let base_in = base_holder.clone();
+        let (base, seen) = spawn_mock(move |_n, req, _hdr, _body| {
+            if req.contains("uploadType=resumable") {
+                let b = base_in.lock().unwrap().clone();
+                (200, vec![("Location", format!("{b}/resumable/session-1"))], "{}".into())
+            } else if req.starts_with("PUT /resumable/session-1") {
+                (200, vec![], r#"{"jobReference":{"projectId":"p","jobId":"j_res","location":"US"},"status":{"state":"DONE"}}"#.into())
+            } else {
+                (200, vec![], r#"{"jobReference":{"projectId":"p","jobId":"j_mp","location":"US"},"status":{"state":"DONE"}}"#.into())
+            }
+        })
+        .await;
+        *base_holder.lock().unwrap() = base.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.csv");
+        std::fs::write(&small, "a,b\n1,2\n").unwrap();
+        let big = dir.path().join("big.csv");
+        std::fs::write(&big, "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n").unwrap();
+
+        // Threshold = 16 bytes -> `small.csv` (8B) uses multipart, `big.csv` (26B) uses resumable!
+        let bq = Client::with_mock(&base, vec!["tok"], 16);
+        let dest = TableRef::new("p", "ds", "tbl");
+
+        let j1 = bq.load_file("p", &dest, &small, WriteDisposition::Truncate, Some(1), Some("US")).await.unwrap();
+        assert_eq!(j1.id.id, "j_mp");
+
+        let j2 = bq.load_file("p", &dest, &big, WriteDisposition::Append, Some(1), Some("US")).await.unwrap();
+        assert_eq!(j2.id.id, "j_res");
+
+        let reqs = seen.lock().unwrap();
+        assert!(reqs.iter().any(|(r, _, b)| r.contains("uploadType=multipart") && b.contains("app_version")));
+        assert!(reqs.iter().any(|(r, h, b)| r.contains("uploadType=resumable") && h.contains("x-upload-content-length") && b.contains("app_version")));
+        assert!(reqs.iter().any(|(r, _, b)| r.starts_with("PUT /resumable/session-1") && b == "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n"));
     }
 }

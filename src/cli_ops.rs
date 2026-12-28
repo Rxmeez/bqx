@@ -915,6 +915,269 @@ pub fn run_context(init: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+// ---- `bqx lineage` (Table Upstream/Downstream Dependencies) ------------
+
+pub fn run_lineage(cfg: &Config, table: &str, project: Option<String>, days: u64, as_json: bool) -> Result<()> {
+    let proj = resolve_project(project, cfg)?;
+    let tr = parse_table_ref(table, Some(&proj))?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let lin = bq.table_lineage(&proj, &tr, days).await?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "lineage": lin}))?);
+        } else {
+            println!("Lineage for {} ({})\n", lin.table, lin.kind);
+            if !lin.upstream_tables.is_empty() {
+                println!("UPSTREAM TABLES ({}):", lin.upstream_tables.len());
+                for u in &lin.upstream_tables {
+                    println!("  ← {u}");
+                }
+                println!();
+            }
+            println!("DOWNSTREAM VIEWS IN DATASET ({}):", lin.downstream_views.len());
+            if lin.downstream_views.is_empty() {
+                println!("  (none found)");
+            } else {
+                for v in &lin.downstream_views {
+                    println!("  → {}", v.table);
+                }
+            }
+            println!("\nFREQUENT QUERIES (LAST {days}d · {}):", lin.frequent_queries.len());
+            if lin.frequent_queries.is_empty() {
+                println!("  (none found)");
+            } else {
+                for q in &lin.frequent_queries {
+                    println!("  {:>3}×  {:>9}  {}", q.runs, util::bytes(q.bytes_billed), util::fit(&q.sample_sql, 80));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx dashboard snapshot` (Headless Execution + Alert Checks) ------
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_dashboard_snapshot(
+    cfg: &Config,
+    path: &Path,
+    project: Option<String>,
+    max_usd: Option<f64>,
+    yes: bool,
+    check_alerts: bool,
+    as_json: bool,
+) -> Result<()> {
+    let def = crate::dashboard::load(path)?;
+    let proj = project
+        .or_else(|| (!def.project.is_empty()).then(|| def.project.clone()))
+        .or_else(|| cfg.project.clone())
+        .or_else(crate::bq::auth::gcloud_project)
+        .filter(|p| !p.is_empty())
+        .context("No Google Cloud project set in dashboard TOML, --project, or config")?;
+    let limit = max_usd.unwrap_or(cfg.confirm_above_usd);
+
+    let def_run = def.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    let (frames, alerts, total_bytes, errors) = rt.block_on(async move {
+        let def = def_run;
+        let bq = Client::new()?;
+        let today = chrono::Utc::now().date_naive();
+        let loc = cfg.location.clone();
+        // 1. Dry-run all widgets first for cost guard.
+        let mut est_bytes = 0u64;
+        let mut unknown = false;
+        for w in &def.widgets {
+            if w.sql.trim().is_empty() {
+                continue;
+            }
+            let params = crate::dashboard::bind_params(&w.sql, &def.date_range, &def.filters, today);
+            let opts = RunOpts { params, location: loc.clone(), max_bytes: None, slice: false, no_cache: false };
+            let dry = bq.dry_run(&proj, &w.sql, &opts).await?;
+            est_bytes += dry.bytes;
+            unknown |= dry.unknown;
+        }
+        let est_usd = util::cost(est_bytes, cfg.usd_per_tib);
+        let hard_block = max_usd.is_some() && (unknown || est_usd > limit);
+        let soft_block = !yes && (unknown || est_usd > limit);
+        if hard_block || soft_block {
+            bail!(
+                "Dashboard snapshot scans {} (~{}), above limit ({}). Pass --max-usd or --yes",
+                util::bytes(est_bytes),
+                util::usd(est_usd),
+                util::usd(limit)
+            );
+        }
+
+        // 2. Run widgets and evaluate optional alert thresholds.
+        let mut frames = Vec::with_capacity(def.widgets.len());
+        let mut alerts = vec![];
+        let mut errors = vec![];
+        for w in &def.widgets {
+            if w.sql.trim().is_empty() {
+                frames.push(None);
+                continue;
+            }
+            let params = crate::dashboard::bind_params(&w.sql, &def.date_range, &def.filters, today);
+            let opts = RunOpts {
+                params,
+                location: loc.clone(),
+                max_bytes: (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64),
+                slice: false,
+                no_cache: false,
+            };
+            let run_res = async {
+                let s = bq.start(&proj, &w.sql, &opts, 2_000).await?;
+                match s.first {
+                    Some(p) => anyhow::Ok(p.frame),
+                    None => Ok(bq.wait(&s.job, 2_000).await?.frame),
+                }
+            }
+            .await;
+            match run_res {
+                Ok(frame) => {
+                    if let Some(msg) = crate::dashboard::evaluate_alert(w, &frame) {
+                        alerts.push(json!({"id": w.id, "title": w.title, "reason": msg}));
+                    }
+                    frames.push(Some(frame));
+                }
+                Err(e) => {
+                    errors.push(json!({"id": w.id, "title": w.title, "error": e.to_string()}));
+                    frames.push(None);
+                }
+            }
+        }
+        anyhow::Ok((frames, alerts, est_bytes, errors))
+    })?;
+
+    let refs: Vec<Option<&crate::grid::frame::Frame>> = frames.iter().map(|f| f.as_ref()).collect();
+    let md = crate::dashboard::snapshot_markdown(&def, &refs);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": errors.is_empty() && (!check_alerts || alerts.is_empty()),
+                "name": def.name,
+                "path": path,
+                "total_bytes": total_bytes,
+                "estimated_usd": util::cost(total_bytes, cfg.usd_per_tib),
+                "alerts": alerts,
+                "errors": errors,
+                "markdown": md,
+            }))?
+        );
+    } else {
+        print!("{md}");
+        if !alerts.is_empty() {
+            eprintln!("\nALERTS TRIGGERED ({}):", alerts.len());
+            for a in &alerts {
+                eprintln!("  ! {}: {}", a["title"].as_str().unwrap_or(""), a["reason"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{} widget(s) failed during snapshot", errors.len());
+    }
+    if check_alerts && !alerts.is_empty() {
+        bail!("{} dashboard alert(s) breached threshold", alerts.len());
+    }
+    Ok(())
+}
+
+// ---- Per-Subcommand Help & Shell Completions ---------------------------
+
+pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "query" => "Usage: bqx query -e \"SELECT ...\" [file.sql] [options]\n\n  --dest=<table>       materialize output into a BigQuery table\n  --replace/--append   destination write mode (default: create new)\n  --no-cache           disable BigQuery's 24h query result cache\n  --max-usd=<n>        hard cost guard in USD\n  --limit=<n>          cap returned rows\n  --profile            include column statistics (nulls, distinct, min/max, top values)\n  --format=<fmt>       csv | tsv | jsonl | json | parquet\n  -o, --output=<path>  write output to a file\n  --param=<k[:T]=v>    named query parameter (repeatable)\n  --json               structured JSON envelope",
+        "dry-run" => "Usage: bqx dry-run -e \"SELECT ...\" [file.sql] [options]\n\n  --audit              flag unfiltered partitions, SELECT *, unbounded scans, and cost risks\n  --max-usd=<n>        cost limit to check against\n  --param=<k[:T]=v>    named query parameter (repeatable)\n  --json               structured JSON output",
+        "diff" => "Usage: bqx diff <a.sql|tableA> <b.sql|tableB> [options]\n\n  --by=col1,col2       dimension key columns to match rows by\n  --max-usd=<n>        hard cost guard in USD\n  -n, --limit=<n>      max diff rows to return (default: 100)\n  --sql-only           print generated BigQuery comparison SQL and exit\n  --fail-on-diff       exit non-zero if any rows differ (CI regression mode)\n  -y, --yes            allow diff query above confirm_above_usd\n  --json               structured JSON diff summary & rows",
+        "ls" => "Usage: bqx ls [project | project.dataset] [options]\n\n  -j, --jobs           list recent BigQuery jobs instead of datasets/tables\n  -a, --all            include all users' jobs\n  --status=<st>        filter jobs: running | failed | done\n  -n, --limit=<n>      max items (default: 100)\n  --json               structured JSON output",
+        "head" => "Usage: bqx head <table> [options]\n\n  -n, --limit=<n>      number of free preview rows (default: 20)\n  --start-row=<n>      0-based starting row offset\n  --format=<fmt>       csv | tsv | jsonl | json\n  --json               structured JSON output",
+        "show" => "Usage: bqx show <table | dataset | --job <job_id>> [options]\n\n  --job=<id>           inspect job SQL, stages, slot_ms, child jobs, and destination\n  --ddl / --view-sql   print only the view SQL definition\n  --location=<loc>     job location (default: US or config.location)\n  --json               structured JSON output",
+        "schema" => "Usage: bqx schema <table> [--sample=5] [--project=<id>] [--json]",
+        "search" => "Usage: bqx search <term> [--project=<id>] [-n 20] [--json]",
+        "profile" => "Usage: bqx profile <table> [--sample=500] [--project=<id>] [--json]",
+        "lineage" => "Usage: bqx lineage <table> [--days=14] [--project=<id>] [--json]",
+        "spend" => "Usage: bqx spend [--days=7] [--by=shape|user|table] [--all] [-n 20] [--json]",
+        "load" => "Usage: bqx load <local.parquet|csv|tsv|jsonl> <table> [options]\n\n  --replace / --append / --create   write disposition (default: create new)\n  --skip-rows=<n>                   header rows to skip for CSV/TSV\n  --location=<loc>                  job location\n  --json                            structured JSON output\n\nFiles <= 4 MB use multipart upload; larger files stream via resumable upload.",
+        "dashboard" => "Usage: bqx dashboard <validate|snapshot|list|open> [board.toml] [options]\n\n  validate <board.toml> [--max-usd=0.50] [--json]   $0 dry-run + chart column check\n  snapshot <board.toml> [--check] [--json]          run widgets, print Markdown/JSON, check warn_below/warn_above\n  list [--json]                                     list saved dashboards\n  open <board.toml>                                 open directly in the TUI",
+        "context" => "Usage: bqx context [init] [--json]\n\n  init    scaffold .bqx/context.md in the current directory",
+        "skill" => "Usage: bqx skill [install [--target=claude|codex|agents|--dir=<path>]]",
+        "completions" => "Usage: bqx completions <zsh|bash|fish>",
+        "cancel" => "Usage: bqx cancel <job_id> [--project=<id>] [--location=<loc>] [--json]",
+        "wait" => "Usage: bqx wait <job_id> [--project=<id>] [--location=<loc>] [--json]",
+        _ => return None,
+    })
+}
+
+pub fn run_completions(shell: &str) -> Result<()> {
+    let subs = "query dry-run diff ls head show schema search profile lineage spend load cancel wait dashboard context skill completions update";
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "zsh" => print!(
+            r#"#compdef bqx
+_bqx() {{
+  local -a commands
+  commands=(
+    'query:Run cost-guarded SQL query'
+    'dry-run:Free dry-run cost estimate and audit'
+    'diff:Server-side SQL or table regression diff'
+    'ls:List projects, datasets, tables, or jobs'
+    'head:Free table preview rows'
+    'show:Inspect table, dataset, view DDL, or job'
+    'schema:Show table schema and free sample rows'
+    'search:Fuzzy search cached tables and columns'
+    'profile:Profile table columns for free'
+    'lineage:Show upstream tables, downstream views, and frequent queries'
+    'spend:FinOps spend grouped by query shape, user, or table'
+    'load:Upload local Parquet/CSV/TSV/JSONL into BigQuery'
+    'cancel:Cancel a running BigQuery job'
+    'wait:Wait for a BigQuery job to finish'
+    'dashboard:Validate, snapshot, list, or open mini-dashboards'
+    'context:Show or init .bqx/context.md team grounding'
+    'skill:Print or install agent SKILL.md'
+    'completions:Generate shell completions'
+    'update:Download latest pre-built bqx release'
+  )
+  _arguments -C \
+    '(-p --project)'{{-p,--project}}'[GCP billing project]:project:' \
+    '--json[Structured JSON output]' \
+    '--max-usd[Hard cost limit in USD]:usd:' \
+    '--location[BigQuery location]:location:' \
+    '1: :->cmds' \
+    '*::arg:->args'
+  case "$state" in
+    cmds) _describe -t commands 'bqx command' commands ;;
+    args) _files ;;
+  esac
+}}
+compdef _bqx bqx
+"#
+        ),
+        "bash" => print!(
+            r#"_bqx_completions() {{
+  local cur="${{COMP_WORDS[COMP_CWORD]}}"
+  if [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "{subs} --help --version --config" -- "$cur") )
+  else
+    COMPREPLY=( $(compgen -W "--project --json --max-usd --limit --format --audit --by --dest --replace --append --no-cache --profile --check --help" -- "$cur") )
+  fi
+}}
+complete -F _bqx_completions bqx
+"#
+        ),
+        "fish" => {
+            for s in subs.split_whitespace() {
+                println!("complete -c bqx -n '__fish_use_subcommand' -a '{s}'");
+            }
+            for f in ["project", "json", "max-usd", "limit", "format", "audit", "by", "dest", "replace", "append", "no-cache", "profile", "check", "help"] {
+                println!("complete -c bqx -l '{f}'");
+            }
+        }
+        other => bail!("Unsupported shell '{other}'. Use zsh, bash, or fish"),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

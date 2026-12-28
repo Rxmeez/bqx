@@ -17,7 +17,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     }
     put_right(b, x, r.right() - 1, r.y, &tr.project, t.s(t.faint));
     let mut x = r.x + 2;
-    for (i, (p, n)) in [(TablePage::Schema, "Schema"), (TablePage::Preview, "Preview"), (TablePage::Details, "Details")].into_iter().enumerate() {
+    for (i, (p, n)) in [(TablePage::Schema, "Schema"), (TablePage::Preview, "Preview"), (TablePage::Details, "Details"), (TablePage::Lineage, "Lineage")].into_iter().enumerate() {
         let on = p == page;
         let l = format!(" {} {n} ", i + 1);
         let st = if on { t.bold(t.bg).bg(t.accent) } else { t.s(t.dim).bg(t.raised) };
@@ -67,7 +67,74 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     };
     match page {
         TablePage::Schema => schema(b, body, app, &t, &i),
+        TablePage::Lineage => lineage(b, body, app, &t),
         _ => details(b, body, app, &t, &i),
+    }
+}
+
+fn lineage(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
+    let TabKind::Table(tab) = &app.tab().kind else { return };
+    if tab.lineage_loading {
+        put(b, r.x + 2, r.y, r.width.saturating_sub(4), &format!("{} scanning views & last 14d jobs for lineage…", spin()), t.s(t.accent));
+        return;
+    }
+    let Some(res) = &tab.lineage else {
+        put(b, r.x + 2, r.y, r.width.saturating_sub(4), "Press 4 to load lineage", t.s(t.dim));
+        return;
+    };
+    let lin = match res {
+        Ok(l) => l,
+        Err(e) => {
+            put(b, r.x + 2, r.y, r.width.saturating_sub(4), &util::fit(e, r.width.saturating_sub(4) as usize), t.s(t.bad));
+            return;
+        }
+    };
+    let (x, w) = (r.x + 2, r.width.saturating_sub(4));
+    let mut y = r.y;
+    if !lin.upstream_tables.is_empty() && y < r.bottom() {
+        put(b, x, y, w, &format!("UPSTREAM TABLES ({})", lin.upstream_tables.len()), t.bold(t.accent2));
+        y += 1;
+        for u in lin.upstream_tables.iter().take(6) {
+            if y >= r.bottom() {
+                break;
+            }
+            put(b, x + 2, y, w.saturating_sub(2), &util::fit(u, w.saturating_sub(2) as usize), t.s(t.text));
+            y += 1;
+        }
+        y += 1;
+    }
+    if y < r.bottom() {
+        put(b, x, y, w, &format!("DOWNSTREAM VIEWS IN DATASET ({})", lin.downstream_views.len()), t.bold(t.accent));
+        y += 1;
+        if lin.downstream_views.is_empty() && y < r.bottom() {
+            put(b, x + 2, y, w.saturating_sub(2), "None found in this dataset", t.s(t.faint));
+            y += 1;
+        } else {
+            for v in lin.downstream_views.iter().take(8) {
+                if y >= r.bottom() {
+                    break;
+                }
+                put(b, x + 2, y, w.saturating_sub(2), &util::fit(&v.table, w.saturating_sub(2) as usize), t.s(t.text));
+                y += 1;
+            }
+        }
+        y += 1;
+    }
+    if y < r.bottom() {
+        put(b, x, y, w, &format!("FREQUENT QUERIES (LAST 14D · {})", lin.frequent_queries.len()), t.bold(t.warn));
+        y += 1;
+        if lin.frequent_queries.is_empty() && y < r.bottom() {
+            put(b, x + 2, y, w.saturating_sub(2), "No recent jobs found referencing this table", t.s(t.faint));
+        } else {
+            for q in &lin.frequent_queries {
+                if y >= r.bottom() {
+                    break;
+                }
+                let line = format!("{:>3}×  {:>8}  {}", q.runs, util::bytes(q.bytes_billed), q.sample_sql);
+                put(b, x + 2, y, w.saturating_sub(2), &util::fit(&line, w.saturating_sub(2) as usize), t.s(t.text));
+                y += 1;
+            }
+        }
     }
 }
 

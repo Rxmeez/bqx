@@ -296,8 +296,9 @@ fn draw_card(
     hits: &mut Vec<(Rect, Hit)>,
 ) {
     fill(b, r, t.panel);
+    let alert_msg = run.frame.as_deref().and_then(|f| dashboard::evaluate_alert(def, f));
     // Top accent edge marks the focused card clearly without heavy box borders.
-    let top_col = if focused { t.accent } else if run.stale { t.warn } else { t.border };
+    let top_col = if alert_msg.is_some() { t.bad } else if focused { t.accent } else if run.stale { t.warn } else { t.border };
     for x in r.x..r.right() {
         put(b, x, r.y, 1, "▔", t.s(top_col).bg(t.panel));
     }
@@ -330,6 +331,8 @@ fn draw_card(
         (format!("{} running", spin()), t.accent)
     } else if run.error.is_some() {
         ("error".into(), t.bad)
+    } else if let Some(msg) = &alert_msg {
+        (format!("! {msg}"), t.bad)
     } else if run.stale {
         ("stale".into(), t.warn)
     } else if let Some(f) = &run.frame {

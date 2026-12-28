@@ -127,6 +127,7 @@ impl App {
             counting: None,
             took: 142,
             bill: None,
+            source_file: None,
         };
         let dry = DryRun {
             bytes: 4_404_019,

@@ -8,14 +8,16 @@ use crate::grid::remote::Remote;
 use crate::util;
 use ratatui::crossterm::event::{KeyCode as K, KeyEvent};
 
-/// Dialog state for materializing results into a destination table.
+/// Dialog state for materializing results (or uploading a local file) into a BigQuery table.
 pub struct SaveTable {
     pub key: u64,
     pub dest: Input,
     pub disp: WriteDisposition,
-    /// SQL that will be materialized into `dest`.
+    /// SQL that will be materialized into `dest` (empty when uploading a local file).
     pub sql: String,
-    /// Dry-run bytes for `sql`, or an error.
+    /// Local `.parquet`/`.csv`/`.tsv`/`.jsonl` file being uploaded directly via `load_file`.
+    pub source_file: Option<std::path::PathBuf>,
+    /// Dry-run bytes for `sql` (or `Ok(0)` for free local loads), or an error.
     pub price: Option<Result<u64, String>>,
     /// Second Enter required when cost exceeds limit or write disposition overwrites.
     pub armed: bool,
@@ -40,10 +42,35 @@ impl App {
         let default_ds = self.cat.datasets.get(&project).and_then(|v| v.first()).map_or("dataset", |d| d.id.as_str()).to_string();
         let stem: String = self.tabs[self.active]
             .title
+            .split('.')
+            .next()
+            .unwrap_or("table")
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
             .collect();
-        let suggested = format!("{default_ds}.{stem}_out");
+        let suggested = format!("{default_ds}.{stem}");
+
+        // Direct TUI upload for local `.parquet`/`.csv`/`.tsv`/`.jsonl` files!
+        if let TabKind::File(g) = &self.tabs[self.active].kind
+            && let Some(path) = g.source_file.clone()
+        {
+            if let Err(e) = crate::bq::client::load_format_for(&path) {
+                return self.toast(Tone::Bad, e.to_string());
+            }
+            let key = self.id();
+            self.overlay = Some(Overlay::SaveTable(Box::new(SaveTable {
+                key,
+                dest: Input::new(suggested),
+                disp: WriteDisposition::Empty,
+                sql: String::new(),
+                source_file: Some(path),
+                price: Some(Ok(0)),
+                armed: false,
+                note: None,
+            })));
+            return;
+        }
+        let suggested = format!("{suggested}_out");
 
         let q_sql = match &self.tabs[self.active].kind {
             TabKind::Query(q) if !q.sql.trim().is_empty() => Some(q.sql.clone()),
@@ -79,6 +106,7 @@ impl App {
             dest: Input::new(suggested),
             disp: WriteDisposition::Empty,
             sql: base_sql.clone().unwrap_or_default(),
+            source_file: None,
             price: None,
             armed: false,
             note: None,
@@ -183,7 +211,16 @@ impl App {
                     self.overlay = Some(Overlay::SaveTable(s));
                     return;
                 }
-                let (bq, billing, sql, disp) = (self.bq.clone(), self.bill_to(), s.sql, s.disp);
+                let (bq, billing, sql, disp, source_file) = (self.bq.clone(), self.bill_to(), s.sql, s.disp, s.source_file);
+                if let Some(path) = source_file {
+                    let loc = self.cfg.location.clone();
+                    self.toast(Tone::Info, format!("Uploading {} → {}…", path.file_name().unwrap_or_default().to_string_lossy(), dest.full()));
+                    self.spawn(|tx| async move {
+                        let res = bq.load_file(&billing, &dest, &path, disp, None, loc.as_deref()).await;
+                        _ = tx.send(Msg::Materialized { dest, res });
+                    });
+                    return;
+                }
                 let params = self.q().map(|q| q.param_list()).unwrap_or_default();
                 let o = self.opts(params);
                 self.toast(Tone::Info, format!("Writing to {}…", dest.full()));

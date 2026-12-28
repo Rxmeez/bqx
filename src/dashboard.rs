@@ -129,6 +129,11 @@ pub struct WidgetDef {
     pub width: CardWidth,
     pub sql: String,
     pub chart: Option<ChartCfg>,
+    /// Optional KPI alert thresholds: highlight in TUI and fail `bqx dashboard snapshot --check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_below: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_above: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -368,6 +373,35 @@ pub fn extract_kpi(f: &Frame) -> KpiSummary {
     KpiSummary { value, delta, spark: vals, subtitle: f.fields[y].name.clone() }
 }
 
+/// Extracts the primary numeric KPI value from `frame` (last row of first numeric column).
+pub fn extract_kpi_numeric(f: &Frame) -> Option<f64> {
+    if f.len == 0 || f.cols.is_empty() {
+        return None;
+    }
+    let c = f.fields.iter().position(|c| c.ty.numeric() && !c.repeated).unwrap_or(0);
+    (0..f.len).rev().find_map(|r| f.cols[c].num(r))
+}
+
+/// Evaluates `warn_below` / `warn_above` alert thresholds on `def` against `frame`.
+/// Returns `Some(reason)` when a threshold is breached.
+pub fn evaluate_alert(def: &WidgetDef, frame: &Frame) -> Option<String> {
+    if def.warn_below.is_none() && def.warn_above.is_none() {
+        return None;
+    }
+    let val = extract_kpi_numeric(frame)?;
+    if let Some(lo) = def.warn_below
+        && val < lo
+    {
+        return Some(format!("{val:.2} < warn_below {lo}"));
+    }
+    if let Some(hi) = def.warn_above
+        && val > hi
+    {
+        return Some(format!("{val:.2} > warn_above {hi}"));
+    }
+    None
+}
+
 const MD_SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// Renders a dashboard's current widget results into a crisp GitHub-Flavored
@@ -401,7 +435,12 @@ pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> Strin
                             .map(|&v| MD_SPARK[(((v - lo) / span) * 7.0).round().clamp(0.0, 7.0) as usize])
                             .collect()
                     };
-                    (k.value, d, sp)
+                    let alert = evaluate_alert(w, f);
+                    let val_s = match alert {
+                        Some(msg) => format!("⚠️ {} ({msg})", k.value),
+                        None => k.value,
+                    };
+                    (val_s, d, sp)
                 }
                 None => ("_not run_".into(), String::new(), String::new()),
             };
@@ -412,6 +451,11 @@ pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> Strin
 
     for (i, w) in def.widgets.iter().enumerate().filter(|(_, w)| w.kind != WidgetKind::Tile) {
         out.push_str(&format!("## {}\n", w.title));
+        if let Some(f) = frames.get(i).and_then(|x| *x)
+            && let Some(msg) = evaluate_alert(w, f)
+        {
+            out.push_str(&format!("> ⚠️ **Alert:** {msg}\n\n"));
+        }
         match frames.get(i).and_then(|x| *x) {
             Some(f) if !f.fields.is_empty() && f.len > 0 => {
                 let cols = f.fields.len().min(8);
@@ -531,12 +575,21 @@ mod tests {
                 width: CardWidth::Half,
                 sql: "select day, rev from t where day >= @start_date and region = @region".into(),
                 chart: Some(ChartCfg { bars: false, x: "day".into(), y: vec!["rev".into()], split: None, agg: "sum".into(), grain: "auto".into() }),
+                warn_below: Some(100.0),
+                warn_above: None,
             }],
         };
         let p = save_new(d.path(), &def).unwrap();
         assert!(p.ends_with("checkout-launch.toml"));
         assert_eq!(load(&p).unwrap(), def);
         assert_eq!(list(d.path()).len(), 1);
+
+        let mut f = Frame::new(vec![Field::new("rev", Ty::Float)]);
+        f.cols[0].push_float(42.5);
+        f.len = 1;
+        assert!(evaluate_alert(&def.widgets[0], &f).is_some());
+        let md = snapshot_markdown(&def, &[Some(&f)]);
+        assert!(md.contains("42.50") && md.contains("warn_below"), "{md}");
     }
 
     #[test]

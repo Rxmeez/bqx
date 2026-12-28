@@ -699,7 +699,7 @@ impl App {
                             bytes,
                             err,
                         });
-                        widgets.push(WidgetDef { id: wid, title: w.title.clone(), kind, width: w.width_enum(), sql, chart: chart_cfg });
+                        widgets.push(WidgetDef { id: wid, title: w.title.clone(), kind, width: w.width_enum(), sql, chart: chart_cfg, ..Default::default() });
                         drys.push(dry);
                     }
                     Err(e) => {

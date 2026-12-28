@@ -98,6 +98,8 @@ and leave the code simpler than you found it. Keep this file true.
 - Everything must work without Ollama. A command that needs it goes through `App::need_ai` before the user types anything; that asks the server again, so installing it needs no restart.
 - AI work is one `App::ai.work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model. Non-local `ai.url` endpoints require explicit session confirmation (`App::ai.confirmed_url`) before sending SQL/schemas or running ghost text.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
+- **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` on every push to `main`** so `bqx --version`, BigQuery job discovery labels (`app=bqx`, `app_version`), and release artifacts stay cleanly versioned.
+- Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
 
