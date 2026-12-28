@@ -1,5 +1,6 @@
 //! Rendering. Views read `App` and paint cells directly; the only state they
 //! change is scroll offsets and the click map.
+mod ai_studio;
 mod chart;
 mod dashboard;
 mod editor;

@@ -538,8 +538,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         Overlay::WidgetStudio(s) => dashboard::draw_studio(b, area, app, &t, s),
         Overlay::DashFilter(df) => dashboard::draw_filter(b, area, app, &t, df),
-        Overlay::AiDash(st) => dashboard::draw_ai_dash(b, area, app, &t, st),
-        Overlay::AiSetup(st) => dashboard::draw_ai_setup(b, area, app, &t, st),
+        Overlay::AiDash(st) => ai_studio::draw_ai_dash(b, area, app, &t, st),
+        Overlay::AiSetup(st) => ai_studio::draw_ai_setup(b, area, app, &t, st),
     };
     if app.overlay.is_none() {
         app.overlay = Some(o);

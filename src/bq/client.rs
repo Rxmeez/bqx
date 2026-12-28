@@ -242,6 +242,10 @@ impl Client {
         }
     }
 
+    pub async fn auth_token(&self) -> Result<String> {
+        self.auth.token().await
+    }
+
     pub async fn projects(&self) -> Result<Vec<String>> {
         let v = self.list("projects", "projects", &[("maxResults", "1000".into())]).await?;
         Ok(v.iter().map(|p| str_of(&p["id"])).collect())
@@ -1002,5 +1006,53 @@ mod tests {
         assert!(reqs.iter().any(|(r, _, b)| r.contains("uploadType=multipart") && b.contains("app_version")));
         assert!(reqs.iter().any(|(r, h, b)| r.contains("uploadType=resumable") && h.contains("x-upload-content-length") && b.contains("app_version")));
         assert!(reqs.iter().any(|(r, _, b)| r.starts_with("PUT /resumable/session-1") && b == "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n"));
+    }
+
+    #[tokio::test]
+    async fn mock_http_datasets_dry_run_and_table_schema_diff() {
+        let (base, seen) = spawn_mock(|_n, req, _hdr, _body| {
+            if req.contains("/datasets?") {
+                (200, vec![], r#"{"datasets":[{"datasetReference":{"datasetId":"analytics"},"location":"US"}]}"#.into())
+            } else if req.contains("/tables/orders_a") {
+                (
+                    200,
+                    vec![],
+                    r#"{"type":"TABLE","numRows":"100","numBytes":"4096","timePartitioning":{"field":"created_at","type":"DAY"},"clustering":{"fields":["status"]},"schema":{"fields":[{"name":"id","type":"INT64"},{"name":"meta","type":"RECORD","fields":[{"name":"src","type":"STRING"}]}]}}"#.into(),
+                )
+            } else if req.contains("/tables/orders_b") {
+                (
+                    200,
+                    vec![],
+                    r#"{"type":"TABLE","numRows":"120","numBytes":"8192","timePartitioning":{"field":"created_at","type":"DAY"},"clustering":{"fields":["status","country"]},"schema":{"fields":[{"name":"id","type":"INT64"},{"name":"meta","type":"RECORD","fields":[{"name":"src","type":"STRING"},{"name":"ver","type":"INT64"}]}]}}"#.into(),
+                )
+            } else if req.contains("/jobs") {
+                (
+                    200,
+                    vec![],
+                    r#"{"statistics":{"query":{"totalBytesProcessed":"1048576","statementType":"SELECT","schema":{"fields":[{"name":"id","type":"INT64"}]},"referencedTables":[{"projectId":"p","datasetId":"analytics","tableId":"orders_a"}]}}}"#.into(),
+                )
+            } else {
+                (404, vec![], r#"{"error":{"message":"not found"}}"#.into())
+            }
+        })
+        .await;
+
+        let bq = Client::with_mock(&base, vec!["tok"], RESUMABLE_THRESHOLD);
+        let ds = bq.datasets("p").await.unwrap();
+        assert_eq!(ds.len(), 1);
+        assert_eq!((ds[0].id.as_str(), ds[0].location.as_str()), ("analytics", "US"));
+
+        let dry = bq.dry_run("p", "SELECT id FROM p.analytics.orders_a", &RunOpts::default()).await.unwrap();
+        assert_eq!(dry.bytes, 1_048_576);
+        assert_eq!(dry.tables.len(), 1);
+
+        let ra = TableRef::new("p", "analytics", "orders_a");
+        let rb = TableRef::new("p", "analytics", "orders_b");
+        let (ta, tb) = tokio::try_join!(bq.table(&ra), bq.table(&rb)).unwrap();
+        let diff = crate::bq::schema_diff::diff_tables(&ta, &tb);
+        assert!(!diff.is_schema_equal());
+        assert!(diff.field_changes.iter().any(|c| matches!(c, crate::bq::schema_diff::FieldChange::Added { path, .. } if path == "meta.ver")));
+        assert_ne!(diff.clustering_a, diff.clustering_b);
+        assert!(seen.lock().unwrap().len() >= 4);
     }
 }

@@ -478,7 +478,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
             return Ok(());
         }
 
-        let use_storage = (exec.storage_api || cfg.storage_read_api) && exec.limit.is_none() && total > first.frame.len as u64;
+        let use_storage = ((exec.storage_api || cfg.storage_read_api) || exec.format == OutFormat::Parquet) && total > first.frame.len as u64;
 
         match exec.output {
             Some(path) if exec.format != OutFormat::Tsv => {
@@ -492,7 +492,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     if fmt == Format::Parquet {
                         let mut pw: Option<Writer> = None;
                         let res = bq
-                            .read_table_storage_batches(&project, &dest, &[], None, |schema, batch| {
+                            .read_table_storage_batches(&project, &dest, &[], exec.limit, |schema, batch| {
                                 let w = match pw.as_mut() {
                                     Some(w) => w,
                                     None => pw.insert(Writer::create_parquet_arrow(&path, schema)?),
@@ -508,7 +508,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                         }
                     } else {
                         let mut w = Writer::create(&path, fmt, &fields)?;
-                        let res = bq.read_table_storage(&project, &dest, &[], None, |f| w.write(&f)).await;
+                        let res = bq.read_table_storage(&project, &dest, &[], exec.limit, |f| w.write(&f)).await;
                         if res.is_ok() {
                             w.finish()?;
                             return Ok(());
@@ -989,6 +989,11 @@ description: Safe, cost-guarded BigQuery exploration, profiling, querying, and d
 
 Always prefer `bqx` over the legacy Python `bq` CLI: `bqx` enforces cost guards, returns structured `--json`, reads free samples without scanning billable bytes, and validates dashboards before opening.
 
+# 0. Verify GCP auth, BigQuery reachability & AI providers ($0)
+```bash
+bqx doctor [--live] --json
+```
+
 ## 1. Discover tables, context & columns ($0)
 ```bash
 # Read team/repo semantic definitions (.bqx/context.md) first if present
@@ -1008,6 +1013,9 @@ bqx show project.dataset.table --ddl        # print view SQL
 bqx show --job <job_id> --json              # inspect job stages, slot_ms, SQL
 bqx head project.dataset.table -n 20 --json # zero-cost preview rows
 
+# Zero-cost recursive schema & STRUCT diff between staging and prod ($0 scan):
+bqx schema-diff prod.shop.orders stg.shop.orders --fail-on-diff --json
+
 # Inspect upstream tables, downstream views, and frequent queries ($0 scan):
 bqx lineage project.dataset.table --days 14 --json
 # Profile column nulls, distinct counts, min/max, and top enum values ($0 scan)
@@ -1021,16 +1029,22 @@ bqx dry-run -e "SELECT status, COUNT(*) AS n FROM \`project.dataset.table\` WHER
 - Check `cost_guard_ok`, `audit` findings (unfiltered partitions, `SELECT *`), `bytes`, `estimated_usd`, and `schema`.
 - On typo errors, `bqx` includes `suggestions` ("Did you mean ...") from the referenced table schemas.
 
-## 3. Execute cost-guarded queries, diffs, spend & loads
+## 3. Execute cost-guarded queries, diffs, quality checks, spend & loads
 ```bash
 bqx query -e "SELECT ..." --max-usd 0.25 --limit 100 --json
+# Fast zero-copy Arrow Parquet export (auto-uses Storage Read API when available):
+bqx query -e "SELECT ..." --format=parquet -o out.parquet --max-usd 0.50
 # Benchmark without BigQuery cache or materialize to a table:
 bqx query -e "SELECT ..." --no-cache --dest project.dataset.out --replace --max-usd 0.50 --json
 # Dimension-matched SQL / table regression diffing (great for verifying refactors!):
 bqx diff old.sql new.sql --by day,status --max-usd 0.50 --fail-on-diff --json
+# Data quality & freshness assertions (`checks.toml`, exits non-zero on failure):
+bqx check init checks.toml
+bqx check checks.toml --dry-run --json
+bqx check checks.toml --max-usd 0.25 --json
 # FinOps spend grouped by normalized query shape, user, or table:
 bqx spend --days 7 --by shape --json
-# Load local Parquet/CSV/TSV/JSONL into BigQuery:
+# Load local Parquet/CSV/TSV/JSONL into BigQuery (multipart <=4MB, resumable >4MB):
 bqx load data.parquet project.dataset.staging --replace --json
 ```
 - Always set `--max-usd` (e.g. `0.25`) so an accidental full-table scan is blocked before execution.

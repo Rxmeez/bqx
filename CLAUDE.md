@@ -30,7 +30,8 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/mouse.rs` | mouse input; views register what each region means in `App::pointer.hits` |
 | `src/app/materialize.rs` | save results or a slice to a BigQuery destination table (`W` / `Space d m`) |
 | `src/app/script.rs` | multi-statement BigQuery SCRIPT child-job browser (`J` / `Space d s`) |
-| `src/dashboard.rs`, `src/app/dashboard.rs`, `src/ui/dashboard.rs` | disposable mini-dashboards (TOML files), Widget Studio live preview, shared `@param` filters, responsive KPI + bento grid |
+| `src/dashboard.rs`, `src/app/dashboard/`, `src/ui/dashboard.rs` | disposable mini-dashboards (TOML files), Widget Studio live preview, shared `@param` filters, cross-filtering, responsive KPI + bento grid |
+| `src/app/ai_dash.rs`, `src/ui/ai_studio.rs`, `src/ui/logos.rs` | AI Connection Studio (truthful CLI auth status, in-terminal login, live verification, 20×20 logos) & parallel AI Mini-Dashboard Blueprint builder |
 | `src/app/action.rs` | `SPECS`: every command with its key and leader sequence; feeds palette, Space menu, F1 |
 | `src/app/next.rs` | the suggested next step (`Ctrl+N`); edits are dry-run before they show |
 | `src/app/slice.rs`, `src/grid/remote.rs` | grid operations on data that stays in BigQuery |
@@ -43,19 +44,19 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
 | `src/app/state.rs`, `overlay.rs` | `Layout`, `AiSession`, `Timers`, `Macros`, `Pointer`, tabs, grids, pickers, dialogs |
 | `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
-| `src/bq/` | credentials, REST client, API types, row decoding, optional Storage Read API (`storage.rs`) |
-| `src/cli.rs` | headless CLI / pipe mode (`-e`, stdin, `--format`, `--dry-run`, `--yes`, `--param`) |
+| `src/bq/` | credentials, REST client, API types, streaming row decoder (`decode.rs`), recursive `STRUCT` schema diff (`schema_diff.rs`), Arrow Storage Read API (`storage.rs`) |
+| `src/cli.rs`, `src/cli_ops.rs`, `src/cli_doctor.rs`, `src/check.rs` | agent-first CLI (`query`, `dry-run --audit`, `diff`, `schema-diff`, `check`, `doctor`, `ls`, `head`, `show`, `schema`, `search`, `profile`, `lineage`, `spend`, `load`, `dashboard`, `context`, `skill`, `completions`) |
 | `src/queries.rs` | saved `.sql` files under `queries_dir` (git-friendly snippet library) |
-| `src/sql/` | GoogleSQL lexer, scopes, completion, formatter |
+| `src/sql/` | GoogleSQL lexer, scopes, completion, formatter, typo diagnostics & partition filter injection (`diag.rs`) |
 | `src/editor/` | text editor and vim mode |
-| `src/grid/` | columnar frames, sheets, frequency, group, describe |
+| `src/grid/` | columnar frames, sheets, frequency, group, describe, computed columns (`expr.rs`), Thompson NFA regex (`regex.rs`), log charts |
 | `src/update.rs` | `bqx update`: downloads verified release binaries, else builds `main` with cargo |
 | `src/notify.rs` | desktop notifications: through the terminal, else the system |
 | `src/ui/running.rs` | what a running query is doing: wave, stages, usual time |
 | `src/ui/fx.rs` | short fades (`App::show`): price, new rows, comparison sides, copies |
 | `src/ui/` | drawing only; colours live in `theme.rs` |
 | `src/store.rs` | SQLite: history (stable FNV-1a fingerprints + `PRAGMA user_version` migrations), spend, tabs, caches |
-| `src/ai.rs` | Ollama (default) & OpenAI-compatible SSE client; `draft` is the whole way from request to checked query |
+| `src/ai/` | multi-provider AI client (`mod.rs`), truthful CLI auth probes & SSE/NDJSON parsers (`providers.rs`), Blueprint contract (`blueprint.rs`) |
 
 ## Things that bite
 

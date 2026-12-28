@@ -5,6 +5,7 @@ mod bq;
 mod catalog;
 mod check;
 mod cli;
+mod cli_doctor;
 mod cli_ops;
 mod config;
 mod context;
@@ -52,6 +53,7 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
        bqx dashboard   validate|snapshot|list|open [board.toml] [--check] [--json]
        bqx context     [init] [--json]
        bqx skill       [install [--target=claude|codex|agents|--dir=<path>]]
+       bqx doctor      [--live] [--project=<id>] [--json]
        bqx completions <zsh|bash|fish>
        bqx update      [--check|--source]
 
@@ -83,6 +85,7 @@ enum SubCmd {
     DashList,
     DashOpen(std::path::PathBuf),
     Skill { install: bool, target: Option<String>, dir: Option<std::path::PathBuf> },
+    Doctor { live: bool },
     Completions(String),
 }
 
@@ -123,6 +126,7 @@ struct Args {
     skip_rows: Option<u32>,
     skill_target: Option<String>,
     skill_dir: Option<std::path::PathBuf>,
+    live: bool,
     update_source: bool,
 }
 
@@ -166,6 +170,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
         skip_rows: None,
         skill_target: None,
         skill_dir: None,
+        live: false,
         update_source: false,
     };
     let val = |flag: &str, v: Option<&str>| {
@@ -200,6 +205,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             "--json" => a.json = true,
             "--profile" => a.profile = true,
             "--check" => a.check = true,
+            "--live" => a.live = true,
             "--source" => a.update_source = true,
             "--storage-api" => a.storage_api = true,
             "--no-cache" => a.no_cache = true,
@@ -377,6 +383,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
                 let install = pit.next().is_some_and(|x| x == "install");
                 a.cmd = SubCmd::Skill { install, target: a.skill_target.take(), dir: a.skill_dir.take() };
             }
+            "doctor" => a.cmd = SubCmd::Doctor { live: a.live },
             "completions" => {
                 let sh = pit.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx completions <zsh|bash|fish>"))?;
                 a.cmd = SubCmd::Completions(sh);
@@ -393,6 +400,7 @@ fn main() -> Result<()> {
 
     match args.cmd {
         SubCmd::Skill { install, target, dir } => return cli::run_skill(install, target.as_deref(), dir.as_deref()),
+        SubCmd::Doctor { live } => return cli_doctor::run(&cfg, args.project, live, args.json),
         SubCmd::Completions(sh) => return cli_ops::run_completions(&sh),
         SubCmd::Context { init } => return cli_ops::run_context(init, args.json),
         SubCmd::Lineage(tbl) => return cli_ops::run_lineage(&cfg, &tbl, args.project, args.days.unwrap_or(14), args.json),
@@ -810,5 +818,31 @@ mod tests {
         assert!(h.dry_run && h.yes && h.storage_api);
         assert_eq!(h.max_gb, Some(5.0));
         assert_eq!(h.params.len(), 1);
+    }
+
+    #[test]
+    fn parses_two_pass_subcommands_before_and_after_flags() {
+        let of = |s: &str| args(s.split_whitespace().map(String::from)).unwrap().unwrap();
+
+        let d = of("--json doctor --live -p prod").cmd;
+        assert!(matches!(d, super::SubCmd::Doctor { live: true }));
+
+        let sd = of("schema-diff prod.ds.a stg.ds.a --fail-on-diff --json");
+        assert!(matches!(sd.cmd, super::SubCmd::SchemaDiff { .. }));
+        assert!(sd.fail_on_diff && sd.json);
+
+        let chk = of("--max-usd=0.25 check checks.toml --dry-run --json");
+        assert!(matches!(chk.cmd, super::SubCmd::Check { init: false, .. }));
+        assert_eq!(chk.max_usd, Some(0.25));
+        assert!(chk.dry_run && chk.json);
+
+        let chk_init = of("check init custom.toml");
+        assert!(matches!(chk_init.cmd, super::SubCmd::Check { init: true, path: Some(_) }));
+
+        let q = of("query -e SELECT_1 --dest=p.d.t --replace --no-cache --json");
+        assert!(matches!(q.cmd, super::SubCmd::Query));
+        assert_eq!(q.dest.as_deref(), Some("p.d.t"));
+        assert_eq!(q.write_disp, crate::bq::client::WriteDisposition::Truncate);
+        assert!(q.no_cache && q.json);
     }
 }

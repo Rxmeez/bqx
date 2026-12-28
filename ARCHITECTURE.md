@@ -6,17 +6,17 @@
 
 ```mermaid
 flowchart LR
-    Main["main.rs (Two-pass CLI / TUI / $EDITOR)"] --> Cli["cli.rs + cli_ops.rs (query, dry-run, diff, ls, head, show, schema, search, profile, lineage, spend, load, dashboard, context, skill, completions)"]
+    Main["main.rs (Two-pass CLI / TUI / $EDITOR / CLI Login)"] --> Cli["cli.rs + cli_ops.rs + cli_doctor.rs + check.rs"]
     Main --> App["app/ (State & Update Loop)"]
-    Main --> Ui["ui/ (Ratatui Views, Logos & FX)"]
+    Main --> Ui["ui/ (Ratatui Views, AI Studio, Logos & FX)"]
 
     App --> Keys["app/keys/ (global, editor, grid, overlay)"]
     App --> DashApp["app/dashboard/ (mod, studio, filters) + app/ai_dash.rs"]
     App --> Features["app/ (work, slice, saver, chart, compare, versus, materialize, script, settings, tutorial)"]
     App --> State["app/state.rs (Layout, AiSession, Timers, Macros, Pointer, Tabs)"]
 
-    Features --> Bq["bq/ (auth, client REST + resumable upload, decode, storage Arrow gRPC)"]
-    Features --> Grid["grid/ (frame, sheet, ops, diff, join, chart, remote)"]
+    Features --> Bq["bq/ (auth, client REST + resumable upload, decode streaming, schema_diff, storage Arrow gRPC)"]
+    Features --> Grid["grid/ (frame, sheet, ops, expr, regex, diff, join, chart, remote)"]
     Features --> Sql["sql/ (lexer, scope, complete, format, diag, dict)"]
     Features --> Ed["editor/ (buffer, vim)"]
     Features --> Ai["ai/ (mod, providers, blueprint) + values.rs + context.rs"]
@@ -43,18 +43,19 @@ flowchart LR
 | `src/app/state.rs` | Plain UI-thread structs: `Layout`, `AiSession`, `Timers`, `Macros`, `Pointer`, `Tab`/`QueryTab`/`TableTab`/`Grid` |
 | `src/app/keys/` | Pane-scoped input handling split into `mod.rs`, `global.rs`, `editor.rs`, `grid.rs`, `overlay.rs` |
 | `src/app/dashboard/` | Mini-dashboard tab runtime (`mod.rs`), Widget Studio preview workbench (`studio.rs`), and shared `@param` filters (`filters.rs`) |
-| `src/app/ai_dash.rs` | Two-pane AI Connection Studio + Stage 1/Stage 2 AI Mini-Dashboard Blueprint builder |
+| `src/app/ai_dash.rs` | Two-pane AI Connection Studio (truthful CLI auth probes, in-terminal login, live verification) + Stage 1/Stage 2 parallel AI Mini-Dashboard Blueprint builder |
 | `src/app/materialize.rs` | Materialize query results/slices or upload local Parquet/CSV/TSV/JSONL files to a BigQuery table |
 | `src/app/script.rs` | Browse child statements of multi-statement BigQuery `SCRIPT` jobs |
 | `src/app/tutorial.rs` | Non-blocking 5-step onboarding walkthrough on a public dataset (`tutorial = false` on completion) |
-| `src/bq/` | ADC OAuth2 token refresh (`auth.rs`), REST client with job labels (`app=bqx`, `app_version`), lineage, and multipart/resumable file uploads (`client.rs`), row decoder (`decode.rs`), and Arrow IPC Storage Read API gRPC client (`storage.rs`) |
+| `src/bq/` | ADC OAuth2 token refresh (`auth.rs`), REST client with job labels (`app=bqx`, `app_version`), lineage, and multipart/resumable file uploads (`client.rs`), streaming `DeserializeSeed` row decoder (`decode.rs`), recursive `STRUCT` schema diff (`schema_diff.rs`), and Arrow IPC Storage Read API gRPC client (`storage.rs`) |
 | `src/sql/` | GoogleSQL lexer, scope/table resolver, autocomplete, formatter, keyword dictionary, and error typo diagnostics + partition filter injector (`diag.rs`) |
-| `src/grid/` | Columnar arena `Frame` (`frame.rs`), sheet views with full undo (`sheet.rs`), remote SQL compilation (`remote.rs`), in-place and BigQuery diffs (`diff.rs`, `join.rs`), and terminal charts (`chart.rs`) |
-| `src/ai/` | Multi-provider AI client (`mod.rs`), provider metadata & SSE/NDJSON stream parsers (`providers.rs`), and Blueprint contract/axis binding (`blueprint.rs`), grounded by `values.rs` and `context.rs` |
+| `src/grid/` | Columnar arena `Frame` (`frame.rs`), sheet views with full undo (`sheet.rs`), computed column expressions (`expr.rs`), zero-dependency Thompson NFA regex filters (`regex.rs`), remote SQL compilation (`remote.rs`), in-place and BigQuery diffs (`diff.rs`, `join.rs`), and terminal charts with log scale (`chart.rs`) |
+| `src/ai/` | Multi-provider AI client & live health verification (`mod.rs`), truthful CLI auth probes & SSE/NDJSON stream parsers (`providers.rs`), and Blueprint contract/axis binding (`blueprint.rs`), grounded by `values.rs` and `context.rs` |
+| `src/check.rs` | `bqx check` data quality & freshness assertion runner (`checks.toml`, `--dry-run`, `--max-usd`, `--json`) |
 | `src/context.rs` | Repo-local (`.bqx/context.md`) and global (`~/.config/bqx/context.md`) semantic memory loader & initializer |
 | `src/dashboard.rs` | Portable TOML dashboard schema, parameter binding, KPI extraction, `warn_below`/`warn_above` alert evaluation, and Markdown snapshot export |
-| `src/cli.rs` + `src/cli_ops.rs` | Agent-first CLI subcommands (`query`, `dry-run --audit`, `diff`, `ls`, `head`, `show`, `schema`, `search`, `profile`, `lineage`, `spend`, `load`, `cancel`, `wait`, `dashboard`, `context`, `skill`, `completions`) |
-| `src/ui/` | Ratatui renderers including crisp 20×20 half-block provider logos (`logos.rs`), dashboard bento layout (`dashboard.rs`), table schema/preview/details/lineage (`table.rs`), and hover shortcut tips (`mod.rs`) |
+| `src/cli.rs`, `cli_ops.rs`, `cli_doctor.rs` | Agent-first CLI subcommands (`query`, `dry-run --audit`, `diff`, `schema-diff`, `check`, `doctor`, `ls`, `head`, `show`, `schema`, `search`, `profile`, `lineage`, `spend`, `load`, `cancel`, `wait`, `dashboard`, `context`, `skill`, `completions`) |
+| `src/ui/` | Ratatui renderers including crisp 20×20 half-block provider logos (`logos.rs`), AI Connection Studio & Blueprint builder (`ai_studio.rs`), dashboard bento layout & Widget Studio (`dashboard.rs`), table schema/preview/details/lineage (`table.rs`), and hover shortcut tips (`mod.rs`) |
 | `src/export.rs` & `src/store.rs` | Streaming CSV/JSONL/Parquet writers, Arrow `RecordBatch` Parquet reader, and SQLite WAL persistence with `PRAGMA user_version` migrations and deterministic FNV-1a fingerprints |
 
 ## Core Invariants

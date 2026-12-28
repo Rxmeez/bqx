@@ -215,63 +215,68 @@ pub fn cli_auth_status(provider: Provider) -> (ProviderStatus, String) {
     }
     match provider {
         Provider::Antigravity => {
-            let out = StdCommand::new("agy")
-                .args(["login", "--status"])
-                .stdin(Stdio::null())
-                .output();
+            let out = StdCommand::new("agy").args(["login", "--status"]).stdin(Stdio::null()).output();
             match out {
-                Ok(o) if o.status.success() => (ProviderStatus::Ready, "agy CLI signed in · Google account ready".into()),
-                _ => (ProviderStatus::NeedsLogin, "Not signed in yet · run `agy login`".into()),
+                Ok(o) => parse_agy_auth_output(o.status.success(), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)),
+                Err(_) => (ProviderStatus::NeedsLogin, "Not signed in yet · run `agy login`".into()),
             }
         }
         Provider::ClaudeCli => {
-            let out = StdCommand::new("claude")
-                .args(["auth", "status"])
-                .stdin(Stdio::null())
-                .output();
+            let out = StdCommand::new("claude").args(["auth", "status"]).stdin(Stdio::null()).output();
             match out {
-                Ok(o) if o.status.success() => {
-                    let stdout = String::from_utf8_lossy(&o.stdout);
-                    if let Ok(v) = serde_json::from_str::<Value>(&stdout) {
-                        if v["loggedIn"].as_bool() == Some(true) {
-                            let plan = v["subscriptionType"].as_str().or_else(|| v["planTier"].as_str()).unwrap_or("");
-                            let detail = if plan.is_empty() {
-                                "claude CLI signed in · ready".into()
-                            } else {
-                                format!("claude CLI signed in · {plan}")
-                            };
-                            return (ProviderStatus::Ready, detail);
-                        }
-                        return (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into());
-                    }
-                    (ProviderStatus::Ready, "claude CLI signed in · ready".into())
-                }
-                _ => (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into()),
+                Ok(o) => parse_claude_auth_output(o.status.success(), &String::from_utf8_lossy(&o.stdout)),
+                Err(_) => (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into()),
             }
         }
         Provider::CodexCli => {
-            let out = StdCommand::new("codex")
-                .args(["login", "status"])
-                .stdin(Stdio::null())
-                .output();
+            let out = StdCommand::new("codex").args(["login", "status"]).stdin(Stdio::null()).output();
             match out {
-                Ok(o) if o.status.success() => {
-                    let txt = format!(
-                        "{} {}",
-                        String::from_utf8_lossy(&o.stdout),
-                        String::from_utf8_lossy(&o.stderr)
-                    )
-                    .to_ascii_lowercase();
-                    if txt.contains("not logged in") {
-                        (ProviderStatus::NeedsLogin, "Not signed in yet · run `codex login`".into())
-                    } else {
-                        (ProviderStatus::Ready, "codex CLI signed in · ChatGPT ready".into())
-                    }
-                }
-                _ => (ProviderStatus::NeedsLogin, "Not signed in yet · run `codex login`".into()),
+                Ok(o) => parse_codex_auth_output(o.status.success(), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)),
+                Err(_) => (ProviderStatus::NeedsLogin, "Not signed in yet · run `codex login`".into()),
             }
         }
         _ => (ProviderStatus::Unavailable, String::new()),
+    }
+}
+
+pub(crate) fn parse_agy_auth_output(ok: bool, stdout: &str, stderr: &str) -> (ProviderStatus, String) {
+    let txt = format!("{stdout} {stderr}").to_ascii_lowercase();
+    if ok && !txt.contains("not signed in") && !txt.contains("not logged in") {
+        (ProviderStatus::Ready, "agy CLI signed in · Google account ready".into())
+    } else {
+        (ProviderStatus::NeedsLogin, "Not signed in yet · run `agy login`".into())
+    }
+}
+
+pub(crate) fn parse_claude_auth_output(ok: bool, stdout: &str) -> (ProviderStatus, String) {
+    if !ok {
+        return (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into());
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(stdout) {
+        if v["loggedIn"].as_bool() == Some(true) {
+            let plan = v["subscriptionType"].as_str().or_else(|| v["planTier"].as_str()).unwrap_or("");
+            let detail = if plan.is_empty() {
+                "claude CLI signed in · ready".into()
+            } else {
+                format!("claude CLI signed in · {plan}")
+            };
+            return (ProviderStatus::Ready, detail);
+        }
+        return (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into());
+    }
+    if stdout.to_ascii_lowercase().contains("not logged in") {
+        (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into())
+    } else {
+        (ProviderStatus::Ready, "claude CLI signed in · ready".into())
+    }
+}
+
+pub(crate) fn parse_codex_auth_output(ok: bool, stdout: &str, stderr: &str) -> (ProviderStatus, String) {
+    let txt = format!("{stdout} {stderr}").to_ascii_lowercase();
+    if ok && !txt.contains("not logged in") && !txt.contains("not signed in") {
+        (ProviderStatus::Ready, "codex CLI signed in · ChatGPT ready".into())
+    } else {
+        (ProviderStatus::NeedsLogin, "Not signed in yet · run `codex login`".into())
     }
 }
 
@@ -575,4 +580,27 @@ pub fn parse_agy_stream_line(line: &str, already_streamed: bool) -> Result<Optio
         _ => {}
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_auth_outputs_truthfully() {
+        assert_eq!(parse_agy_auth_output(true, "Signed in", "").0, ProviderStatus::Ready);
+        assert_eq!(parse_agy_auth_output(false, "", "Error: not signed in").0, ProviderStatus::NeedsLogin);
+        assert_eq!(parse_agy_auth_output(true, "Not signed in", "").0, ProviderStatus::NeedsLogin);
+
+        let (st, det) = parse_claude_auth_output(true, r#"{"loggedIn":true,"subscriptionType":"pro"}"#);
+        assert_eq!(st, ProviderStatus::Ready);
+        assert!(det.contains("pro"), "{det}");
+        assert_eq!(parse_claude_auth_output(true, r#"{"loggedIn":false}"#).0, ProviderStatus::NeedsLogin);
+        assert_eq!(parse_claude_auth_output(false, "").0, ProviderStatus::NeedsLogin);
+        assert_eq!(parse_claude_auth_output(true, "Not logged in").0, ProviderStatus::NeedsLogin);
+
+        assert_eq!(parse_codex_auth_output(true, "Logged in using ChatGPT", "").0, ProviderStatus::Ready);
+        assert_eq!(parse_codex_auth_output(true, "Not logged in", "").0, ProviderStatus::NeedsLogin);
+        assert_eq!(parse_codex_auth_output(false, "", "error").0, ProviderStatus::NeedsLogin);
+    }
 }

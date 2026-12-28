@@ -1169,6 +1169,7 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "dashboard" => "Usage: bqx dashboard <validate|snapshot|list|open> [board.toml] [options]\n\n  validate <board.toml> [--max-usd=0.50] [--json]   $0 dry-run + chart column check\n  snapshot <board.toml> [--check] [--json]          run widgets, print Markdown/JSON, check warn_below/warn_above\n  list [--json]                                     list saved dashboards\n  open <board.toml>                                 open directly in the TUI",
         "context" => "Usage: bqx context [init] [--json]\n\n  init    scaffold .bqx/context.md in the current directory",
         "skill" => "Usage: bqx skill [install [--target=claude|codex|agents|--dir=<path>]]",
+        "doctor" => "Usage: bqx doctor [--live] [--project=<id>] [--json]\n\nChecks binary version, config, SQLite cache, GCP ADC auth, $0 BigQuery reachability,\nStorage Read API readiness, and all AI provider auth states (add --live to ping active AI).",
         "completions" => "Usage: bqx completions <zsh|bash|fish>",
         "cancel" => "Usage: bqx cancel <job_id> [--project=<id>] [--location=<loc>] [--json]",
         "wait" => "Usage: bqx wait <job_id> [--project=<id>] [--location=<loc>] [--json]",
@@ -1177,7 +1178,7 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
 }
 
 pub fn run_completions(shell: &str) -> Result<()> {
-    let subs = "query dry-run diff schema-diff check ls head show schema search profile lineage spend load cancel wait dashboard context skill completions update";
+    let subs = "query dry-run diff schema-diff check ls head show schema search profile lineage spend load cancel wait dashboard context skill doctor completions update";
     match shell.trim().to_ascii_lowercase().as_str() {
         "zsh" => print!(
             r#"#compdef bqx
@@ -1203,6 +1204,7 @@ _bqx() {{
     'dashboard:Validate, snapshot, list, or open mini-dashboards'
     'context:Show or init .bqx/context.md team grounding'
     'skill:Print or install agent SKILL.md'
+    'doctor:Diagnose GCP auth, BigQuery, storage API, and AI providers'
     'completions:Generate shell completions'
     'update:Download latest pre-built bqx release'
   )
