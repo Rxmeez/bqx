@@ -31,6 +31,8 @@ pub struct Config {
     pub export_dir: String,
     /// Folder of `.sql` files searchable in Ctrl+K and suitable for git.
     pub queries_dir: String,
+    /// Folder of disposable mini-dashboard `.toml` files.
+    pub dashboards_dir: String,
     /// Use the BigQuery Storage Read API (Arrow stream) for large exports.
     pub storage_read_api: bool,
     /// Seconds a query has to take to be worth a notification. 0 turns them off.
@@ -88,6 +90,7 @@ impl Default for Config {
             animations: true,
             export_dir: "~/Downloads".into(),
             queries_dir: "~/.config/bqx/queries".into(),
+            dashboards_dir: "~/.config/bqx/dashboards".into(),
             storage_read_api: false,
             notify_after_s: 10,
             ai: Ai::default(),
@@ -153,6 +156,7 @@ pub const SETTINGS: &[Setting] = &[
     s("autoload_rows", "Rows loaded at once", Kind::Count, "Scrolling or L loads more"),
     s("export_dir", "Export folder", Kind::Text, "Where exports are written"),
     s("queries_dir", "Saved SQL folder", Kind::Text, "Folder of .sql files searchable in Ctrl+K (great for a git repo)"),
+    s("dashboards_dir", "Dashboards folder", Kind::Text, "Folder of mini-dashboard .toml files"),
     s("storage_read_api", "Storage Read API", Kind::Bool, "Stream large exports as Arrow batches via BigQuery Storage Read API"),
     s("notify_after_s", "Notify after seconds", Kind::Count, "Tells you when a query that took this long ends while you are elsewhere. 0 turns it off"),
     s("ai.enabled", "AI enabled", Kind::Bool, "Off: nothing talks to a model"),

@@ -45,6 +45,13 @@ impl App {
                     i.paste(s);
                 }
             }
+            Some(Overlay::WidgetStudio(st)) => {
+                if st.focus == super::dashboard::StudioFocus::Sql {
+                    st.ed.insert(s);
+                } else if st.editing_text {
+                    st.title.paste(s);
+                }
+            }
             Some(_) => {}
             None => {
                 if let (Focus::Editor, Some(q)) = (self.focus, self.q()) {
@@ -79,6 +86,7 @@ impl App {
                     }
                 }
                 TabKind::Query(q) if q.show_plan => self.plan_key(k),
+                TabKind::Dashboard(_) => self.dashboard_key(k),
                 _ => self.grid_key(k),
             },
         }

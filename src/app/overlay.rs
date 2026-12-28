@@ -93,6 +93,8 @@ pub enum PickKind {
     Fields,
     /// Saved `.sql` files from `queries_dir`.
     Files,
+    /// Saved disposable mini-dashboards from `dashboards_dir`.
+    Dashboards,
     Themes,
 }
 
@@ -214,6 +216,7 @@ pub enum PromptKind {
     Rename,
     SaveAs,
     SaveFile,
+    NewDashboard,
     Ask,
 }
 
@@ -241,6 +244,10 @@ pub enum Overlay {
     SaveTable(Box<super::materialize::SaveTable>),
     /// Browse child jobs of a multi-statement BigQuery script.
     ScriptJobs(Box<super::script::ScriptJobs>),
+    /// Interactive preview studio for creating/editing a dashboard widget.
+    WidgetStudio(Box<super::dashboard::WidgetStudio>),
+    /// Shared filter editor (date range and `@param` dropdowns) for a dashboard.
+    DashFilter(Box<super::dashboard::DashFilterOverlay>),
 }
 
 pub struct MenuItem {

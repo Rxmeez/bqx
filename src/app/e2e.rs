@@ -2232,3 +2232,129 @@ fn remote_openai_endpoint_requires_privacy_confirmation() {
     assert_eq!(r.app.ai.confirmed_url.as_deref(), Some("https://api.openai.com/v1"));
     assert!(r.screen().contains("Describe the query"));
 }
+
+#[test]
+fn mini_dashboard_studio_multi_series_filters_and_manual_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(150, 42);
+    r.app.cfg.dashboards_dir = dir.path().display().to_string();
+    // Run a wide multi-metric query in a query tab.
+    r.typed("select day, revenue, cost from shop.orders where day >= @start_date");
+    r.dry(1000, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    let tab = r.app.tab().id;
+    let run = r.app.q().unwrap().run_id;
+    let mut f = Frame::new(vec![Field::new("day", Ty::Date), Field::new("revenue", Ty::Float), Field::new("cost", Ty::Float)]);
+    for (d, rev, cost) in [("2026-12-26", 100.0, 40.0), ("2026-12-27", 140.0, 55.0), ("2026-12-28", 180.0, 65.0)] {
+        f.cols[0].push_str(d);
+        f.cols[1].push_float(rev);
+        f.cols[2].push_float(cost);
+        f.len += 1;
+    }
+    r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f, total: 3, affected: None }) });
+
+    // Pin to dashboard opens Widget Studio with live preview!
+    r.app.act(Action::PinToDashboard);
+    let s = r.screen();
+    assert!(s.contains("Widget Studio") && s.contains("LIVE PREVIEW") && s.contains("revenue"), "{s}");
+    // Navigate to Y value(s) row and press Space to add `cost` (wide multi-series!).
+    if let Some(Overlay::WidgetStudio(st)) = &mut r.app.overlay {
+        st.ctrl_sel = st.control_rows().iter().position(|x| *x == "y").unwrap();
+    }
+    r.key(KeyCode::Char(' '), KeyModifiers::NONE);
+    let s = r.screen();
+    assert!(s.contains("[✓] revenue") && s.contains("[✓] cost"), "{s}");
+    // Save to dashboard (Ctrl+S): creates dedicated TOML file and opens DashboardTab.
+    r.ctrl('s');
+    assert!(matches!(r.app.tab().kind, TabKind::Dashboard(_)));
+    let dash_files = crate::dashboard::list(dir.path());
+    assert_eq!(dash_files.len(), 1);
+    assert_eq!(dash_files[0].def.widgets[0].chart.as_ref().unwrap().y, ["revenue", "cost"]);
+
+    // Change Date Range shared filter: marks widgets stale and waits for Refresh (never auto-runs!).
+    r.typed("f");
+    assert!(r.screen().contains("Shared Filter"));
+    r.key(KeyCode::Down, KeyModifiers::NONE);
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    let dash_tab = r.app.tab().id;
+    let is_stale = match &r.app.tab().kind {
+        TabKind::Dashboard(d) => d.widgets[0].stale && !d.widgets[0].running,
+        _ => false,
+    };
+    assert!(is_stale, "changing a filter must wait for explicit Refresh");
+
+    // Combined refresh cost above limit asks confirmation before running!
+    let dkey = match &r.app.tab().kind {
+        TabKind::Dashboard(d) => d.widgets[0].dry_key,
+        _ => 0,
+    };
+    r.app.update(Msg::DashDry { tab: dash_tab, idx: 0, key: dkey, res: Ok(DryRun { bytes: 1 << 40, precise: true, statement: "SELECT".into(), ..Default::default() }) });
+    r.typed("r");
+    assert!(r.screen().contains("Refresh dashboard?"));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Zoom into the widget (Enter) and back out (q).
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(&r.app.tab().kind, TabKind::Dashboard(d) if d.zoomed == Some(0)));
+    r.typed("q");
+    assert!(matches!(&r.app.tab().kind, TabKind::Dashboard(d) if d.zoomed.is_none()));
+}
+
+#[test]
+fn mini_dashboard_and_studio_are_responsive_at_every_size() {
+    use crate::dashboard::*;
+    let dir = tempfile::tempdir().unwrap();
+    let def = DashboardDef {
+        name: "Checkout Launch".into(),
+        project: "p".into(),
+        date_range: "14d".into(),
+        filters: vec![
+            DashFilter { name: "region".into(), ty: "STRING".into(), value: "EMEA".into(), options: vec!["".into(), "EMEA".into()], options_sql: String::new() },
+            DashFilter { name: "platform".into(), ty: "STRING".into(), value: String::new(), options: vec![], options_sql: String::new() },
+        ],
+        widgets: vec![
+            WidgetDef { id: "k1".into(), title: "Orders".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None },
+            WidgetDef { id: "k2".into(), title: "Revenue".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None },
+            WidgetDef { id: "c1".into(), title: "Revenue by region".into(), kind: WidgetKind::Chart, width: CardWidth::Half, sql: "select 1".into(), chart: Some(ChartCfg { bars: false, x: "day".into(), y: vec!["rev".into()], split: Some("region".into()), agg: "sum".into(), grain: "auto".into() }) },
+            WidgetDef { id: "t1".into(), title: "Top endpoints".into(), kind: WidgetKind::Table, width: CardWidth::Half, sql: "select 1".into(), chart: None },
+        ],
+    };
+    let path = save_new(dir.path(), &def).unwrap();
+    let mut r = Rig::new(150, 42);
+    r.app.cfg.dashboards_dir = dir.path().display().to_string();
+    r.app.open_dashboard_path(path);
+    // Populate frames for all 4 widgets.
+    let mut kpi_f = Frame::new(vec![Field::new("day", Ty::Date), Field::new("revenue_usd", Ty::Float)]);
+    for (d, v) in [("2026-12-26", 1000.0), ("2026-12-27", 1250.0), ("2026-12-28", 1420.0)] {
+        kpi_f.cols[0].push_str(d);
+        kpi_f.cols[1].push_float(v);
+        kpi_f.len += 1;
+    }
+    let mut ch_f = Frame::new(vec![Field::new("day", Ty::Date), Field::new("region", Ty::String), Field::new("rev", Ty::Float)]);
+    for (d, reg, v) in [("2026-12-26", "EMEA", 40.0), ("2026-12-26", "AMER", 60.0), ("2026-12-27", "EMEA", 55.0), ("2026-12-27", "AMER", 72.0)] {
+        ch_f.cols[0].push_str(d);
+        ch_f.cols[1].push_str(reg);
+        ch_f.cols[2].push_float(v);
+        ch_f.len += 1;
+    }
+    if let TabKind::Dashboard(d) = &mut r.app.tab().kind {
+        d.widgets[0].frame = Some(Arc::new(kpi_f.clone()));
+        d.widgets[1].frame = Some(Arc::new(kpi_f));
+        d.widgets[2].frame = Some(Arc::new(ch_f.clone()));
+        d.widgets[3].frame = Some(Arc::new(ch_f));
+        for i in 0..4 {
+            d.rebuild_widget(i);
+        }
+    }
+    for (w, h) in [(40, 12), (60, 20), (76, 32), (100, 36), (140, 42), (200, 55)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    }
+    // Also sweep Widget Studio across narrow (stacked) and wide (side-by-side) sizes!
+    r.typed("e");
+    assert!(matches!(r.app.overlay, Some(Overlay::WidgetStudio(_))));
+    for (w, h) in [(44, 16), (76, 32), (110, 36), (160, 45)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    }
+}

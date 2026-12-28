@@ -3,6 +3,7 @@
 pub mod action;
 pub mod chart;
 pub mod compare;
+pub mod dashboard;
 pub mod keys;
 pub mod materialize;
 pub mod mouse;
@@ -101,6 +102,14 @@ pub enum Msg {
     ChildJobs { tab: u64, run: u64, res: Result<Vec<Job>> },
     /// First page of a selected script child job.
     ChildResult { tab: u64, idx: usize, job: Job, res: Result<FirstPage> },
+    /// Dry run for one widget on a dashboard.
+    DashDry { tab: u64, idx: usize, key: u64, res: Result<DryRun> },
+    /// Execution result for one widget on a dashboard.
+    DashResult { tab: u64, idx: usize, run_id: u64, took: i64, res: Result<(JobId, FirstPage)> },
+    /// Live preview result inside the Widget Studio.
+    StudioPreview { run_id: u64, res: Result<FirstPage> },
+    /// Dropdown choices fetched by `options_sql` for a dashboard filter.
+    DashFilterOptions { tab: u64, idx: usize, res: Result<Vec<String>> },
 }
 
 /// Rows in the first response. Small enough to feel instant, larger than any screen.
@@ -165,6 +174,8 @@ pub struct App {
     pub timers: Timers,
     /// Saved `.sql` files discovered under `cfg.queries_dir` (indexed by picker).
     pub saved_files: Vec<crate::queries::SavedFile>,
+    /// Saved mini-dashboards discovered under `cfg.dashboards_dir` (indexed by picker).
+    pub dashboards: Vec<crate::dashboard::DashEntry>,
     /// Set by `Action::ExternalEditor` so the main event loop suspends the TUI for `$EDITOR`.
     pub edit_external: bool,
     pub frame_no: u64,
@@ -231,6 +242,7 @@ impl App {
             imported: HashSet::new(),
             timers: Timers::default(),
             saved_files: vec![],
+            dashboards: vec![],
             edit_external: false,
             frame_no: 0,
             quit: false,
@@ -296,6 +308,7 @@ impl App {
             TabKind::Query(q) if !q.show_plan => q.grid.as_mut(),
             TabKind::Table(t) if t.page == TablePage::Preview => t.grid.as_mut(),
             TabKind::File(g) | TabKind::Catalog(g) => Some(g),
+            TabKind::Dashboard(d) => d.zoom_grid.as_mut(),
             _ => None,
         }
     }
@@ -678,6 +691,8 @@ impl App {
             Some(overlay::Overlay::Cheaper { .. }) => self.savings.list.is_none(),
             Some(overlay::Overlay::SaveTable(s)) => s.price.is_none(),
             Some(overlay::Overlay::ScriptJobs(s)) => s.loading,
+            Some(overlay::Overlay::WidgetStudio(s)) => s.running,
+            Some(overlay::Overlay::DashFilter(f)) => f.loading_choices,
             _ => false,
         };
         let busy = pricing || self.ai.work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
@@ -1102,6 +1117,10 @@ impl App {
             Msg::Materialized { dest, res } => self.materialized(dest, res),
             Msg::ChildJobs { tab, run, res } => self.got_child_jobs(tab, run, res),
             Msg::ChildResult { tab, idx, job, res } => self.got_child_result(tab, idx, job, res),
+            Msg::DashDry { tab, idx, key, res } => self.got_dash_dry(tab, idx, key, res),
+            Msg::DashResult { tab, idx, run_id, took, res } => self.got_dash_result(tab, idx, run_id, took, res),
+            Msg::StudioPreview { run_id, res } => self.got_studio_preview(run_id, res),
+            Msg::DashFilterOptions { tab, idx, res } => self.got_dash_filter_options(tab, idx, res),
         }
     }
 
@@ -1602,6 +1621,7 @@ fn tab_busy(t: &Tab) -> bool {
         TabKind::Query(q) => matches!(q.state, RunState::Running { .. }) || matches!(q.dry, Dry::Pending) || q.grid.as_ref().is_some_and(Grid::busy),
         TabKind::Table(t) => t.grid.as_ref().map_or(t.page == TablePage::Preview && t.error.is_none(), Grid::busy),
         TabKind::Jobs(j) => j.loading,
+        TabKind::Dashboard(d) => d.any_running() || d.total_dry().2,
         TabKind::File(_) | TabKind::Catalog(_) => false,
     }
 }

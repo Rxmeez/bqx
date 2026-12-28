@@ -5,6 +5,7 @@ mod bq;
 mod catalog;
 mod cli;
 mod config;
+mod dashboard;
 mod editor;
 mod export;
 mod grid;

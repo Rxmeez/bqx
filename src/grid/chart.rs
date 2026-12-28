@@ -461,6 +461,168 @@ pub fn build(s: &Sheet, spec: &Spec) -> Option<Sheet> {
     Some(sheet)
 }
 
+/// Builds a chart with one or more Y columns (`ys`). When `ys.len() <= 1`,
+/// delegates to `build`; when `ys.len() > 1` (wide multi-series), each chosen
+/// numeric column becomes its own series sharing the X axis.
+pub fn build_multi(s: &Sheet, x: usize, ys: &[usize], split: Option<usize>, agg: Agg, grain: Option<Grain>, bars: bool) -> Option<Sheet> {
+    if ys.len() <= 1 {
+        let spec = Spec { x, y: ys.first().copied(), split, agg, grain, bars, rows: None };
+        return build(s, &spec);
+    }
+    let f = &s.frame;
+    let ys: Vec<usize> = ys.iter().copied().filter(|&c| c < f.cols.len()).take(SERIES).collect();
+    if x >= f.cols.len() || ys.is_empty() || s.rows.is_empty() {
+        return None;
+    }
+    let time = temporal(f, x);
+    let mut skipped = 0usize;
+    let mut keys: Vec<(usize, i64)> = vec![];
+    let mut raw_times: Vec<i64> = vec![];
+    if time {
+        for &r in &s.rows {
+            match time_at(f, x, r as usize) {
+                Some(t) => {
+                    raw_times.push(t);
+                    keys.push((r as usize, t));
+                }
+                None => skipped += 1,
+            }
+        }
+        if raw_times.is_empty() {
+            return None;
+        }
+    }
+    let grain = if time {
+        let lo = *raw_times.iter().min().unwrap();
+        let hi = *raw_times.iter().max().unwrap();
+        grain.unwrap_or_else(|| {
+            let span = (hi - lo).max(1);
+            if span <= 2 * DAY {
+                Grain::Hour
+            } else if span <= POINTS as i64 * DAY {
+                Grain::Day
+            } else if span <= POINTS as i64 * 7 * DAY {
+                Grain::Week
+            } else if span <= POINTS as i64 * 31 * DAY {
+                Grain::Month
+            } else {
+                Grain::Year
+            }
+        })
+    } else {
+        Grain::Day
+    };
+
+    let mut buckets_map: HashMap<String, usize> = HashMap::new();
+    let mut times: Vec<i64> = vec![];
+    let mut firsts: Vec<usize> = vec![];
+    let mut cells: Vec<Vec<Acc>> = vec![]; // [bucket][series]
+    let width = ys.len();
+    let mut single = true;
+
+    if time {
+        for (r, t) in keys {
+            let b_t = grain.floor(t);
+            let k = b_t.to_string();
+            let bi = *buckets_map.entry(k).or_insert_with(|| {
+                let i = times.len();
+                times.push(b_t);
+                firsts.push(r);
+                cells.push(vec![Acc::NEW; width]);
+                i
+            });
+            for (si, &yc) in ys.iter().enumerate() {
+                if let Some(v) = f.cols[yc].num(r) {
+                    if cells[bi][si].n > 0.0 {
+                        single = false;
+                    }
+                    cells[bi][si].merge(&Acc::of(v));
+                }
+            }
+        }
+    } else {
+        for &r in &s.rows {
+            let r = r as usize;
+            let k = if f.cols[x].is_null(r) { "\0".into() } else { f.text(x, r) };
+            let bi = *buckets_map.entry(k).or_insert_with(|| {
+                let i = firsts.len();
+                firsts.push(r);
+                cells.push(vec![Acc::NEW; width]);
+                i
+            });
+            for (si, &yc) in ys.iter().enumerate() {
+                if let Some(v) = f.cols[yc].num(r) {
+                    if cells[bi][si].n > 0.0 {
+                        single = false;
+                    }
+                    cells[bi][si].merge(&Acc::of(v));
+                }
+            }
+        }
+    }
+
+    let buckets = firsts.len();
+    if buckets == 0 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..buckets).collect();
+    if time {
+        order.sort_by_key(|&b| times[b]);
+    } else {
+        let total = |b: usize| -> f64 { (0..width).filter_map(|i| cells[b][i].get(agg)).map(f64::abs).sum() };
+        order.sort_by(|&a, &b| total(b).total_cmp(&total(a)));
+    }
+    let mut xf = f.fields[x].clone();
+    if time {
+        xf.ty = if grain < Grain::Day { Ty::Timestamp } else { Ty::Date };
+    }
+    let mut fields = vec![xf];
+    for &yc in &ys {
+        let mut yf = Field::new(&f.fields[yc].name, Ty::Float);
+        yf.unit = f.fields[yc].unit;
+        fields.push(yf);
+    }
+    let mut out = Frame::new(fields);
+    let mut sorted_times = vec![];
+    for &b in &order {
+        if time {
+            sorted_times.push(times[b]);
+            if grain < Grain::Day {
+                out.cols[0].push_int(times[b]);
+            } else {
+                out.cols[0].push_str(&date(times[b]).to_string());
+            }
+        } else {
+            out.cols[0].push_from(&f.cols[x], firsts[b]);
+        }
+        for i in 0..width {
+            match cells[b][i].get(agg) {
+                Some(v) => out.cols[1 + i].push_float((v * 1e6).round() / 1e6),
+                None => out.cols[1 + i].push_null(),
+            }
+        }
+    }
+    out.len = buckets;
+    let y_names = ys.iter().map(|&c| f.fields[c].name.as_str()).collect::<Vec<_>>().join(", ");
+    let mut sheet = Sheet::new(format!("{y_names} by {}", f.fields[x].name), Kind::Data, Arc::new(out));
+    sheet.row = if time { buckets.saturating_sub(1) } else { 0 };
+    let spec = Spec { x, y: Some(ys[0]), split: None, agg, grain: Some(grain), bars, rows: None };
+    sheet.chart = Some(Box::new(Chart {
+        names: (f.fields[x].name.clone(), y_names, None),
+        data: None,
+        bars,
+        fits: true,
+        other: false,
+        spec,
+        times: sorted_times,
+        grain,
+        partial: (false, false),
+        single,
+        skipped,
+    }));
+    Some(sheet)
+}
+
 /// The filters that lead to the rows behind a point: `of` is the sheet the
 /// chart was made from.
 pub fn behind(chart: &Sheet, of: &Sheet) -> Option<Vec<Filter>> {
@@ -620,5 +782,18 @@ mod tests {
         assert_eq!(ticks(0.0, 97.0, 4), [0.0, 25.0, 50.0, 75.0, 100.0]);
         assert_eq!(ticks(-3.0, 7.0, 4), [-5.0, -2.5, 0.0, 2.5, 5.0, 7.5]);
         assert!(parse("2026-13-01").is_none() && parse("hello wo").is_none() && parse("12345678").is_none());
+    }
+
+    #[test]
+    fn wide_multi_series_plots_multiple_y_columns() {
+        let s = sheet(
+            &[("day", Ty::Date), ("revenue", Ty::Float), ("cost", Ty::Float), ("profit", Ty::Float)],
+            &[&["2026-01-01", "100", "60", "40"], &["2026-01-02", "150", "70", "80"]],
+        );
+        let c = build_multi(&s, 0, &[1, 2, 3], None, Agg::Sum, Some(Grain::Day), false).unwrap();
+        assert_eq!(c.frame.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["day", "revenue", "cost", "profit"]);
+        assert_eq!(col(&c, 1), ["100", "150"]);
+        assert_eq!(col(&c, 2), ["60", "70"]);
+        assert_eq!(col(&c, 3), ["40", "80"]);
     }
 }

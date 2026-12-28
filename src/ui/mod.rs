@@ -1,6 +1,7 @@
 //! Rendering. Views read `App` and paint cells directly; the only state they
 //! change is scroll offsets and the click map.
 mod chart;
+mod dashboard;
 mod editor;
 mod explorer;
 pub mod fx;
@@ -185,6 +186,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 app.pointer.hits.push((main, Hit::ResultsPane));
                 grid::draw(b, main, app, name, true);
             }
+            TabKind::Dashboard(_) => dashboard::draw(b, main, app),
         }
     }
     if app.focus == Focus::Explorer && !docked {
@@ -213,7 +215,7 @@ fn hover(b: &mut Buffer, app: &App) {
     let Some((r, h)) = app.pointer.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())) else { return };
     let t = &app.theme;
     match h {
-        Hit::EditorPane | Hit::ResultsPane | Hit::ExplorerPane | Hit::Card | Hit::GridCell(..) | Hit::Bar(_) => {}
+        Hit::EditorPane | Hit::ResultsPane | Hit::ExplorerPane | Hit::Card | Hit::GridCell(..) | Hit::Bar(_) | Hit::DashWidget(_) => {}
         Hit::Splitter | Hit::ExplorerEdge | Hit::HeadEdge(_) => {
             for y in r.top()..r.bottom() {
                 for x in r.left()..r.right() {
@@ -412,6 +414,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
             TabKind::Jobs(_) => "◷",
             TabKind::File(_) => "▤",
             TabKind::Catalog(_) => "▦",
+            TabKind::Dashboard(_) => "◫",
         };
         let sp = if mark.is_empty() { "" } else { " " };
         format!(" {} {mark}{sp}{} ", i + 1, util::fit(&tab.title, 22))
@@ -547,6 +550,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         }
         (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+E", "explore"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "find anything"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("b", "bqx's own"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
+        (_, TabKind::Dashboard(d)) if d.zoomed.is_none() => vec![("r", "refresh all"), ("R", "refresh one"), ("+", "add widget"), ("e", "edit studio"), ("f", "filters"), ("Enter", "zoom"), ("v", "view"), ("w", "width"), ("{/}", "move"), ("d", "remove")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
         (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
         _ if chart => vec![("h/l", "point"), ("Enter", "rows behind it"), ("m", "measure"), ("< >", "group time"), ("s", "split"), ("v", "numbers"), ("z", "full screen"), ("e", "export"), ("q", "back")],

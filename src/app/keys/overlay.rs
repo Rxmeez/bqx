@@ -28,6 +28,21 @@ impl App {
             d.error = None;
             return self.overlay = Some(o);
         }
+        if let Overlay::WidgetStudio(st) = &mut o
+            && k.code == K::Esc
+            && (st.editing_text || st.focus == super::super::dashboard::StudioFocus::Sql)
+        {
+            st.editing_text = false;
+            st.focus = super::super::dashboard::StudioFocus::Controls;
+            return self.overlay = Some(o);
+        }
+        if let Overlay::DashFilter(df) = &mut o
+            && k.code == K::Esc
+            && df.editing
+        {
+            df.editing = false;
+            return self.overlay = Some(o);
+        }
         if k.code == K::Esc || (k.code == K::Char('c') && ctrl) {
             if let Overlay::Picker(p) = &o
                 && p.kind == PickKind::Themes
@@ -82,6 +97,21 @@ impl App {
                             let on = h.starred;
                             let i = p.view[p.sel];
                             p.items[i].icon = if on { "★" } else { "·" };
+                        }
+                    }
+                    K::Char('d') if ctrl && p.kind == PickKind::Dashboards => {
+                        if let Some(id) = p.current().map(|i| i.id).filter(|&id| id != usize::MAX)
+                            && let Some(d) = self.dashboards.get(id).cloned()
+                        {
+                            let _ = std::fs::remove_file(&d.path);
+                            if let Some(ti) = self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Dashboard(x) if x.path == d.path)) {
+                                self.switch(ti);
+                                self.close_tab();
+                            }
+                            let i = p.view.remove(p.sel);
+                            p.items[i].label.clear();
+                            p.sel = p.sel.min(p.view.len().saturating_sub(1));
+                            self.toast(Tone::Info, format!("Deleted dashboard \"{}\"", d.def.name));
                         }
                     }
                     K::Char('d') if ctrl && p.kind == PickKind::History => {
@@ -313,6 +343,14 @@ impl App {
                 self.overlay = Some(o);
                 return self.script_jobs_key(k);
             }
+            Overlay::WidgetStudio(_) => {
+                self.overlay = Some(o);
+                return self.studio_key(k);
+            }
+            Overlay::DashFilter(_) => {
+                self.overlay = Some(o);
+                return self.dash_filter_key(k);
+            }
         }
         // A command above may have opened its own overlay; keep the newer one.
         if self.overlay.is_none() {
@@ -406,6 +444,13 @@ impl App {
                         }
                         Err(e) => self.toast(Tone::Bad, format!("Cannot read {}: {e}", f.rel)),
                     }
+                }
+            }
+            PickKind::Dashboards => {
+                if i.id == usize::MAX {
+                    self.prompt(PromptKind::NewDashboard, "New mini-dashboard", "Stored as a TOML file in dashboards_dir", "");
+                } else if let Some(d) = self.dashboards.get(i.id).cloned() {
+                    self.open_dashboard_path(d.path);
                 }
             }
             PickKind::History => {
@@ -511,6 +556,7 @@ impl App {
                     Err(e) => self.toast(Tone::Bad, e.to_string()),
                 }
             }
+            PromptKind::NewDashboard if !text.trim().is_empty() => self.create_dashboard(text),
             PromptKind::Ask if !text.trim().is_empty() => self.ask(text),
             _ => {}
         }

@@ -116,6 +116,9 @@ impl App {
                     }
                     TabKind::Table(t) => t.sel = t.sel.saturating_add_signed(d),
                     TabKind::Query(q) => q.plan_top = q.plan_top.saturating_add_signed(d),
+                    TabKind::Dashboard(db) => {
+                        db.scroll = db.scroll.saturating_add_signed(d).min(db.content_h.saturating_sub(db.view_h));
+                    }
                     TabKind::File(_) | TabKind::Catalog(_) => {}
                 }
             }
@@ -300,6 +303,22 @@ impl App {
                 self.focus = Focus::Results;
                 return self.set_page(p);
             }
+            Hit::DashRefresh => return self.dash_refresh_all(false),
+            Hit::DashDate => return self.open_dash_filter(super::dashboard::FilterMode::Date),
+            Hit::DashFilter(i) => return self.open_dash_filter(super::dashboard::FilterMode::Param(i)),
+            Hit::DashAddFilter => return self.open_dash_filter(super::dashboard::FilterMode::AddNew),
+            Hit::DashWidget(i) => {
+                self.focus = Focus::Results;
+                if let Some(d) = self.active_dash() {
+                    d.sel = i;
+                }
+                if twice && !right {
+                    return self.dash_zoom(i);
+                }
+                if !right {
+                    return;
+                }
+            }
             Hit::PickItem(_) | Hit::Leader(_) | Hit::Role(_) | Hit::Card | Hit::Format(_) | Hit::Rows(_) => {}
         }
         if right {
@@ -388,6 +407,7 @@ impl App {
                 ("Peek at table", 'k', Act(Action::Peek)),
                 ("Open table", 'd', Act(Action::OpenTableAtCursor)),
                 ("Compare with another query…", 'c', Act(Action::Versus)),
+                ("Pin to dashboard…", 'p', Act(Action::PinToDashboard)),
                 ("Ask the local model", 'a', Act(Action::Ask)),
                 ("Copy query", 'y', Act(Action::CopySql)),
                 ("Open in web console", 'o', Act(Action::WebConsole)),
@@ -404,7 +424,19 @@ impl App {
                 if self.browsed().is_some() {
                     v.extend([("Open table", 'l', MenuDo::Key('\n')), ("Open in web console", 'o', Act(Action::WebConsole))]);
                 }
-                if self.grid().is_some_and(|g| g.top().chart.is_some()) {
+                if matches!(self.tabs[self.active].kind, TabKind::Dashboard(ref d) if d.zoomed.is_none()) {
+                    v.extend([
+                        ("Zoom / inspect widget", 'l', MenuDo::Key('\n')),
+                        ("Edit in Widget Studio…", 'e', Key('e')),
+                        ("Refresh this widget", 'R', Key('R')),
+                        ("Refresh all widgets", 'r', Key('r')),
+                        ("Cycle view (Tile/Chart/Table)", 'v', Key('v')),
+                        ("Toggle Half / Full width", 'w', Key('w')),
+                        ("Add widget…", '+', Key('+')),
+                        ("Filters…", 'f', Key('f')),
+                        ("Remove widget", 'd', Key('d')),
+                    ]);
+                } else if self.grid().is_some_and(|g| g.top().chart.is_some()) {
                     let row = self.grid().map_or(0, |g| g.top().row);
                     want = Some(Hit::Point(row));
                     v.extend([
@@ -437,6 +469,7 @@ impl App {
                         ("Copy cell", 'y', Key('y')),
                         ("Export…", 'e', Key('e')),
                         ("Save to BigQuery table…", 'W', Act(Action::SaveTable)),
+                        ("Pin to dashboard…", 'D', Act(Action::PinToDashboard)),
                     ]);
                 } else {
                     v.push(("Open in web console", 'o', Act(Action::WebConsole)));

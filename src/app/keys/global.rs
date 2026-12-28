@@ -235,6 +235,7 @@ impl App {
         items.extend(self.table_items());
         items.extend(self.dataset_items());
         items.extend(self.field_items());
+        items.extend(self.dashboard_items());
         items.extend(self.saved_file_items());
         items.extend(self.history_items());
         self.pick(PickKind::Anything, items);
@@ -567,6 +568,9 @@ impl App {
                     self.act(a);
                 }
             }
+            A::Dashboards => self.open_dashboards_picker(),
+            A::PinToDashboard => self.pin_to_dashboard(),
+            A::ForceDashRefresh => self.dash_refresh_all(true),
             // Before anything is typed, as it would be lost.
             A::Ask | A::Fix if !self.need_ai(a) => {}
             A::Ask => {

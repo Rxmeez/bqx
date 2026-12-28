@@ -472,6 +472,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             script_jobs(b, area, app, &t, s);
             None
         }
+        Overlay::WidgetStudio(s) => dashboard::draw_studio(b, area, app, &t, s),
+        Overlay::DashFilter(df) => dashboard::draw_filter(b, area, app, &t, df),
     };
     if app.overlay.is_none() {
         app.overlay = Some(o);
@@ -506,6 +508,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Compare => ("Compare with", "Earlier results of this tab, and other tabs"),
         PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
         PickKind::Files => ("Saved SQL files", "Enter: open   Alt+Enter: new tab   Space q S saves the active query"),
+        PickKind::Dashboards => ("Mini-dashboards", "Enter: open or create   Ctrl+D: delete dashboard file"),
         PickKind::Themes => ("Theme", ""),
     };
     let hist = p.kind == PickKind::History;

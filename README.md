@@ -174,6 +174,19 @@ the next change. Nulls match nulls. When the dimensions do not name a row unique
 `row_count` column appears, and rows with a different count are changed. The first 100,000
 differences are listed; the counts in the heading cover all of them.
 
+## Mini-dashboards
+
+`Space D` (or `Ctrl+K`) opens, creates or deletes disposable mini-dashboards stored as plain TOML files
+in `dashboards_dir` (`~/.config/bqx/dashboards`). Pin any query or chart with `Space d P`, or press `+`
+inside a dashboard to open the **Widget Studio**: pick `Tile` (hero KPI + delta + sparkline), `Line`,
+`Bar` or `Table`, choose `X`, single or multiple `Y` columns (wide multi-series) or a `Series split`
+column (long multi-series), and preview the rendered widget live before saving.
+
+Shared filters (a built-in date range injecting `@start_date`, `@end_date`, `@start_ts`, `@end_ts`,
+`@days`, plus custom `@param` filters with static, auto-harvested or SQL-backed dropdowns) re-dry-run
+all widgets for free and wait for you to click `↻ Refresh` (`r`) — respecting the cost guard before
+spending anything. The layout reflows automatically across narrow splits and ultrawide terminals.
+
 ## Results of any size
 
 Large results are never downloaded in full. Filters, sorts, counts and groups on rows

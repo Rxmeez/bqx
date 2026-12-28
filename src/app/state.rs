@@ -398,6 +398,8 @@ pub enum TabKind {
     File(Box<Grid>),
     /// Every table of every project, as a sheet.
     Catalog(Box<Grid>),
+    /// Disposable mini-dashboard with KPI tiles, charts, tables and shared filters.
+    Dashboard(Box<super::dashboard::DashboardTab>),
 }
 
 pub struct Tab {
@@ -496,6 +498,12 @@ pub enum Hit {
     /// Export format and row choice.
     Format(usize),
     Rows(bool),
+    /// Dashboard controls and widget cards.
+    DashRefresh,
+    DashDate,
+    DashFilter(usize),
+    DashAddFilter,
+    DashWidget(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -511,6 +519,7 @@ impl TabKind {
             Self::Query(q) => q.grid.as_ref(),
             Self::Table(t) => t.grid.as_ref(),
             Self::File(g) | Self::Catalog(g) => Some(g),
+            Self::Dashboard(d) => d.zoom_grid.as_ref(),
             Self::Jobs(_) => None,
         }
     }
@@ -529,6 +538,7 @@ impl Tab {
             TabKind::Query(q) => q.grid.as_mut(),
             TabKind::Table(t) => t.grid.as_mut(),
             TabKind::File(g) | TabKind::Catalog(g) => Some(g),
+            TabKind::Dashboard(d) => d.zoom_grid.as_mut(),
             TabKind::Jobs(_) => None,
         }
     }

@@ -45,6 +45,7 @@ flowchart LR
 | `src/export.rs` | Streaming CSV/JSONL/Parquet writers and Arrow `RecordBatch` Parquet reader |
 | `src/store.rs` | Local SQLite persistence (WAL mode, `PRAGMA user_version` migrations, stable 64-bit FNV-1a SQL fingerprints) |
 | `src/queries.rs` | Recursive `.sql` snippet folder scanner/saver for git-managed query libraries |
+| `src/dashboard.rs` + `src/app/dashboard.rs` + `src/ui/dashboard.rs` | Disposable mini-dashboards stored as TOML files, live Widget Studio preview (KPI tiles, long & wide multi-series charts, tables), shared `@param` filters, and responsive layout |
 | `src/ai.rs` + `src/values.rs` | Ollama (local default) and OpenAI-compatible SSE client with free table-value sampling, dry-run repair loops, and explicit remote-endpoint privacy confirmation |
 | `src/cli.rs` | Headless execution (`bqx -e`, stdin piping, `--format`, `--dry-run`, `--yes`, `--param`, `--storage-api`) |
 

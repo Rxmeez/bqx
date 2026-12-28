@@ -87,6 +87,12 @@ pub enum Action {
     ExternalEditor,
     /// Confirm sending SQL/schemas to a non-local AI endpoint.
     ConfirmRemoteAi,
+    /// Open or create a disposable mini-dashboard.
+    Dashboards,
+    /// Pin the active query/result/chart to a mini-dashboard via Widget Studio.
+    PinToDashboard,
+    /// Confirmed refresh of all widgets on the active dashboard above cost limit.
+    ForceDashRefresh,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -113,6 +119,8 @@ pub const SPECS: &[Spec] = &[
     s(A::WebConsole, "Open in the Google Cloud console", "gx", "o", "Navigate"),
     s(A::Peek, "Peek at the table under the cursor", "K", "k", "Query"),
     s(A::Browse, "Browse all tables: size, age, use", "", "b", "Navigate"),
+    s(A::Dashboards, "Mini-dashboards (open, create, delete)", "", "D", "Navigate"),
+    s(A::PinToDashboard, "Pin query or chart to a dashboard", "", "dP", "Results"),
     s(A::Columns, "Show columns beside the query", "", "us", "View"),
     s(A::Menu, "Actions for the item under the cursor", "right click", "m", "App"),
     s(A::History, "Search query history", "Ctrl+R", "fh", "Query"),
@@ -187,6 +195,8 @@ impl Action {
             A::SavedFiles => "snippet sql folder git file open",
             A::SaveFile => "write sql file git disk snippet",
             A::ExternalEditor => "vim nvim vscode editor external open",
+            A::Dashboards => "dashboard board monitor kpi tile widgets temp mini",
+            A::PinToDashboard => "dashboard pin tile widget chart monitor save",
             A::Freq => "count values distinct histogram unique",
             A::Group => "pivot aggregate sum summarise summarize",
             A::Describe => "statistics stats summary null min max mean",

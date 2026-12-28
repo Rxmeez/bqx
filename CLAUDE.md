@@ -30,6 +30,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/mouse.rs` | mouse input; views register what each region means in `App::pointer.hits` |
 | `src/app/materialize.rs` | save results or a slice to a BigQuery destination table (`W` / `Space d m`) |
 | `src/app/script.rs` | multi-statement BigQuery SCRIPT child-job browser (`J` / `Space d s`) |
+| `src/dashboard.rs`, `src/app/dashboard.rs`, `src/ui/dashboard.rs` | disposable mini-dashboards (TOML files), Widget Studio live preview, shared `@param` filters, responsive KPI + bento grid |
 | `src/app/action.rs` | `SPECS`: every command with its key and leader sequence; feeds palette, Space menu, F1 |
 | `src/app/next.rs` | the suggested next step (`Ctrl+N`); edits are dry-run before they show |
 | `src/app/slice.rs`, `src/grid/remote.rs` | grid operations on data that stays in BigQuery |

@@ -48,24 +48,45 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let mut hits = vec![];
     let Some(g) = app.grid() else { return };
     let s = g.top();
-    if r.height < 5 || r.width < 30 {
-        put(b, r.x + 2, r.y, r.width.saturating_sub(2), "No room for a chart here. z makes the pane larger", t.s(t.dim));
+    draw_sheet(b, r, &t, s, hover, focused, false, &mut hits);
+    app.pointer.hits.extend(hits);
+}
+
+/// Renders a chart sheet into `r`. When `compact` is true (dashboard cards and
+/// Widget Studio preview), the bottom shortcut footer is omitted to give the
+/// plot maximum space, and very tiny cards fall back to a one-line reading.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sheet(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, hover: Option<(u16, u16)>, focused: bool, compact: bool, hits: &mut Vec<(Rect, Hit)>) {
+    if r.width < 22 || r.height < 2 {
         return;
     }
     let Some(mut c) = s.chart.take() else { return };
-    let foot = u16::from(r.height > 7);
-    // Reading above, axis and keys below.
-    let body = Rect { x: r.x + 2, y: r.y + 1, width: r.width - 3, height: r.height - 1 - foot };
     let n = c.width(s);
     let other = c.other;
     let color = |i: usize| if n == 1 { t.accent } else if other && i + 1 == n { t.dim } else { t.series[i % SERIES] };
-    let at = if c.times.is_empty() { across(b, body, &t, s, n, &color, hover, &mut hits) } else { over_time(b, body, &t, s, &mut c, n, &color, hover, &mut hits) };
-    reading(b, Rect { height: 1, ..r }, &t, s, &c, n, &color, at);
+    if r.height < 5 || r.width < 30 {
+        if compact {
+            let at = s.row.min(s.rows.len().saturating_sub(1));
+            reading(b, Rect { height: 1, ..r }, t, s, &c, n, &color, at);
+        } else {
+            put(b, r.x + 2, r.y, r.width.saturating_sub(2), "No room for a chart here. z makes the pane larger", t.s(t.dim));
+        }
+        s.chart = Some(c);
+        return;
+    }
+    let foot = u16::from(!compact && r.height > 7);
+    let pad = if compact { 1 } else { 2 };
+    let body = Rect { x: r.x + pad, y: r.y + 1, width: r.width.saturating_sub(pad + 1), height: r.height - 1 - foot };
+    let at = if c.times.is_empty() {
+        across(b, body, t, s, n, &color, hover, hits)
+    } else {
+        over_time(b, body, t, s, &mut c, n, &color, hover, hits)
+    };
+    reading(b, Rect { height: 1, ..r }, t, s, &c, n, &color, at);
     if foot > 0 {
-        controls(b, Rect { y: r.bottom() - 1, height: 1, ..r }, &t, &c, focused, &mut hits);
+        controls(b, Rect { y: r.bottom() - 1, height: 1, ..r }, t, &c, focused, hits);
     }
     s.chart = Some(c);
-    app.pointer.hits.extend(hits);
 }
 
 fn value(s: &Sheet, series: usize, point: usize) -> Option<f64> {
