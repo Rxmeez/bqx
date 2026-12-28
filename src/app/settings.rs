@@ -111,11 +111,11 @@ impl App {
             self.after_input();
         }
         let (a, z) = (&old.ai, &self.cfg.ai);
-        if (a.enabled, &a.provider, &a.url, &a.api_key_env, &a.complete_model, &a.ask_model)
-            != (z.enabled, &z.provider, &z.url, &z.api_key_env, &z.complete_model, &z.ask_model)
+        if (a.enabled, &a.provider, &a.url, &a.api_key_env, &a.complete_model, &a.ask_model, &a.effort)
+            != (z.enabled, &z.provider, &z.url, &z.api_key_env, &z.complete_model, &z.ask_model, &z.effort)
         {
-            if (&a.provider, &a.url, &a.api_key_env) != (&z.provider, &z.url, &z.api_key_env) {
-                self.ai.client = crate::ai::Ai::configured(&z.url, &z.provider, &z.api_key_env);
+            if (&a.provider, &a.url, &a.api_key_env, &a.effort) != (&z.provider, &z.url, &z.api_key_env, &z.effort) {
+                self.ai.client = crate::ai::Ai::configured(&z.url, &z.provider, &z.api_key_env, &z.effort);
                 self.ai.models.clear();
                 if a.provider != z.provider || a.url != z.url {
                     self.ai.confirmed_remote = None;

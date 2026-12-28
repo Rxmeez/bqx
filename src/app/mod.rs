@@ -204,7 +204,7 @@ impl App {
     pub fn new(cfg: Config, store: Store, rt: tokio::runtime::Handle, tx: Sender<Msg>) -> Result<Self> {
         let project = store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default();
         let theme = Theme::named(&cfg.theme);
-        let ai = Ai::configured(&cfg.ai.url, &cfg.ai.provider, &cfg.ai.api_key_env);
+        let ai = Ai::configured(&cfg.ai.url, &cfg.ai.provider, &cfg.ai.api_key_env, &cfg.ai.effort);
         let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), extra: cfg.extra_projects.clone(), ..Default::default() };
         for (p, d) in store.cache_prefix::<(String, Vec<Dataset>)>("ds/") {
             cat.datasets.insert(p, d);
@@ -1075,15 +1075,13 @@ impl App {
             Msg::ConfigChanged => self.reload_config(),
             Msg::Providers(list) => {
                 self.ai.detected = list;
-                if let Some(Overlay::Picker(p)) = &self.overlay
-                    && p.kind == overlay::PickKind::AiProviders
-                    && p.input.text.is_empty()
+                let active_prov = self.ai.client.provider();
+                let cfg_model = self.cfg.ai.ask_model.clone();
+                if let Some(Overlay::AiSetup(st)) = &mut self.overlay
+                    && !st.editing_model
                 {
-                    let sel = p.sel;
-                    self.open_ai_provider_picker();
-                    if let Some(Overlay::Picker(p)) = &mut self.overlay {
-                        p.sel = sel.min(p.view.len().saturating_sub(1));
-                    }
+                    let cur = st.custom_model.text.clone();
+                    st.sync_model_for(if cur.is_empty() { &cfg_model } else { &cur }, &self.ai.detected, &self.ai.models, active_prov);
                 }
             }
             Msg::AiDashBlueprint { id, res } => self.on_ai_dash_blueprint(id, res),

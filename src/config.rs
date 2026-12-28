@@ -58,6 +58,8 @@ pub struct Ai {
     pub complete_model: String,
     /// Instruct model for "ask" and "fix".
     pub ask_model: String,
+    /// Reasoning effort: `"low"`, `"medium"`, `"high"`, or `"max"`.
+    pub effort: String,
     pub debounce_ms: u64,
 }
 
@@ -71,6 +73,7 @@ impl Default for Ai {
             api_key_env: String::new(),
             complete_model: "qwen2.5-coder:1.5b".into(),
             ask_model: "qwen2.5-coder:7b".into(),
+            effort: "medium".into(),
             debounce_ms: 220,
         }
     }
@@ -171,6 +174,7 @@ pub const SETTINGS: &[Setting] = &[
     s("ai.api_key_env", "AI API key env var", "AI Assistant", Kind::Text, "Name of the env var holding the Bearer token (e.g. OPENAI_API_KEY)"),
     s("ai.complete_model", "Model for ghost text", "AI Assistant", Kind::Model, "Small and fast is better here"),
     s("ai.ask_model", "Model for drafts", "AI Assistant", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
+    s("ai.effort", "Reasoning effort", "AI Assistant", Kind::Choice(&["low", "medium", "high", "max"]), "Reasoning depth for Claude, Codex, Ollama thinking, and reasoning models"),
     s("ai.debounce_ms", "Pause before ghost text", "AI Assistant", Kind::Count, "Milliseconds without typing before the model is asked"),
 ];
 

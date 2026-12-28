@@ -708,7 +708,11 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
 
     // Clickable provider switcher pill in the top-right corner.
     let prov = app.ai.client.provider();
-    let prov_lbl = format!(" ✦ {} · Ctrl+P ", prov.badge());
+    let prov_lbl = if app.cfg.ai.enabled {
+        format!(" {} {} · {} · Ctrl+P ", prov.icon(), prov.badge(), app.ai.client.effort().id())
+    } else {
+        " ⊘ No AI · Ctrl+P ".into()
+    };
     let px = put_right(b, x + 24, right, r.y + 1, &prov_lbl, t.s(t.accent2).bg(t.panel));
     app.pointer.hits.push((Rect { x: px, y: r.y + 1, width: right.saturating_sub(px), height: 1 }, Hit::Press(KeyCode::Char('p'), KeyModifiers::CONTROL)));
 
@@ -834,5 +838,265 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
             put(b, x, r.bottom() - 2, inner_w, "Every widget is verified with a $0 BigQuery dry-run before opening · Esc cancels", t.s(t.dim));
         }
     }
+    caret
+}
+
+// ---- Two-Pane AI Connection Studio (Logos, No AI, Model & Effort) ------
+
+fn brand_art(p: Option<crate::ai::Provider>, t: &Theme) -> ([&'static str; 3], &'static str, &'static str, Color) {
+    use crate::ai::Provider;
+    match p {
+        None => (
+            [" ╭───╮ ", " │ ⊘ │ ", " ╰───╯ "],
+            "No AI (Off)",
+            "100% manual BigQuery workflow · zero AI calls or background probes",
+            t.dim,
+        ),
+        Some(Provider::Ollama) => (
+            [" ╭───╮ ", " │◉ ◉│ ", " ╰─┬─╯ "],
+            "Ollama (Local)",
+            "Runs locally on your machine · zero schemas or SQL ever leave localhost",
+            t.accent,
+        ),
+        Some(Provider::ClaudeCli) => (
+            [" ╲ │ ╱ ", " ─ ✺ ─ ", " ╱ │ ╲ "],
+            "Claude · Claude Code",
+            "Uses your Claude Pro/Max subscription via `claude` CLI (no API key)",
+            Color::Rgb(232, 138, 92),
+        ),
+        Some(Provider::CodexCli) => (
+            [" ╭ ◈ ╮ ", " ◈ ❂ ◈ ", " ╰ ◈ ╯ "],
+            "OpenAI Codex",
+            "Uses your ChatGPT Plus/Pro subscription via `codex` CLI (no API key)",
+            Color::Rgb(116, 212, 168),
+        ),
+        Some(Provider::GeminiCli) => (
+            [" ╱ ✦ ╲ ", " ◈ ✦ ◈ ", " ╲ ✦ ╱ "],
+            "Antigravity / Gemini",
+            "Uses your Google account via `gemini` CLI for Gemini models",
+            Color::Rgb(110, 198, 255),
+        ),
+        Some(Provider::Anthropic) => (
+            [" ╲ │ ╱ ", " ─ ✺ ─ ", " ╱ │ ╲ "],
+            "Anthropic API",
+            "Direct HTTPS to api.anthropic.com using ANTHROPIC_API_KEY",
+            Color::Rgb(232, 138, 92),
+        ),
+        Some(Provider::OpenAi) => (
+            [" ╭ ◈ ╮ ", " ◈ ❂ ◈ ", " ╰ ◈ ╯ "],
+            "OpenAI-Compatible API",
+            "OpenAI API, LM Studio, llama.cpp server, vLLM, or OpenRouter",
+            Color::Rgb(116, 212, 168),
+        ),
+    }
+}
+
+pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut crate::app::ai_dash::AiSetupState) -> Option<(u16, u16)> {
+    use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider};
+    use crate::app::ai_dash::AiSetupFocus;
+
+    let w = area.width.saturating_sub(6).clamp(64, 114);
+    let h = 23u16.min(area.height.saturating_sub(2));
+    if w < 52 || h < 14 {
+        return None;
+    }
+    let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
+    fill(b, r, t.raised);
+    for x in r.x..r.right() {
+        put(b, x, r.y, 1, "▔", t.s(t.accent2).bg(t.raised));
+    }
+    app.pointer.hits.push((r, Hit::Card));
+
+    let (x, right) = (r.x + 2, r.right() - 2);
+    put(b, x, r.y + 1, right.saturating_sub(x), "✦ AI Provider, Model & Effort", t.bold(t.text));
+    let apply_lbl = " ✓ Enter · Apply ";
+    let ax = put_right(b, x + 26, right, r.y + 1, apply_lbl, t.bold(t.bg).bg(t.good));
+    app.pointer.hits.push((Rect { x: ax, y: r.y + 1, width: right.saturating_sub(ax), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+
+    // Two-pane layout: left provider rail, right logo + model + effort controls.
+    let inner = Rect { x, y: r.y + 3, width: right.saturating_sub(x), height: h.saturating_sub(6) };
+    let lw = (inner.width * 38 / 100).clamp(28, 40);
+    let left = Rect { width: lw, ..inner };
+    let rp = Rect { x: inner.x + lw + 2, width: inner.width.saturating_sub(lw + 2), ..inner };
+
+    // Left rail: No AI (index 0) + 6 Providers (index 1..=6).
+    let active_enabled = app.cfg.ai.enabled;
+    let active_prov = app.ai.client.provider();
+    put(b, left.x, left.y, left.width, "PROVIDERS", t.bold(if st.focus == AiSetupFocus::Providers { t.accent } else { t.dim }));
+
+    let total_rows = 1 + ALL_PROVIDERS.len();
+    for idx in 0..total_rows {
+        let y = left.y + 2 + idx as u16 * 2;
+        if y >= left.bottom() {
+            break;
+        }
+        let selected = st.sel == idx;
+        let row_r = Rect { x: left.x, y, width: left.width, height: 1 };
+        if selected {
+            fill(b, row_r, t.sel);
+        }
+        app.pointer.hits.push((row_r, Hit::AiSetupProvider(idx)));
+
+        let prov = idx.checked_sub(1).and_then(|i| ALL_PROVIDERS.get(i).copied());
+        let is_active = match prov {
+            None => !active_enabled,
+            Some(p) => active_enabled && p == active_prov,
+        };
+        let det = prov.and_then(|p| app.ai.detected.iter().find(|d| d.provider == p));
+        let avail = match prov {
+            None => true,
+            Some(p) => det.map_or_else(
+                || p.cli_bin().is_some_and(|bin| crate::ai::which_bin(bin).is_some()) || (is_active && app.ai.ask_ready),
+                |d| d.available,
+            ),
+        };
+        let (_, _, _, brand_col) = brand_art(prov, t);
+        let icon = prov.map_or("⊘", Provider::icon);
+        let name = match prov {
+            None => "No AI (Off)",
+            Some(Provider::Ollama) => "Ollama (Local)",
+            Some(Provider::ClaudeCli) => "Claude Code",
+            Some(Provider::CodexCli) => "OpenAI Codex",
+            Some(Provider::GeminiCli) => "Antigravity / Gemini",
+            Some(Provider::Anthropic) => "Anthropic API",
+            Some(Provider::OpenAi) => "OpenAI-Compatible",
+        };
+        let tag = if is_active {
+            ("● active", t.good)
+        } else if prov.is_none() {
+            ("off", t.faint)
+        } else if avail {
+            ("✓", t.good)
+        } else {
+            ("·", t.faint)
+        };
+        let rx = put_right(b, left.x + 12, left.right().saturating_sub(1), y, tag.0, t.s(tag.1));
+        put(b, left.x + 1, y, 2, icon, t.bold(brand_col));
+        put(b, left.x + 4, y, rx.saturating_sub(left.x + 5), name, if selected { t.bold(t.text) } else { t.s(t.text) });
+    }
+
+    // Right pane: Stylized brand card + status + Model pills + Effort pills!
+    fill(b, rp, t.panel);
+    let sel_prov = st.provider();
+    let (art, title_str, subtitle, brand_col) = brand_art(sel_prov, t);
+    for px in rp.x..rp.right() {
+        put(b, px, rp.y, 1, "▔", t.s(brand_col).bg(t.panel));
+    }
+    let rx0 = rp.x + 2;
+    let rw = rp.width.saturating_sub(4);
+    for (i, line) in art.iter().enumerate() {
+        put(b, rx0, rp.y + 1 + i as u16, 8, line, t.bold(brand_col));
+    }
+    put(b, rx0 + 9, rp.y + 1, rw.saturating_sub(9), title_str, t.bold(t.text));
+    for (i, l) in wrap(subtitle, rw.saturating_sub(9) as usize).iter().take(2).enumerate() {
+        put(b, rx0 + 9, rp.y + 2 + i as u16, rw.saturating_sub(9), l, t.s(t.dim));
+    }
+
+    let mut caret = None;
+    let mut y = rp.y + 5;
+    if let Some(p) = sel_prov {
+        // Live status strip
+        let det = app.ai.detected.iter().find(|d| d.provider == p);
+        let (avail, status_txt) = match det {
+            Some(d) => (d.available, d.detail.clone()),
+            None => match p.cli_bin() {
+                Some(bin) if crate::ai::which_bin(bin).is_some() => (true, format!("{bin} CLI found · uses your login")),
+                Some(bin) => (false, format!("{bin} CLI not installed")),
+                None if p == Provider::Ollama => (app.ai.ask_ready, "local · zero data leaves machine".into()),
+                None => (false, "configure API key env var".into()),
+            },
+        };
+        let (badge, bcol) = if avail { ("✓ Ready", t.good) } else { ("! Setup", t.warn) };
+        let bx = put(b, rx0, y, 10, badge, t.bold(bcol));
+        put(b, bx + 2, y, rw.saturating_sub(bx + 2 - rx0), &util::fit(&status_txt, rw.saturating_sub(12) as usize), t.s(t.dim));
+        y += 2;
+
+        // Model selector section
+        let m_focus = st.focus == AiSetupFocus::Model || st.editing_model;
+        let m_hdr = if st.editing_model { "▌ MODEL  (type custom model · Enter apply · Esc back)" } else { "MODEL  (←/→ or click · / custom)" };
+        put(b, rx0, y, rw, m_hdr, t.bold(if m_focus { t.accent } else { t.dim }));
+        y += 1;
+        if st.editing_model {
+            let fr = Rect { x: rx0, y, width: rw, height: 1 };
+            fill(b, fr, t.raised);
+            put(b, fr.x, fr.y, fr.width, &util::fit(&st.custom_model.text, fr.width as usize), t.s(t.text));
+            caret = Some((fr.x + (width(&st.custom_model.text[..st.custom_model.cur]) as u16).min(fr.width.saturating_sub(1)), fr.y));
+            y += 3;
+        } else {
+            let models = st.models_for(&app.ai.detected, &app.ai.models, active_prov);
+            let mut mx = rx0;
+            let mut mrow = 0u16;
+            for (i, m) in models.iter().take(8).enumerate() {
+                let lbl = format!(" {m} ");
+                let pw = width(&lbl) as u16;
+                if mx + pw > rx0 + rw && mx > rx0 {
+                    mx = rx0;
+                    mrow += 1;
+                    if mrow >= 2 {
+                        break;
+                    }
+                }
+                let on = i == st.model_idx;
+                let pst = if on { t.bold(t.bg).bg(brand_col) } else { t.s(t.text).bg(t.raised) };
+                put(b, mx, y + mrow, pw.min(rx0 + rw - mx), &lbl, pst);
+                app.pointer.hits.push((Rect { x: mx, y: y + mrow, width: pw.min(rx0 + rw - mx), height: 1 }, Hit::AiSetupModel(i)));
+                mx += pw + 1;
+            }
+            y += 3;
+        }
+
+        // Reasoning Effort selector section
+        let e_focus = st.focus == AiSetupFocus::Effort;
+        put(b, rx0, y, rw, "REASONING EFFORT  (1-4 or click)", t.bold(if e_focus { t.accent } else { t.dim }));
+        y += 1;
+        let mut ex = rx0;
+        for (i, eff) in ALL_EFFORTS.iter().enumerate() {
+            let lbl = format!(" {} {} ", i + 1, eff.label());
+            let pw = width(&lbl) as u16;
+            let on = i == st.effort_idx;
+            let est = if on { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+            put(b, ex, y, pw.min(rx0 + rw - ex), &lbl, est);
+            app.pointer.hits.push((Rect { x: ex, y, width: pw.min(rx0 + rw - ex), height: 1 }, Hit::AiSetupEffort(i)));
+            ex += pw + 1;
+        }
+        y += 1;
+        let eff_note = match st.effort() {
+            crate::ai::Effort::Low => "Fastest answers, minimal thinking — great for quick SQL",
+            crate::ai::Effort::Medium => "Balanced speed and reasoning quality (recommended)",
+            crate::ai::Effort::High => "Deep reasoning for multi-CTE SQL & multi-widget dashboards",
+            crate::ai::Effort::Max => "Maximum thinking budget for the hardest analytical problems",
+        };
+        put(b, rx0, y, rw, &util::fit(eff_note, rw as usize), t.s(t.faint));
+        y += 2;
+
+        // Ghost text note / toggle
+        if y < rp.bottom() {
+            if p.supports_ghost() {
+                let g_lbl = format!("{} Inline ghost text autocomplete (g)", if st.ghost { "[✓]" } else { "[ ]" });
+                let gw = width(&g_lbl) as u16;
+                put(b, rx0, y, rw, &g_lbl, t.s(if st.ghost { t.good } else { t.dim }));
+                app.pointer.hits.push((Rect { x: rx0, y, width: gw.min(rw), height: 1 }, Hit::AiSetupGhost));
+            } else {
+                put(b, rx0, y, rw, "Privacy: schemas & prompt only (never query result rows)", t.s(t.faint));
+            }
+        }
+    } else {
+        // No AI details
+        put(b, rx0, y, rw, "● AI is completely disabled", t.bold(t.text));
+        y += 2;
+        for line in [
+            "• Zero network requests, zero CLI spawns, zero ghost text",
+            "• All BigQuery SQL, slicing, charts, exports & dashboards stay 100% available",
+            "• Click ⊘ No AI in the bottom bar anytime to reconnect a provider",
+        ] {
+            if y < rp.bottom() {
+                put(b, rx0, y, rw, &util::fit(line, rw as usize), t.s(t.dim));
+                y += 1;
+            }
+        }
+    }
+
+    let foot = "↑↓ provider   ←→ model/effort   Tab section   1-4 effort   / custom model   Enter apply   Esc close";
+    put(b, x, r.bottom() - 2, right.saturating_sub(x), &util::fit(foot, right.saturating_sub(x) as usize), t.s(t.dim));
     caret
 }

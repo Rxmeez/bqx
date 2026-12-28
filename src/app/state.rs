@@ -527,6 +527,11 @@ pub enum Hit {
     TutSkip,
     /// Bottom-right AI provider pill (opens provider switcher).
     AiBadge,
+    /// Click targets inside the two-pane AI Connection Studio overlay.
+    AiSetupProvider(usize),
+    AiSetupModel(usize),
+    AiSetupEffort(usize),
+    AiSetupGhost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

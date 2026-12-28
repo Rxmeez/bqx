@@ -58,11 +58,11 @@ impl Provider {
     pub fn label(self) -> &'static str {
         match self {
             Self::Ollama => "Ollama (local)",
-            Self::ClaudeCli => "Claude Code (subscription CLI)",
-            Self::CodexCli => "Codex (ChatGPT subscription CLI)",
-            Self::GeminiCli => "Gemini CLI (Google login)",
-            Self::Anthropic => "Anthropic API (API key)",
-            Self::OpenAi => "OpenAI-compatible (API / LM Studio)",
+            Self::ClaudeCli => "Claude (Claude Code CLI)",
+            Self::CodexCli => "OpenAI Codex (ChatGPT CLI)",
+            Self::GeminiCli => "Antigravity / Gemini CLI",
+            Self::Anthropic => "Anthropic API",
+            Self::OpenAi => "OpenAI-compatible API",
         }
     }
 
@@ -74,6 +74,15 @@ impl Provider {
             Self::GeminiCli => "Gemini",
             Self::Anthropic => "Anthropic",
             Self::OpenAi => "OpenAI",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Ollama => "◉",
+            Self::ClaudeCli | Self::Anthropic => "✺",
+            Self::CodexCli | Self::OpenAi => "❂",
+            Self::GeminiCli => "✦",
         }
     }
 
@@ -120,11 +129,51 @@ impl Provider {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+pub const ALL_EFFORTS: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::Max];
+
+impl Effort {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "high" => Self::High,
+            "max" | "xhigh" => Self::Max,
+            _ => Self::Medium,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DetectedProvider {
     pub provider: Provider,
     pub available: bool,
     pub detail: String,
+    pub models: Vec<String>,
 }
 
 /// Pure-Rust PATH lookup so detection runs in <1ms without spawning shells.
@@ -141,7 +190,7 @@ pub fn which_bin(bin: &str) -> Option<std::path::PathBuf> {
 
 /// Probes which AI providers are ready on this machine (CLIs on PATH, API keys, local Ollama).
 pub async fn detect_providers(url: &str, api_key_env: &str) -> Vec<DetectedProvider> {
-    let ollama_models = Ai::configured(url, "ollama", "").models().await.ok();
+    let ollama_models = Ai::configured(url, "ollama", "", "medium").models().await.ok();
     let has_env = |name: &str| !name.is_empty() && std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
     let has_anthropic = has_env(if api_key_env.is_empty() { "ANTHROPIC_API_KEY" } else { api_key_env }) || has_env("ANTHROPIC_API_KEY");
     let has_openai = has_env(if api_key_env.is_empty() { "OPENAI_API_KEY" } else { api_key_env }) || has_env("OPENAI_API_KEY") || (!url.contains("11434") && !url.is_empty());
@@ -150,26 +199,28 @@ pub async fn detect_providers(url: &str, api_key_env: &str) -> Vec<DetectedProvi
         .into_iter()
         .map(|provider| match provider {
             Provider::Ollama => match &ollama_models {
-                Some(m) => DetectedProvider { provider, available: !m.is_empty(), detail: format!("local · {} model{}", m.len(), if m.len() == 1 { "" } else { "s" }) },
-                None => DetectedProvider { provider, available: false, detail: "not running on localhost:11434".into() },
+                Some(m) => DetectedProvider { provider, available: !m.is_empty(), detail: format!("local · {} model{}", m.len(), if m.len() == 1 { "" } else { "s" }), models: m.clone() },
+                None => DetectedProvider { provider, available: false, detail: "not running on localhost:11434".into(), models: vec![] },
             },
             Provider::ClaudeCli | Provider::CodexCli | Provider::GeminiCli => {
                 let bin = provider.cli_bin().unwrap_or("");
                 if which_bin(bin).is_some() {
-                    DetectedProvider { provider, available: true, detail: format!("{bin} CLI found · uses your login") }
+                    DetectedProvider { provider, available: true, detail: format!("{bin} CLI found · uses your login"), models: provider.curated_models().iter().map(|s| (*s).into()).collect() }
                 } else {
-                    DetectedProvider { provider, available: false, detail: format!("{bin} CLI not installed") }
+                    DetectedProvider { provider, available: false, detail: format!("{bin} CLI not installed"), models: provider.curated_models().iter().map(|s| (*s).into()).collect() }
                 }
             }
             Provider::Anthropic => DetectedProvider {
                 provider,
                 available: has_anthropic,
                 detail: if has_anthropic { "ANTHROPIC_API_KEY ready".into() } else { "set ANTHROPIC_API_KEY".into() },
+                models: provider.curated_models().iter().map(|s| (*s).into()).collect(),
             },
             Provider::OpenAi => DetectedProvider {
                 provider,
                 available: has_openai,
                 detail: if has_openai { "API key or custom URL ready".into() } else { "set OPENAI_API_KEY or ai.url".into() },
+                models: provider.curated_models().iter().map(|s| (*s).into()).collect(),
             },
         })
         .collect()
@@ -191,26 +242,32 @@ pub struct Ai {
     url: String,
     provider: Provider,
     api_key_env: String,
+    effort: Effort,
 }
 
 impl Ai {
     #[cfg(test)]
     pub fn new(url: &str) -> Self {
-        Self::configured(url, "ollama", "")
+        Self::configured(url, "ollama", "", "medium")
     }
 
-    pub fn configured(url: &str, provider: &str, api_key_env: &str) -> Self {
+    pub fn configured(url: &str, provider: &str, api_key_env: &str, effort: &str) -> Self {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(1200)).build().unwrap_or_default();
         Self {
             http,
             url: url.trim_end_matches('/').into(),
             provider: Provider::parse(provider),
             api_key_env: api_key_env.trim().into(),
+            effort: Effort::parse(effort),
         }
     }
 
     pub fn provider(&self) -> Provider {
         self.provider
+    }
+
+    pub fn effort(&self) -> Effort {
+        self.effort
     }
 
     fn resolve_key(&self, fallback_env: &str) -> Option<String> {
@@ -333,10 +390,9 @@ impl Ai {
     pub async fn chat(&self, model: &str, system: &str, user: &str, temperature: f32, mut on: impl FnMut(&str)) -> Result<String> {
         match self.provider {
             Provider::Ollama => {
+                let think = matches!(self.effort, Effort::High | Effort::Max);
                 let body = json!({
-                    // Newer models think for a minute before they write a query. BigQuery
-                    // checks the answer anyway. Models that cannot think ignore this.
-                    "model": model, "keep_alive": "20m", "stream": true, "think": false,
+                    "model": model, "keep_alive": "20m", "stream": true, "think": think,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                     "options": {"temperature": temperature, "num_ctx": 8192},
                 });
@@ -360,12 +416,17 @@ impl Ai {
             }
             Provider::OpenAi => {
                 let m = if model.is_empty() || model == "default" { self.provider.default_ask_model() } else { model };
-                let body = json!({
+                let mut body = json!({
                     "model": m,
                     "stream": true,
                     "temperature": temperature,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 });
+                let ml = m.to_ascii_lowercase();
+                if ml.starts_with("o1") || ml.starts_with("o3") || ml.starts_with("o4") || ml.starts_with("gpt-5") {
+                    let eff = if self.effort == Effort::Max { "high" } else { self.effort.id() };
+                    body["reasoning_effort"] = eff.into();
+                }
                 let rq = self.auth(self.http.post(format!("{}/chat/completions", self.openai_base())).timeout(Duration::from_secs(180)).json(&body));
                 let mut r = rq.send().await?;
                 if !r.status().is_success() {
@@ -391,14 +452,18 @@ impl Ai {
             Provider::Anthropic => {
                 let key = self.resolve_key("ANTHROPIC_API_KEY").context("Missing ANTHROPIC_API_KEY environment variable")?;
                 let m = if model.is_empty() || model == "default" { self.provider.default_ask_model() } else { model };
-                let body = json!({
+                let mut body = json!({
                     "model": m,
-                    "max_tokens": 4096,
+                    "max_tokens": if matches!(self.effort, Effort::High | Effort::Max) { 12000 } else { 4096 },
                     "stream": true,
-                    "temperature": temperature,
                     "system": system,
                     "messages": [{"role": "user", "content": user}],
                 });
+                match self.effort {
+                    Effort::High => body["thinking"] = json!({"type": "enabled", "budget_tokens": 4096}),
+                    Effort::Max => body["thinking"] = json!({"type": "enabled", "budget_tokens": 8192}),
+                    _ => body["temperature"] = temperature.into(),
+                }
                 let mut r = self
                     .http
                     .post(self.anthropic_url())
@@ -448,6 +513,8 @@ impl Ai {
                     "--no-session-persistence".into(),
                     "--tools".into(),
                     String::new(),
+                    "--effort".into(),
+                    self.effort.id().into(),
                     "--system-prompt".into(),
                     system.to_string(),
                 ];
@@ -458,12 +525,15 @@ impl Ai {
                 (a, user.to_string())
             }
             Provider::CodexCli => {
+                let codex_effort = if self.effort == Effort::Max { "high" } else { self.effort.id() };
                 let mut a = vec![
                     "exec".into(),
                     "--skip-git-repo-check".into(),
                     "--ephemeral".into(),
                     "--sandbox".into(),
                     "read-only".into(),
+                    "--effort".into(),
+                    codex_effort.into(),
                     "--json".into(),
                 ];
                 if let Some(m) = use_model {

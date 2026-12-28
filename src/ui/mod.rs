@@ -245,6 +245,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             crate::app::overlay::Overlay::Help { .. }
                 | crate::app::overlay::Overlay::WidgetStudio(_)
                 | crate::app::overlay::Overlay::AiDash(_)
+                | crate::app::overlay::Overlay::AiSetup(_)
                 | crate::app::overlay::Overlay::ScriptJobs(_)
                 | crate::app::overlay::Overlay::Settings(_)
                 | crate::app::overlay::Overlay::Cell { .. }
@@ -557,14 +558,16 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let spend = util::cost(app.spend_today.max(0) as u64, app.cfg.usd_per_tib);
     let s = if app.spend_today > 0 { format!("today {} · {}", util::bytes(app.spend_today as u64), util::usd(spend)) } else { "today $0".into() };
     right = put_right(b, x, right, r.y, &s, t.s(t.dim)).saturating_sub(2);
-    if app.cfg.ai.enabled {
-        let badge = app.ai.client.provider().badge();
-        let (m, c) = if app.ai.work.is_some() {
-            (format!("{} {badge}", spin()), t.warn)
+    {
+        let prov = app.ai.client.provider();
+        let (m, c) = if !app.cfg.ai.enabled {
+            ("⊘ No AI".into(), t.faint)
+        } else if app.ai.work.is_some() {
+            (format!("{} {}", spin(), prov.badge()), t.warn)
         } else if app.ai.ask_ready || app.ai.ready {
-            (format!("✦ {badge}"), t.accent2)
+            (format!("{} {}", prov.icon(), prov.badge()), t.accent2)
         } else {
-            (format!("○ {badge}"), t.dim)
+            (format!("{} {}", prov.icon(), prov.badge()), t.dim)
         };
         let aw = width(&m) as u16;
         let ax = put_right(b, x, right, r.y, &m, t.s(c));
@@ -686,7 +689,11 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::TutPrev => Some(("Previous walkthrough step".into(), "Alt+←".into())),
         Hit::TutNext => Some(("Next walkthrough step (or Finish)".into(), "Alt+→".into())),
         Hit::TutSkip => Some(("Dismiss walkthrough and turn it off in config.toml".into(), String::new())),
-        Hit::AiBadge => Some(("Switch AI provider (Claude, Codex, Gemini, Ollama, OpenAI)".into(), "Space a p".into())),
+        Hit::AiBadge => Some(("Configure AI provider, model, effort, or turn No AI on".into(), "Space a p".into())),
+        Hit::AiSetupProvider(_) => Some(("Select AI provider (or No AI)".into(), "↑ / ↓".into())),
+        Hit::AiSetupModel(_) => Some(("Pick model for this provider".into(), "← / →  ·  / custom".into())),
+        Hit::AiSetupEffort(_) => Some(("Set reasoning effort level".into(), "1-4  ·  e".into())),
+        Hit::AiSetupGhost => Some(("Toggle local inline ghost text autocomplete".into(), "g".into())),
         Hit::GridHead(_) => Some(("Click to sort · Right-click for column menu · Drag edge to resize".into(), "s / S".into())),
         Hit::Project => Some(("Switch Google Cloud billing project".into(), "Ctrl+P".into())),
         Hit::Tab(_) => Some(("Click to switch · Middle-click to close · Right-click for tab menu".into(), "Ctrl+G".into())),

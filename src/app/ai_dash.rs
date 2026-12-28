@@ -1,10 +1,10 @@
 //! Phase 1 & 2: Seamless AI provider switcher + AI Mini-Dashboard Builder
 //! with an editable Blueprint Preview and free BigQuery dry-run verification.
 use super::action::Action;
-use super::overlay::{Input, Overlay, PickItem, PickKind, Picker};
+use super::overlay::{Input, Overlay};
 use super::state::*;
 use super::{App, Msg, Tone};
-use crate::ai::{self, ALL_PROVIDERS, Blueprint, BlueprintWidget, Provider};
+use crate::ai::{self, ALL_EFFORTS, ALL_PROVIDERS, Blueprint, BlueprintWidget, Effort, Provider};
 use crate::bq::client::Source;
 use crate::bq::types::*;
 use crate::dashboard::{self, DATE_PRESETS, DashFilter, DashboardDef, WidgetDef};
@@ -16,6 +16,62 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::AbortHandle;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiSetupFocus {
+    Providers,
+    Model,
+    Effort,
+}
+
+/// Interactive two-pane AI Connection Studio: choose No AI or any provider,
+/// pick model + reasoning effort level, and save directly to `config.toml`.
+pub struct AiSetupState {
+    /// `0` = No AI (Off), `1..=6` = `ALL_PROVIDERS[sel - 1]`.
+    pub sel: usize,
+    pub focus: AiSetupFocus,
+    pub model_idx: usize,
+    pub effort_idx: usize,
+    pub ghost: bool,
+    pub custom_model: Input,
+    pub editing_model: bool,
+}
+
+impl AiSetupState {
+    pub fn provider(&self) -> Option<Provider> {
+        self.sel.checked_sub(1).and_then(|i| ALL_PROVIDERS.get(i).copied())
+    }
+
+    pub fn effort(&self) -> Effort {
+        ALL_EFFORTS.get(self.effort_idx).copied().unwrap_or(Effort::Medium)
+    }
+
+    /// Available model choices for the currently highlighted provider.
+    pub fn models_for(&self, detected: &[ai::DetectedProvider], live_models: &[String], active_prov: Provider) -> Vec<String> {
+        let Some(p) = self.provider() else { return vec![] };
+        if let Some(d) = detected.iter().find(|d| d.provider == p)
+            && !d.models.is_empty()
+        {
+            return d.models.clone();
+        }
+        if p == active_prov && !live_models.is_empty() {
+            return live_models.to_vec();
+        }
+        p.curated_models().iter().map(|s| (*s).into()).collect()
+    }
+
+    pub fn sync_model_for(&mut self, cfg_model: &str, detected: &[ai::DetectedProvider], live_models: &[String], active_prov: Provider) {
+        let models = self.models_for(detected, live_models, active_prov);
+        self.editing_model = false;
+        if let Some(pos) = models.iter().position(|m| m == cfg_model) {
+            self.model_idx = pos;
+        } else {
+            self.model_idx = 0;
+        }
+        let chosen = models.get(self.model_idx).cloned().unwrap_or_default();
+        self.custom_model = Input::new(chosen);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiDashPhase {
@@ -116,72 +172,162 @@ impl App {
         });
     }
 
-    /// Opens the seamless AI Provider Switcher (auto-detected CLIs, Ollama, APIs).
+    /// Opens the two-pane AI Connection Studio (No AI, providers with logos, model & effort).
     pub fn open_ai_provider_picker(&mut self) {
         self.fetch_providers();
         let active = self.ai.client.provider();
-        let mut items = vec![];
-        for (i, p) in ALL_PROVIDERS.iter().enumerate() {
-            let det = self.ai.detected.iter().find(|d| d.provider == *p);
-            let avail = det.map_or_else(
-                || p.cli_bin().is_some_and(|b| ai::which_bin(b).is_some()) || (*p == active && self.ai.ask_ready),
-                |d| d.available,
-            );
-            let detail = det.map_or_else(
-                || {
-                    if let Some(b) = p.cli_bin() {
-                        if ai::which_bin(b).is_some() { format!("{b} CLI found · uses your login") } else { format!("{b} CLI not installed") }
-                    } else if *p == Provider::Ollama {
-                        "local · zero data leaves machine".into()
-                    } else {
-                        "API key via env var".into()
-                    }
-                },
-                |d| d.detail.clone(),
-            );
-            let right = if *p == active {
-                "● active".into()
-            } else if avail {
-                "✓ ready".into()
-            } else {
-                "setup needed".into()
-            };
-            items.push(PickItem {
-                label: p.label().into(),
-                also: p.id(),
-                detail,
-                right,
-                icon: if *p == active { "●" } else if avail { "✦" } else { "○" },
-                id: i,
-                kind: PickKind::AiProviders,
-            });
-        }
-        let mut picker = Picker::new(PickKind::AiProviders, items);
-        if let Some(pos) = picker.view.iter().position(|&idx| ALL_PROVIDERS.get(idx) == Some(&active)) {
-            picker.sel = pos;
-        }
-        self.overlay = Some(Overlay::Picker(Box::new(picker)));
+        let sel = if !self.cfg.ai.enabled {
+            0
+        } else {
+            ALL_PROVIDERS.iter().position(|&p| p == active).map_or(1, |i| i + 1)
+        };
+        let eff = Effort::parse(&self.cfg.ai.effort);
+        let effort_idx = ALL_EFFORTS.iter().position(|&e| e == eff).unwrap_or(1);
+        let mut st = AiSetupState {
+            sel,
+            focus: AiSetupFocus::Providers,
+            model_idx: 0,
+            effort_idx,
+            ghost: self.cfg.ai.ghost,
+            custom_model: Input::default(),
+            editing_model: false,
+        };
+        st.sync_model_for(&self.cfg.ai.ask_model, &self.ai.detected, &self.ai.models, active);
+        self.overlay = Some(Overlay::AiSetup(Box::new(st)));
     }
 
-    /// Switches to provider `p`, updates `config.toml`, and probes its models.
-    pub fn select_ai_provider(&mut self, p: Provider) {
-        let prev = self.ai.client.provider();
+    pub(super) fn ai_setup_key(&mut self, k: KeyEvent) {
+        let Some(Overlay::AiSetup(mut st)) = self.overlay.take() else { return };
+        let active_prov = self.ai.client.provider();
+        let count = 1 + ALL_PROVIDERS.len();
+        if st.editing_model {
+            match k.code {
+                K::Esc => st.editing_model = false,
+                K::Enter => {
+                    st.editing_model = false;
+                    self.apply_ai_setup(*st);
+                    return;
+                }
+                _ => _ = st.custom_model.key(k),
+            }
+            self.overlay = Some(Overlay::AiSetup(st));
+            return;
+        }
+        match k.code {
+            K::Esc => return,
+            K::Enter => {
+                self.apply_ai_setup(*st);
+                return;
+            }
+            K::Tab => {
+                st.focus = if st.provider().is_none() {
+                    AiSetupFocus::Providers
+                } else {
+                    match st.focus {
+                        AiSetupFocus::Providers => AiSetupFocus::Model,
+                        AiSetupFocus::Model => AiSetupFocus::Effort,
+                        AiSetupFocus::Effort => AiSetupFocus::Providers,
+                    }
+                };
+            }
+            K::BackTab => {
+                st.focus = if st.provider().is_none() {
+                    AiSetupFocus::Providers
+                } else {
+                    match st.focus {
+                        AiSetupFocus::Providers => AiSetupFocus::Effort,
+                        AiSetupFocus::Model => AiSetupFocus::Providers,
+                        AiSetupFocus::Effort => AiSetupFocus::Model,
+                    }
+                };
+            }
+            K::Down | K::Char('j') => {
+                st.sel = (st.sel + 1) % count;
+                st.sync_model_for(&self.cfg.ai.ask_model, &self.ai.detected, &self.ai.models, active_prov);
+            }
+            K::Up | K::Char('k') => {
+                st.sel = (st.sel + count - 1) % count;
+                st.sync_model_for(&self.cfg.ai.ask_model, &self.ai.detected, &self.ai.models, active_prov);
+            }
+            K::Left | K::Char('h') => match st.focus {
+                AiSetupFocus::Model | AiSetupFocus::Providers if st.provider().is_some() => {
+                    let models = st.models_for(&self.ai.detected, &self.ai.models, active_prov);
+                    if !models.is_empty() {
+                        st.model_idx = (st.model_idx + models.len() - 1) % models.len();
+                        st.custom_model = Input::new(models[st.model_idx].clone());
+                    }
+                }
+                AiSetupFocus::Effort if st.provider().is_some() => {
+                    st.effort_idx = (st.effort_idx + ALL_EFFORTS.len() - 1) % ALL_EFFORTS.len();
+                }
+                _ => {}
+            },
+            K::Right | K::Char('l') => match st.focus {
+                AiSetupFocus::Model | AiSetupFocus::Providers if st.provider().is_some() => {
+                    let models = st.models_for(&self.ai.detected, &self.ai.models, active_prov);
+                    if !models.is_empty() {
+                        st.model_idx = (st.model_idx + 1) % models.len();
+                        st.custom_model = Input::new(models[st.model_idx].clone());
+                    }
+                }
+                AiSetupFocus::Effort if st.provider().is_some() => {
+                    st.effort_idx = (st.effort_idx + 1) % ALL_EFFORTS.len();
+                }
+                _ => {}
+            },
+            K::Char('m') if st.provider().is_some() => {
+                let models = st.models_for(&self.ai.detected, &self.ai.models, active_prov);
+                if !models.is_empty() {
+                    st.model_idx = (st.model_idx + 1) % models.len();
+                    st.custom_model = Input::new(models[st.model_idx].clone());
+                }
+            }
+            K::Char('e') if st.provider().is_some() => {
+                st.effort_idx = (st.effort_idx + 1) % ALL_EFFORTS.len();
+            }
+            K::Char('1') if st.provider().is_some() => st.effort_idx = 0,
+            K::Char('2') if st.provider().is_some() => st.effort_idx = 1,
+            K::Char('3') if st.provider().is_some() => st.effort_idx = 2,
+            K::Char('4') if st.provider().is_some() => st.effort_idx = 3,
+            K::Char('g') if st.provider().is_some_and(Provider::supports_ghost) => st.ghost = !st.ghost,
+            K::Char('/') if st.provider().is_some() => st.editing_model = true,
+            _ => {}
+        }
+        self.overlay = Some(Overlay::AiSetup(st));
+    }
+
+    pub fn apply_ai_setup(&mut self, st: AiSetupState) {
+        let Some(p) = st.provider() else {
+            self.stop_ai();
+            self.timers.ghost_at = None;
+            let _ = self.enter("ai.enabled", "false");
+            self.ai.ready = false;
+            self.ai.ask_ready = false;
+            self.toast(Tone::Info, "AI turned off (No AI). Click ⊘ No AI anytime to re-enable");
+            return;
+        };
+        let eff = st.effort();
+        let active_prov = self.ai.client.provider();
+        let models = st.models_for(&self.ai.detected, &self.ai.models, active_prov);
+        let chosen_model = if !st.custom_model.text.trim().is_empty() {
+            st.custom_model.text.trim().to_string()
+        } else {
+            models.get(st.model_idx).cloned().unwrap_or_else(|| p.default_ask_model().into())
+        };
         let _ = self.enter("ai.enabled", "true");
         let _ = self.enter("ai.provider", p.id());
-        // Switch ask_model to a sensible default for the chosen provider if it looks like another provider's model.
-        let cur_model = self.cfg.ai.ask_model.clone();
-        let needs_model = cur_model.is_empty()
-            || (prev != p && !p.curated_models().contains(&cur_model.as_str()));
-        if needs_model {
-            let _ = self.enter("ai.ask_model", p.default_ask_model());
+        let _ = self.enter("ai.ask_model", &chosen_model);
+        let _ = self.enter("ai.effort", eff.id());
+        if p.supports_ghost() {
+            let _ = self.enter("ai.ghost", if st.ghost { "true" } else { "false" });
         }
-        self.ai.client = ai::Ai::configured(&self.cfg.ai.url, &self.cfg.ai.provider, &self.cfg.ai.api_key_env);
+        self.ai.client = ai::Ai::configured(&self.cfg.ai.url, &self.cfg.ai.provider, &self.cfg.ai.api_key_env, &self.cfg.ai.effort);
         self.ai.confirmed_remote = None;
         self.ai.ask_ready = false;
         self.ai.ready = false;
         self.fetch_models();
         self.fetch_providers();
-        self.toast(Tone::Good, format!("AI provider switched to {} ({})", p.badge(), self.cfg.ai.ask_model));
+        self.toast(Tone::Good, format!("AI connected: {} · {} · {} effort", p.badge(), chosen_model, eff.label()));
     }
 
     // ---- Phase 2: AI Mini-Dashboard Builder ----------------------------

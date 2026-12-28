@@ -167,6 +167,38 @@ impl App {
                         _ => {}
                     }
                 }
+                Some((_, Hit::AiSetupProvider(idx))) => {
+                    let active_prov = self.ai.client.provider();
+                    let cfg_model = self.cfg.ai.ask_model.clone();
+                    if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
+                        st.sel = idx;
+                        st.focus = super::ai_dash::AiSetupFocus::Providers;
+                        st.sync_model_for(&cfg_model, &self.ai.detected, &self.ai.models, active_prov);
+                    }
+                }
+                Some((_, Hit::AiSetupModel(idx))) => {
+                    let active_prov = self.ai.client.provider();
+                    if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
+                        let models = st.models_for(&self.ai.detected, &self.ai.models, active_prov);
+                        if let Some(m) = models.get(idx) {
+                            st.model_idx = idx;
+                            st.focus = super::ai_dash::AiSetupFocus::Model;
+                            st.editing_model = false;
+                            st.custom_model = Input::new(m.clone());
+                        }
+                    }
+                }
+                Some((_, Hit::AiSetupEffort(idx))) => {
+                    if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
+                        st.effort_idx = idx.min(crate::ai::ALL_EFFORTS.len() - 1);
+                        st.focus = super::ai_dash::AiSetupFocus::Effort;
+                    }
+                }
+                Some((_, Hit::AiSetupGhost)) => {
+                    if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
+                        st.ghost = !st.ghost;
+                    }
+                }
                 Some((_, Hit::Card)) => {}
                 // Clicking beside a dialog closes it, like everywhere else.
                 _ => {
@@ -403,7 +435,7 @@ impl App {
                     return;
                 }
             }
-            Hit::PickItem(_) | Hit::Leader(_) | Hit::Role(_) | Hit::Card | Hit::Format(_) | Hit::Rows(_) => {}
+            Hit::PickItem(_) | Hit::Leader(_) | Hit::Role(_) | Hit::Card | Hit::Format(_) | Hit::Rows(_) | Hit::AiSetupProvider(_) | Hit::AiSetupModel(_) | Hit::AiSetupEffort(_) | Hit::AiSetupGhost => {}
         }
         if right {
             self.open_menu(Some((m.column, m.row)));

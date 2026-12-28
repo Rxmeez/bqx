@@ -47,6 +47,10 @@ impl App {
             self.overlay = Some(o);
             return self.ai_dash_key(k);
         }
+        if matches!(&o, Overlay::AiSetup(_)) {
+            self.overlay = Some(o);
+            return self.ai_setup_key(k);
+        }
         if let Overlay::Help { filter, top } = &mut o
             && k.code == K::Esc
             && !filter.text.is_empty()
@@ -375,6 +379,10 @@ impl App {
                 self.overlay = Some(o);
                 return self.ai_dash_key(k);
             }
+            Overlay::AiSetup(_) => {
+                self.overlay = Some(o);
+                return self.ai_setup_key(k);
+            }
         }
         // A command above may have opened its own overlay; keep the newer one.
         if self.overlay.is_none() {
@@ -477,11 +485,6 @@ impl App {
                     self.prompt(PromptKind::NewDashboard, "New mini-dashboard", "Stored as a TOML file in dashboards_dir", "");
                 } else if let Some(d) = self.dashboards.get(i.id).cloned() {
                     self.open_dashboard_path(d.path);
-                }
-            }
-            PickKind::AiProviders => {
-                if let Some(&p) = crate::ai::ALL_PROVIDERS.get(i.id) {
-                    self.select_ai_provider(p);
                 }
             }
             PickKind::History => {

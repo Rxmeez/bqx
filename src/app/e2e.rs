@@ -2230,7 +2230,7 @@ fn remote_openai_endpoint_requires_privacy_confirmation() {
     let mut r = Rig::new(140, 40);
     r.app.cfg.ai.provider = "openai".into();
     r.app.cfg.ai.url = "https://api.openai.com/v1".into();
-    r.app.ai.client = crate::ai::Ai::configured(&r.app.cfg.ai.url, "openai", "");
+    r.app.ai.client = crate::ai::Ai::configured(&r.app.cfg.ai.url, "openai", "", "medium");
     r.app.ai.ask_ready = true;
     r.ctrl('l');
     let s = r.screen();
@@ -2724,16 +2724,31 @@ fn ai_provider_switcher_and_privacy_guard() {
     r.app.use_config_file(cfg_path.clone());
     r.app.act(Action::AiProvider);
     let scr = r.screen();
-    assert!(scr.contains("Connect AI provider") && scr.contains("Claude Code") && scr.contains("Codex") && scr.contains("Ollama"), "{scr}");
+    assert!(
+        scr.contains("AI Provider, Model & Effort")
+            && scr.contains("No AI (Off)")
+            && scr.contains("Claude Code")
+            && scr.contains("OpenAI Codex")
+            && scr.contains("Antigravity / Gemini")
+            && scr.contains("REASONING EFFORT"),
+        "{scr}"
+    );
 
-    // Pick Claude Code CLI (index 1 in ALL_PROVIDERS).
+    // Default starts on Ollama (index 1). Move down to Claude Code (index 2), pick opus (Right) & High effort (3), Enter to apply!
     r.key(KeyCode::Down, KeyModifiers::NONE);
+    r.key(KeyCode::Right, KeyModifiers::NONE);
+    r.typed("3");
+    let s_claude = r.screen();
+    assert!(s_claude.contains("Claude · Claude Code") && s_claude.contains("opus") && s_claude.contains("High"), "{s_claude}");
     r.key(KeyCode::Enter, KeyModifiers::NONE);
+
     assert_eq!(r.app.ai.client.provider(), crate::ai::Provider::ClaudeCli);
+    assert_eq!(r.app.ai.client.effort(), crate::ai::Effort::High);
     assert_eq!(r.app.cfg.ai.provider, "claude");
-    assert_eq!(r.app.cfg.ai.ask_model, "sonnet");
+    assert_eq!(r.app.cfg.ai.ask_model, "opus");
+    assert_eq!(r.app.cfg.ai.effort, "high");
     let saved = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(saved.contains("provider = \"claude\"") && saved.contains("ask_model = \"sonnet\""), "{saved}");
+    assert!(saved.contains("provider = \"claude\"") && saved.contains("ask_model = \"opus\"") && saved.contains("effort = \"high\""), "{saved}");
 
     // Status bar shows the connected Claude badge.
     r.app.ai.ask_ready = true;
@@ -2747,6 +2762,19 @@ fn ai_provider_switcher_and_privacy_guard() {
     r.key(KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(r.app.ai.confirmed_remote.as_deref(), Some("claude:http://localhost:11434"));
     assert!(matches!(r.app.overlay, Some(Overlay::Prompt { kind: overlay::PromptKind::Ask, .. })));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Switch to No AI (Off): move up twice from Claude (2 -> 1 -> 0) and apply.
+    r.app.act(Action::AiProvider);
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    let s_off = r.screen();
+    assert!(s_off.contains("AI is completely disabled"), "{s_off}");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!r.app.cfg.ai.enabled);
+    assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("enabled = false"));
+    let s_bar = r.screen();
+    assert!(s_bar.contains("No AI"), "status bar shows clickable No AI pill:\n{s_bar}");
 }
 
 #[test]
