@@ -12,7 +12,7 @@ pub const LOGO_H: u16 = 7;
 
 /// Draws a 14×14 pixel brand logo into `r` (at least 14×7 cells) over `bg`.
 pub fn draw(b: &mut Buffer, r: Rect, p: Option<Provider>, bg: Color, t: &Theme) {
-    let grid = pixels(p, t);
+    let grid = pixels(p, bg, t);
     let rows = (r.height as usize).min(7);
     let cols = (r.width as usize).min(14);
     for cy in 0..rows {
@@ -48,40 +48,47 @@ pub fn brand_color(p: Option<Provider>, t: &Theme) -> Color {
     }
 }
 
-fn pixels(p: Option<Provider>, t: &Theme) -> [[Option<Color>; 14]; 14] {
+fn pixels(p: Option<Provider>, bg: Color, t: &Theme) -> [[Option<Color>; 14]; 14] {
     match p {
         None => raster(NO_AI, |ch, _, _| match ch {
             '#' => Some(t.dim),
             '/' => Some(t.bad),
             _ => None,
         }),
-        Some(Provider::ClaudeCli | Provider::Anthropic) => raster(CLAUDE, |ch, _, _| match ch {
-            '#' => Some(Color::Rgb(217, 119, 87)),  // Anthropic terracotta
-            '+' => Some(Color::Rgb(236, 152, 118)), // warm highlight hub
-            _ => None,
-        }),
-        Some(Provider::CodexCli | Provider::OpenAi) => raster(OPENAI, |ch, x, y| match ch {
-            '#' => {
-                // Subtle emerald gradient from top-left to bottom-right.
-                let k = (x + y) as f32 / 26.0;
-                Some(lerp((52, 211, 153), (16, 163, 127), k))
-            }
-            _ => None,
+        Some(Provider::ClaudeCli | Provider::Anthropic) => alpha_raster(&CLAUDE_ALPHA, bg, |_, _| (217, 119, 87)),
+        Some(Provider::CodexCli | Provider::OpenAi) => alpha_raster(&OPENAI_ALPHA, bg, |x, y| {
+            let k = (x + y) as f32 / 26.0;
+            lerp_rgb((52, 211, 153), (16, 163, 127), k)
         }),
         Some(Provider::Antigravity) => antigravity_pixels(),
-        Some(Provider::Ollama) => raster(OLLAMA, |ch, _, _| match ch {
-            '#' => Some(Color::Rgb(241, 245, 249)), // crisp white llama
-            's' => Some(Color::Rgb(203, 213, 225)), // soft ear/chin shade
-            'e' => Some(Color::Rgb(24, 28, 40)),    // eyes & muzzle
-            _ => None,
-        }),
+        Some(Provider::Ollama) => alpha_raster(&OLLAMA_ALPHA, bg, |_, _| (241, 245, 249)),
     }
 }
 
-fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color::Rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn alpha_raster(alpha: &[[u8; 14]; 14], bg: Color, fg: impl Fn(usize, usize) -> (u8, u8, u8)) -> [[Option<Color>; 14]; 14] {
+    let bg_rgb = match bg {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (20, 22, 32),
+    };
+    let mut out = [[None; 14]; 14];
+    for y in 0..14 {
+        for x in 0..14 {
+            let a = alpha[y][x];
+            if a >= 22 {
+                // Slight gamma lift keeps thin vector strokes crisp on dark backgrounds.
+                let t = (a as f32 / 255.0).powf(0.8);
+                let (r, g, b) = lerp_rgb(bg_rgb, fg(x, y), t);
+                out[y][x] = Some(Color::Rgb(r, g, b));
+            }
+        }
+    }
+    out
 }
 
 fn raster(rows: [&str; 14], color: impl Fn(char, usize, usize) -> Option<Color>) -> [[Option<Color>; 14]; 14] {
@@ -94,40 +101,42 @@ fn raster(rows: [&str; 14], color: impl Fn(char, usize, usize) -> Option<Color>)
     out
 }
 
-/// Claude / Anthropic radiating 12-beam starburst spark.
-const CLAUDE: [&str; 14] = [
-    "......##......",
-    "..#...##...#..",
-    "...#..##..#...",
-    "....#.##.#....",
-    ".##..++++..##.",
-    "...++####++...",
-    "####+####+####",
-    "####+####+####",
-    "...++####++...",
-    ".##..++++..##.",
-    "....#.##.#....",
-    "...#..##..#...",
-    "..#...##...#..",
-    "......##......",
+/// Official Claude SVG rasterized to 14×14 anti-aliased alpha coverage.
+#[rustfmt::skip]
+const CLAUDE_ALPHA: [[u8; 14]; 14] = [
+    [  0,   6,   2, 170, 212,   2,   1,  70, 141,   1,   0,   0,   0,   0],
+    [  0,   0,   0, 146, 255,  67,   1, 153, 208,   0,  24,  90,   4,   0],
+    [  0,  77,  29,   3, 243, 196,   0, 176, 146,   0, 204, 255,  21,   0],
+    [  0, 209, 248,  52,  81, 255,  43, 180,  89, 144, 255, 121,   3,   7],
+    [  5,  24, 177, 255, 122, 212, 194, 178, 173, 255, 173,   0,   0,   0],
+    [  0,   0,   0,  77, 228, 242, 253, 243, 255, 225,  34,  59, 111, 121],
+    [129, 129, 113,  83, 104, 220, 253, 255, 254, 234, 204, 207, 181, 124],
+    [ 92, 121, 134, 132, 119, 211, 255, 251, 253, 218, 175, 122,  75,  24],
+    [  0,   0,   0,  23, 165, 198, 245, 255, 255, 184,  97, 178, 237, 213],
+    [  5,  19, 147, 243, 120, 171, 181, 199, 244, 217, 137,   0,   0,  13],
+    [  0,  99, 205,  28, 108, 177,  92, 132, 137, 205, 141, 183,  18,   0],
+    [  0,   5,   0,  73, 248,  11, 145, 131,   3, 246, 114,  95,  91,   1],
+    [  0,   0,   3, 173,  58,   0, 211, 108,   0,  78, 187,   0,   0,   0],
+    [  0,   0,   1,   0,   0,   1, 196,  69,   1,   0,   0,   3,   1,   0],
 ];
 
-/// OpenAI hexagonal 6-lobe interlocking blossom with hollow hex core.
-const OPENAI: [&str; 14] = [
-    "....######....",
-    "..##......##..",
-    ".##..####..##.",
-    "#...#....#..##",
-    "#..#..##..#..#",
-    "#..#.#..#.#..#",
-    ".##..#..#..##.",
-    ".##..#..#..##.",
-    "#..#.#..#.#..#",
-    "#..#..##..#..#",
-    "##..#....#...#",
-    ".##..####..##.",
-    "..##......##..",
-    "....######....",
+/// Official OpenAI blossom SVG rasterized to 14×14 anti-aliased alpha coverage.
+#[rustfmt::skip]
+const OPENAI_ALPHA: [[u8; 14]; 14] = [
+    [  0,   2,   1,  21, 176, 206, 197, 167,  56,  44,  17,   0,   1,   0],
+    [  2,   0,   0, 193, 114,   0,  15, 201, 221, 175, 194, 127,   0,   2],
+    [  0,   2, 140, 158,   0,  94, 205, 115,   4,   0,   7, 185, 126,   0],
+    [ 25, 179, 228,  67,  85, 202,  22,  18, 167, 193,  58,   0, 194,  21],
+    [183,  92, 119,  86, 103, 126, 115, 255, 106,  52, 195, 155, 186,  38],
+    [211,   0, 140,  77,  85, 236, 120, 112, 184,  84,   0, 107, 239,  49],
+    [208,   0, 150, 116,  95, 127,   0,   0, 118, 232, 179,  21,  72, 195],
+    [195,  73,  21, 179, 232, 118,   0,   0, 127,  95, 116, 150,   0, 208],
+    [ 49, 239, 107,   0,  84, 184, 112, 120, 236,  85,  77, 140,   0, 211],
+    [ 38, 186, 155, 196,  52, 106, 255, 116, 126, 103,  86, 119,  92, 183],
+    [ 21, 194,   0,  58, 193, 167,  18,  22, 202,  86,  68, 228, 179,  25],
+    [  0, 126, 185,   7,   0,   4, 115, 205,  94,   0, 158, 140,   2,   0],
+    [  2,   0, 126, 194, 175, 222, 202,  15,   0, 114, 193,   0,   0,   2],
+    [  0,   1,   0,  17,  44,  56, 166, 197, 206, 176,  21,   1,   2,   0],
 ];
 
 /// Google Antigravity sweeping A-arch with exact 4-color mesh gradient
@@ -159,22 +168,23 @@ fn antigravity_pixels() -> [[Option<Color>; 14]; 14] {
     out
 }
 
-/// Ollama llama head silhouette (upright ears, rounded cheeks, dark eyes & nose).
-const OLLAMA: [&str; 14] = [
-    "...##....##...",
-    "...#s....s#...",
-    "...###..###...",
-    "...########...",
-    "..##########..",
-    "..##e####e##..",
-    "..##########..",
-    "..####ee####..",
-    "...###ss###...",
-    "....######....",
-    "....######....",
-    "...########...",
-    "...########...",
-    "..##########..",
+/// Official Ollama line-art llama SVG rasterized to 14×14 anti-aliased alpha coverage.
+#[rustfmt::skip]
+const OLLAMA_ALPHA: [[u8; 14]; 14] = [
+    [  0,   2,   1, 166, 220,  16,   0,   0,  16, 220, 166,   1,   2,   0],
+    [  2,   0,  44, 167, 137, 110,  60,  60, 111, 137, 167,  44,   0,   2],
+    [  2,   1,  65, 141,  68, 245, 163, 163, 245,  68, 141,  65,   1,   2],
+    [  3,   0,  54, 236, 200,  92,   0,   0,  92, 200, 236,  54,   0,   3],
+    [  2,   9, 192,  90,  13,   0,   0,   0,   0,  13,  89, 192,   9,   2],
+    [  0,  77, 164,   0,  10,   0,  47,  47,   0,  10,   0, 164,  77,   0],
+    [  0,  94, 134,  38, 173, 118, 128, 128, 118, 172,  37, 134,  93,   0],
+    [  0,  21, 207,  17,  77, 107,  39,  34, 108,  77,  17, 207,  21,   0],
+    [  0,  37, 188,   5,  15, 141, 108, 107, 141,  15,   5, 188,  37,   0],
+    [  0,  80, 152,   0,   1,  15,  72,  72,  15,   1,   0, 152,  80,   0],
+    [  0,  51, 180,   4,   3,   0,   0,   0,   0,   3,   4, 180,  51,   0],
+    [  1,   1, 202,  39,   0,   2,   3,   3,   2,   0,  39, 202,   1,   1],
+    [  0,  35, 181,   3,   1,   0,   0,   0,   0,   1,   3, 181,  35,   0],
+    [  0,  48, 176,   0,   2,   0,   0,   0,   0,   2,   0, 175,  48,   0],
 ];
 
 /// No AI prohibition emblem.
