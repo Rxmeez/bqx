@@ -2729,7 +2729,7 @@ fn ai_provider_switcher_and_privacy_guard() {
             && scr.contains("No AI (Off)")
             && scr.contains("Claude Code")
             && scr.contains("OpenAI Codex")
-            && scr.contains("Antigravity / Gemini")
+            && scr.contains("Antigravity (agy)")
             && scr.contains("REASONING EFFORT"),
         "{scr}"
     );

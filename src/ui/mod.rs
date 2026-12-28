@@ -7,6 +7,7 @@ mod explorer;
 pub mod fx;
 mod grid;
 mod jobs;
+mod logos;
 mod overlay;
 mod running;
 mod table;

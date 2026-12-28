@@ -18,7 +18,7 @@ pub enum Provider {
     Ollama,
     ClaudeCli,
     CodexCli,
-    GeminiCli,
+    Antigravity,
     Anthropic,
     OpenAi,
 }
@@ -27,7 +27,7 @@ pub const ALL_PROVIDERS: [Provider; 6] = [
     Provider::Ollama,
     Provider::ClaudeCli,
     Provider::CodexCli,
-    Provider::GeminiCli,
+    Provider::Antigravity,
     Provider::Anthropic,
     Provider::OpenAi,
 ];
@@ -37,7 +37,7 @@ impl Provider {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-cli" | "claude_cli" => Self::ClaudeCli,
             "codex" | "codex-cli" | "codex_cli" => Self::CodexCli,
-            "gemini" | "gemini-cli" | "gemini_cli" => Self::GeminiCli,
+            "antigravity" | "agy" | "gemini" | "gemini-cli" | "gemini_cli" => Self::Antigravity,
             "anthropic" => Self::Anthropic,
             "openai" => Self::OpenAi,
             _ => Self::Ollama,
@@ -49,7 +49,7 @@ impl Provider {
             Self::Ollama => "ollama",
             Self::ClaudeCli => "claude",
             Self::CodexCli => "codex",
-            Self::GeminiCli => "gemini",
+            Self::Antigravity => "antigravity",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
         }
@@ -60,7 +60,7 @@ impl Provider {
             Self::Ollama => "Ollama (local)",
             Self::ClaudeCli => "Claude (Claude Code CLI)",
             Self::CodexCli => "OpenAI Codex (ChatGPT CLI)",
-            Self::GeminiCli => "Antigravity / Gemini CLI",
+            Self::Antigravity => "Antigravity (agy CLI)",
             Self::Anthropic => "Anthropic API",
             Self::OpenAi => "OpenAI-compatible API",
         }
@@ -71,7 +71,7 @@ impl Provider {
             Self::Ollama => "Ollama",
             Self::ClaudeCli => "Claude",
             Self::CodexCli => "Codex",
-            Self::GeminiCli => "Gemini",
+            Self::Antigravity => "Antigravity",
             Self::Anthropic => "Anthropic",
             Self::OpenAi => "OpenAI",
         }
@@ -82,7 +82,7 @@ impl Provider {
             Self::Ollama => "◉",
             Self::ClaudeCli | Self::Anthropic => "✺",
             Self::CodexCli | Self::OpenAi => "❂",
-            Self::GeminiCli => "✦",
+            Self::Antigravity => "✦",
         }
     }
 
@@ -90,7 +90,7 @@ impl Provider {
         match self {
             Self::ClaudeCli => Some("claude"),
             Self::CodexCli => Some("codex"),
-            Self::GeminiCli => Some("gemini"),
+            Self::Antigravity => Some("agy"),
             _ => None,
         }
     }
@@ -98,7 +98,7 @@ impl Provider {
     pub fn is_local(self, url: &str) -> bool {
         match self {
             Self::Ollama | Self::OpenAi => is_local_url(url),
-            Self::ClaudeCli | Self::CodexCli | Self::GeminiCli | Self::Anthropic => false,
+            Self::ClaudeCli | Self::CodexCli | Self::Antigravity | Self::Anthropic => false,
         }
     }
 
@@ -111,7 +111,7 @@ impl Provider {
             Self::Ollama => "qwen2.5-coder:7b",
             Self::ClaudeCli => "sonnet",
             Self::CodexCli => "default",
-            Self::GeminiCli => "default",
+            Self::Antigravity => "default",
             Self::Anthropic => "claude-sonnet-4-5",
             Self::OpenAi => "gpt-4.1",
         }
@@ -122,7 +122,7 @@ impl Provider {
             Self::Ollama => &["qwen2.5-coder:7b", "qwen2.5-coder:14b", "qwen2.5-coder:32b"],
             Self::ClaudeCli => &["sonnet", "opus", "haiku"],
             Self::CodexCli => &["default", "gpt-5.4", "gpt-5.3-codex", "o4-mini"],
-            Self::GeminiCli => &["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+            Self::Antigravity => &["default", "gemini-4-neon", "gemini-4-helium", "gemini-4-carbon", "gemini-4-hydrogen"],
             Self::Anthropic => &["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
             Self::OpenAi => &["gpt-4.1", "gpt-4o", "o4-mini"],
         }
@@ -202,12 +202,25 @@ pub async fn detect_providers(url: &str, api_key_env: &str) -> Vec<DetectedProvi
                 Some(m) => DetectedProvider { provider, available: !m.is_empty(), detail: format!("local · {} model{}", m.len(), if m.len() == 1 { "" } else { "s" }), models: m.clone() },
                 None => DetectedProvider { provider, available: false, detail: "not running on localhost:11434".into(), models: vec![] },
             },
-            Provider::ClaudeCli | Provider::CodexCli | Provider::GeminiCli => {
+            Provider::ClaudeCli | Provider::CodexCli => {
                 let bin = provider.cli_bin().unwrap_or("");
                 if which_bin(bin).is_some() {
                     DetectedProvider { provider, available: true, detail: format!("{bin} CLI found · uses your login"), models: provider.curated_models().iter().map(|s| (*s).into()).collect() }
                 } else {
                     DetectedProvider { provider, available: false, detail: format!("{bin} CLI not installed"), models: provider.curated_models().iter().map(|s| (*s).into()).collect() }
+                }
+            }
+            Provider::Antigravity => {
+                let models: Vec<String> = provider.curated_models().iter().map(|s| (*s).into()).collect();
+                if which_bin("agy").is_some() {
+                    let signed_in = StdCommand::new("agy").args(["login", "--status"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                    if signed_in {
+                        DetectedProvider { provider, available: true, detail: "agy CLI signed in · uses your Google account".into(), models }
+                    } else {
+                        DetectedProvider { provider, available: true, detail: "agy CLI found · run `agy login` if needed".into(), models }
+                    }
+                } else {
+                    DetectedProvider { provider, available: false, detail: "agy CLI not installed (antigravity.google)".into(), models }
                 }
             }
             Provider::Anthropic => DetectedProvider {
@@ -329,7 +342,7 @@ impl Ai {
                 }
                 Ok(self.provider.curated_models().iter().map(|s| (*s).to_string()).collect())
             }
-            Provider::ClaudeCli | Provider::CodexCli | Provider::GeminiCli => {
+            Provider::ClaudeCli | Provider::CodexCli | Provider::Antigravity => {
                 let bin = self.provider.cli_bin().unwrap();
                 if which_bin(bin).is_none() {
                     bail!("{bin} CLI not found on PATH");
@@ -495,7 +508,7 @@ impl Ai {
             }
             Provider::ClaudeCli => self.cli_chat(Provider::ClaudeCli, model, system, user, on).await,
             Provider::CodexCli => self.cli_chat(Provider::CodexCli, model, system, user, on).await,
-            Provider::GeminiCli => self.cli_chat(Provider::GeminiCli, model, system, user, on).await,
+            Provider::Antigravity => self.cli_chat(Provider::Antigravity, model, system, user, on).await,
         }
     }
 
@@ -543,10 +556,17 @@ impl Ai {
                 a.push("-".into());
                 (a, format!("System instructions:\n{system}\n\n{user}"))
             }
-            Provider::GeminiCli => {
-                let mut a = vec!["-p".into(), String::new(), "--output-format".into(), "stream-json".into()];
+            Provider::Antigravity => {
+                let mut a = vec![
+                    "-p".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                    "--disable-slash-commands".into(),
+                    "--effort".into(),
+                    self.effort.id().into(),
+                ];
                 if let Some(m) = use_model {
-                    a.push("-m".into());
+                    a.push("--model".into());
                     a.push(m);
                 }
                 (a, format!("System instructions:\n{system}\n\n{user}"))
@@ -589,7 +609,7 @@ impl Ai {
                     let parsed = match kind {
                         Provider::ClaudeCli => parse_claude_stream_line(&line, streamed),
                         Provider::CodexCli => parse_codex_stream_line(&line),
-                        Provider::GeminiCli => parse_gemini_stream_line(&line),
+                        Provider::Antigravity => parse_agy_stream_line(&line, streamed),
                         _ => Ok(None),
                     };
                     match parsed {
@@ -764,27 +784,33 @@ pub fn parse_codex_stream_line(line: &str) -> Result<Option<CliChunk>> {
     Ok(None)
 }
 
-/// Parses one line from `gemini -p "" --output-format stream-json`.
-pub fn parse_gemini_stream_line(line: &str) -> Result<Option<CliChunk>> {
+/// Parses one NDJSON line from `agy -p --output-format stream-json`.
+pub fn parse_agy_stream_line(line: &str, already_streamed: bool) -> Result<Option<CliChunk>> {
     let line = line.trim();
     if line.is_empty() {
         return Ok(None);
     }
     let Ok(v) = serde_json::from_str::<Value>(line) else { return Ok(None) };
-    match v["type"].as_str() {
-        Some("error") => {
-            let msg = v["message"].as_str().or_else(|| v["error"]["message"].as_str()).unwrap_or("Gemini CLI failed");
-            bail!("{msg}");
-        }
-        Some("message") if v["role"].as_str() == Some("assistant") => {
-            if let Some(t) = v["content"].as_str()
+    match v["event"].as_str() {
+        Some("step_update") => {
+            let su = &v["step_update"];
+            if su["step_type"].as_str() == Some("agent_response")
+                && let Some(t) = su["text_delta"].as_str()
                 && !t.is_empty()
             {
-                return Ok(Some(if v["delta"].as_bool() == Some(true) { CliChunk::Delta(t.to_string()) } else { CliChunk::Full(t.to_string()) }));
+                return Ok(Some(CliChunk::Delta(t.to_string())));
             }
         }
         Some("result") => {
-            if let Some(t) = v["response"].as_str()
+            let res = &v["result"];
+            if let Some(err) = res["error"].as_str().filter(|e| !e.is_empty()) {
+                bail!("{err}");
+            }
+            if res["status"].as_str().is_some_and(|s| s != "SUCCESS") {
+                bail!("Antigravity CLI finished with status {}", res["status"].as_str().unwrap_or("ERROR"));
+            }
+            if !already_streamed
+                && let Some(t) = res["response"].as_str()
                 && !t.is_empty()
             {
                 return Ok(Some(CliChunk::Full(t.to_string())));
@@ -1399,9 +1425,20 @@ mod tests {
         assert!(parse_codex_stream_line("{\"type\":\"turn.failed\",\"error\":{\"message\":\"boom\"}}").is_err());
 
         assert_eq!(
-            parse_gemini_stream_line("{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"SELECT 3\",\"delta\":true}").unwrap(),
+            parse_agy_stream_line("{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"SELECT 3\"}}", false).unwrap(),
             Some(CliChunk::Delta("SELECT 3".into()))
         );
+        assert_eq!(
+            parse_agy_stream_line("{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"SELECT 3\"}}", false).unwrap(),
+            Some(CliChunk::Full("SELECT 3".into()))
+        );
+        assert_eq!(
+            parse_agy_stream_line("{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"SELECT 3\"}}", true).unwrap(),
+            None
+        );
+        assert!(parse_agy_stream_line("{\"event\":\"result\",\"result\":{\"status\":\"FAILED\",\"error\":\"authentication required\"}}", false).is_err());
+        assert_eq!(Provider::parse("agy"), Provider::Antigravity);
+        assert_eq!(Provider::parse("antigravity"), Provider::Antigravity);
         assert!(!Provider::ClaudeCli.is_local("http://localhost:11434"));
         assert!(Provider::Ollama.is_local("http://localhost:11434"));
     }

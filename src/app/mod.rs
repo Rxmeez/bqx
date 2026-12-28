@@ -1095,7 +1095,7 @@ impl App {
                 let has = |n: &str| m.iter().any(|x| x == n || x.split(':').next() == Some(n));
                 let prov = self.ai.client.provider();
                 let openai = prov == crate::ai::Provider::OpenAi;
-                let managed = matches!(prov, crate::ai::Provider::ClaudeCli | crate::ai::Provider::CodexCli | crate::ai::Provider::GeminiCli | crate::ai::Provider::Anthropic);
+                let managed = matches!(prov, crate::ai::Provider::ClaudeCli | crate::ai::Provider::CodexCli | crate::ai::Provider::Antigravity | crate::ai::Provider::Anthropic);
                 self.ai.ready = prov.supports_ghost() && (has(&self.cfg.ai.complete_model) || (openai && found && !self.cfg.ai.complete_model.is_empty()));
                 self.ai.ask_ready = (managed && found) || has(&self.cfg.ai.ask_model) || (openai && found && !self.cfg.ai.ask_model.is_empty());
                 if self.ai.ready && self.cfg.ai.ghost {

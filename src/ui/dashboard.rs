@@ -843,51 +843,17 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
 
 // ---- Two-Pane AI Connection Studio (Logos, No AI, Model & Effort) ------
 
-fn brand_art(p: Option<crate::ai::Provider>, t: &Theme) -> ([&'static str; 3], &'static str, &'static str, Color) {
+fn brand_meta(p: Option<crate::ai::Provider>, t: &Theme) -> (&'static str, &'static str, Color) {
     use crate::ai::Provider;
+    let col = super::logos::brand_color(p, t);
     match p {
-        None => (
-            [" ╭───╮ ", " │ ⊘ │ ", " ╰───╯ "],
-            "No AI (Off)",
-            "100% manual BigQuery workflow · zero AI calls or background probes",
-            t.dim,
-        ),
-        Some(Provider::Ollama) => (
-            [" ╭───╮ ", " │◉ ◉│ ", " ╰─┬─╯ "],
-            "Ollama (Local)",
-            "Runs locally on your machine · zero schemas or SQL ever leave localhost",
-            t.accent,
-        ),
-        Some(Provider::ClaudeCli) => (
-            [" ╲ │ ╱ ", " ─ ✺ ─ ", " ╱ │ ╲ "],
-            "Claude · Claude Code",
-            "Uses your Claude Pro/Max subscription via `claude` CLI (no API key)",
-            Color::Rgb(232, 138, 92),
-        ),
-        Some(Provider::CodexCli) => (
-            [" ╭ ◈ ╮ ", " ◈ ❂ ◈ ", " ╰ ◈ ╯ "],
-            "OpenAI Codex",
-            "Uses your ChatGPT Plus/Pro subscription via `codex` CLI (no API key)",
-            Color::Rgb(116, 212, 168),
-        ),
-        Some(Provider::GeminiCli) => (
-            [" ╱ ✦ ╲ ", " ◈ ✦ ◈ ", " ╲ ✦ ╱ "],
-            "Antigravity / Gemini",
-            "Uses your Google account via `gemini` CLI for Gemini models",
-            Color::Rgb(110, 198, 255),
-        ),
-        Some(Provider::Anthropic) => (
-            [" ╲ │ ╱ ", " ─ ✺ ─ ", " ╱ │ ╲ "],
-            "Anthropic API",
-            "Direct HTTPS to api.anthropic.com using ANTHROPIC_API_KEY",
-            Color::Rgb(232, 138, 92),
-        ),
-        Some(Provider::OpenAi) => (
-            [" ╭ ◈ ╮ ", " ◈ ❂ ◈ ", " ╰ ◈ ╯ "],
-            "OpenAI-Compatible API",
-            "OpenAI API, LM Studio, llama.cpp server, vLLM, or OpenRouter",
-            Color::Rgb(116, 212, 168),
-        ),
+        None => ("No AI (Off)", "100% manual BigQuery · zero AI calls or probes", col),
+        Some(Provider::Ollama) => ("Ollama (Local)", "Runs locally · zero schemas or SQL leave localhost", col),
+        Some(Provider::ClaudeCli) => ("Claude · Claude Code", "Uses your Claude Pro/Max login via `claude` CLI", col),
+        Some(Provider::CodexCli) => ("OpenAI Codex", "Uses your ChatGPT Plus/Pro login via `codex` CLI", col),
+        Some(Provider::Antigravity) => ("Google Antigravity", "Uses your Google account via `agy` CLI (Neon, Helium, Carbon)", col),
+        Some(Provider::Anthropic) => ("Anthropic API", "Direct HTTPS to api.anthropic.com (ANTHROPIC_API_KEY)", col),
+        Some(Provider::OpenAi) => ("OpenAI-Compatible API", "OpenAI API, LM Studio, llama.cpp, vLLM, or OpenRouter", col),
     }
 }
 
@@ -895,9 +861,9 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider};
     use crate::app::ai_dash::AiSetupFocus;
 
-    let w = area.width.saturating_sub(6).clamp(64, 114);
-    let h = 23u16.min(area.height.saturating_sub(2));
-    if w < 52 || h < 14 {
+    let w = area.width.saturating_sub(6).clamp(72, 118);
+    let h = 25u16.min(area.height.saturating_sub(2));
+    if w < 56 || h < 16 {
         return None;
     }
     let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
@@ -913,9 +879,9 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     let ax = put_right(b, x + 26, right, r.y + 1, apply_lbl, t.bold(t.bg).bg(t.good));
     app.pointer.hits.push((Rect { x: ax, y: r.y + 1, width: right.saturating_sub(ax), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
 
-    // Two-pane layout: left provider rail, right logo + model + effort controls.
+    // Two-pane layout: left provider rail, right pixel logo + model + effort controls.
     let inner = Rect { x, y: r.y + 3, width: right.saturating_sub(x), height: h.saturating_sub(6) };
-    let lw = (inner.width * 38 / 100).clamp(28, 40);
+    let lw = (inner.width * 36 / 100).clamp(28, 38);
     let left = Rect { width: lw, ..inner };
     let rp = Rect { x: inner.x + lw + 2, width: inner.width.saturating_sub(lw + 2), ..inner };
 
@@ -950,14 +916,14 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
                 |d| d.available,
             ),
         };
-        let (_, _, _, brand_col) = brand_art(prov, t);
+        let brand_col = super::logos::brand_color(prov, t);
         let icon = prov.map_or("⊘", Provider::icon);
         let name = match prov {
             None => "No AI (Off)",
             Some(Provider::Ollama) => "Ollama (Local)",
             Some(Provider::ClaudeCli) => "Claude Code",
             Some(Provider::CodexCli) => "OpenAI Codex",
-            Some(Provider::GeminiCli) => "Antigravity / Gemini",
+            Some(Provider::Antigravity) => "Antigravity (agy)",
             Some(Provider::Anthropic) => "Anthropic API",
             Some(Provider::OpenAi) => "OpenAI-Compatible",
         };
@@ -975,27 +941,29 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
         put(b, left.x + 4, y, rx.saturating_sub(left.x + 5), name, if selected { t.bold(t.text) } else { t.s(t.text) });
     }
 
-    // Right pane: Stylized brand card + status + Model pills + Effort pills!
+    // Right pane: High-res 14×14 half-block brand logo + details + Model & Effort selectors!
     fill(b, rp, t.panel);
     let sel_prov = st.provider();
-    let (art, title_str, subtitle, brand_col) = brand_art(sel_prov, t);
+    let (title_str, subtitle, brand_col) = brand_meta(sel_prov, t);
     for px in rp.x..rp.right() {
         put(b, px, rp.y, 1, "▔", t.s(brand_col).bg(t.panel));
     }
     let rx0 = rp.x + 2;
     let rw = rp.width.saturating_sub(4);
-    for (i, line) in art.iter().enumerate() {
-        put(b, rx0, rp.y + 1 + i as u16, 8, line, t.bold(brand_col));
-    }
-    put(b, rx0 + 9, rp.y + 1, rw.saturating_sub(9), title_str, t.bold(t.text));
-    for (i, l) in wrap(subtitle, rw.saturating_sub(9) as usize).iter().take(2).enumerate() {
-        put(b, rx0 + 9, rp.y + 2 + i as u16, rw.saturating_sub(9), l, t.s(t.dim));
+    let logo_r = Rect { x: rx0, y: rp.y + 1, width: super::logos::LOGO_W.min(rw), height: super::logos::LOGO_H.min(rp.height.saturating_sub(2)) };
+    super::logos::draw(b, logo_r, sel_prov, t.panel, t);
+
+    let tx = rx0 + super::logos::LOGO_W + 3;
+    let tw = rp.right().saturating_sub(tx + 2);
+    put(b, tx, rp.y + 2, tw, title_str, t.bold(t.text));
+    for (i, l) in wrap(subtitle, tw as usize).iter().take(2).enumerate() {
+        put(b, tx, rp.y + 3 + i as u16, tw, l, t.s(t.dim));
     }
 
     let mut caret = None;
-    let mut y = rp.y + 5;
+    let mut y = rp.y + super::logos::LOGO_H + 2;
     if let Some(p) = sel_prov {
-        // Live status strip
+        // Live status badge directly beneath subtitle beside the logo.
         let det = app.ai.detected.iter().find(|d| d.provider == p);
         let (avail, status_txt) = match det {
             Some(d) => (d.available, d.detail.clone()),
@@ -1007,9 +975,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             },
         };
         let (badge, bcol) = if avail { ("✓ Ready", t.good) } else { ("! Setup", t.warn) };
-        let bx = put(b, rx0, y, 10, badge, t.bold(bcol));
-        put(b, bx + 2, y, rw.saturating_sub(bx + 2 - rx0), &util::fit(&status_txt, rw.saturating_sub(12) as usize), t.s(t.dim));
-        y += 2;
+        let bx = put(b, tx, rp.y + 6, 10, badge, t.bold(bcol));
+        put(b, bx + 2, rp.y + 6, rp.right().saturating_sub(bx + 4), &util::fit(&status_txt, tw.saturating_sub(10) as usize), t.s(t.dim));
 
         // Model selector section
         let m_focus = st.focus == AiSetupFocus::Model || st.editing_model;
@@ -1081,13 +1048,11 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             }
         }
     } else {
-        // No AI details
-        put(b, rx0, y, rw, "● AI is completely disabled", t.bold(t.text));
-        y += 2;
+        put(b, tx, rp.y + 6, tw, "● AI is completely disabled", t.bold(t.text));
         for line in [
             "• Zero network requests, zero CLI spawns, zero ghost text",
-            "• All BigQuery SQL, slicing, charts, exports & dashboards stay 100% available",
-            "• Click ⊘ No AI in the bottom bar anytime to reconnect a provider",
+            "• BigQuery SQL, slicing, charts, exports & boards stay 100% ready",
+            "• Click ⊘ No AI in the bottom bar anytime to reconnect",
         ] {
             if y < rp.bottom() {
                 put(b, rx0, y, rw, &util::fit(line, rw as usize), t.s(t.dim));
