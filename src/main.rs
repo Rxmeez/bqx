@@ -33,7 +33,7 @@ const USAGE: &str = "bqx: a BigQuery terminal client
 Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql]
        bqx -e \"SELECT ...\" [--format=csv|tsv|jsonl|parquet] [-o path]
        echo \"SELECT 1\" | bqx [--format=jsonl]
-       bqx update [--source]    install the latest release (or build main)
+       bqx update [--check|--source]  download latest binary (or check / build main)
 
   -p, --project=<id>       Google Cloud billing project
   -e, --exec=<sql>         run SQL headlessly (use '-' to read stdin)
@@ -97,8 +97,10 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
                 return Ok(None);
             }
             "update" => {
-                let source = it.any(|x| x == "--source");
-                update::run(source)?;
+                let flags: Vec<String> = it.collect();
+                let source = flags.iter().any(|x| x == "--source");
+                let check = flags.iter().any(|x| x == "--check");
+                update::run(source, check)?;
                 return Ok(None);
             }
             "--config" => {

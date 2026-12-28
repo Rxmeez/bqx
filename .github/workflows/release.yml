@@ -2,42 +2,100 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
-        required: true
+        description: "Release tag (default: latest rolling main binary, or e.g. v0.2.0)"
+        required: false
+        default: "latest"
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  plan:
+    name: Plan Release
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      tag: ${{ steps.decide.outputs.tag }}
+      rolling: ${{ steps.decide.outputs.rolling }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: decide
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+            TAG="${TAG:-latest}"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            if [ "$TAG" = "latest" ]; then
+              echo "rolling=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "rolling=false" >> "$GITHUB_OUTPUT"
+            fi
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "rolling=false" >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "tag=latest" >> "$GITHUB_OUTPUT"
+          echo "rolling=true" >> "$GITHUB_OUTPUT"
+          if ! git rev-parse -q --verify refs/tags/latest >/dev/null; then
+            echo "No 'latest' release tag yet — building initial binary."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$(git diff --name-only refs/tags/latest..HEAD -- src Cargo.toml Cargo.lock build.rs .github/workflows/release.yml)" ]; then
+            echo "Source/build files changed since 'latest' — building updated binary."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No source/build changes since 'latest' — skipping binary rebuild."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-14
             target: aarch64-apple-darwin
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build binary
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Package tarball
@@ -52,53 +110,74 @@ jobs:
           path: bqx-${{ matrix.target }}.tar.gz
 
   publish:
-    name: Publish Release & Homebrew Formula
-    needs: build
+    name: Publish Release
+    needs: [plan, build]
+    if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS and Homebrew Formula
+      - name: Generate SHA256SUMS, COMMIT.txt, and Homebrew Formula
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          fi
+          TAG="${{ needs.plan.outputs.tag }}"
           VER="${TAG#v}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
           cd artifacts
+          echo "${GITHUB_SHA}" > COMMIT.txt
           sha256sum bqx-*.tar.gz > SHA256SUMS.txt
+          cat COMMIT.txt
           cat SHA256SUMS.txt
 
-          sha_of() { awk -v f="$1" '$2 == f { print $1 }' SHA256SUMS.txt; }
-          MAC_ARM=$(sha_of "bqx-aarch64-apple-darwin.tar.gz")
-          MAC_X64=$(sha_of "bqx-x86_64-apple-darwin.tar.gz")
-          LIN_X64=$(sha_of "bqx-x86_64-unknown-linux-gnu.tar.gz")
-          LIN_ARM=$(sha_of "bqx-aarch64-unknown-linux-gnu.tar.gz")
+          if [ "${{ needs.plan.outputs.rolling }}" != "true" ]; then
+            sha_of() { awk -v f="$1" '$2 == f { print $1 }' SHA256SUMS.txt; }
+            MAC_ARM=$(sha_of "bqx-aarch64-apple-darwin.tar.gz")
+            MAC_X64=$(sha_of "bqx-x86_64-apple-darwin.tar.gz")
+            LIN_X64=$(sha_of "bqx-x86_64-unknown-linux-gnu.tar.gz")
+            LIN_ARM=$(sha_of "bqx-aarch64-unknown-linux-gnu.tar.gz")
 
-          sed \
-            -e "s/{{VERSION}}/${VER}/g" \
-            -e "s/{{TAG}}/${TAG}/g" \
-            -e "s/{{SHA_MACOS_ARM64}}/${MAC_ARM}/g" \
-            -e "s/{{SHA_MACOS_X64}}/${MAC_X64}/g" \
-            -e "s/{{SHA_LINUX_X64}}/${LIN_X64}/g" \
-            -e "s/{{SHA_LINUX_ARM64}}/${LIN_ARM}/g" \
-            ../packaging/homebrew/bqx.rb > bqx.rb
-      - name: Create GitHub Release
+            sed \
+              -e "s/{{VERSION}}/${VER}/g" \
+              -e "s/{{TAG}}/${TAG}/g" \
+              -e "s/{{SHA_MACOS_ARM64}}/${MAC_ARM}/g" \
+              -e "s/{{SHA_MACOS_X64}}/${MAC_X64}/g" \
+              -e "s/{{SHA_LINUX_X64}}/${LIN_X64}/g" \
+              -e "s/{{SHA_LINUX_ARM64}}/${LIN_ARM}/g" \
+              ../packaging/homebrew/bqx.rb > bqx.rb
+          fi
+      - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          TAG="${{ needs.plan.outputs.tag }}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          if [ "${{ needs.plan.outputs.rolling }}" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -f "$TAG" "$GITHUB_SHA"
+            git push -f origin "refs/tags/${TAG}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/COMMIT.txt --clobber
+              gh release edit "$TAG" \
+                --title "bqx latest (${SHORT_SHA})" \
+                --notes "Rolling pre-built binaries from \`main\` commit \`${GITHUB_SHA}\`."
+            else
+              gh release create "$TAG" artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/COMMIT.txt \
+                --title "bqx latest (${SHORT_SHA})" \
+                --notes "Rolling pre-built binaries from \`main\` commit \`${GITHUB_SHA}\`."
+            fi
+          else
+            gh release create "$TAG" artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/COMMIT.txt artifacts/bqx.rb \
+              --title "bqx $TAG" \
+              --generate-notes
           fi
-          gh release create "$TAG" artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/bqx.rb \
-            --title "bqx $TAG" \
-            --generate-notes
-      - name: Update Homebrew tap (optional)
+      - name: Update Homebrew tap (optional, versioned tags only)
+        if: needs.plan.outputs.rolling != 'true'
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
@@ -106,10 +185,7 @@ jobs:
             echo "HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
             exit 0
           fi
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          fi
+          TAG="${{ needs.plan.outputs.tag }}"
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/Rxmeez/homebrew-tap.git" tap
           mkdir -p tap/Formula
           cp artifacts/bqx.rb tap/Formula/bqx.rb
