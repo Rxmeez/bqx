@@ -613,7 +613,7 @@ fn a_restored_empty_tab_accepts_typing() {
     let mut r = Rig::vim();
     r.app.save_tabs();
     r.app.tabs.clear();
-    r.app.restore(SavedTab { title: "query 1".into(), sql: String::new(), cursor: 0, project: "p".into() });
+    r.app.restore(SavedTab { title: "query 1".into(), sql: String::new(), cursor: 0, project: "p".into(), ..Default::default() });
     r.typed("select 1");
     assert_eq!(r.text(), "select 1");
 }
@@ -3211,11 +3211,11 @@ fn paste_works_in_ai_dash_filter_and_widget_studio() {
     r.app.cfg.dashboards_dir = dir.path().to_string_lossy().into_owned();
     r.app.ai.ask_ready = true;
 
-    // 1. Paste into AI Mini-Dashboard Builder prompt box.
+    // 1. Paste into AI Mini-Dashboard Builder prompt box (preserves newlines in multi-line box).
     r.app.act(Action::AiDashboard);
     r.app.input(Event::Paste("Daily revenue by status\nfor last 14 days".into()));
     match &r.app.overlay {
-        Some(Overlay::AiDash(st)) => assert_eq!(st.prompt.text, "Daily revenue by status for last 14 days"),
+        Some(Overlay::AiDash(st)) => assert_eq!(st.prompt.text, "Daily revenue by status\nfor last 14 days"),
         _ => panic!("expected AiDash prompt"),
     }
 
@@ -3904,4 +3904,113 @@ fn cte_step_copy_as_facets_and_json_cell_extractor() {
     } else {
         panic!("expected Cell overlay to remain open");
     }
+}
+
+#[test]
+fn multiline_ai_prompts_expand_and_named_workspaces_swap_tabs_and_dashboards() {
+    let dump_dir = std::env::var("BQX_DUMP_WS_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(132, 34).in_colour();
+    r.app.ai.ask_ready = true;
+    r.app.project = "prod-analytics".into();
+    if let Some(q) = r.app.q() {
+        q.project = "prod-analytics".into();
+    }
+
+    // 1. Single-workspace default keeps top bar 100% uncluttered (no `◈ default` pill).
+    let s0 = r.screen();
+    assert!(!s0.contains("◈ default"), "single workspace must not clutter top bar:\n{s0}");
+
+    // 2. Ask AI prompt expands smoothly on long text + Shift+Enter / multi-line paste.
+    r.app.act(Action::Ask);
+    let long_ask = "Compare daily orders, net revenue, and cancellation rate by country over the last 30 days.\nExclude test accounts and include a 7-day rolling average column.\nOrder by revenue descending and filter out days with fewer than 10 orders.";
+    r.app.input(Event::Paste(long_ask.into()));
+    let s_ask = r.screen();
+    assert!(s_ask.contains("lines ·") && s_ask.contains("Shift+Enter newline") && s_ask.contains("7-day rolling average"), "{s_ask}");
+    dump_buf(&mut r, "01_ai_ask_expanded");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 3. AI Mini-Dashboard Builder prompt expands cleanly for multi-line specs too.
+    r.app.act(Action::AiDashboard);
+    let long_dash = "Build a Q4 executive monitoring board:\n1. KPI tile for total net revenue & completed orders\n2. Daily revenue trend split by country (UK, DE, FR, US)\n3. Breakdown table of top 10 SKUs by margin with cancellation rate";
+    r.app.input(Event::Paste(long_dash.into()));
+    let s_dash = r.screen();
+    assert!(s_dash.contains("4 lines") && s_dash.contains("top 10 SKUs by margin") && s_dash.contains("Shift+Enter newline"), "{s_dash}");
+    dump_buf(&mut r, "02_ai_dash_expanded");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 4. Named Workspaces (`Space W`): populate `default` with 2 queries + 1 open dashboard.
+    r.typed("SELECT 'from_default_tab1' AS src");
+    r.app.new_query("SELECT 'from_default_tab2' AS src", Some("orders-check".into()));
+    let board_path = dir.path().join("q4.toml");
+    let def = crate::dashboard::DashboardDef {
+        name: "Q4 Board".into(),
+        project: "prod-analytics".into(),
+        date_range: "14d".into(),
+        filters: vec![],
+        widgets: vec![],
+    };
+    crate::dashboard::save_at(&board_path, &def).unwrap();
+    r.app.open_dashboard_path(board_path.clone());
+    assert_eq!(r.app.tabs.len(), 3);
+
+    // Create & switch to `checkout-bug` workspace -> fresh tab strip without losing `default`!
+    r.app.create_workspace("checkout-bug");
+    assert_eq!(r.app.workspace, "checkout-bug");
+    assert_eq!(r.app.tabs.len(), 1);
+    r.app.project = "stg-checkout".into();
+    if let Some(q) = r.app.q() {
+        q.project = "stg-checkout".into();
+    }
+    r.typed("SELECT * FROM checkout_errors WHERE status = 500");
+    r.app.save_tabs();
+
+    // Top bar now shows the clean clickable `◈ checkout-bug ▾` pill beside `◆ stg-checkout`!
+    let s_ws_bar = r.screen();
+    assert!(s_ws_bar.contains("◈ checkout-bug ▾") && s_ws_bar.contains("stg-checkout"), "{s_ws_bar}");
+    assert!(!s_ws_bar.contains("Q4 Board"), "other workspace tabs must stay isolated:\n{s_ws_bar}");
+    dump_buf(&mut r, "04_workspace_active_topbar");
+
+    // Open `Space W` picker -> shows both workspaces with live tab/board counts & projects!
+    r.app.act(Action::Workspaces);
+    let s_ws_pick = r.screen();
+    assert!(s_ws_pick.contains("Workspaces (tab groups)") && s_ws_pick.contains("checkout-bug") && s_ws_pick.contains("default") && s_ws_pick.contains("1 board"), "{s_ws_pick}");
+    dump_buf(&mut r, "03_workspaces_switcher");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Switch back to `default` -> restores all 2 query tabs, the open Q4 Board dashboard, AND `prod-analytics`!
+    r.app.switch_workspace("default");
+    assert_eq!(r.app.workspace, "default");
+    assert_eq!(r.app.project, "prod-analytics");
+    assert_eq!(r.app.tabs.len(), 3);
+    assert!(matches!(r.app.tabs[2].kind, TabKind::Dashboard(_)));
+
+    // Rename & delete `checkout-bug` cleanly.
+    r.app.rename_workspace("checkout-bug", "checkout-fix");
+    let names: Vec<String> = r.app.store.list_workspaces().unwrap().into_iter().map(|w| w.name).collect();
+    assert!(names.contains(&"checkout-fix".into()));
+    r.app.delete_workspace("checkout-fix");
+    assert_eq!(r.app.workspace_count, 1);
 }

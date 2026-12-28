@@ -11,10 +11,17 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut crate::app::ai_dash::AiDashState) -> Option<(u16, u16)> {
     use crate::app::ai_dash::AiDashPhase;
     let w = area.width.saturating_sub(6).clamp(56, 110);
+    let inner_w_est = w.saturating_sub(6) as usize;
+    let prompt_lines = st.prompt.wrap_lines(inner_w_est).0.len();
+    let max_prompt_h = (area.height / 3).clamp(3, 8) as usize;
+    let prompt_box_h = prompt_lines.clamp(2, max_prompt_h) as u16;
+    let revise_lines = st.revise.wrap_lines(inner_w_est).0.len();
+    let revise_box_h = revise_lines.clamp(1, 4) as u16;
     let h = match st.phase {
-        AiDashPhase::Prompt => 13,
+        AiDashPhase::Prompt => 11 + prompt_box_h + u16::from(st.error.is_some()),
         AiDashPhase::Planning => 17,
-        AiDashPhase::Blueprint | AiDashPhase::Revising | AiDashPhase::EditingWidget => 26,
+        AiDashPhase::Blueprint | AiDashPhase::EditingWidget => 26,
+        AiDashPhase::Revising => 25 + revise_box_h,
         AiDashPhase::Generating => (11 + st.progress.len() as u16 * 2).clamp(16, 24),
     }
     .min(area.height.saturating_sub(2));
@@ -44,29 +51,26 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
     match st.phase {
         AiDashPhase::Prompt => {
             put(b, x, r.y + 3, inner_w, "Describe what you want to monitor (tables & schemas are grounded automatically):", t.s(t.dim));
-            let fr = Rect { x, y: r.y + 5, width: inner_w, height: 1 };
-            fill(b, fr, t.panel);
-            let before = width(&st.prompt.text[..st.prompt.cur]);
-            let skip = (before + 1).saturating_sub(fr.width as usize);
-            let shown: String = st.prompt.text.chars().scan(0, |cw, ch| {
-                let at = *cw;
-                *cw += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                Some((at, ch))
-            }).filter(|p| p.0 >= skip).map(|p| p.1).collect();
-            if shown.is_empty() {
-                put(b, fr.x, fr.y, fr.width, "e.g. Track daily orders & revenue by status, conversion rate, and top recent days", t.s(t.faint));
-            } else {
-                put(b, fr.x, fr.y, fr.width, &shown, t.s(t.text));
+            if prompt_lines > 1 {
+                let meta = format!("{prompt_lines} lines · {} chars", st.prompt.text.chars().count());
+                put_right(b, x + 40, right, r.y + 3, &meta, t.s(t.faint));
             }
-            caret = Some((fr.x + (before - skip.min(before)) as u16, fr.y));
-            put(b, x, r.y + 7, inner_w, "Step 1: Blueprint Preview (edit cards before writing SQL)   Step 2: Free BigQuery dry-run check", t.s(t.faint));
-            if let Some(e) = &st.error {
-                put(b, x, r.y + 9, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));
+            let fr = Rect { x, y: r.y + 5, width: inner_w, height: prompt_box_h };
+            let placeholder = "e.g. Track daily orders & revenue by status, conversion rate, and top recent days";
+            caret = Some(multiline_field(b, fr, t, &st.prompt, placeholder, true));
+            let after_box = fr.bottom() + 1;
+            if after_box < r.bottom().saturating_sub(2) {
+                put(b, x, after_box, inner_w, "Step 1: Blueprint Preview (edit cards before writing SQL)   Step 2: Free BigQuery dry-run check", t.s(t.faint));
+            }
+            if let Some(e) = &st.error
+                && after_box + 1 < r.bottom().saturating_sub(2)
+            {
+                put(b, x, after_box + 1, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));
             }
             let go_lbl = " Enter · Plan Blueprint ";
             let gx = put(b, x, r.bottom() - 2, inner_w, go_lbl, t.bold(t.bg).bg(t.accent));
             app.pointer.hits.push((Rect { x, y: r.bottom() - 2, width: gx.saturating_sub(x), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
-            put_right(b, gx + 2, right, r.bottom() - 2, "Ctrl+P switch AI   Esc close", t.s(t.dim));
+            put_right(b, gx + 2, right, r.bottom() - 2, "Shift+Enter newline   Ctrl+P AI   Esc close", t.s(t.dim));
         }
         AiDashPhase::Planning => {
             let brand = super::logos::brand_color(Some(prov), t);
@@ -138,7 +142,7 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                 // Widget cards list
                 let bottom_reserve = match st.phase {
                     AiDashPhase::EditingWidget => 7,
-                    AiDashPhase::Revising => 6,
+                    AiDashPhase::Revising => 5 + revise_box_h,
                     _ => 4,
                 };
                 let max_y = r.bottom().saturating_sub(bottom_reserve);
@@ -185,12 +189,10 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                     }
                 }
             } else if st.phase == AiDashPhase::Revising {
-                let ry = r.bottom() - 5;
-                put(b, x, ry, inner_w, "Tweak blueprint (Enter to revise · Esc to cancel):", t.s(t.accent));
-                let fr = Rect { x, y: ry + 1, width: inner_w, height: 1 };
-                fill(b, fr, t.panel);
-                put(b, fr.x, fr.y, fr.width, &util::fit(&st.revise.text, fr.width as usize), t.s(t.text));
-                caret = Some((fr.x + (width(&st.revise.text[..st.revise.cur]) as u16).min(fr.width.saturating_sub(1)), fr.y));
+                let ry = r.bottom().saturating_sub(4 + revise_box_h);
+                put(b, x, ry, inner_w, "Tweak blueprint (Enter revise · Shift+Enter newline · Esc cancel):", t.s(t.accent));
+                let fr = Rect { x, y: ry + 1, width: inner_w, height: revise_box_h };
+                caret = Some(multiline_field(b, fr, t, &st.revise, "e.g. Add a conversion KPI tile and split revenue by country", true));
             }
             if let Some(e) = &st.error {
                 put(b, x, r.bottom() - 3, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));

@@ -657,6 +657,7 @@ impl App {
             A::AiProvider => self.open_ai_provider_picker(),
             A::AiDashboard => self.open_ai_dashboard(false),
             A::Dashboards => self.open_dashboards_picker(),
+            A::Workspaces => self.open_workspaces(),
             A::PinToDashboard => self.pin_to_dashboard(),
             A::ForceDashRefresh => self.dash_refresh_all(true),
             // Before anything is typed, as it would be lost.
@@ -840,7 +841,7 @@ impl App {
         self.overlay = Some(Overlay::Picker(Box::new(Picker::new(kind, items))));
     }
 
-    pub(super) fn prompt(&mut self, kind: PromptKind, title: &str, hint: &'static str, text: impl Into<String>) {
+    pub(crate) fn prompt(&mut self, kind: PromptKind, title: &str, hint: &'static str, text: impl Into<String>) {
         self.overlay = Some(Overlay::Prompt { kind, title: title.into(), hint, input: Input::new(text) });
     }
 

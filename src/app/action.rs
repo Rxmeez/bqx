@@ -92,6 +92,8 @@ pub enum Action {
     ConfirmRemoteAi,
     /// Open or create a disposable mini-dashboard.
     Dashboards,
+    /// Switch, create, rename, or delete named workspaces (tab groups).
+    Workspaces,
     /// Pin the active query/result/chart to a mini-dashboard via Widget Studio.
     PinToDashboard,
     /// Confirmed refresh of all widgets on the active dashboard above cost limit.
@@ -179,6 +181,7 @@ pub const SPECS: &[Spec] = &[
     s(A::FindTable, "Find table", "Ctrl+O", "ft", "Navigate"),
     s(A::Jobs, "Job history", "F3", "j", "Navigate"),
     s(A::TabList, "Switch tab", "Ctrl+G", "fb", "Navigate"),
+    s(A::Workspaces, "Named workspaces / tab groups (switch, create, delete)", "", "W", "Navigate"),
     s(A::NextTab, "Next tab", "gt / ]", "tl", "Navigate"),
     s(A::PrevTab, "Previous tab", "gT / [", "th", "Navigate"),
     s(A::NewTab, "New query tab", "Ctrl+T", "tn", "Navigate"),
@@ -237,6 +240,7 @@ impl Action {
             A::SaveFile => "write sql file git disk snippet",
             A::ExternalEditor => "vim nvim vscode editor external open",
             A::Dashboards => "dashboard board monitor kpi tile widgets temp mini",
+            A::Workspaces => "workspace workspaces tab group session switch context project",
             A::Tutorial => "walkthrough onboarding guide learn tour intro help",
         A::AiProvider => "ai provider claude codex gemini ollama openai anthropic model connect login switch",
         A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",

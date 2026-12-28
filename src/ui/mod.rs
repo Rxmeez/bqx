@@ -132,6 +132,41 @@ pub fn draw_thinking_box(
     cy
 }
 
+/// Word-wrapped, vertically scrollable multi-line text field for AI prompt boxes.
+/// Automatically keeps the cursor row visible and renders a placeholder when empty.
+pub fn multiline_field(
+    b: &mut Buffer,
+    r: Rect,
+    t: &Theme,
+    input: &crate::app::overlay::Input,
+    placeholder: &str,
+    active: bool,
+) -> (u16, u16) {
+    fill(b, r, if active { t.panel } else { t.raised });
+    if r.width < 4 || r.height == 0 {
+        return (r.x, r.y);
+    }
+    let inner_w = r.width.saturating_sub(2) as usize;
+    if input.text.is_empty() {
+        for (i, line) in wrap(placeholder, inner_w).into_iter().take(r.height as usize).enumerate() {
+            put(b, r.x + 1, r.y + i as u16, inner_w as u16, &line, t.s(t.faint));
+        }
+        return (r.x + 1, r.y);
+    }
+    let (lines, (crow, ccol)) = input.wrap_lines(inner_w);
+    let vis = r.height as usize;
+    let skip = (crow + 1).saturating_sub(vis);
+    for (row, &(a, z)) in lines.iter().skip(skip).take(vis).enumerate() {
+        put(b, r.x + 1, r.y + row as u16, inner_w as u16, &input.text[a..z], t.s(t.text));
+    }
+    if lines.len() > vis {
+        scrollbar(b, r, t, skip, lines.len());
+    }
+    let cy = r.y + (crow - skip).min(vis.saturating_sub(1)) as u16;
+    let cx = r.x + 1 + (ccol as u16).min(inner_w.saturating_sub(1) as u16);
+    (cx, cy)
+}
+
 /// Writes text clipped to `max` columns and returns the next free column.
 pub fn put(b: &mut Buffer, x: u16, y: u16, max: u16, s: &str, st: Style) -> u16 {
     if y >= b.area.bottom() || x >= b.area.right() || max == 0 {
@@ -578,7 +613,19 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     put(b, px, r.y, pw, &proj, t.bold(t.bg).bg(t.accent));
     app.pointer.hits.push((Rect { x: px, width: pw, ..r }, Hit::Project));
 
-    let right = px.saturating_sub(1);
+    // Zero-clutter workspace pill: hidden while only `"default"` exists; appears cleanly
+    // beside the project badge once you use named workspaces (`Space W`).
+    let mut right = px.saturating_sub(1);
+    if (app.workspace != "default" || app.workspace_count > 1) && r.width >= 76 {
+        let ws_lbl = format!(" ◈ {} ▾ ", util::fit(&app.workspace, 14));
+        let ww = width(&ws_lbl) as u16;
+        if right > x + ww + 12 {
+            let wx = right.saturating_sub(ww);
+            put(b, wx, r.y, ww, &ws_lbl, t.s(t.accent2).bg(t.raised));
+            app.pointer.hits.push((Rect { x: wx, width: ww, ..r }, Hit::Do(crate::app::action::Action::Workspaces)));
+            right = wx.saturating_sub(1);
+        }
+    }
     let label = |i: usize, tab: &Tab| {
         let mark = match &tab.kind {
             TabKind::Query(q) => match q.state {

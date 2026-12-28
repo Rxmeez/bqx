@@ -68,6 +68,108 @@ impl Input {
         self.text.insert_str(self.cur, &s);
         self.cur += s.len();
     }
+
+    pub fn paste_multiline(&mut self, s: &str) {
+        let clean = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.text.insert_str(self.cur, &clean);
+        self.cur += clean.len();
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.text.insert(self.cur, '\n');
+        self.cur += 1;
+    }
+
+    /// Word-wraps `self.text` into display lines of at most `max_w` terminal columns,
+    /// returning `(lines_as_byte_ranges, (caret_row, caret_col_cells))`.
+    pub fn wrap_lines(&self, max_w: usize) -> (Vec<(usize, usize)>, (usize, usize)) {
+        use unicode_width::UnicodeWidthChar;
+        let max_w = max_w.max(4);
+        let mut lines: Vec<(usize, usize)> = Vec::new();
+        let mut line_start = 0usize;
+        let mut col = 0usize;
+        let mut last_space: Option<(usize, usize)> = None; // (space_byte_idx, byte_after_space)
+        let bytes = self.text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let ch = self.text[i..].chars().next().unwrap();
+            let clen = ch.len_utf8();
+            if ch == '\n' {
+                lines.push((line_start, i));
+                i += clen;
+                line_start = i;
+                col = 0;
+                last_space = None;
+                continue;
+            }
+            let cw = ch.width().unwrap_or(0);
+            if col + cw > max_w && col > 0 {
+                if let Some((sp_at, after_sp)) = last_space
+                    && sp_at > line_start
+                {
+                    lines.push((line_start, sp_at));
+                    line_start = after_sp;
+                    // Recompute col from line_start..i
+                    col = crate::util::width(&self.text[line_start..i]);
+                    last_space = None;
+                    if col + cw > max_w && col > 0 {
+                        lines.push((line_start, i));
+                        line_start = i;
+                        col = 0;
+                    }
+                } else {
+                    lines.push((line_start, i));
+                    line_start = i;
+                    col = 0;
+                    last_space = None;
+                }
+            }
+            if ch.is_whitespace() {
+                last_space = Some((i, i + clen));
+            }
+            col += cw;
+            i += clen;
+        }
+        lines.push((line_start, bytes.len()));
+
+        // Locate caret (row, col) among wrapped lines.
+        let mut caret = (lines.len().saturating_sub(1), 0usize);
+        for (ri, &(a, b)) in lines.iter().enumerate() {
+            let is_last = ri + 1 == lines.len();
+            let next_start = lines.get(ri + 1).map_or(usize::MAX, |x| x.0);
+            if self.cur >= a && (self.cur <= b || (!is_last && self.cur < next_start)) {
+                let end = self.cur.min(b);
+                caret = (ri, crate::util::width(&self.text[a..end]));
+                break;
+            }
+        }
+        (lines, caret)
+    }
+
+    /// Moves the cursor vertically by `delta` visual lines for a given wrap width.
+    pub fn move_vert(&mut self, delta: isize, max_w: usize) {
+        use unicode_width::UnicodeWidthChar;
+        let (lines, (row, want_col)) = self.wrap_lines(max_w);
+        if lines.is_empty() {
+            return;
+        }
+        let target = row.saturating_add_signed(delta).min(lines.len() - 1);
+        if target == row {
+            return;
+        }
+        let (a, b) = lines[target];
+        let mut col = 0usize;
+        let mut pos = a;
+        for (off, ch) in self.text[a..b].char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            if col + cw > want_col {
+                break;
+            }
+            col += cw;
+            pos = a + off + ch.len_utf8();
+        }
+        self.cur = pos;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +199,7 @@ pub enum PickKind {
     Files,
     /// Saved disposable mini-dashboards from `dashboards_dir`.
     Dashboards,
+    Workspaces,
     Themes,
 }
 
@@ -216,6 +319,8 @@ pub enum PromptKind {
     SaveAs,
     SaveFile,
     NewDashboard,
+    NewWorkspace,
+    RenameWorkspace,
     SchemaDiff,
     Ask,
 }

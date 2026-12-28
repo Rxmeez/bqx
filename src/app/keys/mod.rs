@@ -38,6 +38,7 @@ impl App {
                 p.input.paste(s);
                 p.refresh();
             }
+            Some(Overlay::Prompt { kind: super::overlay::PromptKind::Ask, input, .. }) => input.paste_multiline(s),
             Some(Overlay::Prompt { input, .. } | Overlay::Export { path: input, .. }) => input.paste(s),
             Some(Overlay::Help { filter, top }) => {
                 filter.paste(s);
@@ -65,9 +66,9 @@ impl App {
             Some(Overlay::AiDash(st)) => match st.phase {
                 super::ai_dash::AiDashPhase::Prompt => {
                     st.error = None;
-                    st.prompt.paste(s);
+                    st.prompt.paste_multiline(s);
                 }
-                super::ai_dash::AiDashPhase::Revising => st.revise.paste(s),
+                super::ai_dash::AiDashPhase::Revising => st.revise.paste_multiline(s),
                 super::ai_dash::AiDashPhase::EditingWidget => {
                     if st.edit_field == 0 {
                         st.edit_title.paste(s);

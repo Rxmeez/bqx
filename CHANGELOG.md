@@ -2,6 +2,10 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.9.0 — Auto-Expanding Multi-Line AI Prompt Boxes & Named Workspaces (`Space W`)
+- **Auto-Expanding Multi-Line AI Prompts**: Both `Ask AI` (`Ctrl+L`) and the `AI Mini-Dashboard Builder` (`Space a d` prompt + blueprint revise input) now word-wrap and expand vertically (up to 8 lines with vertical scrolling) as you type or paste longer instructions, supporting `Shift+Enter` / `Alt+Enter` / `Ctrl+J` for newlines and `↑`/`↓` cursor navigation while keeping plain `Enter` as submit.
+- **Named Workspaces / Tab Groups (`Space W`)**: Persist separate tab strips (query tabs + open mini-dashboards), active tab, and billing project per workspace in SQLite (`PRAGMA user_version = 2` migration preserving existing tabs into `default`). Instant switching, create-by-typing, `Ctrl+R` rename, `Ctrl+D` delete, and a zero-clutter top-bar pill (`◈ <workspace> ▾`) that stays hidden while only `default` exists.
+
 ## v0.8.0 — Analyst Power Tools: CTE Step-Through, Copy As, Facet Filters & JSON/STRUCT Path Extractor
 - **CTE Step-Through ("Run Up To Cursor")**: Press `Ctrl+Shift+Enter`, `Space q C`, or click the green **`↳ CTE: <name>`** editor pill while your cursor sits inside any `WITH` CTE to synthesize and cost-guardedly preview `SELECT * FROM <cte> LIMIT 1000` without touching your SQL buffer.
 - **Copy Results "As…" Menu (`Y` / `Space y a` / `Copy…` pill)**: Instant 1-key menu (`m`/`i`/`u`/`c`/`j`/`t` or click) for **Markdown table**, **SQL `IN (...)` list**, **pasteable BigQuery `UNNEST([STRUCT(...)])` CTE**, **RFC-4180 CSV**, **JSON array**, and **TSV**.

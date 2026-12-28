@@ -46,6 +46,7 @@ flowchart LR
 | `src/app/ai_dash.rs` | Two-pane AI Connection Studio (truthful CLI auth probes, in-terminal login, live verification) + Stage 1/Stage 2 parallel AI Mini-Dashboard Blueprint builder |
 | `src/app/materialize.rs` | Materialize query results/slices or upload local Parquet/CSV/TSV/JSONL files to a BigQuery table |
 | `src/app/cell_view.rs` & `facet.rs` | Interactive JSON/STRUCT cell path SQL extractor (`Enter`), checkbox facet filter (`I`), and Copy-As menu (`Y`) |
+| `src/app/workspace.rs` | Named Workspaces / tab groups (`Space W`) persisted in SQLite v2 (`workspaces` + `workspace_tabs`) |
 | `src/app/script.rs` | Browse child statements of multi-statement BigQuery `SCRIPT` jobs |
 | `src/app/tutorial.rs` | Non-blocking 5-step onboarding walkthrough on a public dataset (`tutorial = false` on completion) |
 | `src/bq/` | ADC OAuth2 token refresh (`auth.rs`), REST client with job labels (`app=bqx`, `app_version`), lineage, and multipart/resumable file uploads (`client.rs`), streaming `DeserializeSeed` row decoder (`decode.rs`), recursive `STRUCT` schema diff (`schema_diff.rs`), and Arrow IPC Storage Read API gRPC client (`storage.rs`) |

@@ -110,6 +110,7 @@ Non-local providers always require explicit session confirmation and **only rece
 
 ### Navigation, Mouse & Fullscreen
 - **`Ctrl+K`** (or `:`): fuzzy-find commands, tables (`@`), columns (`.`), saved `.sql` files (`/`), dashboards, tabs, and history (`#`).
+- **`Space W` (Named Workspaces / Tab Groups)**: group separate investigations (`default`, `q4-board`, `checkout-bug`) in SQLite — switching swaps your entire tab strip, open dashboards, and billing project instantaneously without closing anything (zero-clutter top bar pill appears only when using multiple workspaces).
 - **`Space`**: discoverable leader key menu, one key at a time.
 - **Full Mouse + Keyboard Parity**: click tabs, pane buttons, column headers, filter pills, Widget Studio rows, Blueprint cards, and right-click context menus.
 - **`Alt+Z` / `z` / double-click pane title**: toggle fullscreen on Editor or Results (`Esc` returns to split screen).

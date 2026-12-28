@@ -301,14 +301,40 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
     }
     let caret = match &mut o {
         Overlay::Picker(p) => picker(b, area, app, &t, p),
-        Overlay::Prompt { title, hint, input, .. } => {
-            let w = if small { 64 } else { 86 };
-            let r = card_at(b, area, &t, w, 5, small.then(|| area.bottom().saturating_sub(7)));
-            app.pointer.hits.push((r, Hit::Card));
-            put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.text));
-            let c = field(b, Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: 1 }, &t, input, true);
-            put(b, r.x + 2, r.y + 3, r.width - 4, hint, t.s(t.dim));
-            Some(c)
+        Overlay::Prompt { kind, title, hint, input } => {
+            if *kind == PromptKind::Ask {
+                let w = area.width.saturating_sub(8).clamp(64, 96);
+                let field_w = w.saturating_sub(6) as usize;
+                let (lines, _) = input.wrap_lines(field_w);
+                let max_h = (area.height / 3).clamp(3, 8) as usize;
+                let box_h = lines.len().clamp(2, max_h) as u16;
+                let card_h = box_h + 6;
+                let r = card(b, area, &t, w, card_h);
+                app.pointer.hits.push((r, Hit::Card));
+                put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.text));
+                let meta = if lines.len() > 1 {
+                    format!("{} lines · {} chars", lines.len(), input.text.chars().count())
+                } else {
+                    format!("{} · Shift+Enter newline", app.ai.client.provider().badge())
+                };
+                put_right(b, r.x + 16, r.right() - 2, r.y + 1, &meta, t.s(t.faint));
+                let fr = Rect { x: r.x + 2, y: r.y + 3, width: r.width - 4, height: box_h };
+                let c = multiline_field(b, fr, &t, input, hint, true);
+                let fy = r.bottom() - 2;
+                let go = " Enter · Ask AI ";
+                let gx = put(b, r.x + 2, fy, r.width - 4, go, t.bold(t.bg).bg(t.accent));
+                app.pointer.hits.push((Rect { x: r.x + 2, y: fy, width: gx.saturating_sub(r.x + 2), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+                put_right(b, gx + 2, r.right() - 2, fy, "Shift+Enter newline   Esc cancel", t.s(t.dim));
+                Some(c)
+            } else {
+                let w = if small { 64 } else { 86 };
+                let r = card_at(b, area, &t, w, 5, small.then(|| area.bottom().saturating_sub(7)));
+                app.pointer.hits.push((r, Hit::Card));
+                put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.text));
+                let c = field(b, Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: 1 }, &t, input, true);
+                put(b, r.x + 2, r.y + 3, r.width - 4, hint, t.s(t.dim));
+                Some(c)
+            }
         }
         Overlay::Params { items, sel } => {
             let r = card(b, area, &t, 72, items.len() as u16 + 5);
@@ -756,6 +782,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
         PickKind::Files => ("Saved SQL files", "Enter: open   Alt+Enter: new tab   Space q S saves the active query"),
         PickKind::Dashboards => ("Mini-dashboards", "Enter: open or create   Ctrl+D: delete dashboard file"),
+        PickKind::Workspaces => ("Workspaces (tab groups)", "Enter: switch or create   Ctrl+R: rename   Ctrl+D: delete"),
         PickKind::Themes => ("Theme", ""),
     };
     let hist = p.kind == PickKind::History;
@@ -763,6 +790,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::History => (area.width.saturating_sub(8).min(170), area.height.saturating_sub(4)),
         PickKind::Tables | PickKind::Versus | PickKind::VerifyRefactor => (100, 24),
         PickKind::Themes => (34, 11),
+        PickKind::Workspaces => (78, (p.items.len() as u16 + 7).clamp(10, 18)),
         PickKind::Anything => (100, area.height * 7 / 10),
         _ => (76, 22),
     };

@@ -108,10 +108,13 @@ impl App {
                     K::Enter if p.ex && self.ex(&p.input.text.clone()) => return,
                     K::Enter => {
                         let alt = !(k.modifiers & (M::ALT | M::SHIFT | M::CONTROL)).is_empty();
+                        let typed = p.input.text.clone();
                         let hit = p.current().cloned();
                         let kind = if p.kind == PickKind::Anything { hit.as_ref().map_or(p.kind, |i| i.kind) } else { p.kind };
                         if let Some(i) = hit {
                             self.picked(kind, i, alt);
+                        } else if p.kind == PickKind::Workspaces && !typed.trim().is_empty() {
+                            self.create_workspace(&typed);
                         }
                         return;
                     }
@@ -149,6 +152,23 @@ impl App {
                             self.toast(Tone::Info, format!("Deleted dashboard \"{}\"", d.def.name));
                         }
                     }
+                    K::Char('d') if ctrl && p.kind == PickKind::Workspaces => {
+                        if let Some(id) = p.current().map(|i| i.id).filter(|&id| id != usize::MAX)
+                            && let Some(name) = self.workspace_names.get(id).cloned()
+                        {
+                            self.delete_workspace(&name);
+                            self.open_workspaces();
+                            return;
+                        }
+                    }
+                    K::Char('r') if ctrl && p.kind == PickKind::Workspaces => {
+                        if let Some(id) = p.current().map(|i| i.id).filter(|&id| id != usize::MAX)
+                            && let Some(name) = self.workspace_names.get(id).cloned()
+                        {
+                            self.prompt_rename_workspace(name);
+                            return;
+                        }
+                    }
                     K::Char('d') if ctrl && p.kind == PickKind::History => {
                         if let Some(id) = p.current().map(|i| i.id) {
                             let _ = self.store.delete(self.history[id].id);
@@ -182,6 +202,22 @@ impl App {
                 }
             }
             Overlay::Prompt { kind, input, .. } => {
+                if *kind == PromptKind::Ask {
+                    let newline = (k.code == K::Enter && (k.modifiers.contains(M::SHIFT) || k.modifiers.contains(M::ALT)))
+                        || (ctrl && k.code == K::Char('j'));
+                    if newline {
+                        input.insert_newline();
+                        return self.overlay = Some(o);
+                    }
+                    if k.code == K::Up {
+                        input.move_vert(-1, 78);
+                        return self.overlay = Some(o);
+                    }
+                    if k.code == K::Down {
+                        input.move_vert(1, 78);
+                        return self.overlay = Some(o);
+                    }
+                }
                 if k.code == K::Enter {
                     let (kind, text) = (*kind, input.text.clone());
                     return self.submit(kind, &text, k.modifiers.contains(M::SHIFT));
@@ -620,6 +656,13 @@ impl App {
                     self.open_dashboard_path(d.path);
                 }
             }
+            PickKind::Workspaces => {
+                if i.id == usize::MAX {
+                    self.prompt(PromptKind::NewWorkspace, "New workspace (tab group)", "e.g. q4-board, checkout-bug, staging-migration", "");
+                } else if let Some(name) = self.workspace_names.get(i.id).cloned() {
+                    self.switch_workspace(&name);
+                }
+            }
             PickKind::History => {
                 self.open_history(i.id, alt);
             }
@@ -738,6 +781,12 @@ impl App {
                 }
             }
             PromptKind::NewDashboard if !text.trim().is_empty() => self.create_dashboard(text),
+            PromptKind::NewWorkspace if !text.trim().is_empty() => self.create_workspace(text),
+            PromptKind::RenameWorkspace if !text.trim().is_empty() => {
+                if let Some(old) = self.workspace_renaming.take() {
+                    self.rename_workspace(&old, text);
+                }
+            }
             PromptKind::SchemaDiff if !text.trim().is_empty() => {
                 let parts: Vec<&str> = text.split_whitespace().filter(|s| *s != "vs" && *s != "->").collect();
                 if parts.len() < 2 {

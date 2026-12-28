@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryItem {
@@ -26,6 +26,20 @@ pub struct SavedTab {
     pub sql: String,
     pub cursor: usize,
     pub project: String,
+    /// `"query"` (default) or `"dashboard"`.
+    pub kind: String,
+    /// Dashboard `.toml` path or linked `.sql` file path (optional).
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceInfo {
+    pub name: String,
+    pub project: String,
+    pub active_tab: usize,
+    pub query_tabs: usize,
+    pub dashboard_tabs: usize,
+    pub updated_at: i64,
 }
 
 pub struct Store {
@@ -166,6 +180,54 @@ impl Store {
                     )?;
                 }
             }
+            tx.execute("PRAGMA user_version = 1", [])?;
+            tx.commit()?;
+            ver = 1;
+        }
+        if ver < 2 {
+            let tx = self.db.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS workspaces(
+                   name TEXT PRIMARY KEY,
+                   project TEXT NOT NULL DEFAULT '',
+                   active_tab INTEGER NOT NULL DEFAULT 0,
+                   updated_at INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS workspace_tabs(
+                   workspace TEXT NOT NULL,
+                   pos INTEGER NOT NULL,
+                   kind TEXT NOT NULL DEFAULT 'query',
+                   title TEXT NOT NULL,
+                   sql TEXT NOT NULL DEFAULT '',
+                   cursor INTEGER NOT NULL DEFAULT 0,
+                   project TEXT NOT NULL DEFAULT '',
+                   path TEXT NOT NULL DEFAULT '',
+                   PRIMARY KEY (workspace, pos)
+                 );",
+            )?;
+            // Seed the `"default"` workspace from any existing v1 `tabs` rows so
+            // upgrading users keep every open tab seamlessly.
+            let legacy_count: i64 = tx.query_row("SELECT COUNT(*) FROM tabs", [], |r| r.get(0)).unwrap_or(0);
+            if legacy_count > 0 {
+                let active_tab: i64 = tx
+                    .query_row("SELECT v FROM kv WHERE k='active_tab'", [], |r| r.get::<_, String>(0))
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let first_proj: String = tx
+                    .query_row("SELECT COALESCE(project, '') FROM tabs ORDER BY pos LIMIT 1", [], |r| r.get(0))
+                    .unwrap_or_default();
+                tx.execute(
+                    "INSERT OR IGNORE INTO workspaces(name, project, active_tab, updated_at) VALUES('default', ?1, ?2, ?3)",
+                    params![first_proj, active_tab, crate::util::now_ms()],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO workspace_tabs(workspace, pos, kind, title, sql, cursor, project, path)
+                     SELECT 'default', pos, 'query', COALESCE(title, ''), COALESCE(sql, ''), COALESCE(cursor, 0), COALESCE(project, ''), ''
+                     FROM tabs ORDER BY pos",
+                    [],
+                )?;
+            }
             tx.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), [])?;
             tx.commit()?;
             ver = SCHEMA_VERSION;
@@ -267,6 +329,7 @@ impl Store {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn save_tabs(&mut self, tabs: &[SavedTab], active: usize) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM tabs", [])?;
@@ -285,11 +348,137 @@ impl Store {
         let mut st = self.db.prepare("SELECT title,sql,cursor,project FROM tabs ORDER BY pos")?;
         let v = st
             .query_map([], |r| {
-                Ok(SavedTab { title: r.get(0)?, sql: r.get(1)?, cursor: r.get::<_, i64>(2)? as usize, project: r.get(3)? })
+                Ok(SavedTab {
+                    title: r.get(0)?,
+                    sql: r.get(1)?,
+                    cursor: r.get::<_, i64>(2)? as usize,
+                    project: r.get(3)?,
+                    kind: "query".into(),
+                    path: String::new(),
+                })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let a = self.get("active_tab").and_then(|s| s.parse().ok()).unwrap_or(0);
         Ok((v, a))
+    }
+
+    // ---- Named Workspaces / Tab Groups ---------------------------------
+
+    pub fn active_workspace(&self) -> String {
+        self.get("active_workspace").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "default".into())
+    }
+
+    pub fn set_active_workspace(&self, name: &str) {
+        self.set("active_workspace", name);
+    }
+
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        let mut st = self.db.prepare(
+            "SELECT w.name, w.project, w.active_tab, w.updated_at,
+                    COALESCE(SUM(CASE WHEN t.kind = 'dashboard' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN t.kind != 'dashboard' THEN 1 ELSE 0 END), 0)
+             FROM workspaces w
+             LEFT JOIN workspace_tabs t ON t.workspace = w.name
+             GROUP BY w.name, w.project, w.active_tab, w.updated_at
+             ORDER BY CASE WHEN w.name = 'default' THEN 0 ELSE 1 END, w.updated_at DESC, w.name ASC",
+        )?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(WorkspaceInfo {
+                    name: r.get(0)?,
+                    project: r.get(1)?,
+                    active_tab: r.get::<_, i64>(2)?.max(0) as usize,
+                    updated_at: r.get(3)?,
+                    dashboard_tabs: r.get::<_, i64>(4)?.max(0) as usize,
+                    query_tabs: r.get::<_, i64>(5)?.max(0) as usize,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_workspace(&mut self, name: &str, project: &str, tabs: &[SavedTab], active: usize) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let now = crate::util::now_ms();
+        tx.execute(
+            "INSERT INTO workspaces(name, project, active_tab, updated_at) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET project=excluded.project, active_tab=excluded.active_tab, updated_at=excluded.updated_at",
+            params![name, project, active as i64, now],
+        )?;
+        tx.execute("DELETE FROM workspace_tabs WHERE workspace=?1", [name])?;
+        for (i, t) in tabs.iter().enumerate() {
+            let kind = if t.kind.is_empty() { "query" } else { t.kind.as_str() };
+            tx.execute(
+                "INSERT INTO workspace_tabs(workspace, pos, kind, title, sql, cursor, project, path)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![name, i as i64, kind, t.title, t.sql, t.cursor as i64, t.project, t.path],
+            )?;
+        }
+        tx.execute("INSERT OR REPLACE INTO kv VALUES('active_workspace', ?1)", [name])?;
+        if name == "default" {
+            tx.execute("DELETE FROM tabs", [])?;
+            let mut qpos = 0i64;
+            for t in tabs {
+                if t.kind != "dashboard" {
+                    tx.execute("INSERT INTO tabs VALUES(?1,?2,?3,?4,?5)", params![qpos, t.title, t.sql, t.cursor as i64, t.project])?;
+                    qpos += 1;
+                }
+            }
+            tx.execute("INSERT OR REPLACE INTO kv VALUES('active_tab', ?1)", [active.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_workspace(&self, name: &str) -> Result<(String, Vec<SavedTab>, usize)> {
+        let meta: Option<(String, usize)> = self
+            .db
+            .query_row("SELECT project, active_tab FROM workspaces WHERE name=?1", [name], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+            })
+            .ok();
+        let Some((project, active)) = meta else {
+            return Ok((String::new(), vec![], 0));
+        };
+        let mut st = self
+            .db
+            .prepare("SELECT kind, title, sql, cursor, project, path FROM workspace_tabs WHERE workspace=?1 ORDER BY pos")?;
+        let tabs = st
+            .query_map([name], |r| {
+                Ok(SavedTab {
+                    kind: r.get(0)?,
+                    title: r.get(1)?,
+                    sql: r.get(2)?,
+                    cursor: r.get::<_, i64>(3)?.max(0) as usize,
+                    project: r.get(4)?,
+                    path: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((project, tabs, active))
+    }
+
+    pub fn rename_workspace(&mut self, old: &str, new: &str) -> Result<()> {
+        if old == new || new.trim().is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE workspaces SET name=?2, updated_at=?3 WHERE name=?1", params![old, new, crate::util::now_ms()])?;
+        tx.execute("UPDATE workspace_tabs SET workspace=?2 WHERE workspace=?1", params![old, new])?;
+        let cur: Option<String> = tx.query_row("SELECT v FROM kv WHERE k='active_workspace'", [], |r| r.get(0)).ok();
+        if cur.as_deref() == Some(old) {
+            tx.execute("INSERT OR REPLACE INTO kv VALUES('active_workspace', ?1)", [new])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_workspace(&mut self, name: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM workspace_tabs WHERE workspace=?1", [name])?;
+        tx.execute("DELETE FROM workspaces WHERE name=?1", [name])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get(&self, k: &str) -> Option<String> {
@@ -355,10 +544,33 @@ mod tests {
     #[test]
     fn tabs_round_trip() {
         let mut s = Store::memory().unwrap();
-        let t = SavedTab { title: "a".into(), sql: "select 1".into(), cursor: 3, project: "p".into() };
+        let t = SavedTab { title: "a".into(), sql: "select 1".into(), cursor: 3, project: "p".into(), ..Default::default() };
         s.save_tabs(&[t.clone(), t], 1).unwrap();
         let (v, a) = s.tabs().unwrap();
         assert_eq!((v.len(), a, v[0].cursor), (2, 1, 3));
+    }
+
+    #[test]
+    fn workspaces_save_load_rename_delete_and_migrate_legacy_tabs() {
+        let mut s = Store::memory().unwrap();
+        let q1 = SavedTab { title: "orders".into(), sql: "SELECT 1".into(), cursor: 4, project: "prod".into(), kind: "query".into(), path: String::new() };
+        let d1 = SavedTab { title: "Q4 Board".into(), sql: String::new(), cursor: 0, project: "prod".into(), kind: "dashboard".into(), path: "/tmp/q4.toml".into() };
+        s.save_workspace("q4-board", "prod", &[q1, d1], 1).unwrap();
+        s.save_workspace("checkout-bug", "stg", &[SavedTab { title: "repro".into(), sql: "SELECT 2".into(), cursor: 0, project: "stg".into(), kind: "query".into(), path: String::new() }], 0).unwrap();
+
+        let list = s.list_workspaces().unwrap();
+        assert_eq!(list.len(), 2);
+        let q4 = list.iter().find(|w| w.name == "q4-board").unwrap();
+        assert_eq!((q4.project.as_str(), q4.query_tabs, q4.dashboard_tabs, q4.active_tab), ("prod", 1, 1, 1));
+
+        let (proj, tabs, act) = s.load_workspace("q4-board").unwrap();
+        assert_eq!((proj.as_str(), tabs.len(), act), ("prod", 2, 1));
+        assert_eq!((tabs[1].kind.as_str(), tabs[1].path.as_str()), ("dashboard", "/tmp/q4.toml"));
+
+        s.rename_workspace("checkout-bug", "checkout-fix").unwrap();
+        assert_eq!(s.active_workspace(), "checkout-fix");
+        s.delete_workspace("checkout-fix").unwrap();
+        assert_eq!(s.list_workspaces().unwrap().len(), 1);
     }
 
     #[test]

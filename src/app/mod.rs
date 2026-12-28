@@ -21,6 +21,7 @@ pub mod tutorial;
 pub mod versus;
 mod web;
 mod work;
+pub mod workspace;
 #[cfg(test)]
 mod e2e;
 
@@ -210,6 +211,14 @@ pub struct App {
     pub saved_files: Vec<crate::queries::SavedFile>,
     /// Saved mini-dashboards discovered under `cfg.dashboards_dir` (indexed by picker).
     pub dashboards: Vec<crate::dashboard::DashEntry>,
+    /// Active named workspace (tab group) persisted in SQLite.
+    pub workspace: String,
+    /// Number of saved workspaces (top bar stays uncluttered when only `"default"` exists).
+    pub workspace_count: usize,
+    /// Workspace names indexed by the open `Workspaces` picker.
+    pub workspace_names: Vec<String>,
+    /// Workspace name currently being renamed via `PromptKind::RenameWorkspace`.
+    pub workspace_renaming: Option<String>,
     /// Most recently run commands (MRU, up to 4) surfaced at the top of `Ctrl+K`.
     pub recent_actions: Vec<Action>,
     /// Active interactive first-run walkthrough (if open).
@@ -224,7 +233,14 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config, store: Store, rt: tokio::runtime::Handle, tx: Sender<Msg>) -> Result<Self> {
-        let project = store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default();
+        let active_ws = store.active_workspace();
+        let ws_count = store.list_workspaces().map_or(1, |v| v.len().max(1));
+        let (ws_proj, ws_tabs, ws_active) = store.load_workspace(&active_ws).unwrap_or_default();
+        let project = if !ws_proj.is_empty() {
+            ws_proj
+        } else {
+            store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default()
+        };
         let theme = Theme::named(&cfg.theme);
         let ai = Ai::configured(&cfg.ai.url, &cfg.ai.provider, &cfg.ai.api_key_env, &cfg.ai.effort);
         let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), extra: cfg.extra_projects.clone(), ..Default::default() };
@@ -288,6 +304,10 @@ impl App {
             timers: Timers::default(),
             saved_files: vec![],
             dashboards: vec![],
+            workspace: active_ws,
+            workspace_count: ws_count,
+            workspace_names: vec![],
+            workspace_renaming: None,
             recent_actions: vec![],
             tutorial: None,
             edit_external: false,
@@ -298,9 +318,13 @@ impl App {
         };
         app.layout.show_explorer = app.store.get("explorer_pinned").is_some_and(|v| v == "1");
         app.layout.show_columns = app.store.get("columns").is_none_or(|v| v == "1");
-        let (saved, active) = app.store.tabs().unwrap_or_default();
+        let (saved, active) = if !ws_tabs.is_empty() {
+            (ws_tabs, ws_active)
+        } else {
+            app.store.tabs().unwrap_or_default()
+        };
         for t in saved {
-            app.restore(t);
+            app.restore_workspace_tab(t);
         }
         if app.tabs.is_empty() {
             app.new_query("", None);
@@ -390,7 +414,7 @@ impl App {
     pub fn new_query(&mut self, sql: &str, title: Option<String>) {
         let n = (1..).find(|n| !self.tabs.iter().any(|t| t.title == format!("query {n}"))).unwrap();
         let title = title.unwrap_or_else(|| format!("query {n}"));
-        self.restore(SavedTab { title, sql: sql.into(), cursor: sql.len(), project: self.project.clone() });
+        self.restore(SavedTab { title, sql: sql.into(), cursor: sql.len(), project: self.project.clone(), ..Default::default() });
         self.active = self.tabs.len() - 1;
         self.focus = Focus::Editor;
         self.layout.zoom = false;
@@ -415,7 +439,7 @@ impl App {
             && !q.ed.text().trim().is_empty()
         {
             let t = &self.tabs[self.active];
-            self.closed.push(SavedTab { title: t.title.clone(), sql: q.ed.text().into(), cursor: q.ed.cur, project: q.project.clone() });
+            self.closed.push(SavedTab { title: t.title.clone(), sql: q.ed.text().into(), cursor: q.ed.cur, project: q.project.clone(), ..Default::default() });
         }
         self.do_cancel();
         self.tabs.remove(self.active);
@@ -565,21 +589,9 @@ impl App {
     }
 
     pub fn save_tabs(&mut self) {
-        let sandbox = self.tutorial.as_ref().map(|t| t.sandbox_tab);
-        let mut active = 0;
-        let mut v = vec![];
-        for (i, t) in self.tabs.iter().enumerate() {
-            if Some(t.id) == sandbox {
-                continue;
-            }
-            if let TabKind::Query(q) = &t.kind {
-                if i <= self.active {
-                    active = v.len();
-                }
-                v.push(SavedTab { title: t.title.clone(), sql: q.ed.text().into(), cursor: q.ed.cur, project: q.project.clone() });
-            }
-        }
-        let _ = self.store.save_tabs(&v, active);
+        let (v, active) = self.collect_workspace_tabs();
+        let _ = self.store.save_workspace(&self.workspace, &self.project, &v, active);
+        self.sync_workspace_count();
     }
 
     fn queue_save(&mut self) {

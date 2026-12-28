@@ -526,30 +526,42 @@ impl App {
             return;
         }
         match st.phase {
-            AiDashPhase::Prompt => match k.code {
-                K::Esc => return,
-                K::Enter => {
-                    let req = st.prompt.text.trim().to_string();
-                    if req.is_empty() {
-                        st.error = Some("Describe what you want to monitor (e.g. \"daily orders and revenue by status\")".into());
-                        self.overlay = Some(Overlay::AiDash(st));
-                        return;
-                    }
-                    let append = st.append_to_active;
+            AiDashPhase::Prompt => {
+                let newline = (k.code == K::Enter && (k.modifiers.contains(M::SHIFT) || k.modifiers.contains(M::ALT)))
+                    || (ctrl && k.code == K::Char('j'));
+                if newline {
+                    st.error = None;
+                    st.prompt.insert_newline();
                     self.overlay = Some(Overlay::AiDash(st));
-                    if !self.need_ai(Action::AiDashboard) {
-                        // Preserve the typed prompt so approving remote AI resumes planning immediately.
-                        self.ai.pending_dash_prompt = Some((req, append));
-                        return;
-                    }
-                    self.ai_dash_start_plan(None);
                     return;
                 }
-                _ => {
-                    st.error = None;
-                    st.prompt.key(k);
+                match k.code {
+                    K::Esc => return,
+                    K::Up => st.prompt.move_vert(-1, 96),
+                    K::Down => st.prompt.move_vert(1, 96),
+                    K::Enter => {
+                        let req = st.prompt.text.trim().to_string();
+                        if req.is_empty() {
+                            st.error = Some("Describe what you want to monitor (e.g. \"daily orders and revenue by status\")".into());
+                            self.overlay = Some(Overlay::AiDash(st));
+                            return;
+                        }
+                        let append = st.append_to_active;
+                        self.overlay = Some(Overlay::AiDash(st));
+                        if !self.need_ai(Action::AiDashboard) {
+                            // Preserve the typed prompt so approving remote AI resumes planning immediately.
+                            self.ai.pending_dash_prompt = Some((req, append));
+                            return;
+                        }
+                        self.ai_dash_start_plan(None);
+                        return;
+                    }
+                    _ => {
+                        st.error = None;
+                        st.prompt.key(k);
+                    }
                 }
-            },
+            }
             AiDashPhase::Planning | AiDashPhase::Generating => {
                 if k.code == K::Esc {
                     st.cancel_work();
@@ -565,24 +577,35 @@ impl App {
                     return;
                 }
             }
-            AiDashPhase::Revising => match k.code {
-                K::Esc => {
-                    st.phase = AiDashPhase::Blueprint;
-                    st.revise = Input::default();
+            AiDashPhase::Revising => {
+                let newline = (k.code == K::Enter && (k.modifiers.contains(M::SHIFT) || k.modifiers.contains(M::ALT)))
+                    || (ctrl && k.code == K::Char('j'));
+                if newline {
+                    st.revise.insert_newline();
+                    self.overlay = Some(Overlay::AiDash(st));
+                    return;
                 }
-                K::Enter => {
-                    let tweak = st.revise.text.trim().to_string();
-                    st.revise = Input::default();
-                    if tweak.is_empty() {
+                match k.code {
+                    K::Esc => {
                         st.phase = AiDashPhase::Blueprint;
-                    } else {
-                        self.overlay = Some(Overlay::AiDash(st));
-                        self.ai_dash_start_plan(Some(tweak));
-                        return;
+                        st.revise = Input::default();
                     }
+                    K::Up => st.revise.move_vert(-1, 96),
+                    K::Down => st.revise.move_vert(1, 96),
+                    K::Enter => {
+                        let tweak = st.revise.text.trim().to_string();
+                        st.revise = Input::default();
+                        if tweak.is_empty() {
+                            st.phase = AiDashPhase::Blueprint;
+                        } else {
+                            self.overlay = Some(Overlay::AiDash(st));
+                            self.ai_dash_start_plan(Some(tweak));
+                            return;
+                        }
+                    }
+                    _ => _ = st.revise.key(k),
                 }
-                _ => _ = st.revise.key(k),
-            },
+            }
             AiDashPhase::EditingWidget => match k.code {
                 K::Esc => st.phase = AiDashPhase::Blueprint,
                 K::Tab | K::BackTab | K::Up | K::Down => st.edit_field = 1 - st.edit_field,
