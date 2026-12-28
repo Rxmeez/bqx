@@ -1,42 +1,74 @@
 # bqx
 
-A fast, cost-guarded BigQuery terminal client (TUI + agent-first CLI) built in Rust.
-Write SQL with live cost estimates always in view, slice/chart/diff results locally or inside
-BigQuery, build disposable mini-dashboards with AI or Widget Studio, and run safe structured
-CLI workflows for humans and AI agents.
+[![Release](https://img.shields.io/github/v/release/Rxmeez/bqx?style=flat-square&color=58a6ff)](https://github.com/Rxmeez/bqx/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Rxmeez/bqx/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Rxmeez/bqx/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
+
+**A fast, cost-guarded BigQuery terminal client — interactive TUI + agent-first CLI — built in Rust.**
+
+Write SQL with live BigQuery dry-run costs always in view, slice/filter/chart/diff results locally or in BigQuery, inspect nested `JSON`/`STRUCT` payloads, build disposable mini-dashboards with Widget Studio or AI, and run structured, cost-capped CLI workflows for both humans and AI agents.
+
+![bqx Mini-Dashboard](docs/screenshots/dashboard.png)
+
+---
+
+## Why `bqx`?
+
+| Capability | `bqx` | BigQuery Web UI | Legacy `bq` CLI |
+|---|---|---|---|
+| **Startup & responsiveness** | Instant native Rust binary | Browser tabs & slow reloads | Python startup per command |
+| **Live cost & partition guard** | Every edit dry-runs free + 1-click `+ Filter` | Manual dry-run badge | None (must pass flags manually) |
+| **Explore & slice results** | Facet filters, JSON/STRUCT extractor, computed cols, charts, Copy As… | Basic pagination | Raw text/JSON dump |
+| **Disposable mini-dashboards** | TOML boards in terminal (KPI tiles, charts, shared filters, AI builder) | Separate Looker Studio setup | None |
+| **Compare refactors & schemas** | Parallel `Verify Refactor` (`Space v`), `bqx diff`, recursive `bqx schema-diff` | Manual queries | None |
+| **AI & Agent-first workflows** | Multi-provider AI Studio + JSON CLI + built-in `SKILL.md` | Proprietary Gemini only | Unstructured text output |
+| **Local files & offline** | Open `.parquet` / `.csv` / `.tsv` / `.jsonl` directly + Arrow Storage Read API | Upload first | `bq load` only |
+
+---
 
 ## Install
 
-On macOS you need four things once (skip what you already have):
+### Homebrew (macOS & Linux — Recommended)
 
 ```sh
-xcode-select --install                                            # C compiler and git
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # Rust; open a new terminal afterwards
-brew install gh && brew install --cask gcloud-cli                 # GitHub and Google Cloud
-gh auth login && gh auth setup-git                                # this repository is private
+brew trust --tap rxmeez/tap
+brew install rxmeez/tap/bqx
 ```
 
-Then sign in to Google Cloud, install, and launch:
+*(Or `brew tap rxmeez/tap && brew install bqx`.)*
+
+### Pre-Built Binaries
+
+Download the latest tarball for macOS (Apple Silicon / Intel) or Linux (`x86_64`) from [GitHub Releases](https://github.com/Rxmeez/bqx/releases/latest), extract `bqx`, and place it on your `PATH`.
+
+### From Source (Cargo)
+
+```sh
+cargo install --locked --git https://github.com/Rxmeez/bqx
+```
+
+### Authenticate with Google Cloud & Launch
+
+`bqx` uses standard Application Default Credentials (ADC) — zero custom OAuth apps or keys:
 
 ```sh
 gcloud auth application-default login
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git https://github.com/Rxmeez/bqx
-bqx
+bqx doctor --live   # verify ADC auth, BigQuery reachability & Storage Read API ($0)
+bqx                 # launch the interactive TUI
 ```
 
-First launch includes an interactive 5-step walkthrough on a public dataset (`bigquery-public-data.thelook_ecommerce.orders`) that automatically turns itself off once finished or skipped (`tutorial = false` in `~/.config/bqx/config.toml`).
+> **First-run walkthrough:** First launch includes an interactive 5-step walkthrough on a public dataset (`bigquery-public-data.thelook_ecommerce.orders`) that automatically turns itself off once finished or skipped (`tutorial = false` in `~/.config/bqx/config.toml`).
+>
+> **Offline local files:** You can open local files without GCP credentials at all: `bqx data.parquet` or `bqx report.csv`.
 
-### Update & Pre-Built Releases
+### Self-Update & Shell Completions
 
 ```sh
 bqx update          # download latest SHA-256 verified binary from GitHub Releases (~2s)
 bqx update --check  # check if a newer release is available
 bqx update --source # force building from main with cargo
-```
 
-### Shell Completions
-
-```sh
 bqx completions zsh  > ~/.zfunc/_bqx
 bqx completions bash > ~/.local/share/bash-completion/completions/bqx
 bqx completions fish > ~/.config/fish/completions/bqx.fish
@@ -44,14 +76,86 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 
 ---
 
+## Feature Showcase
+
+### 1. Interactive SQL Workbench & Live Cost Guard
+
+- **Live Dry-Run Cost Bar**: every edit runs a `$0` dry run showing bytes scanned and estimated USD. Queries above `confirm_above_usd` or dynamic SQL prompt before execution.
+- **Partition Warning + 1-Click `+ Filter` (`Alt+P`)**: detects unfiltered partitioned tables and injects a type-aware 7-day partition filter in one click.
+- **Live `@param` Bar**: parameterized queries render clickable `@param` pills directly under the editor header.
+- **CTE Step-Through (`Ctrl+Shift+Enter` / `Space q C` / `↳ CTE` pill)**: place your cursor inside any `WITH` CTE to preview `SELECT * FROM <cte> LIMIT 1000` through the normal cost guard without mutating your query.
+- **Actionable Error Diagnostics & 1-Click `Fix with AI` (`F`)**: failed queries highlight typo matches (`Did you mean: revenue?`) with clickable **` F Fix with AI `** and **` y Copy error `** pills.
+- **Vim or Standard Editing**: starts in insert mode; `Space u v` toggles vim mode; `Ctrl+X Ctrl+E` hands off to `$EDITOR`; `queries_dir` (`~/.config/bqx/queries`) integrates git-friendly `.sql` files with `Ctrl+K`.
+
+---
+
+### 2. Deep Results Analysis, Nested JSON/STRUCT & Diffs
+
+Explore up to 100k+ rows at 60 FPS with keyboard or mouse:
+
+| Interactive JSON / `STRUCT` Path Extractor (`Enter`) | Checkbox Facet Filter (`I`) |
+|---|---|
+| ![JSON and STRUCT Path Inspector](docs/screenshots/json-inspector.png) | ![Checkbox Facet Filter](docs/screenshots/facet-filter.png) |
+
+- **JSON / BigQuery `STRUCT` Path Extractor (`Enter`)**: inspect any nested cell as a searchable key-value tree and press `c` to copy ready-to-run `JSON_VALUE(...)`, `JSON_QUERY(...)`, dotted `STRUCT`, or `UNNEST(...)` BigQuery SQL.
+- **Checkbox Facet Filter (`I`)**: instant distinct value counts + horizontal bar chart + multi-select `IN (...)` filter (works both locally and server-side in BigQuery).
+- **Copy Results As… (`Y`)**: copy the active result slice as a **Markdown table** (Slack/GitHub/Notion), **SQL `IN (...)` list**, **pasteable BigQuery `UNNEST` CTE**, **CSV**, **JSON**, or **TSV**.
+- **Slice, Profile & Visualize**: `s`/`S` sort, `f` filter (including `~`/`!~` regex), `+` computed columns (e.g. `margin = (rev - cost) / rev`), `=`/`-` keep/exclude, `F` frequency, `A` group, `D` describe, `i` column profile, `t` interactive Braille charts (with `L` log scale), `P` pin.
+- **Compare & Verify Refactors**: `C` compare with previous run, `Space d j` server-side dimension diff (`Versus`), and `Space v` **Verify Refactor** (runs old vs. new SQL in parallel and diffs rows + cost delta).
+- **Query Plan & Script Browser**: `p` inspects stage skew, disk spill, and row explosions with 1-click `O` **Optimize with AI**; `J` steps through multi-statement BigQuery script child jobs.
+- **Table Inspector & Schema Diff**: `1 Schema`, `2 Preview` (`$0`), `3 Details`, `4 Lineage` (upstream tables, downstream views, top queries), and `Space t d` recursive `STRUCT` **Schema Diff**.
+- **Materialize, Upload & Fast Parquet Export**: `W` writes results (or local `.parquet`/`.csv`/`.tsv`/`.jsonl` files) to a BigQuery table; `e` exports CSV/Parquet/JSONL using the Arrow **BigQuery Storage Read API** fast path for large results.
+
+---
+
+### 3. Disposable Mini-Dashboards & AI Blueprint Builder
+
+Build lightweight, git-friendly TOML dashboards (`~/.config/bqx/dashboards`) for launch monitoring, incident triage, or weekly reviews — no BI tool setup required:
+
+- **Four Widget Types**: `Tile` (KPI + period delta + sparkline + `warn_below`/`warn_above` alert thresholds), `Line`, `Bar` (long or wide multi-series, `L` log scale), and `Table`.
+- **Responsive Layout**: automatically adapts as you resize your terminal from narrow splits to wide monitors.
+- **Shared Filters & Cross-Filtering**: clickable `Date` and `@param` dropdowns apply across all widgets; clicking a chart point or table row cross-filters sibling cards.
+- **Widget Studio (`+` / `e` / `Space d P`)**: live SQL + chart preview before saving to the board.
+- **AI Mini-Dashboard Builder (`Space a d` / `✦ AI`)**: describe what you want to monitor → review/edit the **Blueprint Preview** → parallel (`3×`) per-widget SQL generation + free BigQuery dry-run verification & auto-repair → open a cost-guarded draft board.
+- **Snapshots & Alerts**: press `M` (`⎘ MD`) to copy a GitHub-Flavored Markdown report, or run `bqx dashboard snapshot board.toml --check` in CI/cron.
+
+---
+
+### 4. Multi-Provider AI Studio & Smart Paste Chips
+
+Press `Space a p` (or click the AI badge in the bottom-right status bar) to configure AI — or turn it completely off:
+
+| AI Connection Studio (`Space a p`) | Collapsed `[[ query1 ]]` Paste Chip Hover Preview |
+|---|---|
+| ![AI Connection Studio](docs/screenshots/ai-studio.png) | ![Collapsed SQL Paste Chip Hover Preview](docs/screenshots/ai-paste-chip.png) |
+
+- **Providers**: **No AI (Off)**, **Ollama (Local)** (zero-config local default), **Claude Code (`claude` CLI)**, **OpenAI Codex (`codex` CLI)**, **Google Antigravity (`agy` CLI)**, **Anthropic API**, and **OpenAI-Compatible API** (OpenAI, LM Studio, llama.cpp, vLLM).
+- **Truthful Auth & Live Verification**: real 3-state auth probes (`✓ Ready` / `! login` / `✗ Setup`), in-terminal OAuth sign-in (`s`), live end-to-end test (`t`), model picker, and reasoning effort (`Low` / `Medium` / `High` / `Max`).
+- **Privacy-First**: non-local providers always require explicit session confirmation and **only ever receive schemas and prompts — never query result rows**.
+- **Smart Prompt Box & `[[ query1 ]]` Chips**: auto-expanding multi-line prompts (`Shift+Enter` for newlines) in `Ask AI` (`Ctrl+L`) and AI Dashboard Builder automatically collapse large pasted SQL/text blocks into compact **`[[ query1 ]]`** / **`[[ paste1 ]]`** pills. Hover any pill to preview the formatted, syntax-highlighted SQL; click to copy; `Backspace` removes atomically.
+- **AI Thinking Drawer (`Space a t`) & Team Context**: inspect live AI reasoning and drop a `.bqx/context.md` (`bqx context init`) or `~/.config/bqx/context.md` to share canonical table names, metric definitions, and SQL gotchas across both TUI AI and CLI agents.
+
+---
+
+### 5. Named Workspaces, Full Mouse Parity & Fullscreen
+
+![Named Workspaces Switcher](docs/screenshots/workspaces.png)
+
+- **Named Workspaces / Tab Groups (`Space W`)**: juggle separate threads (`default`, `q4-board`, `checkout-bug`) stored in SQLite — switching swaps your entire tab strip, open dashboards, and billing project instantaneously without closing anything.
+- **Command Palette (`Ctrl+K` or `:`)**: fuzzy-find commands, tables (`@`), columns (`.`), saved `.sql` files (`/`), dashboards, tabs, and history (`#`).
+- **Leader Menu (`Space`)**: discoverable one-key-at-a-time menu — no need to memorize chord shortcuts up front.
+- **Full Mouse + Keyboard Parity**: click tabs, pane buttons, column headers, filter pills, Widget Studio rows, Blueprint cards, and right-click context menus.
+- **Fullscreen (`Alt+Z` / `z` / double-click pane title)**: zoom Editor or Results to fullscreen (`Esc` returns to split screen).
+- **Native Text Selection (`Alt+M` / `Mouse: App` pill)**: toggle `Mouse: Select` anytime to drag-highlight and copy text directly from the terminal.
+
+---
+
 ## Agent-First & Headless CLI
 
-Every CLI subcommand supports `--json`, accepts both `project.dataset.table` and legacy
-`project:dataset.table` syntax, allows flags before or after the subcommand, and tags all
-BigQuery jobs with `labels: { client: "bqx", app: "bqx", app_version: "..." }` for job discovery.
+Every CLI subcommand supports `--json`, accepts both `project.dataset.table` and legacy `project:dataset.table` syntax, allows flags before or after the subcommand, and tags all BigQuery jobs with `labels: { client: "bqx", app: "bqx", app_version: "..." }` for job discovery.
 
 ```sh
-# 0. Verify GCP auth, BigQuery reachability, Storage Read API & AI providers ($0)
+# 0. Verify GCP auth, BigQuery reachability, Storage Read API, AI providers & SKILL.md freshness ($0)
 bqx doctor [--live] [--json]
 
 # 1. Discover tables, schemas, schema-diffs, lineage, profiles, and team context ($0 scan)
@@ -86,57 +190,42 @@ bqx skill install --target=all                      # install SKILL.md for Claud
 bqx skill install --target=workspace                # or install into ./.agents/skills/bqx/SKILL.md for your repo
 ```
 
-`bqx doctor` also checks whether your installed `SKILL.md` files match the running `bqx` binary version and flags stale skills automatically. Run `bqx <subcommand> --help` for detailed flags on any command.
+Run `bqx <subcommand> --help` for full flags on any command.
 
 ---
 
-## Multi-Provider AI Studio & Semantic Context
+<details>
+<summary><strong>Keybinding Quick Reference</strong> (click to expand)</summary>
 
-Press `Space a p` (or click the AI badge in the bottom-right status bar) to open the two-pane
-**AI Connection Studio** with crisp 20×20 provider logos, truthful 3-state auth probes (`✓ Ready` / `! login` / `✗ Setup`), in-terminal OAuth sign-in (`s`), live end-to-end verification (`t`), model selector, and reasoning effort (`Low` / `Medium` / `High` / `Max`):
+| Context | Shortcut | Action |
+|---|---|---|
+| **Global** | `Ctrl+K` / `:` | Command palette (commands, `@tables`, `.cols`, `/queries`, `#history`) |
+| **Global** | `Space` | Leader menu (all actions discoverable one key at a time) |
+| **Global** | `Space W` | Named Workspaces / Tab Groups switcher |
+| **Global** | `Space D` | Open or create Mini-Dashboard |
+| **Global** | `Space a p` | AI Connection Studio (provider, auth, model, effort) |
+| **Global** | `Space a d` | AI Mini-Dashboard Builder |
+| **Global** | `Space ,` | Live Settings |
+| **Global** | `Alt+Z` / `z` | Toggle fullscreen on Editor or Results (`Esc` exits) |
+| **Global** | `Alt+M` | Toggle `Mouse: App` ↔ `Mouse: Select` (native terminal copy) |
+| **Editor** | `Ctrl+Enter` | Run statement under cursor |
+| **Editor** | `Ctrl+Shift+Enter` | Run CTE under cursor (`LIMIT 1000`, cost-guarded) |
+| **Editor** | `Ctrl+L` | Ask AI (with `[[ query1 ]]` paste chips & hover preview) |
+| **Editor** | `Alt+P` | Insert 7-day partition filter |
+| **Editor** | `Ctrl+X Ctrl+E` | Edit query in `$EDITOR` |
+| **Results** | `f` / `I` | Filter expression / Checkbox Facet Filter |
+| **Results** | `Enter` | JSON / `STRUCT` Path Extractor (`c` copies BigQuery SQL) |
+| **Results** | `Y` | Copy results as Markdown / SQL `IN` / `UNNEST` CTE / CSV / JSON / TSV |
+| **Results** | `t` / `i` / `p` / `J` | Chart / Column profile / Query plan / Script child jobs |
+| **Results** | `e` / `W` | Export (CSV/Parquet/JSONL) / Save to BigQuery table |
 
-- **No AI (Off)** — 100% manual BigQuery with zero AI probes or calls.
-- **Ollama (Local)** — zero-config local default (`qwen2.5-coder:1.5b` ghost text, `7b` for drafts).
-- **Claude Code (`claude` CLI)** — verifies `claude auth status`, with in-terminal `claude auth login`.
-- **OpenAI Codex (`codex` CLI)** — verifies `codex login status`, with in-terminal `codex login`.
-- **Google Antigravity (`agy` CLI)** — verifies `agy login --status`, with in-terminal `agy login` (Neon, Helium, Carbon).
-- **Anthropic API / OpenAI-Compatible API** — direct HTTPS (Anthropic, OpenAI, LM Studio, llama.cpp, vLLM).
-
-Non-local providers always require explicit session confirmation and **only receive schemas/prompt — never query result rows**. Both `Ask AI` (`Ctrl+L`) and the AI Mini-Dashboard Builder (`Space a d`) feature auto-expanding multi-line prompts (`Shift+Enter` for newlines) and collapse large pasted SQL/text blocks into compact **`[[ query1 ]]`** / **`[[ paste1 ]]`** pills (hover any pill to inspect the formatted, syntax-highlighted SQL; click to copy; Backspace removes atomically). Watch live AI reasoning inline or expand the full **AI Thinking Drawer** (`Space a t`). Drop a `.bqx/context.md` in your repo (`bqx context init`) or `~/.config/bqx/context.md` to share canonical table names, metric definitions, and SQL gotchas across both TUI AI and CLI agents.
-
----
-
-## Interactive TUI Highlights
-
-### Navigation, Mouse & Fullscreen
-- **`Ctrl+K`** (or `:`): fuzzy-find commands, tables (`@`), columns (`.`), saved `.sql` files (`/`), dashboards, tabs, and history (`#`).
-- **`Space W` (Named Workspaces / Tab Groups)**: group separate investigations (`default`, `q4-board`, `checkout-bug`) in SQLite — switching swaps your entire tab strip, open dashboards, and billing project instantaneously without closing anything (zero-clutter top bar pill appears only when using multiple workspaces).
-- **`Space`**: discoverable leader key menu, one key at a time.
-- **Full Mouse + Keyboard Parity**: click tabs, pane buttons, column headers, filter pills, Widget Studio rows, Blueprint cards, and right-click context menus.
-- **`Alt+Z` / `z` / double-click pane title**: toggle fullscreen on Editor or Results (`Esc` returns to split screen).
-- **`Alt+M` / `Mouse: App` pill**: toggle native terminal text selection (`Mouse: Select`) anytime to drag-highlight and copy anywhere on screen.
-
-### Editor & Smart Guardrails
-- **Live Cost Guard**: every edit runs a free dry run; queries above `confirm_above_usd` or dynamic SQL ask before running.
-- **Live `@param` Bar**: parameterized queries render clickable `@param` pills directly below the editor header.
-- **Live Partition Warning + 1-Click `+ Filter` (`Alt+P`)**: detects unfiltered partitioned tables and injects a type-aware 7-day filter in one click.
-- **Actionable Error Diagnostics & 1-Click `Fix with AI` (`F`)**: failed queries highlight typo matches (`Did you mean: revenue?`) with clickable **` F Fix with AI `** and **` y Copy error `** pills.
-- **CTE Step-Through (`Ctrl+Shift+Enter` / `Space q C` / `↳ CTE` pill)**: place your cursor inside any `WITH` CTE to preview `SELECT * FROM <cte> LIMIT 1000` through the normal cost guard without mutating your query.
-- **Vim or Standard Editing**: starts in insert mode; `Space u v` toggles vim mode; `Ctrl+X Ctrl+E` hands off to `$EDITOR`.
-- **Saved `.sql` Library**: `queries_dir` (`~/.config/bqx/queries`) integrates with git and `Ctrl+K`.
-
-### Results, Charts, Diffs & Local Files
-- In results: `s`/`S` sort, `f` filter (including `~`/`!~` zero-dependency regex), `I` **Checkbox Facet Filter** (instant value counts + multi-select `IN (...)` filter), `+` computed columns (e.g. `margin = (rev - cost) / rev`), `=`/`-` keep/exclude, `Y` **Copy As…** menu (Markdown table, SQL `IN (...)`, pasteable `UNNEST` CTE, CSV, JSON, TSV), `Enter` **JSON / STRUCT Path Inspector** (search nested keys + `c` copy `JSON_VALUE` / dotted `STRUCT` / `UNNEST` SQL), `F` frequency, `A` group, `D` describe, `t` chart (with `L` log scale), `i` column profile, `P` pin, `C` compare with previous run, `Space d j` server-side dimension diff (`Versus`), `Space v` **Verify Refactor** (parallel old vs. new query diff + cost delta), `p` query plan (with automatic skew/spill/row-explosion diagnosis and `O` **Optimize with AI**), `J` script child statements, `W` materialize to BigQuery table (or upload a local `.parquet`/`.csv`/`.tsv`/`.jsonl` file opened via `bqx data.parquet`!), `e` export CSV/Parquet/JSONL (with Arrow Storage Read API fast path).
-- **Table Inspector**: `1 Schema`, `2 Preview` (free), `3 Details`, `4 Lineage` (upstream tables, downstream views, and frequent queries), and `Space t d` recursive `STRUCT` **Schema Diff** between two tables.
-
-### Mini-Dashboards & AI Blueprint Builder
-- **`Space D`** (or click **` ◫ Boards `**): open, create, or generate a disposable TOML dashboard (`~/.config/bqx/dashboards`).
-- **AI Mini-Dashboard Builder (`Space a d` / `✦ AI`)**: describe what to monitor → edit the **Blueprint Preview** (including `e` inline widget title/goal edit) → parallel (`3×`) per-widget SQL generation + free BigQuery dry-run verification & repair → open a cost-guarded draft dashboard.
-- **Widget Studio (`+` / `e` / `Space d P`)**: live preview for `Tile` (KPI + delta + sparkline), `Line`, `Bar` (long or wide multi-series, `L` log scale), and `Table`.
-- **Shared Filters, Cross-Filtering & Card Actions**: clickable `Date` and `@param` dropdowns, 1-click chart/table cross-filtering across cards, hover/focus card quick-actions (`◀`, `▶`, `↻`, `✎`, `⤢`), `H`/`L` reordering, `warn_below` / `warn_above` KPI alert thresholds, and **` ⎘ MD `** (`M`) GitHub-Flavored Markdown snapshot export.
+</details>
 
 ---
 
-## Configuration
+## Configuration & Docs
 
-`Space ,` opens live settings written to `~/.config/bqx/config.toml` (preserving comments and hot-reloading edits). Run `bqx --config` to write a documented default config file. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module map and [CHANGELOG.md](CHANGELOG.md) for release history.
+- **Settings**: press `Space ,` inside `bqx` to edit `~/.config/bqx/config.toml` live (comments preserved, hot-reloaded), or run `bqx --config` to scaffold a documented config.
+- **Architecture**: [ARCHITECTURE.md](ARCHITECTURE.md) — module map, async concurrency model, and design principles.
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md) — release history.
+- **License**: [MIT](LICENSE).

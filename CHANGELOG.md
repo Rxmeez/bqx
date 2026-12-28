@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.11.0 — Public Release, Visual README & Homebrew Tap
+- **Public Open-Source Release (MIT)**: Made `Rxmeez/bqx` public with repository topics and full showcase documentation.
+- **Visual `README.md` with Screenshots**: Added verified TUI screenshots (`docs/screenshots/`) covering Mini-Dashboards, AI Connection Studio, `[[ query1 ]]` paste chip hover preview, JSON/`STRUCT` path extractor, Checkbox Facet Filter, and Named Workspaces, plus a feature comparison table and collapsible keybinding reference.
+- **Homebrew Tap (`rxmeez/tap/bqx`)**: Published `Formula/bqx.rb` to `Rxmeez/homebrew-tap` with macOS (Apple Silicon & Intel) and Linux (`x86_64`) pre-built binaries and `livecheck` auto-bump support; cleaned up `packaging/homebrew/bqx.rb` and `.github/workflows/release.yml` to match published targets.
+
 ## v0.10.0 — Collapsed SQL/Text Paste Pills (`[[ query1 ]]`) with Hover SQL Preview
 - **Compact Paste Placeholders in AI Prompts**: Pasting a multi-line or long SQL query into `Ask AI` (`Ctrl+L`) or the `AI Mini-Dashboard Builder` (`Space a d` prompt & revise boxes) collapses into a crisp **`[[ query1 ]]`** pill (or **`[[ paste1 ]]`** for large non-SQL text) so prompts stay clean and readable, while transparently expanding to the full content on submit.
 - **Formatted SQL Hover Preview**: Hovering the mouse over any **`[[ query1 ]]`** pill immediately pops up a floating preview card showing the formatted, syntax-highlighted SQL (click the chip to copy the formatted text; `Backspace`/`Delete` removes the whole chip atomically).

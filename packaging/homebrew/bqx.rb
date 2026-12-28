@@ -1,8 +1,13 @@
 class Bqx < Formula
-  desc "Fast BigQuery terminal client for power users"
+  desc "Fast, cost-guarded BigQuery TUI and agent-first CLI"
   homepage "https://github.com/Rxmeez/bqx"
   version "{{VERSION}}"
   license "MIT"
+
+  livecheck do
+    url :homepage
+    strategy :github_latest
+  end
 
   on_macos do
     on_arm do
@@ -16,10 +21,6 @@ class Bqx < Formula
   end
 
   on_linux do
-    on_arm do
-      url "https://github.com/Rxmeez/bqx/releases/download/{{TAG}}/bqx-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "{{SHA_LINUX_ARM64}}"
-    end
     on_intel do
       url "https://github.com/Rxmeez/bqx/releases/download/{{TAG}}/bqx-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "{{SHA_LINUX_X64}}"
