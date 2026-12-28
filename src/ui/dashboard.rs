@@ -1198,11 +1198,11 @@ fn brand_meta(p: Option<crate::ai::Provider>, t: &Theme) -> (&'static str, &'sta
 }
 
 pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut crate::app::ai_dash::AiSetupState) -> Option<(u16, u16)> {
-    use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider};
-    use crate::app::ai_dash::AiSetupFocus;
+    use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider, ProviderStatus};
+    use crate::app::ai_dash::{AiSetupFocus, AiTestState};
 
-    let w = area.width.saturating_sub(6).clamp(76, 122);
-    let h = 28u16.min(area.height.saturating_sub(2));
+    let w = area.width.saturating_sub(6).clamp(76, 124);
+    let h = 30u16.min(area.height.saturating_sub(2));
     if w < 56 || h < 16 {
         return None;
     }
@@ -1215,8 +1215,16 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
 
     let (x, right) = (r.x + 2, r.right() - 2);
     put(b, x, r.y + 1, right.saturating_sub(x), "✦ AI Provider, Model & Effort", t.bold(t.text));
-    let apply_lbl = " ✓ Enter · Apply ";
-    let ax = put_right(b, x + 26, right, r.y + 1, apply_lbl, t.bold(t.bg).bg(t.good));
+    let sel_status = st.status_for(&app.ai.detected);
+    let needs_login = sel_status == Some(ProviderStatus::NeedsLogin);
+    let (apply_lbl, apply_bg) = if needs_login {
+        (" → Enter · Sign in ", t.warn)
+    } else if st.provider().is_none() {
+        (" ✓ Enter · Turn AI Off ", t.good)
+    } else {
+        (" ✓ Enter · Apply & Verify ", t.good)
+    };
+    let ax = put_right(b, x + 26, right, r.y + 1, apply_lbl, t.bold(t.bg).bg(apply_bg));
     app.pointer.hits.push((Rect { x: ax, y: r.y + 1, width: right.saturating_sub(ax), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
 
     // Two-pane layout: left provider rail, right pixel logo + model + effort controls.
@@ -1228,6 +1236,7 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     // Left rail: No AI (index 0) + 6 Providers (index 1..=6).
     let active_enabled = app.cfg.ai.enabled;
     let active_prov = app.ai.client.provider();
+    let probing = app.ai.detected.is_empty();
     put(b, left.x, left.y, left.width, "PROVIDERS", t.bold(if st.focus == AiSetupFocus::Providers { t.accent } else { t.dim }));
 
     let total_rows = 1 + ALL_PROVIDERS.len();
@@ -1249,13 +1258,6 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             Some(p) => active_enabled && p == active_prov,
         };
         let det = prov.and_then(|p| app.ai.detected.iter().find(|d| d.provider == p));
-        let avail = match prov {
-            None => true,
-            Some(p) => det.map_or_else(
-                || p.cli_bin().is_some_and(|bin| crate::ai::which_bin(bin).is_some()) || (is_active && app.ai.ask_ready),
-                |d| d.available,
-            ),
-        };
         let brand_col = super::logos::brand_color(prov, t);
         let icon = prov.map_or("⊘", Provider::icon);
         let name = match prov {
@@ -1267,21 +1269,22 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             Some(Provider::Anthropic) => "Anthropic API",
             Some(Provider::OpenAi) => "OpenAI-Compatible",
         };
-        let tag = if is_active {
-            ("● active", t.good)
-        } else if prov.is_none() {
-            ("off", t.faint)
-        } else if avail {
-            ("✓", t.good)
-        } else {
-            ("·", t.faint)
+        let tag = match (prov, det) {
+            (None, _) if is_active => ("● active", t.good),
+            (None, _) => ("off", t.faint),
+            (_, None) if probing => ("…", t.faint),
+            (_, Some(d)) if d.status == ProviderStatus::NeedsLogin => ("! login", t.warn),
+            (_, Some(d)) if d.status == ProviderStatus::Ready && is_active => ("● active", t.good),
+            (_, Some(d)) if d.status == ProviderStatus::Ready => ("✓", t.good),
+            (_, _) if is_active => ("● setup", t.warn),
+            _ => ("·", t.faint),
         };
         let rx = put_right(b, left.x + 12, left.right().saturating_sub(1), y, tag.0, t.s(tag.1));
         put(b, left.x + 1, y, 2, icon, t.bold(brand_col));
         put(b, left.x + 4, y, rx.saturating_sub(left.x + 5), name, if selected { t.bold(t.text) } else { t.s(t.text) });
     }
 
-    // Right pane: High-res 14×14 half-block brand logo + details + Model & Effort selectors!
+    // Right pane: High-res pixel logo + truthful auth/test controls + Model & Effort selectors.
     fill(b, rp, t.panel);
     let sel_prov = st.provider();
     let (title_str, subtitle, brand_col) = brand_meta(sel_prov, t);
@@ -1303,20 +1306,72 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     let mut caret = None;
     let mut y = rp.y + super::logos::LOGO_H + 2;
     if let Some(p) = sel_prov {
-        // Live status badge directly beneath subtitle beside the logo.
+        // Truthful live auth status badge + actionable Sign in / Test buttons beside the logo.
         let det = app.ai.detected.iter().find(|d| d.provider == p);
-        let (avail, status_txt) = match det {
-            Some(d) => (d.available, d.detail.clone()),
-            None => match p.cli_bin() {
-                Some(bin) if crate::ai::which_bin(bin).is_some() => (true, format!("{bin} CLI found · uses your login")),
-                Some(bin) => (false, format!("{bin} CLI not installed")),
-                None if p == Provider::Ollama => (app.ai.ask_ready, "local · zero data leaves machine".into()),
-                None => (false, "configure API key env var".into()),
+        let (badge, bcol, status_txt) = match det {
+            Some(d) => match d.status {
+                ProviderStatus::Ready => ("✓ Ready", t.good, d.detail.clone()),
+                ProviderStatus::NeedsLogin => ("! Sign in", t.warn, d.detail.clone()),
+                ProviderStatus::Unavailable => ("✗ Setup", t.bad, d.detail.clone()),
             },
+            None => (spin(), t.accent, "Checking CLI sign-in & credentials…".into()),
         };
-        let (badge, bcol) = if avail { ("✓ Ready", t.good) } else { ("! Setup", t.warn) };
-        let bx = put(b, tx, rp.y + 7, 10, badge, t.bold(bcol));
-        put(b, bx + 2, rp.y + 7, rp.right().saturating_sub(bx + 4), &util::fit(&status_txt, tw.saturating_sub(10) as usize), t.s(t.dim));
+        let bx = put(b, tx, rp.y + 6, 12, badge, t.bold(bcol));
+        put(b, bx + 1, rp.y + 6, rp.right().saturating_sub(bx + 3), &util::fit(&status_txt, tw.saturating_sub(11) as usize), t.s(t.dim));
+
+        // Action pills right below status: `Sign in` (for CLIs needing login) and `Test connection`.
+        let mut act_x = tx;
+        if needs_login
+            && let Some(cmd) = p.login_cmd()
+        {
+            let lbl = format!(" s  Sign in ({}) ", cmd.join(" "));
+            let lw = width(&lbl) as u16;
+            if act_x + lw <= rp.right() - 2 {
+                put(b, act_x, rp.y + 8, lw, &lbl, t.bold(t.bg).bg(t.warn));
+                app.pointer.hits.push((Rect { x: act_x, y: rp.y + 8, width: lw, height: 1 }, Hit::AiSetupSignIn));
+            }
+        } else if det.is_some_and(|d| d.status == ProviderStatus::Ready) {
+            let tlbl = match &st.test_state {
+                AiTestState::Running(_, t0) => format!(" {} Testing {:.1}s ", spin(), t0.elapsed().as_secs_f64()),
+                _ => " ▷ t  Test connection ".into(),
+            };
+            let tw_btn = width(&tlbl) as u16;
+            if act_x + tw_btn <= rp.right() - 2 {
+                let tst = match &st.test_state {
+                    AiTestState::Running(..) => t.bold(t.accent).bg(t.raised),
+                    _ => t.bold(t.text).bg(t.raised),
+                };
+                put(b, act_x, rp.y + 8, tw_btn, &tlbl, tst);
+                app.pointer.hits.push((Rect { x: act_x, y: rp.y + 8, width: tw_btn, height: 1 }, Hit::AiSetupTest));
+                act_x += tw_btn + 2;
+            }
+            if p.login_cmd().is_some() {
+                let rlbl = " s  Re-auth ";
+                let rw_btn = width(rlbl) as u16;
+                if act_x + rw_btn <= rp.right() - 2 {
+                    put(b, act_x, rp.y + 8, rw_btn, rlbl, t.s(t.dim).bg(t.raised));
+                    app.pointer.hits.push((Rect { x: act_x, y: rp.y + 8, width: rw_btn, height: 1 }, Hit::AiSetupSignIn));
+                }
+            }
+        }
+
+        // Live test result banner (between logo and model selector).
+        match &st.test_state {
+            AiTestState::Ok(msg) => {
+                put(b, rx0, y, rw, &util::fit(&format!("✓ {msg}"), rw as usize), t.bold(t.good));
+                y += 2;
+            }
+            AiTestState::Err(msg) => {
+                put(b, rx0, y, rw, &util::fit(&format!("✗ {msg}"), rw as usize), t.bold(t.bad));
+                y += 2;
+            }
+            AiTestState::Running(_, t0) => {
+                let m = format!("{} Running live end-to-end check on {} ({:.1}s)…", spin(), p.badge(), t0.elapsed().as_secs_f64());
+                put(b, rx0, y, rw, &util::fit(&m, rw as usize), t.s(t.accent2));
+                y += 2;
+            }
+            AiTestState::Idle => {}
+        }
 
         // Model selector section
         let m_focus = st.focus == AiSetupFocus::Model || st.editing_model;
@@ -1353,28 +1408,30 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
         }
 
         // Reasoning Effort selector section
-        let e_focus = st.focus == AiSetupFocus::Effort;
-        put(b, rx0, y, rw, "REASONING EFFORT  (1-4 or click)", t.bold(if e_focus { t.accent } else { t.dim }));
-        y += 1;
-        let mut ex = rx0;
-        for (i, eff) in ALL_EFFORTS.iter().enumerate() {
-            let lbl = format!(" {} {} ", i + 1, eff.label());
-            let pw = width(&lbl) as u16;
-            let on = i == st.effort_idx;
-            let est = if on { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
-            put(b, ex, y, pw.min(rx0 + rw - ex), &lbl, est);
-            app.pointer.hits.push((Rect { x: ex, y, width: pw.min(rx0 + rw - ex), height: 1 }, Hit::AiSetupEffort(i)));
-            ex += pw + 1;
+        if y + 3 < rp.bottom() {
+            let e_focus = st.focus == AiSetupFocus::Effort;
+            put(b, rx0, y, rw, "REASONING EFFORT  (1-4 or click)", t.bold(if e_focus { t.accent } else { t.dim }));
+            y += 1;
+            let mut ex = rx0;
+            for (i, eff) in ALL_EFFORTS.iter().enumerate() {
+                let lbl = format!(" {} {} ", i + 1, eff.label());
+                let pw = width(&lbl) as u16;
+                let on = i == st.effort_idx;
+                let est = if on { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+                put(b, ex, y, pw.min(rx0 + rw - ex), &lbl, est);
+                app.pointer.hits.push((Rect { x: ex, y, width: pw.min(rx0 + rw - ex), height: 1 }, Hit::AiSetupEffort(i)));
+                ex += pw + 1;
+            }
+            y += 1;
+            let eff_note = match st.effort() {
+                crate::ai::Effort::Low => "Fastest answers, minimal thinking — great for quick SQL",
+                crate::ai::Effort::Medium => "Balanced speed and reasoning quality (recommended)",
+                crate::ai::Effort::High => "Deep reasoning for multi-CTE SQL & multi-widget dashboards",
+                crate::ai::Effort::Max => "Maximum thinking budget for the hardest analytical problems",
+            };
+            put(b, rx0, y, rw, &util::fit(eff_note, rw as usize), t.s(t.faint));
+            y += 2;
         }
-        y += 1;
-        let eff_note = match st.effort() {
-            crate::ai::Effort::Low => "Fastest answers, minimal thinking — great for quick SQL",
-            crate::ai::Effort::Medium => "Balanced speed and reasoning quality (recommended)",
-            crate::ai::Effort::High => "Deep reasoning for multi-CTE SQL & multi-widget dashboards",
-            crate::ai::Effort::Max => "Maximum thinking budget for the hardest analytical problems",
-        };
-        put(b, rx0, y, rw, &util::fit(eff_note, rw as usize), t.s(t.faint));
-        y += 2;
 
         // Ghost text note / toggle
         if y < rp.bottom() {
@@ -1401,7 +1458,7 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
         }
     }
 
-    let foot = "↑↓ provider   ←→ model/effort   Tab section   1-4 effort   / custom model   Enter apply   Esc close";
+    let foot = "↑↓ provider   ←→ model/effort   s sign in   t test   1-4 effort   / custom   Enter apply/sign in   Esc close";
     put(b, x, r.bottom() - 2, right.saturating_sub(x), &util::fit(foot, right.saturating_sub(x) as usize), t.s(t.dim));
     caret
 }

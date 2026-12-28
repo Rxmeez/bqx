@@ -806,6 +806,13 @@ impl App {
             self.toast(Tone::Info, "AI is off. Turn it on in the settings: Space ,");
             return false;
         }
+        let active_p = self.ai.client.provider();
+        if self.ai.detected.iter().any(|d| d.provider == active_p && d.status == ai::ProviderStatus::NeedsLogin) {
+            let login = active_p.login_cmd().map(|c| c.join(" ")).unwrap_or_else(|| "login".into());
+            self.open_ai_provider_picker();
+            self.toast(Tone::Warn, format!("{} is not signed in — press s or Enter to run `{login}`", active_p.badge()));
+            return false;
+        }
         if let Some(key) = self.ai_remote_key()
             && self.ai.confirmed_remote.as_deref() != Some(key.as_str())
         {

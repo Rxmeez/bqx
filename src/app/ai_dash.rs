@@ -4,7 +4,7 @@ use super::action::Action;
 use super::overlay::{Input, Overlay};
 use super::state::*;
 use super::{App, Msg, Tone};
-use crate::ai::{self, ALL_EFFORTS, ALL_PROVIDERS, Blueprint, BlueprintWidget, Effort, Provider};
+use crate::ai::{self, ALL_EFFORTS, ALL_PROVIDERS, Blueprint, BlueprintWidget, Effort, Provider, ProviderStatus};
 use crate::bq::client::Source;
 use crate::bq::types::*;
 use crate::dashboard::{self, DATE_PRESETS, DashFilter, DashboardDef, WidgetDef};
@@ -24,8 +24,19 @@ pub enum AiSetupFocus {
     Effort,
 }
 
+/// Live connection-test status inside the AI Connection Studio.
+#[derive(Clone, Debug, Default)]
+pub enum AiTestState {
+    #[default]
+    Idle,
+    Running(u64, Instant),
+    Ok(String),
+    Err(String),
+}
+
 /// Interactive two-pane AI Connection Studio: choose No AI or any provider,
-/// pick model + reasoning effort level, and save directly to `config.toml`.
+/// pick model + reasoning effort level, sign in interactively, test connection,
+/// and save directly to `config.toml`.
 pub struct AiSetupState {
     /// `0` = No AI (Off), `1..=6` = `ALL_PROVIDERS[sel - 1]`.
     pub sel: usize,
@@ -35,6 +46,7 @@ pub struct AiSetupState {
     pub ghost: bool,
     pub custom_model: Input,
     pub editing_model: bool,
+    pub test_state: AiTestState,
 }
 
 impl AiSetupState {
@@ -44,6 +56,21 @@ impl AiSetupState {
 
     pub fn effort(&self) -> Effort {
         ALL_EFFORTS.get(self.effort_idx).copied().unwrap_or(Effort::Medium)
+    }
+
+    pub fn status_for(&self, detected: &[ai::DetectedProvider]) -> Option<ProviderStatus> {
+        let p = self.provider()?;
+        detected.iter().find(|d| d.provider == p).map(|d| d.status)
+    }
+
+    pub fn chosen_model(&self, detected: &[ai::DetectedProvider], live_models: &[String], active_prov: Provider) -> String {
+        let Some(p) = self.provider() else { return String::new() };
+        let models = self.models_for(detected, live_models, active_prov);
+        if !self.custom_model.text.trim().is_empty() {
+            self.custom_model.text.trim().to_string()
+        } else {
+            models.get(self.model_idx).cloned().unwrap_or_else(|| p.default_ask_model().into())
+        }
     }
 
     /// Available model choices for the currently highlighted provider.
@@ -215,6 +242,7 @@ impl App {
             ghost: self.cfg.ai.ghost,
             custom_model: Input::default(),
             editing_model: false,
+            test_state: AiTestState::Idle,
         };
         st.sync_model_for(&self.cfg.ai.ask_model, &self.ai.detected, &self.ai.models, active);
         self.overlay = Some(Overlay::AiSetup(Box::new(st)));
@@ -240,7 +268,29 @@ impl App {
         match k.code {
             K::Esc => return,
             K::Enter => {
+                if let Some(p) = st.provider()
+                    && st.status_for(&self.ai.detected) == Some(ProviderStatus::NeedsLogin)
+                    && p.login_cmd().is_some()
+                {
+                    self.overlay = Some(Overlay::AiSetup(st));
+                    self.start_ai_login(p);
+                    return;
+                }
                 self.apply_ai_setup(*st);
+                return;
+            }
+            K::Char('s') => {
+                if let Some(p) = st.provider()
+                    && p.login_cmd().is_some()
+                {
+                    self.overlay = Some(Overlay::AiSetup(st));
+                    self.start_ai_login(p);
+                    return;
+                }
+            }
+            K::Char('t') if st.provider().is_some() => {
+                self.overlay = Some(Overlay::AiSetup(st));
+                self.ai_setup_test();
                 return;
             }
             K::Tab => {
@@ -267,10 +317,12 @@ impl App {
             }
             K::Down | K::Char('j') => {
                 st.sel = (st.sel + 1) % count;
+                st.test_state = AiTestState::Idle;
                 st.sync_model_for(&self.cfg.ai.ask_model, &self.ai.detected, &self.ai.models, active_prov);
             }
             K::Up | K::Char('k') => {
                 st.sel = (st.sel + count - 1) % count;
+                st.test_state = AiTestState::Idle;
                 st.sync_model_for(&self.cfg.ai.ask_model, &self.ai.detected, &self.ai.models, active_prov);
             }
             K::Left | K::Char('h') => match st.focus {
@@ -279,10 +331,12 @@ impl App {
                     if !models.is_empty() {
                         st.model_idx = (st.model_idx + models.len() - 1) % models.len();
                         st.custom_model = Input::new(models[st.model_idx].clone());
+                        st.test_state = AiTestState::Idle;
                     }
                 }
                 AiSetupFocus::Effort if st.provider().is_some() => {
                     st.effort_idx = (st.effort_idx + ALL_EFFORTS.len() - 1) % ALL_EFFORTS.len();
+                    st.test_state = AiTestState::Idle;
                 }
                 _ => {}
             },
@@ -292,10 +346,12 @@ impl App {
                     if !models.is_empty() {
                         st.model_idx = (st.model_idx + 1) % models.len();
                         st.custom_model = Input::new(models[st.model_idx].clone());
+                        st.test_state = AiTestState::Idle;
                     }
                 }
                 AiSetupFocus::Effort if st.provider().is_some() => {
                     st.effort_idx = (st.effort_idx + 1) % ALL_EFFORTS.len();
+                    st.test_state = AiTestState::Idle;
                 }
                 _ => {}
             },
@@ -320,6 +376,93 @@ impl App {
         self.overlay = Some(Overlay::AiSetup(st));
     }
 
+    /// Queues an interactive CLI sign-in (`agy login`, `claude auth login`, `codex login`)
+    /// so the main loop cleanly suspends the TUI, gives the user a full terminal to
+    /// complete OAuth/token paste, and returns seamlessly to `bqx`.
+    pub fn start_ai_login(&mut self, prov: Provider) {
+        let Some(cmd) = prov.login_cmd() else {
+            return self.toast(Tone::Info, format!("{} uses an API key or local server rather than CLI sign-in", prov.badge()));
+        };
+        if let Some(bin) = prov.cli_bin()
+            && ai::which_bin(bin).is_none()
+        {
+            return self.toast(Tone::Bad, format!("`{bin}` CLI is not installed on PATH yet"));
+        }
+        self.ai_login_cmd = Some((prov, cmd.iter().map(|s| (*s).to_string()).collect()));
+    }
+
+    /// Called by `main.rs` right after interactive CLI sign-in returns to the TUI.
+    pub fn after_ai_login(&mut self, prov: Provider, res: anyhow::Result<()>) {
+        // Clear cached detection so the spinner reflects a fresh live probe.
+        self.ai.detected.clear();
+        self.fetch_providers();
+        self.fetch_models();
+        match res {
+            Ok(()) => {
+                self.toast(Tone::Good, format!("{} sign-in finished — verifying connection…", prov.badge()));
+                if matches!(self.overlay, Some(Overlay::AiSetup(_))) {
+                    self.ai_setup_test();
+                }
+            }
+            Err(e) => {
+                if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
+                    st.test_state = AiTestState::Err(e.to_string());
+                }
+                self.toast(Tone::Bad, format!("Sign-in failed: {e}"));
+            }
+        }
+    }
+
+    /// Runs an end-to-end live verification for the provider/model currently highlighted
+    /// in the AI Connection Studio.
+    pub fn ai_setup_test(&mut self) {
+        let active_prov = self.ai.client.provider();
+        let (prov, eff, model) = {
+            let Some(Overlay::AiSetup(st)) = &self.overlay else { return };
+            let Some(p) = st.provider() else { return };
+            (p, st.effort(), st.chosen_model(&self.ai.detected, &self.ai.models, active_prov))
+        };
+        let id = self.id();
+        if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
+            st.test_state = AiTestState::Running(id, Instant::now());
+        }
+        let client = ai::Ai::configured(&self.cfg.ai.url, prov.id(), &self.cfg.ai.api_key_env, eff.id());
+        let model_c = model.clone();
+        self.spawn(move |tx| async move {
+            let res = client.verify_live(&model_c).await;
+            _ = tx.send(Msg::AiTestDone { id, provider: prov, model: model_c, res });
+        });
+    }
+
+    pub(super) fn on_ai_test_done(&mut self, id: u64, prov: Provider, model: String, res: anyhow::Result<u64>) {
+        // Refresh detected badges whenever a check completes so Ready / NeedsLogin stays truthful.
+        self.fetch_providers();
+        if let Some(Overlay::AiSetup(st)) = &mut self.overlay
+            && matches!(st.test_state, AiTestState::Running(tid, _) if tid == id)
+        {
+            match res {
+                Ok(ms) => {
+                    st.test_state = AiTestState::Ok(format!("Verified {} ({model}) in {:.1}s — ready to use!", prov.badge(), ms as f64 / 1000.0));
+                }
+                Err(e) => {
+                    st.test_state = AiTestState::Err(e.to_string());
+                }
+            }
+            return;
+        }
+        // Background verification triggered after clicking Apply: surface result clearly via toast.
+        match res {
+            Ok(ms) => {
+                self.ai.ask_ready = true;
+                self.toast(Tone::Good, format!("✓ {} ({model}) verified in {:.1}s — ready to use", prov.badge(), ms as f64 / 1000.0));
+            }
+            Err(e) => {
+                self.ai.ask_ready = false;
+                self.toast(Tone::Warn, format!("{} check failed: {} · click ✦ {} to sign in or fix", prov.badge(), crate::util::one_line(&e.to_string(), 72), prov.badge()));
+            }
+        }
+    }
+
     pub fn apply_ai_setup(&mut self, st: AiSetupState) {
         let Some(p) = st.provider() else {
             self.stop_ai();
@@ -332,12 +475,7 @@ impl App {
         };
         let eff = st.effort();
         let active_prov = self.ai.client.provider();
-        let models = st.models_for(&self.ai.detected, &self.ai.models, active_prov);
-        let chosen_model = if !st.custom_model.text.trim().is_empty() {
-            st.custom_model.text.trim().to_string()
-        } else {
-            models.get(st.model_idx).cloned().unwrap_or_else(|| p.default_ask_model().into())
-        };
+        let chosen_model = st.chosen_model(&self.ai.detected, &self.ai.models, active_prov);
         let _ = self.enter("ai.enabled", "true");
         let _ = self.enter("ai.provider", p.id());
         let _ = self.enter("ai.ask_model", &chosen_model);
@@ -351,7 +489,15 @@ impl App {
         self.ai.ready = false;
         self.fetch_models();
         self.fetch_providers();
-        self.toast(Tone::Good, format!("AI connected: {} · {} · {} effort", p.badge(), chosen_model, eff.label()));
+        // Automatically verify the selected provider + model end-to-end so the user knows immediately if it works.
+        let id = self.id();
+        let client = self.ai.client.clone();
+        let model_c = chosen_model.clone();
+        self.spawn(move |tx| async move {
+            let res = client.verify_live(&model_c).await;
+            _ = tx.send(Msg::AiTestDone { id, provider: p, model: model_c, res });
+        });
+        self.toast(Tone::Info, format!("Checking {} ({chosen_model} · {} effort)…", p.badge(), eff.label()));
     }
 
     // ---- Phase 2: AI Mini-Dashboard Builder ----------------------------

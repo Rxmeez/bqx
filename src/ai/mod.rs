@@ -109,11 +109,88 @@ impl Ai {
                 Ok(self.provider.curated_models().iter().map(|s| (*s).to_string()).collect())
             }
             Provider::ClaudeCli | Provider::CodexCli | Provider::Antigravity => {
-                let bin = self.provider.cli_bin().unwrap();
-                if which_bin(bin).is_none() {
-                    bail!("{bin} CLI not found on PATH");
+                let prov = self.provider;
+                let (st, detail) = tokio::task::spawn_blocking(move || cli_auth_status(prov))
+                    .await
+                    .unwrap_or((ProviderStatus::Unavailable, "auth check failed".into()));
+                if st != ProviderStatus::Ready {
+                    bail!("{detail}");
                 }
-                Ok(self.provider.curated_models().iter().map(|s| (*s).to_string()).collect())
+                Ok(prov.curated_models().iter().map(|s| (*s).to_string()).collect())
+            }
+        }
+    }
+
+    /// Runs a live end-to-end health check for `(self.provider, model)` and
+    /// returns the response time in milliseconds. Never spawns an interactive
+    /// OAuth flow for unauthenticated CLIs (checks auth status first).
+    pub async fn verify_live(&self, model: &str) -> Result<u64> {
+        let t0 = std::time::Instant::now();
+        match self.provider {
+            Provider::Ollama => {
+                let models = self.models().await.context("Ollama is not reachable at the configured URL")?;
+                let target = if model.is_empty() || model == "default" {
+                    self.provider.default_ask_model()
+                } else {
+                    model
+                };
+                let found = models.iter().any(|x| x == target || x.split(':').next() == Some(target));
+                if !found {
+                    bail!("Model '{target}' is not pulled in Ollama yet (run: ollama pull {target})");
+                }
+                Ok(t0.elapsed().as_millis() as u64)
+            }
+            Provider::OpenAi => {
+                let models = self.models().await?;
+                if models.is_empty() {
+                    bail!("Server responded, but returned no available models");
+                }
+                Ok(t0.elapsed().as_millis() as u64)
+            }
+            Provider::Anthropic => {
+                let key = self.resolve_key("ANTHROPIC_API_KEY").context("Set ANTHROPIC_API_KEY in your shell")?;
+                let m = if model.is_empty() || model == "default" { self.provider.default_ask_model() } else { model };
+                let body = json!({
+                    "model": m,
+                    "max_tokens": 4,
+                    "messages": [{"role": "user", "content": "OK"}],
+                });
+                let resp = self
+                    .http
+                    .post(self.anthropic_url())
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(Duration::from_secs(12))
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    let v: Value = serde_json::from_str(&txt).unwrap_or_default();
+                    let msg = v["error"]["message"].as_str().unwrap_or(&txt);
+                    bail!("Anthropic API ({st}): {}", msg.trim());
+                }
+                Ok(t0.elapsed().as_millis() as u64)
+            }
+            Provider::ClaudeCli | Provider::CodexCli | Provider::Antigravity => {
+                let prov = self.provider;
+                let (st, detail) = tokio::task::spawn_blocking(move || cli_auth_status(prov))
+                    .await
+                    .unwrap_or((ProviderStatus::Unavailable, "auth check failed".into()));
+                if st != ProviderStatus::Ready {
+                    bail!("{detail}");
+                }
+                let ping = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    self.chat(model, "Reply with OK and nothing else.", "ping", 0.0, |_| {}),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("{} timed out after 20s — check network or sign-in", prov.badge()))??;
+                if ping.trim().is_empty() {
+                    bail!("{} returned an empty reply", prov.badge());
+                }
+                Ok(t0.elapsed().as_millis() as u64)
             }
         }
     }

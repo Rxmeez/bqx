@@ -86,6 +86,16 @@ impl Provider {
         }
     }
 
+    /// Interactive terminal sign-in command for subscription CLI providers.
+    pub fn login_cmd(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::ClaudeCli => Some(&["claude", "auth", "login"]),
+            Self::CodexCli => Some(&["codex", "login"]),
+            Self::Antigravity => Some(&["agy", "login"]),
+            _ => None,
+        }
+    }
+
     pub fn is_local(self, url: &str) -> bool {
         match self {
             Self::Ollama | Self::OpenAi => is_local_url(url),
@@ -159,10 +169,20 @@ impl Effort {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderStatus {
+    /// Installed / reachable AND authenticated.
+    Ready,
+    /// CLI is installed on PATH, but the user is not signed in yet.
+    NeedsLogin,
+    /// Binary not installed, server not running, or API key missing.
+    Unavailable,
+}
+
 #[derive(Clone, Debug)]
 pub struct DetectedProvider {
     pub provider: Provider,
-    pub available: bool,
+    pub status: ProviderStatus,
     pub detail: String,
     pub models: Vec<String>,
 }
@@ -179,9 +199,95 @@ pub fn which_bin(bin: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Probes which AI providers are ready on this machine (CLIs on PATH, API keys, local Ollama).
+/// Truthful auth status probe for CLI providers (`agy`, `claude`, `codex`).
+/// Runs with `stdin(Stdio::null())` so it can never block waiting for input.
+pub fn cli_auth_status(provider: Provider) -> (ProviderStatus, String) {
+    let Some(bin) = provider.cli_bin() else {
+        return (ProviderStatus::Unavailable, "Not a CLI provider".into());
+    };
+    if which_bin(bin).is_none() {
+        let hint = if provider == Provider::Antigravity {
+            "agy CLI not installed (antigravity.google)".into()
+        } else {
+            format!("{bin} CLI not installed")
+        };
+        return (ProviderStatus::Unavailable, hint);
+    }
+    match provider {
+        Provider::Antigravity => {
+            let out = StdCommand::new("agy")
+                .args(["login", "--status"])
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => (ProviderStatus::Ready, "agy CLI signed in · Google account ready".into()),
+                _ => (ProviderStatus::NeedsLogin, "Not signed in yet · run `agy login`".into()),
+            }
+        }
+        Provider::ClaudeCli => {
+            let out = StdCommand::new("claude")
+                .args(["auth", "status"])
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    if let Ok(v) = serde_json::from_str::<Value>(&stdout) {
+                        if v["loggedIn"].as_bool() == Some(true) {
+                            let plan = v["subscriptionType"].as_str().or_else(|| v["planTier"].as_str()).unwrap_or("");
+                            let detail = if plan.is_empty() {
+                                "claude CLI signed in · ready".into()
+                            } else {
+                                format!("claude CLI signed in · {plan}")
+                            };
+                            return (ProviderStatus::Ready, detail);
+                        }
+                        return (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into());
+                    }
+                    (ProviderStatus::Ready, "claude CLI signed in · ready".into())
+                }
+                _ => (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into()),
+            }
+        }
+        Provider::CodexCli => {
+            let out = StdCommand::new("codex")
+                .args(["login", "status"])
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    let txt = format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                    .to_ascii_lowercase();
+                    if txt.contains("not logged in") {
+                        (ProviderStatus::NeedsLogin, "Not signed in yet · run `codex login`".into())
+                    } else {
+                        (ProviderStatus::Ready, "codex CLI signed in · ChatGPT ready".into())
+                    }
+                }
+                _ => (ProviderStatus::NeedsLogin, "Not signed in yet · run `codex login`".into()),
+            }
+        }
+        _ => (ProviderStatus::Unavailable, String::new()),
+    }
+}
+
+/// Probes all AI providers concurrently (local Ollama, CLI login status, API keys).
 pub async fn detect_providers(url: &str, api_key_env: &str) -> Vec<DetectedProvider> {
-    let ollama_models = Ai::configured(url, "ollama", "", "medium").models().await.ok();
+    let url_s = url.to_string();
+    let ollama_fut = async { Ai::configured(&url_s, "ollama", "", "medium").models().await.ok() };
+    let claude_fut = tokio::task::spawn_blocking(|| cli_auth_status(Provider::ClaudeCli));
+    let codex_fut = tokio::task::spawn_blocking(|| cli_auth_status(Provider::CodexCli));
+    let agy_fut = tokio::task::spawn_blocking(|| cli_auth_status(Provider::Antigravity));
+    let (ollama_models, claude_res, codex_res, agy_res) = tokio::join!(ollama_fut, claude_fut, codex_fut, agy_fut);
+
+    let claude_st = claude_res.unwrap_or((ProviderStatus::Unavailable, "check failed".into()));
+    let codex_st = codex_res.unwrap_or((ProviderStatus::Unavailable, "check failed".into()));
+    let agy_st = agy_res.unwrap_or((ProviderStatus::Unavailable, "check failed".into()));
+
     let has_env = |name: &str| !name.is_empty() && std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
     let has_anthropic = has_env(if api_key_env.is_empty() { "ANTHROPIC_API_KEY" } else { api_key_env }) || has_env("ANTHROPIC_API_KEY");
     let has_openai = has_env(if api_key_env.is_empty() { "OPENAI_API_KEY" } else { api_key_env }) || has_env("OPENAI_API_KEY") || (!url.contains("11434") && !url.is_empty());
@@ -190,40 +296,53 @@ pub async fn detect_providers(url: &str, api_key_env: &str) -> Vec<DetectedProvi
         .into_iter()
         .map(|provider| match provider {
             Provider::Ollama => match &ollama_models {
-                Some(m) => DetectedProvider { provider, available: !m.is_empty(), detail: format!("local · {} model{}", m.len(), if m.len() == 1 { "" } else { "s" }), models: m.clone() },
-                None => DetectedProvider { provider, available: false, detail: "not running on localhost:11434".into(), models: vec![] },
+                Some(m) if !m.is_empty() => DetectedProvider {
+                    provider,
+                    status: ProviderStatus::Ready,
+                    detail: format!("local · {} model{}", m.len(), if m.len() == 1 { "" } else { "s" }),
+                    models: m.clone(),
+                },
+                Some(_) => DetectedProvider {
+                    provider,
+                    status: ProviderStatus::Unavailable,
+                    detail: "running, no models pulled (`ollama pull qwen2.5-coder:7b`)".into(),
+                    models: vec![],
+                },
+                None => DetectedProvider {
+                    provider,
+                    status: ProviderStatus::Unavailable,
+                    detail: "not running on localhost:11434".into(),
+                    models: vec![],
+                },
             },
-            Provider::ClaudeCli | Provider::CodexCli => {
-                let bin = provider.cli_bin().unwrap_or("");
-                if which_bin(bin).is_some() {
-                    DetectedProvider { provider, available: true, detail: format!("{bin} CLI found · uses your login"), models: provider.curated_models().iter().map(|s| (*s).into()).collect() }
-                } else {
-                    DetectedProvider { provider, available: false, detail: format!("{bin} CLI not installed"), models: provider.curated_models().iter().map(|s| (*s).into()).collect() }
-                }
-            }
-            Provider::Antigravity => {
-                let models: Vec<String> = provider.curated_models().iter().map(|s| (*s).into()).collect();
-                if which_bin("agy").is_some() {
-                    let signed_in = StdCommand::new("agy").args(["login", "--status"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-                    if signed_in {
-                        DetectedProvider { provider, available: true, detail: "agy CLI signed in · uses your Google account".into(), models }
-                    } else {
-                        DetectedProvider { provider, available: true, detail: "agy CLI found · run `agy login` if needed".into(), models }
-                    }
-                } else {
-                    DetectedProvider { provider, available: false, detail: "agy CLI not installed (antigravity.google)".into(), models }
-                }
-            }
+            Provider::ClaudeCli => DetectedProvider {
+                provider,
+                status: claude_st.0,
+                detail: claude_st.1.clone(),
+                models: provider.curated_models().iter().map(|s| (*s).into()).collect(),
+            },
+            Provider::CodexCli => DetectedProvider {
+                provider,
+                status: codex_st.0,
+                detail: codex_st.1.clone(),
+                models: provider.curated_models().iter().map(|s| (*s).into()).collect(),
+            },
+            Provider::Antigravity => DetectedProvider {
+                provider,
+                status: agy_st.0,
+                detail: agy_st.1.clone(),
+                models: provider.curated_models().iter().map(|s| (*s).into()).collect(),
+            },
             Provider::Anthropic => DetectedProvider {
                 provider,
-                available: has_anthropic,
-                detail: if has_anthropic { "ANTHROPIC_API_KEY ready".into() } else { "set ANTHROPIC_API_KEY".into() },
+                status: if has_anthropic { ProviderStatus::Ready } else { ProviderStatus::Unavailable },
+                detail: if has_anthropic { "ANTHROPIC_API_KEY set".into() } else { "set ANTHROPIC_API_KEY".into() },
                 models: provider.curated_models().iter().map(|s| (*s).into()).collect(),
             },
             Provider::OpenAi => DetectedProvider {
                 provider,
-                available: has_openai,
-                detail: if has_openai { "API key or custom URL ready".into() } else { "set OPENAI_API_KEY or ai.url".into() },
+                status: if has_openai { ProviderStatus::Ready } else { ProviderStatus::Unavailable },
+                detail: if has_openai { "API key or custom URL configured".into() } else { "set OPENAI_API_KEY or ai.url".into() },
                 models: provider.curated_models().iter().map(|s| (*s).into()).collect(),
             },
         })

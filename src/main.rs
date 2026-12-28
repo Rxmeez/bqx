@@ -658,6 +658,15 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             }
             app.redraw = true;
         }
+        if let Some((prov, cmd)) = app.ai_login_cmd.take() {
+            paused.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(210));
+            let ok = run_interactive_ai_login(term, app, prov, &cmd);
+            paused.store(false, std::sync::atomic::Ordering::SeqCst);
+            while rx.try_recv().is_ok() {}
+            app.after_ai_login(prov, ok);
+            app.redraw = true;
+        }
         if mouse != app.cfg.mouse {
             mouse = app.cfg.mouse;
             if mouse { execute!(stdout(), event::EnableMouseCapture)? } else { execute!(stdout(), event::DisableMouseCapture)? }
@@ -671,6 +680,54 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
         }
     }
     Ok(())
+}
+
+/// Suspends the TUI, runs an interactive AI CLI login (`agy login`, `claude auth login`,
+/// `codex login`) with full terminal stdin/stdout so the user can complete browser OAuth
+/// and paste any token right in their terminal, then cleanly restores `bqx`.
+fn run_interactive_ai_login(
+    term: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    prov: ai::Provider,
+    cmd: &[String],
+) -> Result<()> {
+    let Some((prog, extra)) = cmd.split_first() else {
+        anyhow::bail!("Empty login command");
+    };
+    leave();
+    ratatui::restore();
+    println!("\n=== bqx: Sign in to {} (`{}`) ===", prov.label(), cmd.join(" "));
+    println!("Complete authentication in your browser and paste any code/token below if prompted.\n");
+    let _ = stdout().flush();
+    let status = std::process::Command::new(prog).args(extra).status();
+    let ok = match &status {
+        Ok(s) if s.success() => true,
+        Ok(s) => {
+            eprintln!("\n`{}` exited with {s}.", cmd.join(" "));
+            false
+        }
+        Err(e) => {
+            eprintln!("\nCould not run `{prog}`: {e}");
+            false
+        }
+    };
+    if ok {
+        println!("\nSign-in complete — returning to bqx…");
+        let _ = stdout().flush();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    } else {
+        eprint!("Press Enter to return to bqx… ");
+        let _ = std::io::stderr().flush();
+        let mut _line = String::new();
+        let _ = std::io::stdin().read_line(&mut _line);
+    }
+    *term = ratatui::init();
+    enter(app.cfg.mouse)?;
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(anyhow::anyhow!("`{}` exited with {s}", cmd.join(" "))),
+        Err(e) => Err(anyhow::anyhow!("Could not launch `{prog}`: {e}")),
+    }
 }
 
 /// Suspends the TUI, opens the current query in `$VISUAL` / `$EDITOR` / `vi`,

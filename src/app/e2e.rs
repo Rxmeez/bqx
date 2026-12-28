@@ -3638,3 +3638,136 @@ fn local_file_upload_dialog_table_lineage_page_and_dashboard_alert() {
     let s_al = r.screen();
     assert!(s_al.contains("warn_below 100"), "expected alert badge on KPI card:\n{s_al}");
 }
+
+#[test]
+fn ai_setup_truthful_auth_login_and_live_verification() {
+    use crate::ai::{DetectedProvider, Provider, ProviderStatus};
+    use crate::app::ai_dash::AiTestState;
+
+    let dump_dir = std::env::var("BQX_DUMP_AUTH_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(124, 34).in_colour();
+    r.app.cfg.ai.enabled = true;
+    r.app.cfg.ai.provider = "antigravity".into();
+    r.app.ai.client = crate::ai::Ai::configured(&r.app.cfg.ai.url, "antigravity", "", "medium");
+
+    let detected = vec![
+        DetectedProvider {
+            provider: Provider::Ollama,
+            status: ProviderStatus::Ready,
+            detail: "local · 3 models".into(),
+            models: vec!["qwen2.5-coder:7b".into()],
+        },
+        DetectedProvider {
+            provider: Provider::ClaudeCli,
+            status: ProviderStatus::Ready,
+            detail: "claude CLI signed in · pro".into(),
+            models: Provider::ClaudeCli.curated_models().iter().map(|s| (*s).into()).collect(),
+        },
+        DetectedProvider {
+            provider: Provider::CodexCli,
+            status: ProviderStatus::Ready,
+            detail: "codex CLI signed in · ChatGPT ready".into(),
+            models: Provider::CodexCli.curated_models().iter().map(|s| (*s).into()).collect(),
+        },
+        DetectedProvider {
+            provider: Provider::Antigravity,
+            status: ProviderStatus::NeedsLogin,
+            detail: "Not signed in yet · run `agy login`".into(),
+            models: Provider::Antigravity.curated_models().iter().map(|s| (*s).into()).collect(),
+        },
+        DetectedProvider {
+            provider: Provider::Anthropic,
+            status: ProviderStatus::Unavailable,
+            detail: "set ANTHROPIC_API_KEY".into(),
+            models: Provider::Anthropic.curated_models().iter().map(|s| (*s).into()).collect(),
+        },
+        DetectedProvider {
+            provider: Provider::OpenAi,
+            status: ProviderStatus::Unavailable,
+            detail: "set OPENAI_API_KEY or ai.url".into(),
+            models: Provider::OpenAi.curated_models().iter().map(|s| (*s).into()).collect(),
+        },
+    ];
+    r.app.ai.detected = detected;
+
+    // 1. Calling `need_ai` while active CLI provider is `NeedsLogin` immediately opens AI Setup with a sign-in toast.
+    assert!(!r.app.need_ai(Action::Ask));
+    assert!(matches!(r.app.overlay, Some(overlay::Overlay::AiSetup(_))));
+    assert!(
+        r.app.toast.as_ref().is_some_and(|t| t.text.contains("not signed in") && t.text.contains("agy login")),
+        "expected sign-in toast, got {:?}",
+        r.app.toast.as_ref().map(|t| &t.text)
+    );
+
+    // 2. Render Antigravity (`NeedsLogin`): must show `! login`, `! Sign in`, `Sign in (agy login)`, and `Enter · Sign in` (never fake `✓ Ready`).
+    let s_agy = r.screen();
+    assert!(s_agy.contains("! login"), "expected `! login` badge on left rail:\n{s_agy}");
+    assert!(s_agy.contains("! Sign in"), "expected `! Sign in` badge on right pane:\n{s_agy}");
+    assert!(s_agy.contains("Sign in (agy login)"), "expected clickable Sign in button:\n{s_agy}");
+    assert!(s_agy.contains("Enter · Sign in"), "expected top-right CTA to say Enter · Sign in:\n{s_agy}");
+    assert!(!s_agy.contains("✓ Ready"), "must NOT show ✓ Ready for NeedsLogin provider:\n{s_agy}");
+    assert!(
+        r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::AiSetupSignIn),
+        "expected clickable Hit::AiSetupSignIn"
+    );
+    dump_buf(&mut r, "01_agy_needs_login");
+
+    // 3. Switch to Claude Code (`Ready`): shows `✓ Ready`, `Test connection`, `Re-auth`, and `Enter · Apply & Verify`.
+    r.click(MouseButton::Left, &Hit::AiSetupProvider(2));
+    let s_claude = r.screen();
+    assert!(s_claude.contains("✓ Ready"), "expected ✓ Ready for signed-in Claude:\n{s_claude}");
+    assert!(s_claude.contains("Test connection"), "expected Test connection button:\n{s_claude}");
+    assert!(s_claude.contains("Enter · Apply & Verify"), "expected Apply & Verify CTA:\n{s_claude}");
+    assert!(
+        r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::AiSetupTest),
+        "expected clickable Hit::AiSetupTest"
+    );
+
+    // 4. Simulate live verification completing inside AI Setup -> renders green verified banner.
+    if let Some(overlay::Overlay::AiSetup(st)) = &mut r.app.overlay {
+        st.test_state = AiTestState::Running(777, std::time::Instant::now());
+    }
+    r.app.update(Msg::AiTestDone {
+        id: 777,
+        provider: Provider::ClaudeCli,
+        model: "sonnet".into(),
+        res: Ok(840),
+    });
+    let s_ok = r.screen();
+    assert!(s_ok.contains("Verified Claude (sonnet) in 0.8s"), "expected verified banner:\n{s_ok}");
+    dump_buf(&mut r, "02_claude_verified");
+
+    // 5. Simulate background verification completing after dialog closed -> sets ask_ready & toasts.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.ai.ask_ready = false;
+    r.app.update(Msg::AiTestDone {
+        id: 888,
+        provider: Provider::ClaudeCli,
+        model: "sonnet".into(),
+        res: Ok(620),
+    });
+    assert!(r.app.ai.ask_ready);
+    assert!(r.app.toast.as_ref().is_some_and(|t| t.text.contains("verified in 0.6s")));
+}

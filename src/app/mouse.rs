@@ -198,6 +198,7 @@ impl App {
                     if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
                         st.sel = idx;
                         st.focus = super::ai_dash::AiSetupFocus::Providers;
+                        st.test_state = super::ai_dash::AiTestState::Idle;
                         st.sync_model_for(&cfg_model, &self.ai.detected, &self.ai.models, active_prov);
                     }
                 }
@@ -209,6 +210,7 @@ impl App {
                             st.model_idx = idx;
                             st.focus = super::ai_dash::AiSetupFocus::Model;
                             st.editing_model = false;
+                            st.test_state = super::ai_dash::AiTestState::Idle;
                             st.custom_model = Input::new(m.clone());
                         }
                     }
@@ -217,6 +219,7 @@ impl App {
                     if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
                         st.effort_idx = idx.min(crate::ai::ALL_EFFORTS.len() - 1);
                         st.focus = super::ai_dash::AiSetupFocus::Effort;
+                        st.test_state = super::ai_dash::AiTestState::Idle;
                     }
                 }
                 Some((_, Hit::AiSetupGhost)) => {
@@ -224,6 +227,14 @@ impl App {
                         st.ghost = !st.ghost;
                     }
                 }
+                Some((_, Hit::AiSetupSignIn)) => {
+                    if let Some(Overlay::AiSetup(st)) = &self.overlay
+                        && let Some(p) = st.provider()
+                    {
+                        self.start_ai_login(p);
+                    }
+                }
+                Some((_, Hit::AiSetupTest)) => self.ai_setup_test(),
                 Some((_, Hit::CopyText(s))) => {
                     crate::util::copy(&s);
                     self.toast(Tone::Good, format!("Copied {}", crate::util::one_line(&s, 48)));
@@ -561,6 +572,8 @@ impl App {
             | Hit::AiSetupModel(_)
             | Hit::AiSetupEffort(_)
             | Hit::AiSetupGhost
+            | Hit::AiSetupSignIn
+            | Hit::AiSetupTest
             | Hit::DashFilterRow(_)
             | Hit::StudioRow(_)
             | Hit::AiDashWidget(_) => {}

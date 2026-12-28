@@ -120,6 +120,8 @@ pub enum Msg {
     CachedSchemas(Vec<TableInfo>),
     /// Auto-detected AI providers on this machine.
     Providers(Vec<crate::ai::DetectedProvider>),
+    /// Live end-to-end AI provider health check result (elapsed ms on success).
+    AiTestDone { id: u64, provider: crate::ai::Provider, model: String, res: Result<u64> },
     /// Stage 1 result of the AI Mini-Dashboard Blueprint Planner.
     AiDashBlueprint { id: u64, res: Result<Box<ai_dash::BlueprintReady>> },
     /// Live per-widget progress during AI Mini-Dashboard generation.
@@ -212,6 +214,8 @@ pub struct App {
     pub tutorial: Option<tutorial::Tutorial>,
     /// Set by `Action::ExternalEditor` so the main event loop suspends the TUI for `$EDITOR`.
     pub edit_external: bool,
+    /// Set by AI Connection Studio to suspend the TUI and run an interactive CLI login (`agy login`, etc.).
+    pub ai_login_cmd: Option<(crate::ai::Provider, Vec<String>)>,
     pub frame_no: u64,
     pub quit: bool,
 }
@@ -285,6 +289,7 @@ impl App {
             recent_actions: vec![],
             tutorial: None,
             edit_external: false,
+            ai_login_cmd: None,
             frame_no: 0,
             quit: false,
             cfg,
@@ -774,6 +779,7 @@ impl App {
             Some(overlay::Overlay::WidgetStudio(s)) => s.running,
             Some(overlay::Overlay::DashFilter(f)) => f.loading_choices,
             Some(overlay::Overlay::AiDash(a)) => matches!(a.phase, ai_dash::AiDashPhase::Planning | ai_dash::AiDashPhase::Generating),
+            Some(overlay::Overlay::AiSetup(s)) => matches!(s.test_state, ai_dash::AiTestState::Running(..)) || self.ai.detected.is_empty(),
             _ => false,
         };
         let busy = pricing || self.ai.work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
@@ -1121,6 +1127,7 @@ impl App {
                     st.sync_model_for(if cur.is_empty() { &cfg_model } else { &cur }, &self.ai.detected, &self.ai.models, active_prov);
                 }
             }
+            Msg::AiTestDone { id, provider, model, res } => self.on_ai_test_done(id, provider, model, res),
             Msg::AiDashBlueprint { id, res } => self.on_ai_dash_blueprint(id, res),
             Msg::AiDashStep { id, idx, step, bytes, err } => self.on_ai_dash_step(id, idx, step, bytes, err),
             Msg::AiDashThink { id, text } => self.on_ai_dash_think(id, text),
@@ -1165,7 +1172,16 @@ impl App {
                     match (self.ai.ask_ready, found) {
                         (true, _) => self.act(a),
                         (_, true) => self.toast(Tone::Bad, format!("The AI server does not list {m} yet. For Ollama: ollama pull {m}")),
-                        _ if prov.cli_bin().is_some() => self.toast(Tone::Bad, format!("`{}` CLI not found on PATH. Switch provider via Ctrl+K → AI: Switch provider", prov.cli_bin().unwrap())),
+                        _ if prov.cli_bin().is_some() => {
+                            let bin = prov.cli_bin().unwrap();
+                            if crate::ai::which_bin(bin).is_some() {
+                                let login = prov.login_cmd().map(|c| c.join(" ")).unwrap_or_default();
+                                self.open_ai_provider_picker();
+                                self.toast(Tone::Warn, format!("{} is not signed in — press Enter or s to run `{login}`", prov.badge()));
+                            } else {
+                                self.toast(Tone::Bad, format!("`{bin}` CLI not found on PATH. Switch provider via Space a p"));
+                            }
+                        }
                         _ if prov == crate::ai::Provider::Anthropic => self.toast(Tone::Bad, "Set ANTHROPIC_API_KEY in your shell or switch provider (Ctrl+K → AI: Switch provider)"),
                         _ if openai => self.toast(Tone::Bad, format!("No OpenAI-compatible server answered at {url}. Check ai.url and ai.api_key_env in Space ,")),
                         _ => self.toast(Tone::Bad, format!("No Ollama at {url} (ollama.com), or click ✦ Ollama / Ctrl+K → AI: Switch provider for Claude/Codex")),

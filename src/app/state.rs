@@ -638,6 +638,8 @@ pub enum Hit {
     AiSetupModel(usize),
     AiSetupEffort(usize),
     AiSetupGhost,
+    AiSetupSignIn,
+    AiSetupTest,
     /// Click targets inside Dashboard Filter, Widget Studio, and AI Blueprint overlays.
     DashFilterRow(usize),
     StudioRow(usize),
