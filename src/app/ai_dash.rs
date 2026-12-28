@@ -1,0 +1,669 @@
+//! Phase 1 & 2: Seamless AI provider switcher + AI Mini-Dashboard Builder
+//! with an editable Blueprint Preview and free BigQuery dry-run verification.
+use super::action::Action;
+use super::overlay::{Input, Overlay, PickItem, PickKind, Picker};
+use super::state::*;
+use super::{App, Msg, Tone};
+use crate::ai::{self, ALL_PROVIDERS, Blueprint, BlueprintWidget, Provider};
+use crate::bq::client::Source;
+use crate::bq::types::*;
+use crate::dashboard::{self, DATE_PRESETS, DashFilter, DashboardDef, WidgetDef};
+use crate::values::Column;
+use futures::FutureExt;
+use futures::stream::StreamExt;
+use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::AbortHandle;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiDashPhase {
+    /// Step 1: User describes the monitoring problem.
+    Prompt,
+    /// Step 1b: Grounding tables & asking AI for a compact JSON blueprint.
+    Planning,
+    /// Step 2: Editable Blueprint Preview before any SQL is generated.
+    Blueprint,
+    /// Step 2b: User is typing a quick tweak to the blueprint.
+    Revising,
+    /// Step 3: Per-widget SQL generation + free BigQuery dry-run repair.
+    Generating,
+}
+
+#[derive(Clone, Debug)]
+pub struct WidgetProgress {
+    pub title: String,
+    pub step: String,
+    pub bytes: Option<u64>,
+    pub done: bool,
+    pub failed: bool,
+}
+
+/// Completed Stage 1 output: structured blueprint + grounded table context.
+pub struct BlueprintReady {
+    pub blueprint: Blueprint,
+    pub tables_notes: String,
+    pub value_notes: String,
+    pub values: Vec<Column>,
+    pub tables: Vec<TableRef>,
+}
+
+pub struct AiDashState {
+    pub phase: AiDashPhase,
+    pub prompt: Input,
+    pub revise: Input,
+    pub blueprint: Option<Blueprint>,
+    pub sel: usize,
+    pub tables_notes: String,
+    pub value_notes: String,
+    pub values: Vec<Column>,
+    pub tables: Vec<TableRef>,
+    pub gen_id: u64,
+    pub step_msg: String,
+    pub progress: Vec<WidgetProgress>,
+    pub error: Option<String>,
+    pub stop: Option<AbortHandle>,
+    /// When true, appends generated widgets into the active `DashboardTab`.
+    pub append_to_active: bool,
+}
+
+impl AiDashState {
+    pub fn new(append_to_active: bool) -> Self {
+        Self {
+            phase: AiDashPhase::Prompt,
+            prompt: Input::default(),
+            revise: Input::default(),
+            blueprint: None,
+            sel: 0,
+            tables_notes: String::new(),
+            value_notes: String::new(),
+            values: vec![],
+            tables: vec![],
+            gen_id: 0,
+            step_msg: String::new(),
+            progress: vec![],
+            error: None,
+            stop: None,
+            append_to_active,
+        }
+    }
+
+    pub fn cancel_work(&mut self) {
+        if let Some(h) = self.stop.take() {
+            h.abort();
+        }
+    }
+}
+
+impl App {
+    /// Unique approval key for any hosted/remote AI provider (`None` for local).
+    pub fn ai_remote_key(&self) -> Option<String> {
+        let p = self.ai.client.provider();
+        if p.is_local(&self.cfg.ai.url) {
+            None
+        } else {
+            Some(format!("{}:{}", p.id(), self.cfg.ai.url))
+        }
+    }
+
+    /// Probes local CLIs (`claude`, `codex`, `gemini`), API keys, and Ollama asynchronously.
+    pub fn fetch_providers(&self) {
+        let (url, key_env) = (self.cfg.ai.url.clone(), self.cfg.ai.api_key_env.clone());
+        self.spawn(|tx| async move {
+            let list = ai::detect_providers(&url, &key_env).await;
+            _ = tx.send(Msg::Providers(list));
+        });
+    }
+
+    /// Opens the seamless AI Provider Switcher (auto-detected CLIs, Ollama, APIs).
+    pub fn open_ai_provider_picker(&mut self) {
+        self.fetch_providers();
+        let active = self.ai.client.provider();
+        let mut items = vec![];
+        for (i, p) in ALL_PROVIDERS.iter().enumerate() {
+            let det = self.ai.detected.iter().find(|d| d.provider == *p);
+            let avail = det.map_or_else(
+                || p.cli_bin().is_some_and(|b| ai::which_bin(b).is_some()) || (*p == active && self.ai.ask_ready),
+                |d| d.available,
+            );
+            let detail = det.map_or_else(
+                || {
+                    if let Some(b) = p.cli_bin() {
+                        if ai::which_bin(b).is_some() { format!("{b} CLI found · uses your login") } else { format!("{b} CLI not installed") }
+                    } else if *p == Provider::Ollama {
+                        "local · zero data leaves machine".into()
+                    } else {
+                        "API key via env var".into()
+                    }
+                },
+                |d| d.detail.clone(),
+            );
+            let right = if *p == active {
+                "● active".into()
+            } else if avail {
+                "✓ ready".into()
+            } else {
+                "setup needed".into()
+            };
+            items.push(PickItem {
+                label: p.label().into(),
+                also: p.id(),
+                detail,
+                right,
+                icon: if *p == active { "●" } else if avail { "✦" } else { "○" },
+                id: i,
+                kind: PickKind::AiProviders,
+            });
+        }
+        let mut picker = Picker::new(PickKind::AiProviders, items);
+        if let Some(pos) = picker.view.iter().position(|&idx| ALL_PROVIDERS.get(idx) == Some(&active)) {
+            picker.sel = pos;
+        }
+        self.overlay = Some(Overlay::Picker(Box::new(picker)));
+    }
+
+    /// Switches to provider `p`, updates `config.toml`, and probes its models.
+    pub fn select_ai_provider(&mut self, p: Provider) {
+        let prev = self.ai.client.provider();
+        let _ = self.enter("ai.enabled", "true");
+        let _ = self.enter("ai.provider", p.id());
+        // Switch ask_model to a sensible default for the chosen provider if it looks like another provider's model.
+        let cur_model = self.cfg.ai.ask_model.clone();
+        let needs_model = cur_model.is_empty()
+            || (prev != p && !p.curated_models().contains(&cur_model.as_str()));
+        if needs_model {
+            let _ = self.enter("ai.ask_model", p.default_ask_model());
+        }
+        self.ai.client = ai::Ai::configured(&self.cfg.ai.url, &self.cfg.ai.provider, &self.cfg.ai.api_key_env);
+        self.ai.confirmed_remote = None;
+        self.ai.ask_ready = false;
+        self.ai.ready = false;
+        self.fetch_models();
+        self.fetch_providers();
+        self.toast(Tone::Good, format!("AI provider switched to {} ({})", p.badge(), self.cfg.ai.ask_model));
+    }
+
+    // ---- Phase 2: AI Mini-Dashboard Builder ----------------------------
+
+    pub fn open_ai_dashboard(&mut self, append_to_active: bool) {
+        let append = append_to_active && matches!(self.tab().kind, TabKind::Dashboard(_));
+        self.overlay = Some(Overlay::AiDash(Box::new(AiDashState::new(append))));
+    }
+
+    pub(super) fn ai_dash_key(&mut self, k: KeyEvent) {
+        let Some(Overlay::AiDash(mut st)) = self.overlay.take() else { return };
+        let ctrl = k.modifiers.contains(M::CONTROL);
+        // Ctrl+P switches AI provider right from the dialog!
+        if ctrl && k.code == K::Char('p') {
+            st.cancel_work();
+            self.open_ai_provider_picker();
+            return;
+        }
+        match st.phase {
+            AiDashPhase::Prompt => match k.code {
+                K::Esc => return,
+                K::Enter => {
+                    let req = st.prompt.text.trim().to_string();
+                    if req.is_empty() {
+                        st.error = Some("Describe what you want to monitor (e.g. \"daily orders and revenue by status\")".into());
+                        self.overlay = Some(Overlay::AiDash(st));
+                        return;
+                    }
+                    self.overlay = Some(Overlay::AiDash(st));
+                    if !self.need_ai(Action::AiDashboard) {
+                        // `need_ai` may open ConfirmRemoteAi overlay; if so, keep it.
+                        return;
+                    }
+                    self.ai_dash_start_plan(None);
+                    return;
+                }
+                _ => {
+                    st.error = None;
+                    st.prompt.key(k);
+                }
+            },
+            AiDashPhase::Planning | AiDashPhase::Generating => {
+                if k.code == K::Esc {
+                    st.cancel_work();
+                    if st.blueprint.is_some() {
+                        st.phase = AiDashPhase::Blueprint;
+                        st.step_msg.clear();
+                        self.overlay = Some(Overlay::AiDash(st));
+                    } else {
+                        st.phase = AiDashPhase::Prompt;
+                        st.step_msg.clear();
+                        self.overlay = Some(Overlay::AiDash(st));
+                    }
+                    return;
+                }
+            }
+            AiDashPhase::Revising => match k.code {
+                K::Esc => {
+                    st.phase = AiDashPhase::Blueprint;
+                    st.revise = Input::default();
+                }
+                K::Enter => {
+                    let tweak = st.revise.text.trim().to_string();
+                    st.revise = Input::default();
+                    if tweak.is_empty() {
+                        st.phase = AiDashPhase::Blueprint;
+                    } else {
+                        self.overlay = Some(Overlay::AiDash(st));
+                        self.ai_dash_start_plan(Some(tweak));
+                        return;
+                    }
+                }
+                _ => _ = st.revise.key(k),
+            },
+            AiDashPhase::Blueprint => {
+                let n = st.blueprint.as_ref().map_or(0, |b| b.widgets.len());
+                match k.code {
+                    K::Esc => return,
+                    K::Down | K::Char('j') if n > 0 => st.sel = (st.sel + 1) % n,
+                    K::Up | K::Char('k') if n > 0 => st.sel = (st.sel + n - 1) % n,
+                    K::Char(' ') => {
+                        if let Some(w) = st.blueprint.as_mut().and_then(|b| b.widgets.get_mut(st.sel)) {
+                            w.enabled = !w.enabled;
+                        }
+                    }
+                    K::Char('v') => {
+                        if let Some(w) = st.blueprint.as_mut().and_then(|b| b.widgets.get_mut(st.sel)) {
+                            w.cycle_kind();
+                        }
+                    }
+                    K::Char('w') => {
+                        if let Some(w) = st.blueprint.as_mut().and_then(|b| b.widgets.get_mut(st.sel)) {
+                            w.toggle_width();
+                        }
+                    }
+                    K::Char('d') => {
+                        if let Some(bp) = &mut st.blueprint {
+                            let cur = DATE_PRESETS.iter().position(|(k, _)| *k == bp.date_range).unwrap_or(1);
+                            bp.date_range = DATE_PRESETS[(cur + 1) % DATE_PRESETS.len()].0.into();
+                        }
+                    }
+                    K::Char('r') => {
+                        st.phase = AiDashPhase::Revising;
+                        st.revise = Input::default();
+                    }
+                    K::Char('p') => {
+                        self.open_ai_provider_picker();
+                        return;
+                    }
+                    K::Backspace => {
+                        st.phase = AiDashPhase::Prompt;
+                    }
+                    K::Enter => {
+                        let any = st.blueprint.as_ref().is_some_and(|b| b.widgets.iter().any(|w| w.enabled));
+                        if !any {
+                            st.error = Some("Enable at least one widget with Space before generating".into());
+                        } else {
+                            self.overlay = Some(Overlay::AiDash(st));
+                            self.ai_dash_start_generate();
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.overlay = Some(Overlay::AiDash(st));
+    }
+
+    /// Stage 1: Grounds relevant BigQuery tables/schemas and asks AI for a structured JSON blueprint.
+    fn ai_dash_start_plan(&mut self, revision: Option<String>) {
+        let Some(Overlay::AiDash(st)) = &mut self.overlay else { return };
+        let request = st.prompt.text.trim().to_string();
+        let prev_bp = st.blueprint.clone();
+        let cached_notes = (!st.tables_notes.is_empty()).then(|| (st.tables_notes.clone(), st.value_notes.clone(), st.values.clone(), st.tables.clone()));
+        let gen_id = self.next_id;
+        self.next_id += 1;
+        st.gen_id = gen_id;
+        st.phase = AiDashPhase::Planning;
+        st.error = None;
+        st.step_msg = if revision.is_some() {
+            format!("Revising blueprint with {}…", self.ai.client.provider().badge())
+        } else {
+            "Finding relevant tables & schemas…".into()
+        };
+
+        let project = self.project.clone();
+        let mut seed_tables = vec![];
+        if let Some(q) = self.q() {
+            seed_tables = crate::sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project).tables();
+        } else if let TabKind::Dashboard(d) = &self.tab().kind {
+            for w in &d.def.widgets {
+                let toks = crate::sql::lex(&w.sql);
+                seed_tables.extend(crate::sql::scope::Ctx::new(&w.sql, &toks, (0, w.sql.len()), &project).tables());
+            }
+            seed_tables.sort_by_key(|t| t.full());
+            seed_tables.dedup();
+        }
+
+        let words: Vec<String> = request
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2 && !["the", "and", "for", "per", "has", "have", "with", "each", "most", "from", "which", "who", "all", "dashboard", "monitor", "show", "create", "build"].contains(w))
+            .map(|w| w.trim_end_matches('s').to_string())
+            .collect();
+        let mut ranked: Vec<(u32, TableRef)> = self
+            .cat
+            .each_table()
+            .filter(|(r, _)| r.project == project && !seed_tables.contains(r))
+            .map(|(r, _)| {
+                let n = format!("{} {}", r.dataset, r.table).to_lowercase();
+                let hits = words.iter().filter(|w| n.contains(w.as_str())).count() as u32;
+                (hits * 100 + self.cat.usage.get(&r).copied().unwrap_or(0).min(50), r)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+        ranked.truncate(20);
+
+        let mut infos: HashMap<TableRef, Arc<TableInfo>> = seed_tables
+            .iter()
+            .chain(ranked.iter().map(|x| &x.1))
+            .filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone())))
+            .collect();
+        let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
+        let (ai_client, bq, model) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone());
+
+        let stop = self.spawn(move |tx| async move {
+            let (tables_notes, value_notes, values, tables) = if let Some(cached) = cached_notes {
+                cached
+            } else {
+                let missing: Vec<TableRef> = seed_tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| !infos.contains_key(t)).cloned().collect();
+                let mut found = futures::stream::iter(missing.into_iter().map(|t| {
+                    let bq = bq.clone();
+                    async move { (bq.table(&t).await, t) }
+                }))
+                .buffer_unordered(8);
+                while let Some((i, t)) = found.next().await {
+                    if let Ok(i) = i {
+                        infos.insert(t.clone(), Arc::new(i.clone()));
+                        _ = tx.send(Msg::Table(t, Ok(i)));
+                    }
+                }
+                let every: Vec<TableRef> = seed_tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
+                let reads: Vec<_> = every
+                    .iter()
+                    .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none())
+                    .take(8)
+                    .map(|t| {
+                        let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
+                        async move {
+                            let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
+                            let parts = futures::future::join_all(crate::values::places(i.rows).into_iter().map(|(at, n)| bq.rows(&src, &fields, at, n)));
+                            let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(4), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
+                            Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
+                        }
+                    })
+                    .collect();
+                let mut reads = futures::stream::iter(reads).buffer_unordered(6);
+                while let Some(r) = reads.next().await {
+                    if let Some((t, c)) = r {
+                        sampled.insert(t.clone(), c.clone());
+                        _ = tx.send(Msg::Samples(t, c));
+                    }
+                }
+                let texts: Vec<String> = ranked
+                    .iter()
+                    .map(|(_, t)| {
+                        let cols = infos.get(t).into_iter().flat_map(|i| i.fields.iter().map(|f| f.name.to_lowercase()));
+                        let vals = sampled.get(t).into_iter().flatten().flat_map(|c| c.values.iter().map(|v| v.to_lowercase()));
+                        cols.chain(vals).collect::<Vec<_>>().join(" ")
+                    })
+                    .collect();
+                for w in &words {
+                    let has: Vec<usize> = (0..texts.len()).filter(|&i| texts[i].contains(w.as_str())).collect();
+                    has.iter().for_each(|&i| ranked[i].0 += 120 / has.len() as u32);
+                }
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+                let mut tables = seed_tables;
+                tables.extend(ranked.into_iter().take(6).map(|x| x.1));
+                tables.retain(|t| infos.contains_key(t));
+                let mut values: Vec<Column> = sampled.into_values().flatten().collect();
+                values.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+                let used: Vec<String> = tables.iter().map(|t| t.sql(&project)).collect();
+                let mut notes = String::new();
+                for t in &tables {
+                    notes += &super::work::schema_note_pub(t, &infos[t], &project);
+                }
+                let vnotes = crate::values::notes(&values, &used);
+                (notes, vnotes, values, tables)
+            };
+
+            let _ = tx.send(Msg::AiDashStep { id: gen_id, idx: usize::MAX, step: format!("Designing blueprint with {}…", ai_client.provider().badge()), bytes: None, err: None });
+            let user_prompt = if let (Some(tweak), Some(bp)) = (revision, prev_bp) {
+                let prev_json = serde_json::to_string_pretty(&bp).unwrap_or_default();
+                format!("Tables:\n{tables_notes}{value_notes}\nOriginal problem: {request}\n\nCurrent blueprint:\n```json\n{prev_json}\n```\n\nUser revision request: {tweak}\nReply with the updated JSON blueprint only.")
+            } else if tables_notes.is_empty() {
+                format!("No project tables are cached yet; use `bigquery-public-data.thelook_ecommerce.orders` if no table is named.\n\nProblem to monitor: {request}\nReply with the JSON blueprint only.")
+            } else {
+                format!("Tables:\n{tables_notes}{value_notes}\nProblem to monitor: {request}\nReply with the JSON blueprint only.")
+            };
+
+            let res = async {
+                let raw = ai_client.chat(&model, ai::BLUEPRINT_SYSTEM, &user_prompt, 0.2, |_| {}).await?;
+                let blueprint = ai::parse_blueprint(&raw)?;
+                anyhow::Ok(Box::new(BlueprintReady { blueprint, tables_notes, value_notes, values, tables }))
+            }
+            .await;
+            _ = tx.send(Msg::AiDashBlueprint { id: gen_id, res });
+        });
+
+        if let Some(Overlay::AiDash(st)) = &mut self.overlay {
+            st.stop = Some(stop);
+        }
+    }
+
+    /// Stage 2: Generates SQL per enabled widget, validates with free BigQuery dry-runs,
+    /// auto-repairs errors, and deterministically binds chart axes from dry-run schemas.
+    fn ai_dash_start_generate(&mut self) {
+        let Some(Overlay::AiDash(st)) = &mut self.overlay else { return };
+        let Some(bp) = st.blueprint.clone() else { return };
+        let enabled: Vec<BlueprintWidget> = bp.widgets.iter().filter(|w| w.enabled).cloned().collect();
+        if enabled.is_empty() {
+            return;
+        }
+        let gen_id = self.next_id;
+        self.next_id += 1;
+        st.gen_id = gen_id;
+        st.phase = AiDashPhase::Generating;
+        st.error = None;
+        st.step_msg = format!("Generating {} widgets with {}…", enabled.len(), self.ai.client.provider().badge());
+        st.progress = enabled
+            .iter()
+            .map(|w| WidgetProgress {
+                title: w.title.clone(),
+                step: "queued".into(),
+                bytes: None,
+                done: false,
+                failed: false,
+            })
+            .collect();
+
+        let (tables_notes, value_notes, values) = (st.tables_notes.clone(), st.value_notes.clone(), st.values.clone());
+        let project = self.project.clone();
+        let (ai_client, bq, model) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone());
+        let filters: Vec<DashFilter> = bp
+            .filters
+            .iter()
+            .map(|f| DashFilter { name: f.name.clone(), ty: f.ty.clone(), value: f.default.clone(), options: f.options.clone(), options_sql: String::new() })
+            .collect();
+        let today = chrono::Local::now().date_naive();
+        let base_opts = self.opts(vec![]);
+        let lower = self.history.first().is_some_and(|h| crate::sql::writes_lower(&h.sql));
+
+        let stop = self.spawn(move |tx| async move {
+            let mut widgets = vec![];
+            let mut drys = vec![];
+            for (idx, w) in enabled.iter().enumerate() {
+                let prompt = ai::widget_sql_prompt(&tables_notes, &value_notes, &bp.date_range, &filters, w);
+                let last_dry: Arc<std::sync::Mutex<Option<DryRun>>> = Arc::new(std::sync::Mutex::new(None));
+                let last_dry_c = last_dry.clone();
+                let filters_c = filters.clone();
+                let range_c = bp.date_range.clone();
+                let (bq_c, proj_c, opts_c) = (bq.clone(), project.clone(), base_opts.clone());
+                let check = move |s: String| {
+                    let (bq, project, mut opts, last_dry_c) = (bq_c.clone(), proj_c.clone(), opts_c.clone(), last_dry_c.clone());
+                    opts.params = dashboard::bind_params(&s, &range_c, &filters_c, today);
+                    async move {
+                        let d = bq.dry_run(&project, &s, &opts).await?;
+                        *last_dry_c.lock().unwrap() = Some(d);
+                        Ok(())
+                    }
+                    .boxed()
+                };
+                let tx_step = tx.clone();
+                let step_cb = move |s: &str, why: Option<String>| {
+                    let _ = tx_step.send(Msg::AiDashStep { id: gen_id, idx, step: s.into(), bytes: None, err: why });
+                };
+                match ai::draft(&ai_client, &model, &prompt, &w.goal, &values, check, step_cb, |_| {}).await {
+                    Ok((sql, wrong)) => {
+                        let sql = sql.trim().trim_end_matches(';').trim_end();
+                        let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
+                        let sql = crate::sql::format::format(&sql).trim_end().to_string();
+                        let dry = last_dry.lock().unwrap().take();
+                        let (kind, chart_cfg) = if let Some(d) = &dry {
+                            ai::bind_widget_from_fields(&d.fields, w.kind_enum())
+                        } else {
+                            let (k, bars) = w.kind_enum();
+                            (k, (k == crate::dashboard::WidgetKind::Chart).then(|| crate::dashboard::ChartCfg { bars, ..Default::default() }))
+                        };
+                        let wid = format!("w_{}_{}", idx + 1, dashboard::slug(&w.title));
+                        let bytes = dry.as_ref().map(|d| d.bytes);
+                        let err = wrong.as_ref().map(|e| e.to_string());
+                        let _ = tx.send(Msg::AiDashStep {
+                            id: gen_id,
+                            idx,
+                            step: if wrong.is_some() { "needs SQL tweak".into() } else { "ready".into() },
+                            bytes,
+                            err,
+                        });
+                        widgets.push(WidgetDef { id: wid, title: w.title.clone(), kind, width: w.width_enum(), sql, chart: chart_cfg });
+                        drys.push(dry);
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::AiDashStep { id: gen_id, idx, step: "failed".into(), bytes: None, err: Some(e.to_string()) });
+                    }
+                }
+            }
+            if widgets.is_empty() {
+                let _ = tx.send(Msg::AiDashDone { id: gen_id, res: Err(anyhow::anyhow!("None of the widgets could be generated")) });
+                return;
+            }
+            let def = DashboardDef {
+                name: bp.name.clone(),
+                project,
+                date_range: bp.date_range.clone(),
+                filters,
+                widgets,
+            };
+            let _ = tx.send(Msg::AiDashDone { id: gen_id, res: Ok((def, drys)) });
+        });
+
+        if let Some(Overlay::AiDash(st)) = &mut self.overlay {
+            st.stop = Some(stop);
+        }
+    }
+
+    pub(super) fn on_ai_dash_blueprint(&mut self, id: u64, res: anyhow::Result<Box<BlueprintReady>>) {
+        let Some(Overlay::AiDash(st)) = &mut self.overlay else { return };
+        if st.gen_id != id {
+            return;
+        }
+        st.stop = None;
+        match res {
+            Ok(ready) => {
+                st.blueprint = Some(ready.blueprint);
+                st.tables_notes = ready.tables_notes;
+                st.value_notes = ready.value_notes;
+                st.values = ready.values;
+                st.tables = ready.tables;
+                st.sel = 0;
+                st.phase = AiDashPhase::Blueprint;
+                st.step_msg.clear();
+                st.error = None;
+            }
+            Err(e) => {
+                st.phase = if st.blueprint.is_some() { AiDashPhase::Blueprint } else { AiDashPhase::Prompt };
+                st.step_msg.clear();
+                st.error = Some(e.to_string());
+            }
+        }
+    }
+
+    pub(super) fn on_ai_dash_step(&mut self, id: u64, idx: usize, step: String, bytes: Option<u64>, err: Option<String>) {
+        let Some(Overlay::AiDash(st)) = &mut self.overlay else { return };
+        if st.gen_id != id {
+            return;
+        }
+        if idx == usize::MAX {
+            st.step_msg = step;
+            return;
+        }
+        if let Some(p) = st.progress.get_mut(idx) {
+            p.step = step.clone();
+            if bytes.is_some() {
+                p.bytes = bytes;
+            }
+            if step == "ready" || step == "needs SQL tweak" {
+                p.done = true;
+                p.failed = step != "ready";
+            } else if step == "failed" {
+                p.done = true;
+                p.failed = true;
+            }
+            if let Some(e) = err {
+                st.step_msg = format!("{}: {}", p.title, crate::util::one_line(&e, 72));
+            }
+        }
+    }
+
+    pub(super) fn on_ai_dash_done(&mut self, id: u64, res: anyhow::Result<(DashboardDef, Vec<Option<DryRun>>)>) {
+        let append = match &self.overlay {
+            Some(Overlay::AiDash(st)) if st.gen_id == id => st.append_to_active,
+            _ => return,
+        };
+        match res {
+            Ok((def, drys)) => {
+                self.overlay = None;
+                let count = def.widgets.len();
+                if append && let TabKind::Dashboard(d) = &mut self.tab().kind {
+                    for (w, dry) in def.widgets.into_iter().zip(drys) {
+                        d.def.widgets.push(w);
+                        let mut run = super::dashboard::WidgetRun { stale: true, ..Default::default() };
+                        if let Some(dr) = dry {
+                            run.dry = Dry::Ok(Arc::new(dr));
+                        }
+                        d.widgets.push(run);
+                    }
+                    let _ = dashboard::save_at(&d.path, &d.def);
+                    self.toast(Tone::Good, format!("Added {count} AI widget{}! Press r to refresh", if count == 1 { "" } else { "s" }));
+                    return;
+                }
+                let dir = self.dashboards_dir();
+                let mut path = dir.join(format!("{}.toml", dashboard::slug(&def.name)));
+                let mut n = 2usize;
+                while path.exists() {
+                    path = dir.join(format!("{}-{n}.toml", dashboard::slug(&def.name)));
+                    n += 1;
+                }
+                if let Err(e) = dashboard::save_at(&path, &def) {
+                    self.toast(Tone::Bad, format!("Could not save dashboard: {e}"));
+                    return;
+                }
+                self.open_dashboard_with_drys(path, def, drys);
+                self.toast(Tone::Good, format!("Created AI dashboard ({count} widgets, $0 spent). Press r to refresh"));
+            }
+            Err(e) => {
+                if let Some(Overlay::AiDash(st)) = &mut self.overlay {
+                    st.stop = None;
+                    st.phase = AiDashPhase::Blueprint;
+                    st.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+}

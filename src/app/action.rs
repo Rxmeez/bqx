@@ -95,6 +95,10 @@ pub enum Action {
     ForceDashRefresh,
     /// Launch the interactive walkthrough tutorial.
     Tutorial,
+    /// Open the AI Provider Switcher (Ollama, Claude CLI, Codex CLI, Gemini CLI, APIs).
+    AiProvider,
+    /// Create a mini-dashboard with AI (Blueprint Preview -> dry-run verified widgets).
+    AiDashboard,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -129,6 +133,8 @@ pub const SPECS: &[Spec] = &[
     s(A::Ask, "Ask local AI to write a query", "Ctrl+L", "aa", "Query"),
     s(A::Fix, "Fix query error with local AI", "", "af", "Query"),
     s(A::Explain, "Explain query with local AI", "", "ae", "Query"),
+    s(A::AiDashboard, "AI: Create mini-dashboard (blueprint preview)", "", "ad", "Navigate"),
+    s(A::AiProvider, "AI: Switch provider (Claude, Codex, Ollama…)", "", "ap", "App"),
     s(A::Format, "Format SQL", "Alt+F / F8", "qf", "Query"),
     s(A::ExpandStar, "Expand SELECT * into columns", "F9", "qe", "Query"),
     s(A::OpenTableAtCursor, "Open table under cursor", "gd / F4", "qt", "Query"),
@@ -200,6 +206,8 @@ impl Action {
             A::ExternalEditor => "vim nvim vscode editor external open",
             A::Dashboards => "dashboard board monitor kpi tile widgets temp mini",
             A::Tutorial => "walkthrough onboarding guide learn tour intro help",
+        A::AiProvider => "ai provider claude codex gemini ollama openai anthropic model connect login switch",
+        A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",
             A::PinToDashboard => "dashboard pin tile widget chart monitor save",
             A::Freq => "count values distinct histogram unique",
             A::Group => "pivot aggregate sum summarise summarize",

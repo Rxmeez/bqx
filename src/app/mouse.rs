@@ -275,6 +275,7 @@ impl App {
             Hit::TutPrev => return self.tutorial_prev(),
             Hit::TutNext => return self.tutorial_next(),
             Hit::TutSkip => return self.finish_tutorial(false),
+            Hit::AiBadge => return self.open_ai_provider_picker(),
             Hit::Do(a) => return self.act(a),
             Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),

@@ -626,11 +626,13 @@ impl App {
             A::SaveTable => self.save_table_dialog(),
             A::ScriptJobs => self.open_script_jobs(),
             A::ConfirmRemoteAi => {
-                self.ai.confirmed_url = Some(self.cfg.ai.url.clone());
+                self.ai.confirmed_remote = self.ai_remote_key();
                 if let Some(a) = self.ai.want.take() {
                     self.act(a);
                 }
             }
+            A::AiProvider => self.open_ai_provider_picker(),
+            A::AiDashboard => self.open_ai_dashboard(false),
             A::Dashboards => self.open_dashboards_picker(),
             A::PinToDashboard => self.pin_to_dashboard(),
             A::ForceDashRefresh => self.dash_refresh_all(true),
@@ -640,7 +642,12 @@ impl App {
                 if self.q().is_none() {
                     self.new_query("", None);
                 }
-                self.prompt(PromptKind::Ask, "Ask", "Describe the query, or a change to this one. Runs locally", "");
+                let hint = if self.ai.client.provider().is_local(&self.cfg.ai.url) {
+                    "Describe the query, or a change to this one. Runs locally"
+                } else {
+                    "Describe the query, or a change to this one (schemas sent to connected AI)"
+                };
+                self.prompt(PromptKind::Ask, &format!("Ask {}", self.ai.client.provider().badge()), hint, "");
             }
             A::Fix => {
                 let e = self.q().and_then(|q| match &q.dry {

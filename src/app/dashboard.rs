@@ -276,15 +276,26 @@ impl App {
 
     pub(super) fn dashboard_items(&mut self) -> Vec<PickItem> {
         self.dashboards = dashboard::list(&self.dashboards_dir());
-        let mut items = vec![PickItem {
-            also: "new create dashboard mini temp",
-            label: "+ New mini-dashboard…".into(),
-            detail: "Create a disposable monitoring dashboard".into(),
-            right: String::new(),
-            icon: "✦",
-            id: usize::MAX,
-            kind: PickKind::Dashboards,
-        }];
+        let mut items = vec![
+            PickItem {
+                also: "ai new create dashboard blueprint generate monitor claude codex ollama",
+                label: "✦ New dashboard with AI…".into(),
+                detail: format!("Describe your problem → Blueprint Preview ({})", self.ai.client.provider().badge()),
+                right: "AI".into(),
+                icon: "✦",
+                id: usize::MAX - 1,
+                kind: PickKind::Dashboards,
+            },
+            PickItem {
+                also: "new create dashboard mini temp blank",
+                label: "+ New blank mini-dashboard…".into(),
+                detail: "Create an empty disposable monitoring dashboard".into(),
+                right: String::new(),
+                icon: "+",
+                id: usize::MAX,
+                kind: PickKind::Dashboards,
+            },
+        ];
         items.extend(self.dashboards.iter().enumerate().map(|(id, d)| PickItem {
             also: "dashboard board mini monitor",
             label: d.def.name.clone(),
@@ -315,6 +326,24 @@ impl App {
             }
             Err(e) => self.toast(Tone::Bad, format!("Could not create dashboard: {e}")),
         }
+    }
+
+    /// Opens a freshly generated AI dashboard with pre-populated dry-run estimates (un-run, $0 spent).
+    pub fn open_dashboard_with_drys(&mut self, path: PathBuf, def: DashboardDef, drys: Vec<Option<DryRun>>) {
+        let mut widgets = Vec::with_capacity(def.widgets.len());
+        for (i, _) in def.widgets.iter().enumerate() {
+            let mut run = WidgetRun { stale: true, ..Default::default() };
+            if let Some(Some(d)) = drys.get(i) {
+                run.dry = Dry::Ok(Arc::new(d.clone()));
+            }
+            widgets.push(run);
+        }
+        let title = def.name.clone();
+        let d = DashboardTab { path, def, widgets, sel: 0, scroll: 0, zoomed: None, zoom_grid: None, content_h: 0, view_h: 20 };
+        let id = self.id();
+        self.tabs.push(Tab { id, title, kind: TabKind::Dashboard(Box::new(d)) });
+        self.switch(self.tabs.len() - 1);
+        self.focus = Focus::Results;
     }
 
     pub fn open_dashboard_path(&mut self, path: PathBuf) {
@@ -1300,7 +1329,8 @@ impl App {
                 let i = d.sel;
                 self.dash_refresh_one(tab, i);
             }
-            K::Char('+' | 'a') => self.open_widget_studio(None),
+            K::Char('+') => self.open_widget_studio(None),
+            K::Char('a') => self.open_ai_dashboard(true),
             K::Char('e') if n > 0 => {
                 let i = d.sel;
                 self.open_widget_studio(Some(i));

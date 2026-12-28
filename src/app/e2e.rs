@@ -2234,10 +2234,10 @@ fn remote_openai_endpoint_requires_privacy_confirmation() {
     r.app.ai.ask_ready = true;
     r.ctrl('l');
     let s = r.screen();
-    assert!(s.contains("Send query data to remote AI?") && s.contains("api.openai.com"), "{s}");
+    assert!(s.contains("Send schemas & prompt to OpenAI?") && s.contains("api.openai.com"), "{s}");
     // Confirming approves the remote URL for this session and proceeds to the Ask prompt.
     r.key(KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(r.app.ai.confirmed_url.as_deref(), Some("https://api.openai.com/v1"));
+    assert_eq!(r.app.ai.confirmed_remote.as_deref(), Some("openai:https://api.openai.com/v1"));
     assert!(r.screen().contains("Describe the query"));
 }
 
@@ -2712,4 +2712,121 @@ fn table_filter_prompt_draws_only_one_card_no_ghost_box() {
     let bar_rows: Vec<usize> = scr.lines().enumerate().filter(|(_, l)| l.contains("▔▔▔▔▔▔▔▔")).map(|(i, _)| i).collect();
     assert_eq!(bar_rows.len(), 1, "expected exactly 1 filter prompt box, found bars on rows {bar_rows:?}:\n{scr}");
     assert!(bar_rows[0] > 30, "filter prompt should sit near the bottom, got row {}", bar_rows[0]);
+}
+
+#[test]
+fn ai_provider_switcher_and_privacy_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "").unwrap();
+
+    let mut r = Rig::new(140, 40);
+    r.app.use_config_file(cfg_path.clone());
+    r.app.act(Action::AiProvider);
+    let scr = r.screen();
+    assert!(scr.contains("Connect AI provider") && scr.contains("Claude Code") && scr.contains("Codex") && scr.contains("Ollama"), "{scr}");
+
+    // Pick Claude Code CLI (index 1 in ALL_PROVIDERS).
+    r.key(KeyCode::Down, KeyModifiers::NONE);
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.app.ai.client.provider(), crate::ai::Provider::ClaudeCli);
+    assert_eq!(r.app.cfg.ai.provider, "claude");
+    assert_eq!(r.app.cfg.ai.ask_model, "sonnet");
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("provider = \"claude\"") && saved.contains("ask_model = \"sonnet\""), "{saved}");
+
+    // Status bar shows the connected Claude badge.
+    r.app.ai.ask_ready = true;
+    let s2 = r.screen();
+    assert!(s2.contains("Claude"), "{s2}");
+
+    // Hosted CLI provider triggers explicit session privacy confirmation before sending schemas.
+    r.app.act(Action::Ask);
+    let s3 = r.screen();
+    assert!(s3.contains("Send schemas & prompt to Claude?"), "{s3}");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.app.ai.confirmed_remote.as_deref(), Some("claude:http://localhost:11434"));
+    assert!(matches!(r.app.overlay, Some(Overlay::Prompt { kind: overlay::PromptKind::Ask, .. })));
+}
+
+#[test]
+fn ai_dashboard_blueprint_preview_edit_and_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(140, 40);
+    r.app.cfg.dashboards_dir = dir.path().to_string_lossy().into_owned();
+    r.app.ai.ask_ready = true;
+
+    // Open from Mini-dashboards picker -> "✦ New dashboard with AI…"
+    r.app.act(Action::Dashboards);
+    let p0 = r.screen();
+    assert!(p0.contains("New dashboard with AI"), "{p0}");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(r.app.overlay, Some(Overlay::AiDash(_))));
+    let s_prompt = r.screen();
+    assert!(s_prompt.contains("AI Mini-Dashboard Builder") && s_prompt.contains("Plan Blueprint"), "{s_prompt}");
+
+    // Simulate Stage 1 completing with a 3-widget blueprint.
+    let gen_id = 42;
+    if let Some(Overlay::AiDash(st)) = &mut r.app.overlay {
+        st.gen_id = gen_id;
+        st.phase = super::ai_dash::AiDashPhase::Planning;
+    }
+    let bp = crate::ai::parse_blueprint(
+        r#"{"name":"Orders Monitor","date_range":"14d","filters":[{"name":"status","ty":"STRING","options":["Complete","Shipped"]}],"widgets":[{"title":"Total Orders","kind":"tile","width":"half","goal":"Total order count"},{"title":"Daily Trend","kind":"line","width":"full","goal":"Orders per day by status"},{"title":"Recent Days","kind":"table","width":"full","goal":"Top 20 days"}]}"#,
+    )
+    .unwrap();
+    r.app.update(Msg::AiDashBlueprint {
+        id: gen_id,
+        res: Ok(Box::new(super::ai_dash::BlueprintReady {
+            blueprint: bp,
+            tables_notes: String::new(),
+            value_notes: String::new(),
+            values: vec![],
+            tables: vec![TableRef::new("p", "shop", "orders")],
+        })),
+    });
+
+    // Blueprint Preview renders name, date range, filters, and widget cards.
+    let s_bp = r.screen();
+    assert!(s_bp.contains("Orders Monitor") && s_bp.contains("Total Orders") && s_bp.contains("Daily Trend") && s_bp.contains("Generate SQL"), "{s_bp}");
+
+    // Interactive edits in Blueprint Preview: toggle view, width, date range, and enable/disable.
+    r.typed("vwd ");
+    if let Some(Overlay::AiDash(st)) = &r.app.overlay {
+        let bp = st.blueprint.as_ref().unwrap();
+        assert_eq!(bp.widgets[0].kind, "line");
+        assert_eq!(bp.widgets[0].width, "full");
+        assert!(!bp.widgets[0].enabled);
+        assert_ne!(bp.date_range, "14d");
+    } else {
+        panic!("expected AiDash overlay");
+    }
+    // Re-enable widget 0 and test revision input Esc back to Blueprint.
+    r.typed(" r");
+    assert!(matches!(&r.app.overlay, Some(Overlay::AiDash(st)) if st.phase == super::ai_dash::AiDashPhase::Revising));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(&r.app.overlay, Some(Overlay::AiDash(st)) if st.phase == super::ai_dash::AiDashPhase::Blueprint));
+
+    // Simulate Stage 2 finishing -> opens un-run draft dashboard with dry-run estimates & saved TOML!
+    let def = crate::dashboard::DashboardDef {
+        name: "Orders Monitor".into(),
+        project: "p".into(),
+        date_range: "14d".into(),
+        filters: vec![],
+        widgets: vec![crate::dashboard::WidgetDef {
+            id: "w_1_total".into(),
+            title: "Total Orders".into(),
+            kind: crate::dashboard::WidgetKind::Tile,
+            width: crate::dashboard::CardWidth::Half,
+            sql: "SELECT COUNT(*) AS orders FROM `p.shop.orders`".into(),
+            chart: None,
+        }],
+    };
+    let dry = DryRun { bytes: 8_388_608, precise: true, statement: "SELECT".into(), ..Default::default() };
+    r.app.update(Msg::AiDashDone { id: gen_id, res: Ok((def, vec![Some(dry)])) });
+    assert!(r.app.overlay.is_none());
+    assert!(matches!(r.app.tab().kind, TabKind::Dashboard(_)));
+    let s_dash = r.screen();
+    assert!(s_dash.contains("ORDERS MONITOR") && s_dash.contains("8.0 MB") && s_dash.contains("Refresh"), "{s_dash}");
+    assert!(dir.path().join("orders-monitor.toml").exists());
 }

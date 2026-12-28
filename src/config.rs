@@ -166,7 +166,7 @@ pub const SETTINGS: &[Setting] = &[
     s("dashboards_dir", "Dashboards folder", "Folders & Files", Kind::Text, "Folder of mini-dashboard .toml files"),
     s("ai.enabled", "AI enabled", "AI Assistant", Kind::Bool, "Off: nothing talks to a model"),
     s("ai.ghost", "AI ghost text", "AI Assistant", Kind::Bool, "Suggestions from the model while you type"),
-    s("ai.provider", "AI provider", "AI Assistant", Kind::Choice(&["ollama", "openai"]), "ollama (local default) or openai for OpenAI-compatible servers"),
+    s("ai.provider", "AI provider", "AI Assistant", Kind::Choice(&["ollama", "claude", "codex", "gemini", "anthropic", "openai"]), "ollama (local), claude/codex/gemini (CLI subscription), anthropic, or openai"),
     s("ai.url", "AI server address", "AI Assistant", Kind::Url, "Queries and schemas are sent here and nowhere else"),
     s("ai.api_key_env", "AI API key env var", "AI Assistant", Kind::Text, "Name of the env var holding the Bearer token (e.g. OPENAI_API_KEY)"),
     s("ai.complete_model", "Model for ghost text", "AI Assistant", Kind::Model, "Small and fast is better here"),

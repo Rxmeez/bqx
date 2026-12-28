@@ -1,6 +1,7 @@
 //! Application state and the single-threaded update loop. Background tasks run
 //! on tokio and report back through `Msg`; nothing here ever blocks on I/O.
 pub mod action;
+pub mod ai_dash;
 pub mod chart;
 pub mod compare;
 pub mod dashboard;
@@ -113,6 +114,14 @@ pub enum Msg {
     DashFilterOptions { tab: u64, idx: usize, res: Result<Vec<String>> },
     /// Cached table schemas loaded asynchronously after the first frame draws.
     CachedSchemas(Vec<TableInfo>),
+    /// Auto-detected AI providers on this machine.
+    Providers(Vec<crate::ai::DetectedProvider>),
+    /// Stage 1 result of the AI Mini-Dashboard Blueprint Planner.
+    AiDashBlueprint { id: u64, res: Result<Box<ai_dash::BlueprintReady>> },
+    /// Live per-widget progress during AI Mini-Dashboard generation.
+    AiDashStep { id: u64, idx: usize, step: String, bytes: Option<u64>, err: Option<String> },
+    /// Final generated AI Mini-Dashboard definition + dry-run estimates.
+    AiDashDone { id: u64, res: Result<(crate::dashboard::DashboardDef, Vec<Option<DryRun>>)> },
 }
 
 /// Rows in the first response. Small enough to feel instant, larger than any screen.
@@ -293,6 +302,7 @@ impl App {
         }
         self.fetch_projects();
         self.open_project(&self.project.clone(), true);
+        self.fetch_providers();
         if self.cfg.ai.enabled {
             self.fetch_models();
         }
@@ -661,7 +671,8 @@ impl App {
         } else if self.ai.ready
             && self.cfg.ai.enabled
             && self.cfg.ai.ghost
-            && (crate::ai::is_local_url(&self.cfg.ai.url) || self.ai.confirmed_url.as_deref() == Some(self.cfg.ai.url.as_str()))
+            && self.ai.client.provider().supports_ghost()
+            && self.ai_remote_key().is_none_or(|k| self.ai.confirmed_remote.as_deref() == Some(k.as_str()))
             && text[..cur].trim().len() > 5
             && starts_sane(&text[stmt.0.min(cur)..cur])
         {
@@ -726,6 +737,7 @@ impl App {
             Some(overlay::Overlay::ScriptJobs(s)) => s.loading,
             Some(overlay::Overlay::WidgetStudio(s)) => s.running,
             Some(overlay::Overlay::DashFilter(f)) => f.loading_choices,
+            Some(overlay::Overlay::AiDash(a)) => matches!(a.phase, ai_dash::AiDashPhase::Planning | ai_dash::AiDashPhase::Generating),
             _ => false,
         };
         let busy = pricing || self.ai.work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
@@ -1061,15 +1073,33 @@ impl App {
                 }
             }
             Msg::ConfigChanged => self.reload_config(),
+            Msg::Providers(list) => {
+                self.ai.detected = list;
+                if let Some(Overlay::Picker(p)) = &self.overlay
+                    && p.kind == overlay::PickKind::AiProviders
+                    && p.input.text.is_empty()
+                {
+                    let sel = p.sel;
+                    self.open_ai_provider_picker();
+                    if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                        p.sel = sel.min(p.view.len().saturating_sub(1));
+                    }
+                }
+            }
+            Msg::AiDashBlueprint { id, res } => self.on_ai_dash_blueprint(id, res),
+            Msg::AiDashStep { id, idx, step, bytes, err } => self.on_ai_dash_step(id, idx, step, bytes, err),
+            Msg::AiDashDone { id, res } => self.on_ai_dash_done(id, res),
             // An answer of the server used before says nothing about this one.
             Msg::Models(url, _) if url != self.cfg.ai.url || !self.cfg.ai.enabled => {}
             Msg::Models(url, m) => {
                 let found = m.is_some();
                 let m = m.unwrap_or_default();
                 let has = |n: &str| m.iter().any(|x| x == n || x.split(':').next() == Some(n));
-                let openai = self.ai.client.provider() == crate::ai::Provider::OpenAi;
-                self.ai.ready = has(&self.cfg.ai.complete_model) || (openai && found && !self.cfg.ai.complete_model.is_empty());
-                self.ai.ask_ready = has(&self.cfg.ai.ask_model) || (openai && found && !self.cfg.ai.ask_model.is_empty());
+                let prov = self.ai.client.provider();
+                let openai = prov == crate::ai::Provider::OpenAi;
+                let managed = matches!(prov, crate::ai::Provider::ClaudeCli | crate::ai::Provider::CodexCli | crate::ai::Provider::GeminiCli | crate::ai::Provider::Anthropic);
+                self.ai.ready = prov.supports_ghost() && (has(&self.cfg.ai.complete_model) || (openai && found && !self.cfg.ai.complete_model.is_empty()));
+                self.ai.ask_ready = (managed && found) || has(&self.cfg.ai.ask_model) || (openai && found && !self.cfg.ai.ask_model.is_empty());
                 if self.ai.ready && self.cfg.ai.ghost {
                     self.warm_model();
                 }
@@ -1079,8 +1109,10 @@ impl App {
                     match (self.ai.ask_ready, found) {
                         (true, _) => self.act(a),
                         (_, true) => self.toast(Tone::Bad, format!("The AI server does not list {m} yet. For Ollama: ollama pull {m}")),
+                        _ if prov.cli_bin().is_some() => self.toast(Tone::Bad, format!("`{}` CLI not found on PATH. Switch provider via Ctrl+K → AI: Switch provider", prov.cli_bin().unwrap())),
+                        _ if prov == crate::ai::Provider::Anthropic => self.toast(Tone::Bad, "Set ANTHROPIC_API_KEY in your shell or switch provider (Ctrl+K → AI: Switch provider)"),
                         _ if openai => self.toast(Tone::Bad, format!("No OpenAI-compatible server answered at {url}. Check ai.url and ai.api_key_env in Space ,")),
-                        _ => self.toast(Tone::Bad, format!("This needs Ollama, a free program that runs AI on your own machine. None answers at {url}. Get it from ollama.com, then: ollama pull {m}")),
+                        _ => self.toast(Tone::Bad, format!("No Ollama at {url} (ollama.com), or click ✦ Ollama / Ctrl+K → AI: Switch provider for Claude/Codex")),
                     }
                 }
             }

@@ -166,6 +166,18 @@ fn header(b: &mut Buffer, r: Rect, t: &Theme, d: &DashboardTab, usd: f64, limit:
     let btn_fg = if running { t.accent } else { t.bg };
     let bx = put_right(b, r.x + 10, right, y0, &btn_label, t.bold(btn_fg).bg(btn_bg));
     hits.push((Rect { x: bx, y: y0, width: right.saturating_sub(bx), height: 1 }, Hit::DashRefresh));
+    let mut rx = bx.saturating_sub(1);
+    if r.width >= 90 {
+        let ai_lbl = " ✦ AI ";
+        let aw = width(ai_lbl) as u16;
+        if rx > r.x + aw + 14 {
+            let ax = put_right(b, r.x + 10, rx, y0, ai_lbl, t.s(t.accent2).bg(t.raised));
+            hits.push((Rect { x: ax, y: y0, width: aw, height: 1 }, Hit::Press(KeyCode::Char('a'), KeyModifiers::NONE)));
+            rx = ax.saturating_sub(2);
+        }
+    } else {
+        rx = bx.saturating_sub(2);
+    }
 
     let cost_txt = if d.def.widgets.is_empty() {
         String::new()
@@ -182,7 +194,6 @@ fn header(b: &mut Buffer, r: Rect, t: &Theme, d: &DashboardTab, usd: f64, limit:
             format!("{}w · {} · {}", d.def.widgets.len(), util::bytes(bytes), util::usd(c))
         }
     };
-    let mut rx = bx.saturating_sub(2);
     if !cost_txt.is_empty() {
         let cst = if unknown || util::cost(bytes, usd) > limit { t.warn } else { t.dim };
         rx = put_right(b, r.x + 10, rx, y0, &cost_txt, t.s(cst)).saturating_sub(2);
@@ -666,6 +677,161 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
                 put(b, x, r.bottom() - 3, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));
             }
             put(b, x, r.bottom() - 2, inner_w, "Enter: add filter   Tab: next field   ←/→: type   Esc: cancel", t.s(t.dim));
+        }
+    }
+    caret
+}
+
+// ---- Phase 2: AI Mini-Dashboard & Blueprint Preview Overlay ------------
+
+pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut crate::app::ai_dash::AiDashState) -> Option<(u16, u16)> {
+    use crate::app::ai_dash::AiDashPhase;
+    let w = area.width.saturating_sub(6).clamp(52, 108);
+    let h = match st.phase {
+        AiDashPhase::Prompt => 13,
+        AiDashPhase::Planning => 10,
+        AiDashPhase::Blueprint | AiDashPhase::Revising => 26,
+        AiDashPhase::Generating => 18,
+    }
+    .min(area.height.saturating_sub(2));
+    let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
+    fill(b, r, t.raised);
+    for x in r.x..r.right() {
+        put(b, x, r.y, 1, "▔", t.s(t.accent2).bg(t.raised));
+    }
+    app.pointer.hits.push((r, Hit::Card));
+
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let inner_w = right.saturating_sub(x);
+    let heading = if st.append_to_active { "✦ AI Dashboard · Add Widgets" } else { "✦ AI Mini-Dashboard Builder" };
+    put(b, x, r.y + 1, inner_w, heading, t.bold(t.text));
+
+    // Clickable provider switcher pill in the top-right corner.
+    let prov = app.ai.client.provider();
+    let prov_lbl = format!(" ✦ {} · Ctrl+P ", prov.badge());
+    let px = put_right(b, x + 24, right, r.y + 1, &prov_lbl, t.s(t.accent2).bg(t.panel));
+    app.pointer.hits.push((Rect { x: px, y: r.y + 1, width: right.saturating_sub(px), height: 1 }, Hit::Press(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+
+    let mut caret = None;
+    match st.phase {
+        AiDashPhase::Prompt => {
+            put(b, x, r.y + 3, inner_w, "Describe what you want to monitor (tables & schemas are grounded automatically):", t.s(t.dim));
+            let fr = Rect { x, y: r.y + 5, width: inner_w, height: 1 };
+            fill(b, fr, t.panel);
+            let before = width(&st.prompt.text[..st.prompt.cur]);
+            let skip = (before + 1).saturating_sub(fr.width as usize);
+            let shown: String = st.prompt.text.chars().scan(0, |cw, ch| {
+                let at = *cw;
+                *cw += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                Some((at, ch))
+            }).filter(|p| p.0 >= skip).map(|p| p.1).collect();
+            if shown.is_empty() {
+                put(b, fr.x, fr.y, fr.width, "e.g. Track daily orders & revenue by status, conversion rate, and top recent days", t.s(t.faint));
+            } else {
+                put(b, fr.x, fr.y, fr.width, &shown, t.s(t.text));
+            }
+            caret = Some((fr.x + (before - skip.min(before)) as u16, fr.y));
+            put(b, x, r.y + 7, inner_w, "Step 1: Blueprint Preview (edit cards before writing SQL)   Step 2: Free BigQuery dry-run check", t.s(t.faint));
+            if let Some(e) = &st.error {
+                put(b, x, r.y + 9, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));
+            }
+            let go_lbl = " Enter · Plan Blueprint ";
+            let gx = put(b, x, r.bottom() - 2, inner_w, go_lbl, t.bold(t.bg).bg(t.accent));
+            app.pointer.hits.push((Rect { x, y: r.bottom() - 2, width: gx.saturating_sub(x), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            put_right(b, gx + 2, right, r.bottom() - 2, "Ctrl+P switch AI   Esc close", t.s(t.dim));
+        }
+        AiDashPhase::Planning => {
+            put(b, x, r.y + 4, inner_w, &format!("{} {}", spin(), st.step_msg), t.bold(t.accent));
+            put(b, x, r.y + 6, inner_w, &format!("Prompt: {}", util::fit(&st.prompt.text, inner_w.saturating_sub(8) as usize)), t.s(t.dim));
+            put(b, x, r.bottom() - 2, inner_w, "Esc: cancel", t.s(t.dim));
+        }
+        AiDashPhase::Blueprint | AiDashPhase::Revising => {
+            if let Some(bp) = &st.blueprint {
+                let mut y = r.y + 3;
+                // Board summary line
+                let filters_s = if bp.filters.is_empty() {
+                    "none".into()
+                } else {
+                    bp.filters.iter().map(|f| format!("@{}", f.name)).collect::<Vec<_>>().join(", ")
+                };
+                let mut cx = put(b, x, y, inner_w, &bp.name, t.bold(t.accent2));
+                cx = put(b, cx + 2, y, right.saturating_sub(cx + 2), &format!(" Date: {} ", dashboard::date_range_label(&bp.date_range)), t.s(t.text).bg(t.panel));
+                put(b, cx + 2, y, right.saturating_sub(cx + 2), &format!("Filters: {filters_s}"), t.s(t.dim));
+                y += 1;
+                if !st.tables.is_empty() {
+                    let tnames = st.tables.iter().take(4).map(|tr| tr.table.as_str()).collect::<Vec<_>>().join(", ");
+                    put(b, x, y, inner_w, &format!("Grounded tables: {tnames}"), t.s(t.faint));
+                    y += 1;
+                }
+                y += 1;
+
+                // Widget cards list
+                let bottom_reserve = if st.phase == AiDashPhase::Revising { 6 } else { 4 };
+                let max_y = r.bottom().saturating_sub(bottom_reserve);
+                for (i, wdef) in bp.widgets.iter().enumerate() {
+                    if y + 1 >= max_y {
+                        break;
+                    }
+                    let on = i == st.sel;
+                    let row1 = Rect { x, y, width: inner_w, height: 2 };
+                    if on {
+                        fill(b, row1, t.sel);
+                    }
+                    let chk = if wdef.enabled { "[✓]" } else { "[ ]" };
+                    let kind_tag = format!(" {} ", wdef.kind.to_uppercase());
+                    let width_tag = format!(" {} ", if wdef.width.eq_ignore_ascii_case("full") { "FULL" } else { "HALF" });
+                    let kcol = match wdef.kind.to_ascii_lowercase().as_str() {
+                        "tile" | "kpi" => t.good,
+                        "table" => t.warn,
+                        _ => t.accent,
+                    };
+                    let mut wx = put(b, x + 1, y, 4, chk, t.s(if wdef.enabled { t.good } else { t.faint }));
+                    wx = put(b, wx + 1, y, 9, &kind_tag, t.bold(t.bg).bg(kcol));
+                    wx = put(b, wx + 1, y, 8, &width_tag, t.s(t.dim).bg(t.panel));
+                    put(b, wx + 2, y, right.saturating_sub(wx + 2), &util::fit(&wdef.title, right.saturating_sub(wx + 2) as usize), t.bold(if wdef.enabled { t.text } else { t.faint }));
+                    put(b, x + 5, y + 1, inner_w.saturating_sub(5), &util::fit(&wdef.goal, inner_w.saturating_sub(5) as usize), t.s(t.dim));
+                    y += 3;
+                }
+            }
+            if st.phase == AiDashPhase::Revising {
+                let ry = r.bottom() - 5;
+                put(b, x, ry, inner_w, "Tweak blueprint (Enter to revise · Esc to cancel):", t.s(t.accent));
+                let fr = Rect { x, y: ry + 1, width: inner_w, height: 1 };
+                fill(b, fr, t.panel);
+                put(b, fr.x, fr.y, fr.width, &util::fit(&st.revise.text, fr.width as usize), t.s(t.text));
+                caret = Some((fr.x + (width(&st.revise.text[..st.revise.cur]) as u16).min(fr.width.saturating_sub(1)), fr.y));
+            }
+            if let Some(e) = &st.error {
+                put(b, x, r.bottom() - 3, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));
+            }
+            let go_lbl = " ▶ Enter · Generate SQL & Dry-Run ";
+            let gx = put(b, x, r.bottom() - 2, inner_w, go_lbl, t.bold(t.bg).bg(t.good));
+            app.pointer.hits.push((Rect { x, y: r.bottom() - 2, width: gx.saturating_sub(x), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            put_right(b, gx + 2, right, r.bottom() - 2, "Space toggle  v view  w width  d dates  r revise", t.s(t.dim));
+        }
+        AiDashPhase::Generating => {
+            put(b, x, r.y + 3, inner_w, &format!("{} {}", spin(), st.step_msg), t.bold(t.accent));
+            for (i, wp) in st.progress.iter().enumerate() {
+                let y = r.y + 5 + i as u16 * 2;
+                if y + 1 >= r.bottom() - 2 {
+                    break;
+                }
+                let (icon, col) = if wp.done && !wp.failed {
+                    ("✓", t.good)
+                } else if wp.failed {
+                    ("!", t.warn)
+                } else if wp.step == "queued" {
+                    ("·", t.faint)
+                } else {
+                    (spin(), t.accent)
+                };
+                let right_s = wp.bytes.map(util::bytes).unwrap_or_default();
+                let rx = if right_s.is_empty() { right } else { put_right(b, x + 20, right, y, &right_s, t.s(t.dim)).saturating_sub(2) };
+                let mut wx = put(b, x, y, 2, icon, t.bold(col));
+                wx = put(b, wx + 1, y, rx.saturating_sub(wx + 1), &wp.title, t.bold(t.text));
+                put(b, wx + 2, y, rx.saturating_sub(wx + 2), &wp.step, t.s(col));
+            }
+            put(b, x, r.bottom() - 2, inner_w, "Every widget is verified with a $0 BigQuery dry-run before opening · Esc cancels", t.s(t.dim));
         }
     }
     caret

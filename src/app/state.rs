@@ -60,14 +60,16 @@ pub struct AiSession {
     pub want: Option<super::Action>,
     /// Models the server reports.
     pub models: Vec<String>,
+    /// Auto-detected AI providers available on this machine.
+    pub detected: Vec<crate::ai::DetectedProvider>,
     pub work: Option<AiWork>,
-    /// Non-local endpoint URL the user explicitly approved sending schemas to.
-    pub confirmed_url: Option<String>,
+    /// Hosted provider key (`provider:url`) the user explicitly approved sending schemas to.
+    pub confirmed_remote: Option<String>,
 }
 
 impl AiSession {
     pub fn new(client: crate::ai::Ai) -> Self {
-        Self { client, ready: false, ask_ready: false, want: None, models: vec![], work: None, confirmed_url: None }
+        Self { client, ready: false, ask_ready: false, want: None, models: vec![], detected: vec![], work: None, confirmed_remote: None }
     }
 }
 
@@ -523,6 +525,8 @@ pub enum Hit {
     TutPrev,
     TutNext,
     TutSkip,
+    /// Bottom-right AI provider pill (opens provider switcher).
+    AiBadge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

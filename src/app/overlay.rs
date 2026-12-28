@@ -95,6 +95,8 @@ pub enum PickKind {
     Files,
     /// Saved disposable mini-dashboards from `dashboards_dir`.
     Dashboards,
+    /// Seamless AI provider switcher.
+    AiProviders,
     Themes,
 }
 
@@ -244,6 +246,8 @@ pub enum Overlay {
     WidgetStudio(Box<super::dashboard::WidgetStudio>),
     /// Shared filter editor (date range and `@param` dropdowns) for a dashboard.
     DashFilter(Box<super::dashboard::DashFilterOverlay>),
+    /// AI Mini-Dashboard Builder with editable Blueprint Preview.
+    AiDash(Box<super::ai_dash::AiDashState>),
 }
 
 pub struct MenuItem {

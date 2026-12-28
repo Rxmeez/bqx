@@ -733,14 +733,24 @@ impl App {
             self.toast(Tone::Info, "AI is off. Turn it on in the settings: Space ,");
             return false;
         }
-        if !crate::ai::is_local_url(&self.cfg.ai.url) && self.ai.confirmed_url.as_deref() != Some(self.cfg.ai.url.as_str()) {
+        if let Some(key) = self.ai_remote_key()
+            && self.ai.confirmed_remote.as_deref() != Some(key.as_str())
+        {
+            let p = self.ai.client.provider();
             self.ai.want = Some(then);
+            let where_desc = if p.cli_bin().is_some() {
+                format!("Active AI provider: {} (uses your local CLI sign-in).", p.label())
+            } else if p == crate::ai::Provider::Anthropic {
+                "Active AI provider: Anthropic Messages API.".into()
+            } else {
+                format!("ai.url points to a non-local endpoint: {}", self.cfg.ai.url)
+            };
             self.overlay = Some(Overlay::Confirm {
-                title: "Send query data to remote AI?".into(),
+                title: format!("Send schemas & prompt to {}?", p.badge()),
                 body: vec![
-                    format!("ai.url points to a non-local endpoint: {}", self.cfg.ai.url),
-                    "SQL, table schemas, and sampled column values will be sent to that server.".into(),
-                    "Approve this endpoint for the current session?".into(),
+                    where_desc,
+                    "Table names, column schemas, sampled values, and your prompt will be sent — never your query result rows.".into(),
+                    "Approve this provider for the current session?".into(),
                 ],
                 yes: Action::ConfirmRemoteAi,
             });
@@ -795,6 +805,10 @@ pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>,
 }
 
 /// One line for a model: the table, its columns and its partition.
+pub(super) fn schema_note_pub(t: &TableRef, i: &TableInfo, project: &str) -> String {
+    schema_note(t, i, project)
+}
+
 fn schema_note(t: &TableRef, i: &TableInfo, project: &str) -> String {
     let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
     let by = i.partition.as_ref().map_or(String::new(), |(c, _)| format!(" partitioned by {c}"));

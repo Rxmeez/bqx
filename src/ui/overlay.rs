@@ -509,6 +509,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         Overlay::WidgetStudio(s) => dashboard::draw_studio(b, area, app, &t, s),
         Overlay::DashFilter(df) => dashboard::draw_filter(b, area, app, &t, df),
+        Overlay::AiDash(st) => dashboard::draw_ai_dash(b, area, app, &t, st),
     };
     if app.overlay.is_none() {
         app.overlay = Some(o);
@@ -544,6 +545,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
         PickKind::Files => ("Saved SQL files", "Enter: open   Alt+Enter: new tab   Space q S saves the active query"),
         PickKind::Dashboards => ("Mini-dashboards", "Enter: open or create   Ctrl+D: delete dashboard file"),
+        PickKind::AiProviders => ("Connect AI provider", "Enter: switch provider (saved to config.toml)   Esc: close"),
         PickKind::Themes => ("Theme", ""),
     };
     let hist = p.kind == PickKind::History;

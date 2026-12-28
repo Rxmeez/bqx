@@ -244,6 +244,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(
             crate::app::overlay::Overlay::Help { .. }
                 | crate::app::overlay::Overlay::WidgetStudio(_)
+                | crate::app::overlay::Overlay::AiDash(_)
                 | crate::app::overlay::Overlay::ScriptJobs(_)
                 | crate::app::overlay::Overlay::Settings(_)
                 | crate::app::overlay::Overlay::Cell { .. }
@@ -556,9 +557,19 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let spend = util::cost(app.spend_today.max(0) as u64, app.cfg.usd_per_tib);
     let s = if app.spend_today > 0 { format!("today {} · {}", util::bytes(app.spend_today as u64), util::usd(spend)) } else { "today $0".into() };
     right = put_right(b, x, right, r.y, &s, t.s(t.dim)).saturating_sub(2);
-    if app.ai.ready {
-        let (m, c) = if app.ai.work.is_some() { (format!("{} AI", spin()), t.warn) } else { ("✦ AI".into(), if app.cfg.ai.enabled { t.accent2 } else { t.faint }) };
-        right = put_right(b, x, right, r.y, &m, t.s(c)).saturating_sub(2);
+    if app.cfg.ai.enabled {
+        let badge = app.ai.client.provider().badge();
+        let (m, c) = if app.ai.work.is_some() {
+            (format!("{} {badge}", spin()), t.warn)
+        } else if app.ai.ask_ready || app.ai.ready {
+            (format!("✦ {badge}"), t.accent2)
+        } else {
+            (format!("○ {badge}"), t.dim)
+        };
+        let aw = width(&m) as u16;
+        let ax = put_right(b, x, right, r.y, &m, t.s(c));
+        app.pointer.hits.push((Rect { x: ax, y: r.y, width: aw, height: 1 }, Hit::AiBadge));
+        right = ax.saturating_sub(2);
     }
     if let Some((a, z)) = app.exporting {
         right = put_right(b, x, right, r.y, &format!("{} exporting {}/{}", spin(), util::short_count(a), util::short_count(z)), t.s(t.warn)).saturating_sub(2);
@@ -675,6 +686,7 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::TutPrev => Some(("Previous walkthrough step".into(), "Alt+←".into())),
         Hit::TutNext => Some(("Next walkthrough step (or Finish)".into(), "Alt+→".into())),
         Hit::TutSkip => Some(("Dismiss walkthrough and turn it off in config.toml".into(), String::new())),
+        Hit::AiBadge => Some(("Switch AI provider (Claude, Codex, Gemini, Ollama, OpenAI)".into(), "Space a p".into())),
         Hit::GridHead(_) => Some(("Click to sort · Right-click for column menu · Drag edge to resize".into(), "s / S".into())),
         Hit::Project => Some(("Switch Google Cloud billing project".into(), "Ctrl+P".into())),
         Hit::Tab(_) => Some(("Click to switch · Middle-click to close · Right-click for tab menu".into(), "Ctrl+G".into())),

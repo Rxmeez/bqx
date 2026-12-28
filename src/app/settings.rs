@@ -117,8 +117,8 @@ impl App {
             if (&a.provider, &a.url, &a.api_key_env) != (&z.provider, &z.url, &z.api_key_env) {
                 self.ai.client = crate::ai::Ai::configured(&z.url, &z.provider, &z.api_key_env);
                 self.ai.models.clear();
-                if a.url != z.url {
-                    self.ai.confirmed_url = None;
+                if a.provider != z.provider || a.url != z.url {
+                    self.ai.confirmed_remote = None;
                 }
             }
             (self.ai.ready, self.ai.ask_ready) = (false, false);
@@ -186,7 +186,7 @@ impl App {
         }
     }
 
-    fn enter(&mut self, key: &str, v: &str) -> Option<String> {
+    pub(super) fn enter(&mut self, key: &str, v: &str) -> Option<String> {
         match self.set_setting(key, v) {
             Ok(kept) if kept || self.config_file.is_none() => None,
             Ok(_) => Some("In effect until you quit: the config file cannot be written".into()),

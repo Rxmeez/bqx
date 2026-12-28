@@ -1,22 +1,178 @@
-//! Models through Ollama (local default) or any OpenAI-compatible endpoint
-//! (llama.cpp server, LM Studio, vLLM, or opt-in remote APIs). Nothing ever
-//! leaves the machine unless the user explicitly points `ai.url` elsewhere.
+//! Unified AI backend supporting local Ollama, subscription CLIs (`claude`,
+//! `codex`, `gemini`), Anthropic Messages API, and OpenAI-compatible endpoints
+//! (OpenAI, LM Studio, llama.cpp, vLLM). Local Ollama is the zero-config
+//! default; hosted providers require an explicit session confirmation.
+use crate::bq::types::{Field, Ty};
+use crate::dashboard::{CardWidth, ChartCfg, DashFilter, WidgetKind};
 use crate::values::{self, Column};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Ollama,
+    ClaudeCli,
+    CodexCli,
+    GeminiCli,
+    Anthropic,
     OpenAi,
 }
 
+pub const ALL_PROVIDERS: [Provider; 6] = [
+    Provider::Ollama,
+    Provider::ClaudeCli,
+    Provider::CodexCli,
+    Provider::GeminiCli,
+    Provider::Anthropic,
+    Provider::OpenAi,
+];
+
 impl Provider {
     pub fn parse(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("openai") { Self::OpenAi } else { Self::Ollama }
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-cli" | "claude_cli" => Self::ClaudeCli,
+            "codex" | "codex-cli" | "codex_cli" => Self::CodexCli,
+            "gemini" | "gemini-cli" | "gemini_cli" => Self::GeminiCli,
+            "anthropic" => Self::Anthropic,
+            "openai" => Self::OpenAi,
+            _ => Self::Ollama,
+        }
     }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::ClaudeCli => "claude",
+            Self::CodexCli => "codex",
+            Self::GeminiCli => "gemini",
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama (local)",
+            Self::ClaudeCli => "Claude Code (subscription CLI)",
+            Self::CodexCli => "Codex (ChatGPT subscription CLI)",
+            Self::GeminiCli => "Gemini CLI (Google login)",
+            Self::Anthropic => "Anthropic API (API key)",
+            Self::OpenAi => "OpenAI-compatible (API / LM Studio)",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::ClaudeCli => "Claude",
+            Self::CodexCli => "Codex",
+            Self::GeminiCli => "Gemini",
+            Self::Anthropic => "Anthropic",
+            Self::OpenAi => "OpenAI",
+        }
+    }
+
+    pub fn cli_bin(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCli => Some("claude"),
+            Self::CodexCli => Some("codex"),
+            Self::GeminiCli => Some("gemini"),
+            _ => None,
+        }
+    }
+
+    pub fn is_local(self, url: &str) -> bool {
+        match self {
+            Self::Ollama | Self::OpenAi => is_local_url(url),
+            Self::ClaudeCli | Self::CodexCli | Self::GeminiCli | Self::Anthropic => false,
+        }
+    }
+
+    pub fn supports_ghost(self) -> bool {
+        matches!(self, Self::Ollama | Self::OpenAi)
+    }
+
+    pub fn default_ask_model(self) -> &'static str {
+        match self {
+            Self::Ollama => "qwen2.5-coder:7b",
+            Self::ClaudeCli => "sonnet",
+            Self::CodexCli => "default",
+            Self::GeminiCli => "default",
+            Self::Anthropic => "claude-sonnet-4-5",
+            Self::OpenAi => "gpt-4.1",
+        }
+    }
+
+    pub fn curated_models(self) -> &'static [&'static str] {
+        match self {
+            Self::Ollama => &["qwen2.5-coder:7b", "qwen2.5-coder:14b", "qwen2.5-coder:32b"],
+            Self::ClaudeCli => &["sonnet", "opus", "haiku"],
+            Self::CodexCli => &["default", "gpt-5.4", "gpt-5.3-codex", "o4-mini"],
+            Self::GeminiCli => &["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+            Self::Anthropic => &["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+            Self::OpenAi => &["gpt-4.1", "gpt-4o", "o4-mini"],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DetectedProvider {
+    pub provider: Provider,
+    pub available: bool,
+    pub detail: String,
+}
+
+/// Pure-Rust PATH lookup so detection runs in <1ms without spawning shells.
+pub fn which_bin(bin: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let p = dir.join(bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Probes which AI providers are ready on this machine (CLIs on PATH, API keys, local Ollama).
+pub async fn detect_providers(url: &str, api_key_env: &str) -> Vec<DetectedProvider> {
+    let ollama_models = Ai::configured(url, "ollama", "").models().await.ok();
+    let has_env = |name: &str| !name.is_empty() && std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    let has_anthropic = has_env(if api_key_env.is_empty() { "ANTHROPIC_API_KEY" } else { api_key_env }) || has_env("ANTHROPIC_API_KEY");
+    let has_openai = has_env(if api_key_env.is_empty() { "OPENAI_API_KEY" } else { api_key_env }) || has_env("OPENAI_API_KEY") || (!url.contains("11434") && !url.is_empty());
+
+    ALL_PROVIDERS
+        .into_iter()
+        .map(|provider| match provider {
+            Provider::Ollama => match &ollama_models {
+                Some(m) => DetectedProvider { provider, available: !m.is_empty(), detail: format!("local · {} model{}", m.len(), if m.len() == 1 { "" } else { "s" }) },
+                None => DetectedProvider { provider, available: false, detail: "not running on localhost:11434".into() },
+            },
+            Provider::ClaudeCli | Provider::CodexCli | Provider::GeminiCli => {
+                let bin = provider.cli_bin().unwrap_or("");
+                if which_bin(bin).is_some() {
+                    DetectedProvider { provider, available: true, detail: format!("{bin} CLI found · uses your login") }
+                } else {
+                    DetectedProvider { provider, available: false, detail: format!("{bin} CLI not installed") }
+                }
+            }
+            Provider::Anthropic => DetectedProvider {
+                provider,
+                available: has_anthropic,
+                detail: if has_anthropic { "ANTHROPIC_API_KEY ready".into() } else { "set ANTHROPIC_API_KEY".into() },
+            },
+            Provider::OpenAi => DetectedProvider {
+                provider,
+                available: has_openai,
+                detail: if has_openai { "API key or custom URL ready".into() } else { "set OPENAI_API_KEY or ai.url".into() },
+            },
+        })
+        .collect()
 }
 
 /// True when `url` targets loopback (`localhost`, `127.0.0.1`, `::1`).
@@ -57,18 +213,42 @@ impl Ai {
         self.provider
     }
 
-    fn auth(&self, rq: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if !self.api_key_env.is_empty()
-            && let Ok(key) = std::env::var(&self.api_key_env)
-            && !key.trim().is_empty()
+    fn resolve_key(&self, fallback_env: &str) -> Option<String> {
+        let name = if self.api_key_env.is_empty() { fallback_env } else { self.api_key_env.as_str() };
+        if !name.is_empty()
+            && let Ok(v) = std::env::var(name)
+            && !v.trim().is_empty()
         {
-            return rq.bearer_auth(key.trim());
+            return Some(v.trim().to_string());
+        }
+        None
+    }
+
+    fn auth(&self, rq: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let fallback = if self.url.contains("api.openai.com") { "OPENAI_API_KEY" } else { "" };
+        if let Some(key) = self.resolve_key(fallback) {
+            return rq.bearer_auth(key);
         }
         rq
     }
 
     fn openai_base(&self) -> String {
-        if self.url.ends_with("/v1") { self.url.clone() } else { format!("{}/v1", self.url) }
+        let base = if self.url.contains("localhost:11434") && self.resolve_key("OPENAI_API_KEY").is_some() {
+            "https://api.openai.com/v1"
+        } else {
+            self.url.as_str()
+        };
+        if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") }
+    }
+
+    fn anthropic_url(&self) -> String {
+        if self.url.is_empty() || self.url.contains("localhost:11434") || self.url.contains("127.0.0.1:11434") {
+            "https://api.anthropic.com/v1/messages".into()
+        } else if self.url.ends_with("/v1/messages") {
+            self.url.clone()
+        } else {
+            format!("{}/v1/messages", self.url.trim_end_matches("/v1"))
+        }
     }
 
     pub async fn models(&self) -> Result<Vec<String>> {
@@ -85,6 +265,19 @@ impl Ai {
                 }
                 let v: Value = resp.json().await?;
                 Ok(v["data"].as_array().map_or(vec![], |a| a.iter().filter_map(|m| m["id"].as_str().map(Into::into)).collect()))
+            }
+            Provider::Anthropic => {
+                if self.resolve_key("ANTHROPIC_API_KEY").is_none() {
+                    bail!("Set ANTHROPIC_API_KEY (or ai.api_key_env) to use Anthropic API");
+                }
+                Ok(self.provider.curated_models().iter().map(|s| (*s).to_string()).collect())
+            }
+            Provider::ClaudeCli | Provider::CodexCli | Provider::GeminiCli => {
+                let bin = self.provider.cli_bin().unwrap();
+                if which_bin(bin).is_none() {
+                    bail!("{bin} CLI not found on PATH");
+                }
+                Ok(self.provider.curated_models().iter().map(|s| (*s).to_string()).collect())
             }
         }
     }
@@ -131,6 +324,8 @@ impl Ai {
                 let txt = v["choices"][0]["text"].as_str().unwrap_or("");
                 Ok(clean(txt, prefix, suffix))
             }
+            // Subscription CLIs & Anthropic Messages API are for Ask / Dashboards, not 200ms FIM ghost text.
+            _ => Ok(String::new()),
         }
     }
 
@@ -164,8 +359,9 @@ impl Ai {
                 Ok(out)
             }
             Provider::OpenAi => {
+                let m = if model.is_empty() || model == "default" { self.provider.default_ask_model() } else { model };
                 let body = json!({
-                    "model": model,
+                    "model": m,
                     "stream": true,
                     "temperature": temperature,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -192,8 +388,199 @@ impl Ai {
                 }
                 Ok(out)
             }
+            Provider::Anthropic => {
+                let key = self.resolve_key("ANTHROPIC_API_KEY").context("Missing ANTHROPIC_API_KEY environment variable")?;
+                let m = if model.is_empty() || model == "default" { self.provider.default_ask_model() } else { model };
+                let body = json!({
+                    "model": m,
+                    "max_tokens": 4096,
+                    "stream": true,
+                    "temperature": temperature,
+                    "system": system,
+                    "messages": [{"role": "user", "content": user}],
+                });
+                let mut r = self
+                    .http
+                    .post(self.anthropic_url())
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(Duration::from_secs(180))
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !r.status().is_success() {
+                    let st = r.status();
+                    let txt = r.text().await.unwrap_or_default();
+                    let v: Value = serde_json::from_str(&txt).unwrap_or_default();
+                    let msg = v["error"]["message"].as_str().unwrap_or(&txt);
+                    bail!("Anthropic API ({st}): {}", msg.trim());
+                }
+                let (mut out, mut buf) = (String::new(), Vec::new());
+                while let Some(b) = r.chunk().await? {
+                    buf.extend_from_slice(&b);
+                    while let Some(i) = buf.iter().position(|&c| c == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=i).collect();
+                        if let Some(tok) = parse_anthropic_sse_line(&String::from_utf8_lossy(&line))? {
+                            out.push_str(&tok);
+                            on(&tok);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Provider::ClaudeCli => self.cli_chat(Provider::ClaudeCli, model, system, user, on).await,
+            Provider::CodexCli => self.cli_chat(Provider::CodexCli, model, system, user, on).await,
+            Provider::GeminiCli => self.cli_chat(Provider::GeminiCli, model, system, user, on).await,
         }
     }
+
+    async fn cli_chat(&self, kind: Provider, model: &str, system: &str, user: &str, mut on: impl FnMut(&str)) -> Result<String> {
+        let bin = kind.cli_bin().context("Not a CLI provider")?;
+        let use_model = (!model.is_empty() && model != "default" && !model.contains(':')).then(|| model.to_string());
+        let (args, stdin_payload): (Vec<String>, String) = match kind {
+            Provider::ClaudeCli => {
+                let mut a = vec![
+                    "-p".into(),
+                    "--output-format".into(),
+                    "stream-json".into(),
+                    "--verbose".into(),
+                    "--include-partial-messages".into(),
+                    "--no-session-persistence".into(),
+                    "--tools".into(),
+                    String::new(),
+                    "--system-prompt".into(),
+                    system.to_string(),
+                ];
+                if let Some(m) = use_model {
+                    a.push("--model".into());
+                    a.push(m);
+                }
+                (a, user.to_string())
+            }
+            Provider::CodexCli => {
+                let mut a = vec![
+                    "exec".into(),
+                    "--skip-git-repo-check".into(),
+                    "--ephemeral".into(),
+                    "--sandbox".into(),
+                    "read-only".into(),
+                    "--json".into(),
+                ];
+                if let Some(m) = use_model {
+                    a.push("--model".into());
+                    a.push(m);
+                }
+                a.push("-".into());
+                (a, format!("System instructions:\n{system}\n\n{user}"))
+            }
+            Provider::GeminiCli => {
+                let mut a = vec!["-p".into(), String::new(), "--output-format".into(), "stream-json".into()];
+                if let Some(m) = use_model {
+                    a.push("-m".into());
+                    a.push(m);
+                }
+                (a, format!("System instructions:\n{system}\n\n{user}"))
+            }
+            _ => unreachable!(),
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<CliChunk>>();
+        let bin_s = bin.to_string();
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut child = match StdCommand::new(&bin_s)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    _ = tx.send(Err(anyhow::anyhow!("Could not start `{bin_s}`: {e}")));
+                    return;
+                }
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                _ = stdin.write_all(stdin_payload.as_bytes());
+            }
+            let stderr = child.stderr.take();
+            let err_thread = std::thread::spawn(move || {
+                let mut s = String::new();
+                if let Some(mut e) = stderr {
+                    let _ = std::io::Read::read_to_string(&mut e, &mut s);
+                }
+                s
+            });
+            let mut streamed = false;
+            if let Some(stdout) = child.stdout.take() {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    let parsed = match kind {
+                        Provider::ClaudeCli => parse_claude_stream_line(&line, streamed),
+                        Provider::CodexCli => parse_codex_stream_line(&line),
+                        Provider::GeminiCli => parse_gemini_stream_line(&line),
+                        _ => Ok(None),
+                    };
+                    match parsed {
+                        Ok(Some(chunk)) => {
+                            if matches!(chunk, CliChunk::Delta(_)) {
+                                streamed = true;
+                            }
+                            if tx.send(Ok(chunk)).is_err() {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            _ = tx.send(Err(e));
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return;
+                        }
+                    }
+                }
+            }
+            let status = child.wait();
+            let stderr_txt = err_thread.join().unwrap_or_default();
+            if let Ok(st) = status
+                && !st.success()
+            {
+                let msg = stderr_txt.trim();
+                let msg = if msg.is_empty() { format!("`{bin_s}` exited with {st}") } else { format!("`{bin_s}` failed: {}", msg.lines().last().unwrap_or(msg)) };
+                _ = tx.send(Err(anyhow::anyhow!(msg)));
+            }
+        });
+
+        let mut out = String::new();
+        while let Some(item) = rx.recv().await {
+            match item? {
+                CliChunk::Delta(t) => {
+                    out.push_str(&t);
+                    on(&t);
+                }
+                CliChunk::Full(t) => {
+                    if out.is_empty() {
+                        on(&t);
+                        out = t;
+                    }
+                }
+            }
+        }
+        let _ = handle.await;
+        if out.trim().is_empty() {
+            bail!("`{bin}` returned an empty response (check that you are signed in)");
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliChunk {
+    Delta(String),
+    Full(String),
 }
 
 /// Parses one Server-Sent Event line from an OpenAI-compatible `/v1/chat/completions` stream.
@@ -209,6 +596,340 @@ pub fn parse_sse_line(line: &str) -> Result<Option<String>> {
         bail!("{e}");
     }
     Ok(v["choices"][0]["delta"]["content"].as_str().map(String::from))
+}
+
+/// Parses one SSE line from Anthropic's `/v1/messages` stream.
+pub fn parse_anthropic_sse_line(line: &str) -> Result<Option<String>> {
+    let line = line.trim();
+    let Some(data) = line.strip_prefix("data:") else { return Ok(None) };
+    let data = data.trim();
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let v: Value = serde_json::from_str(data).unwrap_or_default();
+    if v["type"].as_str() == Some("error") {
+        let msg = v["error"]["message"].as_str().unwrap_or("Anthropic stream error");
+        bail!("{msg}");
+    }
+    if v["type"].as_str() == Some("content_block_delta")
+        && let Some(t) = v["delta"]["text"].as_str()
+    {
+        return Ok(Some(t.to_string()));
+    }
+    Ok(None)
+}
+
+/// Parses one JSONL line from `claude -p --output-format stream-json --verbose --include-partial-messages`.
+pub fn parse_claude_stream_line(line: &str, already_streamed: bool) -> Result<Option<CliChunk>> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return Ok(None) };
+    match v["type"].as_str() {
+        Some("stream_event") => {
+            let ev = &v["event"];
+            if ev["type"].as_str() == Some("content_block_delta")
+                && let Some(t) = ev["delta"]["text"].as_str()
+                && !t.is_empty()
+            {
+                return Ok(Some(CliChunk::Delta(t.to_string())));
+            }
+        }
+        Some("assistant") if !already_streamed => {
+            if let Some(arr) = v["message"]["content"].as_array() {
+                let text: String = arr.iter().filter_map(|c| (c["type"].as_str() == Some("text")).then(|| c["text"].as_str()).flatten()).collect();
+                if !text.is_empty() {
+                    return Ok(Some(CliChunk::Full(text)));
+                }
+            }
+        }
+        Some("result") => {
+            if v["is_error"].as_bool() == Some(true) {
+                let msg = v["result"].as_str().unwrap_or("Claude CLI returned an error");
+                bail!("{msg}");
+            }
+            if !already_streamed
+                && let Some(t) = v["result"].as_str()
+                && !t.is_empty()
+            {
+                return Ok(Some(CliChunk::Full(t.to_string())));
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// Parses one JSONL line from `codex exec --json`.
+pub fn parse_codex_stream_line(line: &str) -> Result<Option<CliChunk>> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return Ok(None) };
+    match v["type"].as_str() {
+        Some("error") | Some("turn.failed") => {
+            let msg = v["message"].as_str().or_else(|| v["error"]["message"].as_str()).unwrap_or("Codex CLI failed");
+            bail!("{msg}");
+        }
+        Some("item.completed") => {
+            let item = &v["item"];
+            if matches!(item["type"].as_str(), Some("agent_message" | "message"))
+                && let Some(t) = item["text"].as_str()
+                && !t.is_empty()
+            {
+                return Ok(Some(CliChunk::Full(t.to_string())));
+            }
+        }
+        Some("agent_message_delta") | Some("response.output_text.delta") => {
+            if let Some(t) = v["delta"].as_str()
+                && !t.is_empty()
+            {
+                return Ok(Some(CliChunk::Delta(t.to_string())));
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// Parses one line from `gemini -p "" --output-format stream-json`.
+pub fn parse_gemini_stream_line(line: &str) -> Result<Option<CliChunk>> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return Ok(None) };
+    match v["type"].as_str() {
+        Some("error") => {
+            let msg = v["message"].as_str().or_else(|| v["error"]["message"].as_str()).unwrap_or("Gemini CLI failed");
+            bail!("{msg}");
+        }
+        Some("message") if v["role"].as_str() == Some("assistant") => {
+            if let Some(t) = v["content"].as_str()
+                && !t.is_empty()
+            {
+                return Ok(Some(if v["delta"].as_bool() == Some(true) { CliChunk::Delta(t.to_string()) } else { CliChunk::Full(t.to_string()) }));
+            }
+        }
+        Some("result") => {
+            if let Some(t) = v["response"].as_str()
+                && !t.is_empty()
+            {
+                return Ok(Some(CliChunk::Full(t.to_string())));
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+// ---- Phase 2: AI Mini-Dashboard Blueprint Contract ---------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Blueprint {
+    pub name: String,
+    #[serde(default = "default_range")]
+    pub date_range: String,
+    #[serde(default)]
+    pub filters: Vec<BlueprintFilter>,
+    #[serde(default)]
+    pub widgets: Vec<BlueprintWidget>,
+}
+
+fn default_range() -> String {
+    "14d".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlueprintFilter {
+    pub name: String,
+    #[serde(default = "default_filter_ty")]
+    pub ty: String,
+    #[serde(default)]
+    pub default: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+fn default_filter_ty() -> String {
+    "STRING".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlueprintWidget {
+    pub title: String,
+    #[serde(default = "default_widget_kind")]
+    pub kind: String,
+    #[serde(default = "default_width")]
+    pub width: String,
+    pub goal: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_widget_kind() -> String {
+    "line".into()
+}
+
+fn default_width() -> String {
+    "half".into()
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+impl BlueprintWidget {
+    pub fn kind_enum(&self) -> (WidgetKind, bool) {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "tile" | "kpi" | "metric" => (WidgetKind::Tile, false),
+            "bar" | "bars" | "barchart" => (WidgetKind::Chart, true),
+            "table" | "grid" | "list" => (WidgetKind::Table, false),
+            _ => (WidgetKind::Chart, false),
+        }
+    }
+
+    pub fn width_enum(&self) -> CardWidth {
+        if self.width.eq_ignore_ascii_case("full") { CardWidth::Full } else { CardWidth::Half }
+    }
+
+    pub fn cycle_kind(&mut self) {
+        self.kind = match self.kind.trim().to_ascii_lowercase().as_str() {
+            "tile" | "kpi" | "metric" => "line".into(),
+            "bar" | "bars" | "barchart" => "table".into(),
+            "table" | "grid" | "list" => "tile".into(),
+            _ => "bar".into(),
+        };
+    }
+
+    pub fn toggle_width(&mut self) {
+        self.width = if self.width.eq_ignore_ascii_case("full") { "half".into() } else { "full".into() };
+    }
+}
+
+pub const BLUEPRINT_SYSTEM: &str = "You design compact BigQuery monitoring mini-dashboards for bqx.
+Reply with ONE valid JSON object and nothing else (no markdown explanation).
+Schema:
+{
+  \"name\": \"Short dashboard title (2-5 words)\",
+  \"date_range\": \"7d\" | \"14d\" | \"30d\" | \"90d\",
+  \"filters\": [
+    {\"name\": \"param_name\", \"ty\": \"STRING\", \"default\": \"\", \"options\": [\"val1\", \"val2\"]}
+  ],
+  \"widgets\": [
+    {\"title\": \"Short card title\", \"kind\": \"tile\" | \"line\" | \"bar\" | \"table\", \"width\": \"half\" | \"full\", \"goal\": \"One concise sentence describing the exact BigQuery metric/breakdown using only the given tables & columns\"}
+  ]
+}
+Rules:
+- Plan 3 to 5 high-signal widgets: typically 1-2 headline KPI tiles (half width), 1-2 trend/breakdown charts (line or bar), and 1 detail table (full width).
+- Only include 0 to 2 shared filters that actually match real categorical columns in the given tables.
+- Every widget goal must be answerable solely from the given tables and columns.
+- Do NOT write SQL yet — only the JSON blueprint.";
+
+/// Extracts and validates a `Blueprint` JSON object from model output (tolerating fences/prose).
+pub fn parse_blueprint(raw: &str) -> Result<Blueprint> {
+    let stripped = match raw.split_once("```") {
+        Some((_, rest)) => {
+            let inner = rest.split_once("```").map_or(rest, |x| x.0);
+            inner.split_once('\n').filter(|(l, _)| l.trim().chars().all(char::is_alphanumeric)).map_or(inner, |x| x.1)
+        }
+        None => raw,
+    };
+    let start = stripped.find('{').context("AI reply did not contain a JSON blueprint")?;
+    let end = stripped.rfind('}').context("AI reply JSON blueprint was truncated")?;
+    let json_str = &stripped[start..=end];
+    let mut bp: Blueprint = serde_json::from_str(json_str).context("Could not parse dashboard blueprint JSON")?;
+    if bp.name.trim().is_empty() {
+        bp.name = "AI Mini Dashboard".into();
+    }
+    if !["7d", "14d", "30d", "90d", "today", "ytd"].contains(&bp.date_range.as_str()) {
+        bp.date_range = "14d".into();
+    }
+    bp.filters.retain(|f| !f.name.trim().is_empty());
+    bp.filters.truncate(3);
+    for f in &mut bp.filters {
+        f.name = f.name.trim().trim_start_matches('@').replace(' ', "_");
+        if f.ty.trim().is_empty() {
+            f.ty = "STRING".into();
+        }
+    }
+    bp.widgets.retain(|w| !w.title.trim().is_empty() && !w.goal.trim().is_empty());
+    bp.widgets.truncate(6);
+    for w in &mut bp.widgets {
+        w.enabled = true;
+    }
+    if bp.widgets.is_empty() {
+        bail!("Blueprint contained no widgets");
+    }
+    Ok(bp)
+}
+
+/// Builds the per-widget SQL prompt enforcing bqx's shared dashboard filter parameters.
+pub fn widget_sql_prompt(tables_notes: &str, value_notes: &str, date_range: &str, filters: &[DashFilter], w: &BlueprintWidget) -> String {
+    let kind_hint = match w.kind_enum() {
+        (WidgetKind::Tile, _) => "Output 1 row with 1-2 headline numeric columns (e.g. total value, optionally a comparison/secondary column).",
+        (WidgetKind::Chart, false) => "Output a time-series or ordered X column first (DATE/TIMESTAMP), a numeric metric column, and optionally 1 low-cardinality STRING series column. Order by the X column ascending.",
+        (WidgetKind::Chart, true) => "Output a category or date column first, then 1-2 numeric metric columns. Limit to top 12 categories if categorical.",
+        (WidgetKind::Table, _) => "Output a clean summary table (3-6 columns, LIMIT 50) ordered by the most important metric descending.",
+    };
+    let mut param_rules = format!(
+        "Shared dashboard parameters (always bound at runtime):\n- @start_date (DATE) and @end_date (DATE), currently covering {date_range}. Filter the main date/timestamp column using `DATE(col) BETWEEN @start_date AND @end_date` when a date/timestamp column exists."
+    );
+    for f in filters {
+        param_rules += &format!("\n- @{} ({}): optional filter. If you use it, handle empty string with `(@{} = '' OR col = @{})`.", f.name, f.ty, f.name, f.name);
+    }
+    format!(
+        "Tables:\n{tables_notes}{value_notes}\n{param_rules}\n\nWidget: {}\nLayout requirement: {kind_hint}\n{}Request: {}",
+        w.title,
+        recipes(&w.goal),
+        w.goal
+    )
+}
+
+/// Deterministically binds chart axes from BigQuery's free dry-run output fields.
+pub fn bind_widget_from_fields(fields: &[Field], kind_hint: (WidgetKind, bool)) -> (WidgetKind, Option<ChartCfg>) {
+    let (kind, bars) = kind_hint;
+    if kind != WidgetKind::Chart {
+        return (kind, None);
+    }
+    let x_idx = fields
+        .iter()
+        .position(|f| matches!(f.ty, Ty::Date | Ty::Timestamp | Ty::Datetime))
+        .or_else(|| fields.iter().position(|f| matches!(f.ty, Ty::String) && !f.repeated))
+        .unwrap_or(0);
+    let num_cols: Vec<usize> = fields.iter().enumerate().filter(|(i, f)| *i != x_idx && f.ty.numeric() && !f.repeated).map(|(i, _)| i).collect();
+    if num_cols.is_empty() {
+        return (WidgetKind::Table, None);
+    }
+    let split = fields
+        .iter()
+        .enumerate()
+        .find(|(i, f)| *i != x_idx && !num_cols.contains(i) && matches!(f.ty, Ty::String) && !f.repeated)
+        .map(|(_, f)| f.name.clone());
+    let x = fields.get(x_idx).map(|f| f.name.clone()).unwrap_or_default();
+    let y = if split.is_some() {
+        vec![fields[num_cols[0]].name.clone()]
+    } else {
+        num_cols.iter().take(3).map(|&i| fields[i].name.clone()).collect()
+    };
+    let grain = if fields.get(x_idx).is_some_and(|f| matches!(f.ty, Ty::Date | Ty::Timestamp | Ty::Datetime)) {
+        "day".into()
+    } else {
+        "auto".into()
+    };
+    (
+        WidgetKind::Chart,
+        Some(ChartCfg {
+            x,
+            y,
+            split,
+            agg: "sum".into(),
+            grain,
+            bars,
+        }),
+    )
 }
 
 /// Small models like to echo what is already there; drop those echoes.
@@ -577,5 +1298,66 @@ mod tests {
         assert_eq!(parse_sse_line("data: [DONE]").unwrap(), None);
         assert_eq!(parse_sse_line(": keep-alive").unwrap(), None);
         assert!(parse_sse_line("data: {\"error\":{\"message\":\"rate limit\"}}").is_err());
+    }
+
+    #[test]
+    fn cli_and_anthropic_stream_parsers() {
+        assert_eq!(
+            parse_anthropic_sse_line("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"SELECT 1\"}}").unwrap().as_deref(),
+            Some("SELECT 1")
+        );
+        assert!(parse_anthropic_sse_line("data: {\"type\":\"error\",\"error\":{\"message\":\"bad key\"}}").is_err());
+
+        assert_eq!(
+            parse_claude_stream_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}}", false).unwrap(),
+            Some(CliChunk::Delta("hi".into()))
+        );
+        assert_eq!(
+            parse_claude_stream_line("{\"type\":\"result\",\"is_error\":false,\"result\":\"full\"}", false).unwrap(),
+            Some(CliChunk::Full("full".into()))
+        );
+        assert_eq!(
+            parse_claude_stream_line("{\"type\":\"result\",\"is_error\":false,\"result\":\"full\"}", true).unwrap(),
+            None
+        );
+        assert!(parse_claude_stream_line("{\"type\":\"result\",\"is_error\":true,\"result\":\"unauth\"}", false).is_err());
+
+        assert_eq!(
+            parse_codex_stream_line("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"SELECT 2\"}}").unwrap(),
+            Some(CliChunk::Full("SELECT 2".into()))
+        );
+        assert!(parse_codex_stream_line("{\"type\":\"turn.failed\",\"error\":{\"message\":\"boom\"}}").is_err());
+
+        assert_eq!(
+            parse_gemini_stream_line("{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"SELECT 3\",\"delta\":true}").unwrap(),
+            Some(CliChunk::Delta("SELECT 3".into()))
+        );
+        assert!(!Provider::ClaudeCli.is_local("http://localhost:11434"));
+        assert!(Provider::Ollama.is_local("http://localhost:11434"));
+    }
+
+    #[test]
+    fn blueprint_parsing_and_deterministic_axis_binding() {
+        let raw = "Sure, here is your board:\n```json\n{\n  \"name\": \"Checkout Health\",\n  \"date_range\": \"14d\",\n  \"filters\": [{\"name\": \"@status\", \"ty\": \"STRING\", \"options\": [\"Complete\", \"Cancelled\"]}],\n  \"widgets\": [\n    {\"title\": \"Total Orders\", \"kind\": \"tile\", \"width\": \"half\", \"goal\": \"Count orders\"},\n    {\"title\": \"Daily Orders\", \"kind\": \"line\", \"width\": \"full\", \"goal\": \"Daily orders by status\"}\n  ]\n}\n```";
+        let bp = parse_blueprint(raw).unwrap();
+        assert_eq!(bp.name, "Checkout Health");
+        assert_eq!(bp.date_range, "14d");
+        assert_eq!(bp.filters[0].name, "status");
+        assert_eq!(bp.widgets.len(), 2);
+        assert!(bp.widgets[0].enabled);
+
+        let fields = vec![
+            Field::new("day", Ty::Date),
+            Field::new("status", Ty::String),
+            Field::new("orders", Ty::Int),
+            Field::new("revenue", Ty::Float),
+        ];
+        let (kind, cfg) = bind_widget_from_fields(&fields, bp.widgets[1].kind_enum());
+        assert_eq!(kind, WidgetKind::Chart);
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.x, "day");
+        assert_eq!(cfg.y, vec!["orders"]);
+        assert_eq!(cfg.split.as_deref(), Some("status"));
+        assert_eq!(cfg.grain, "day");
     }
 }
