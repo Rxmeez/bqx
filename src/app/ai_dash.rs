@@ -590,14 +590,15 @@ impl App {
                 (notes, vnotes, values, tables)
             };
 
+            let team_ctx = crate::context::prompt_block();
             let _ = tx.send(Msg::AiDashStep { id: gen_id, idx: usize::MAX, step: format!("Designing blueprint with {}…", ai_client.provider().badge()), bytes: None, err: None });
             let user_prompt = if let (Some(tweak), Some(bp)) = (revision, prev_bp) {
                 let prev_json = serde_json::to_string_pretty(&bp).unwrap_or_default();
-                format!("Tables:\n{tables_notes}{value_notes}\nOriginal problem: {request}\n\nCurrent blueprint:\n```json\n{prev_json}\n```\n\nUser revision request: {tweak}\nReply with the updated JSON blueprint only.")
+                format!("{team_ctx}Tables:\n{tables_notes}{value_notes}\nOriginal problem: {request}\n\nCurrent blueprint:\n```json\n{prev_json}\n```\n\nUser revision request: {tweak}\nReply with the updated JSON blueprint only.")
             } else if tables_notes.is_empty() {
-                format!("No project tables are cached yet; use `bigquery-public-data.thelook_ecommerce.orders` if no table is named.\n\nProblem to monitor: {request}\nReply with the JSON blueprint only.")
+                format!("{team_ctx}No project tables are cached yet; use `bigquery-public-data.thelook_ecommerce.orders` if no table is named.\n\nProblem to monitor: {request}\nReply with the JSON blueprint only.")
             } else {
-                format!("Tables:\n{tables_notes}{value_notes}\nProblem to monitor: {request}\nReply with the JSON blueprint only.")
+                format!("{team_ctx}Tables:\n{tables_notes}{value_notes}\nProblem to monitor: {request}\nReply with the JSON blueprint only.")
             };
 
             let res = async {

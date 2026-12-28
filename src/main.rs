@@ -4,7 +4,9 @@ mod app;
 mod bq;
 mod catalog;
 mod cli;
+mod cli_ops;
 mod config;
+mod context;
 mod dashboard;
 mod editor;
 mod export;
@@ -31,12 +33,20 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "bqx: a BigQuery terminal client & agent-first CLI
 
 Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
-       bqx query   -e \"SELECT ...\" [--max-usd=0.25] [--limit=100] [--profile] [--json]
-       bqx dry-run -e \"SELECT ...\" [--max-usd=0.25] [--json]
-       bqx schema  <project.dataset.table> [--sample=5] [--json]
+       bqx query   -e \"SELECT ...\" [--dest=p.d.t --replace|--append] [--no-cache] [--max-usd=0.25] [--limit=100] [--profile] [--json]
+       bqx dry-run -e \"SELECT ...\" [--audit] [--max-usd=0.25] [--json]
+       bqx diff    <a.sql|tableA> <b.sql|tableB> [--by=col1,col2] [--max-usd=0.50] [--fail-on-diff] [--sql-only] [--json]
+       bqx ls      [project | project.dataset] [--jobs [--all] [--status=running|failed]] [--json]
+       bqx head    <table> [-n 20] [--start-row=0] [--format=csv|tsv|jsonl|json] [--json]
+       bqx show    <table | dataset | --job <id>> [--ddl] [--json]
+       bqx schema  <table> [--sample=5] [--json]
        bqx search  <term> [--project=<id>] [--limit=20] [--json]
-       bqx profile <project.dataset.table> [--sample=500] [--json]
+       bqx profile <table> [--sample=500] [--json]
+       bqx spend   [--days=7] [--by=shape|user|table] [--all] [--json]
+       bqx load    <local.parquet|csv|tsv|jsonl> <table> [--replace|--append] [--skip-rows=1] [--json]
+       bqx cancel  <job_id> | wait <job_id>
        bqx dashboard validate <board.toml> [--json] | list [--json] | open <board.toml>
+       bqx context [init] [--json]
        bqx skill   [install [--target=claude|codex|agents|--dir=<path>]]
        bqx update  [--check|--source]
 
@@ -45,6 +55,10 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
       --format=<fmt>       headless output: csv (default), tsv, jsonl, json, parquet
   -o, --output=<path>      write headless output to a file
       --dry-run            print estimated bytes/cost and exit without running
+      --audit              flag unfiltered partitions, SELECT *, and scan risks on dry-run
+      --dest=<table>       materialize query output into a BigQuery table
+      --replace / --append destination write mode (default: create new / WRITE_EMPTY)
+      --no-cache           disable BigQuery's 24h query result cache
       --json               structured machine-readable JSON output
       --max-usd=<n>        hard cost limit in USD (blocks expensive runs)
       --limit=<n>          cap returned rows in headless mode
@@ -58,6 +72,7 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
   -h, --help               show this help
   -V, --version            show the version and the commit it was built from
 
+Both project.dataset.table and project:dataset.table syntax are supported.
 Credentials come from: gcloud auth application-default login
 Press F1 inside the app for keyboard shortcuts.";
 
@@ -65,6 +80,15 @@ enum SubCmd {
     None,
     Query,
     DryRun,
+    Diff { a: String, b: String },
+    Ls(Option<String>),
+    Head(String),
+    Show(String),
+    Cancel(String),
+    Wait(String),
+    Spend,
+    Load { file: std::path::PathBuf, dest: String },
+    Context { init: bool },
     Schema(String),
     Search(String),
     Profile(String),
@@ -82,6 +106,7 @@ struct Args {
     format: Option<cli::OutFormat>,
     output: Option<std::path::PathBuf>,
     dry_run: bool,
+    audit: bool,
     yes: bool,
     json: bool,
     profile: bool,
@@ -92,6 +117,20 @@ struct Args {
     location: Option<String>,
     params: Vec<bq::types::Param>,
     storage_api: bool,
+    dest: Option<String>,
+    write_disp: bq::client::WriteDisposition,
+    no_cache: bool,
+    by: Vec<String>,
+    sql_only: bool,
+    fail_on_diff: bool,
+    jobs: bool,
+    all_users: bool,
+    status: Option<String>,
+    start_row: u64,
+    is_job: bool,
+    ddl: bool,
+    days: u64,
+    skip_rows: Option<u32>,
 }
 
 fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
@@ -103,6 +142,7 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
         format: None,
         output: None,
         dry_run: false,
+        audit: false,
         yes: false,
         json: false,
         profile: false,
@@ -113,6 +153,20 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
         location: None,
         params: vec![],
         storage_api: false,
+        dest: None,
+        write_disp: bq::client::WriteDisposition::Empty,
+        no_cache: false,
+        by: vec![],
+        sql_only: false,
+        fail_on_diff: false,
+        jobs: false,
+        all_users: false,
+        status: None,
+        start_row: 0,
+        is_job: false,
+        ddl: false,
+        days: 7,
+        skip_rows: None,
     };
     let val = |flag: &str, v: Option<&str>| {
         v.map(str::trim)
@@ -139,6 +193,49 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
                 "dry-run" => {
                     a.cmd = SubCmd::DryRun;
                     a.dry_run = true;
+                    continue;
+                }
+                "diff" => {
+                    let left = it.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx diff <a.sql|tableA> <b.sql|tableB> [options]"))?;
+                    let right = it.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx diff <a.sql|tableA> <b.sql|tableB> [options]"))?;
+                    a.cmd = SubCmd::Diff { a: left, b: right };
+                    continue;
+                }
+                "ls" => {
+                    a.cmd = SubCmd::Ls(None);
+                    continue;
+                }
+                "head" => {
+                    let tbl = it.next().ok_or_else(|| anyhow::anyhow!("bqx head needs <table> (e.g. project.dataset.table)"))?;
+                    a.cmd = SubCmd::Head(tbl);
+                    continue;
+                }
+                "show" => {
+                    a.cmd = SubCmd::Show(String::new());
+                    continue;
+                }
+                "cancel" => {
+                    let j = it.next().ok_or_else(|| anyhow::anyhow!("bqx cancel needs <job_id>"))?;
+                    a.cmd = SubCmd::Cancel(j);
+                    continue;
+                }
+                "wait" => {
+                    let j = it.next().ok_or_else(|| anyhow::anyhow!("bqx wait needs <job_id>"))?;
+                    a.cmd = SubCmd::Wait(j);
+                    continue;
+                }
+                "spend" => {
+                    a.cmd = SubCmd::Spend;
+                    continue;
+                }
+                "load" => {
+                    let file = it.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx load <local.parquet|csv|jsonl> <table> [--replace|--append]"))?;
+                    let dest = it.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx load <local.parquet|csv|jsonl> <table> [--replace|--append]"))?;
+                    a.cmd = SubCmd::Load { file: file.into(), dest };
+                    continue;
+                }
+                "context" => {
+                    a.cmd = SubCmd::Context { init: false };
                     continue;
                 }
                 "schema" => {
@@ -218,16 +315,58 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             "-o" | "--output" => a.output = Some(val("--output", it.next().as_deref())?.into()),
             s if s.starts_with("--output=") || s.starts_with("-o=") => a.output = Some(val("--output", s.split_once('=').map(|x| x.1))?.into()),
             "--dry-run" => a.dry_run = true,
+            "--audit" => a.audit = true,
             "-y" | "--yes" => a.yes = true,
             "--json" => a.json = true,
             "--profile" => a.profile = true,
             "--storage-api" => a.storage_api = true,
+            "--no-cache" => a.no_cache = true,
+            "--replace" => a.write_disp = bq::client::WriteDisposition::Truncate,
+            "--append" => a.write_disp = bq::client::WriteDisposition::Append,
+            "--create" => a.write_disp = bq::client::WriteDisposition::Empty,
+            "--dest" => a.dest = Some(val("--dest", it.next().as_deref())?),
+            s if s.starts_with("--dest=") => a.dest = Some(val("--dest", s.split_once('=').map(|x| x.1))?),
+            "--by" => {
+                let raw = val("--by", it.next().as_deref())?;
+                a.by.extend(raw.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()));
+            }
+            s if s.starts_with("--by=") => {
+                let raw = val("--by", s.split_once('=').map(|x| x.1))?;
+                a.by.extend(raw.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()));
+            }
+            "--sql-only" => a.sql_only = true,
+            "--fail-on-diff" => a.fail_on_diff = true,
+            "-j" | "--jobs" => a.jobs = true,
+            "-a" | "--all" => a.all_users = true,
+            "--ddl" | "--view-sql" => a.ddl = true,
+            "--job" => {
+                a.is_job = true;
+                if let SubCmd::Show(ref mut t) = a.cmd
+                    && t.is_empty()
+                {
+                    *t = val("--job", it.next().as_deref())?;
+                }
+            }
+            s if s.starts_with("--job=") => {
+                a.is_job = true;
+                if let SubCmd::Show(ref mut t) = a.cmd {
+                    *t = val("--job", s.split_once('=').map(|x| x.1))?;
+                }
+            }
+            "--status" => a.status = Some(val("--status", it.next().as_deref())?),
+            s if s.starts_with("--status=") => a.status = Some(val("--status", s.split_once('=').map(|x| x.1))?),
+            "--start-row" => a.start_row = val("--start-row", it.next().as_deref())?.parse::<u64>().map_err(|_| anyhow::anyhow!("--start-row needs an integer"))?,
+            s if s.starts_with("--start-row=") => a.start_row = s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--start-row needs an integer"))?,
+            "--days" => a.days = val("--days", it.next().as_deref())?.parse::<u64>().map_err(|_| anyhow::anyhow!("--days needs an integer"))?,
+            s if s.starts_with("--days=") => a.days = s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--days needs an integer"))?,
+            "--skip-rows" => a.skip_rows = Some(val("--skip-rows", it.next().as_deref())?.parse::<u32>().map_err(|_| anyhow::anyhow!("--skip-rows needs an integer"))?),
+            s if s.starts_with("--skip-rows=") => a.skip_rows = Some(s.split_once('=').map_or("", |x| x.1).parse::<u32>().map_err(|_| anyhow::anyhow!("--skip-rows needs an integer"))?),
+            "-n" | "--limit" => a.limit = Some(val("--limit", it.next().as_deref())?.parse::<u64>().map_err(|_| anyhow::anyhow!("--limit needs an integer"))?),
+            s if s.starts_with("--limit=") || s.starts_with("-n=") => a.limit = Some(s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--limit needs an integer"))?),
             "--max-gb" => a.max_gb = Some(val("--max-gb", it.next().as_deref())?.parse::<f64>().map_err(|_| anyhow::anyhow!("--max-gb needs a number"))?),
             s if s.starts_with("--max-gb=") => a.max_gb = Some(s.split_once('=').map_or("", |x| x.1).parse::<f64>().map_err(|_| anyhow::anyhow!("--max-gb needs a number"))?),
             "--max-usd" => a.max_usd = Some(val("--max-usd", it.next().as_deref())?.parse::<f64>().map_err(|_| anyhow::anyhow!("--max-usd needs a number"))?),
             s if s.starts_with("--max-usd=") => a.max_usd = Some(s.split_once('=').map_or("", |x| x.1).parse::<f64>().map_err(|_| anyhow::anyhow!("--max-usd needs a number"))?),
-            "--limit" => a.limit = Some(val("--limit", it.next().as_deref())?.parse::<u64>().map_err(|_| anyhow::anyhow!("--limit needs an integer"))?),
-            s if s.starts_with("--limit=") => a.limit = Some(s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--limit needs an integer"))?),
             "--sample" => a.sample = Some(val("--sample", it.next().as_deref())?.parse::<u64>().map_err(|_| anyhow::anyhow!("--sample needs an integer"))?),
             s if s.starts_with("--sample=") => a.sample = Some(s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--sample needs an integer"))?),
             "--location" => a.location = Some(val("--location", it.next().as_deref())?),
@@ -235,7 +374,12 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             "--param" => a.params.push(cli::parse_param(&val("--param", it.next().as_deref())?)?),
             s if s.starts_with("--param=") => a.params.push(cli::parse_param(s.split_once('=').map_or("", |x| x.1))?),
             s if s.starts_with('-') => anyhow::bail!("Unknown option {s}\n\n{USAGE}"),
-            s => a.file = Some(s.into()),
+            s => match &mut a.cmd {
+                SubCmd::Ls(slot) if slot.is_none() => *slot = Some(s.to_string()),
+                SubCmd::Show(slot) if slot.is_empty() => *slot = s.to_string(),
+                SubCmd::Context { init } if s == "init" => *init = true,
+                _ => a.file = Some(s.into()),
+            },
         }
     }
     Ok(Some(a))
@@ -247,6 +391,54 @@ fn main() -> Result<()> {
 
     match args.cmd {
         SubCmd::Skill { install, target, dir } => return cli::run_skill(install, target.as_deref(), dir.as_deref()),
+        SubCmd::Context { init } => return cli_ops::run_context(init, args.json),
+        SubCmd::Diff { a, b } => {
+            return cli_ops::run_diff(
+                &cfg,
+                cli_ops::DiffOpts {
+                    a,
+                    b,
+                    by: args.by,
+                    project: args.project,
+                    location: args.location,
+                    max_usd: args.max_usd,
+                    limit: args.limit.unwrap_or(100),
+                    sql_only: args.sql_only,
+                    fail_on_diff: args.fail_on_diff,
+                    yes: args.yes,
+                    json: args.json,
+                },
+            );
+        }
+        SubCmd::Ls(target) => {
+            return cli_ops::run_ls(
+                &cfg,
+                target.as_deref(),
+                args.jobs,
+                args.all_users,
+                args.status.as_deref(),
+                args.project,
+                args.limit.unwrap_or(100) as usize,
+                args.json,
+            );
+        }
+        SubCmd::Head(tbl) => {
+            let fmt = args.format.unwrap_or(if args.json { cli::OutFormat::Json } else { cli::OutFormat::Csv });
+            return cli_ops::run_head(&cfg, &tbl, args.project, args.limit.unwrap_or(20), args.start_row, fmt, args.json);
+        }
+        SubCmd::Show(target) => {
+            anyhow::ensure!(!target.is_empty(), "Usage: bqx show <table | dataset | --job <job_id>> [--ddl] [--json]");
+            return cli_ops::run_show(&cfg, &target, args.is_job, args.ddl, args.project, args.location, args.json);
+        }
+        SubCmd::Cancel(j) => return cli_ops::run_cancel(&cfg, &j, args.project, args.location, args.json),
+        SubCmd::Wait(j) => return cli_ops::run_wait(&cfg, &j, args.project, args.location, args.json),
+        SubCmd::Spend => {
+            let by = args.by.first().map_or("shape", String::as_str);
+            return cli_ops::run_spend(&cfg, args.project, args.days, by, args.all_users, args.limit.unwrap_or(20) as usize, args.json);
+        }
+        SubCmd::Load { file, dest } => {
+            return cli_ops::run_load(&cfg, &file, &dest, args.project, args.location, args.write_disp, args.skip_rows, args.json);
+        }
         SubCmd::Schema(tbl) => return cli::run_schema(&cfg, &tbl, args.project, args.sample.unwrap_or(5), args.json),
         SubCmd::Search(term) => return cli::run_search(&cfg, &term, args.project, args.limit.unwrap_or(20) as usize, args.json),
         SubCmd::Profile(tbl) => return cli::run_profile(&cfg, &tbl, args.project, args.sample.unwrap_or(500), args.json),
@@ -255,7 +447,7 @@ fn main() -> Result<()> {
         SubCmd::DashOpen(_) | SubCmd::Query | SubCmd::DryRun | SubCmd::None => {}
     }
 
-    // Headless CLI / pipe mode: `query`, `dry-run`, `-e`, `--dry-run`, `--format`, `--output`, `--json`, `--profile`, or piped stdin.
+    // Headless CLI / pipe mode: `query`, `dry-run`, `-e`, `--dry-run`, `--format`, `--output`, `--json`, `--profile`, `--dest`, or piped stdin.
     let open_dash = match &args.cmd {
         SubCmd::DashOpen(p) => Some(p.clone()),
         _ => args.file.as_ref().filter(|f| f.extension().is_some_and(|e| e == "toml")).cloned(),
@@ -265,6 +457,7 @@ fn main() -> Result<()> {
         && (matches!(args.cmd, SubCmd::Query | SubCmd::DryRun)
             || args.exec.is_some()
             || args.dry_run
+            || args.dest.is_some()
             || args.format.is_some()
             || args.output.is_some()
             || args.json
@@ -298,6 +491,7 @@ fn main() -> Result<()> {
                 format,
                 output: args.output,
                 dry_run: args.dry_run,
+                audit: args.audit,
                 yes: args.yes,
                 max_gb: args.max_gb,
                 max_usd: args.max_usd,
@@ -306,6 +500,9 @@ fn main() -> Result<()> {
                 json: args.json,
                 params: args.params,
                 storage_api: args.storage_api,
+                dest: args.dest,
+                write_disp: args.write_disp,
+                no_cache: args.no_cache,
             },
         );
     }

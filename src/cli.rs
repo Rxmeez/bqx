@@ -57,6 +57,7 @@ pub struct ExecOpts {
     pub format: OutFormat,
     pub output: Option<PathBuf>,
     pub dry_run: bool,
+    pub audit: bool,
     pub yes: bool,
     pub max_gb: Option<f64>,
     pub max_usd: Option<f64>,
@@ -65,6 +66,9 @@ pub struct ExecOpts {
     pub json: bool,
     pub params: Vec<Param>,
     pub storage_api: bool,
+    pub dest: Option<String>,
+    pub write_disp: crate::bq::client::WriteDisposition,
+    pub no_cache: bool,
 }
 
 /// Parses `name=value` or `name:TYPE=value` into a named BigQuery `Param`.
@@ -92,7 +96,7 @@ fn infer_ty(v: &str) -> Ty {
     }
 }
 
-fn resolve_project(explicit: Option<String>, cfg: &Config) -> Result<String> {
+pub(crate) fn resolve_project(explicit: Option<String>, cfg: &Config) -> Result<String> {
     explicit
         .or_else(|| cfg.project.clone())
         .or_else(crate::bq::auth::gcloud_project)
@@ -100,9 +104,18 @@ fn resolve_project(explicit: Option<String>, cfg: &Config) -> Result<String> {
         .context("No Google Cloud project set. Pass --project=<id> or configure gcloud")
 }
 
-/// Parses `project.dataset.table` or `dataset.table` (using fallback `project`).
+/// Parses `project.dataset.table`, legacy `project:dataset.table`, or `dataset.table`
+/// (using fallback `project`).
 pub fn parse_table_ref(raw: &str, fallback_project: Option<&str>) -> Result<TableRef> {
     let clean = raw.trim().trim_matches('`');
+    if let Some((proj, rest)) = clean.rsplit_once(':')
+        && let Some((ds, tbl)) = rest.split_once('.')
+        && !proj.is_empty()
+        && !ds.is_empty()
+        && !tbl.is_empty()
+    {
+        return Ok(TableRef::new(proj, ds, tbl));
+    }
     let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
     match parts.as_slice() {
         [p, d, t] => Ok(TableRef::new(p, d, t)),
@@ -110,7 +123,7 @@ pub fn parse_table_ref(raw: &str, fallback_project: Option<&str>) -> Result<Tabl
             let p = fallback_project.filter(|p| !p.is_empty()).context("Table needs a project (use project.dataset.table or --project=<id>)")?;
             Ok(TableRef::new(p, d, t))
         }
-        _ => bail!("Expected project.dataset.table (or dataset.table with --project), got: {raw}"),
+        _ => bail!("Expected project.dataset.table (or project:dataset.table / dataset.table with --project), got: {raw}"),
     }
 }
 
@@ -252,6 +265,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
             location: exec.location.or_else(|| cfg.location.clone()),
             max_bytes: (max_gb > 0.0).then_some((max_gb * (1u64 << 30) as f64) as u64),
             slice: false,
+            no_cache: exec.no_cache,
         };
         let dry = match bq.dry_run(&project, &exec.sql, &opts).await {
             Ok(d) => d,
@@ -266,8 +280,13 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
         let guard_ok = !dry.unknown && cost <= max_usd;
 
         if exec.dry_run {
+            let findings = if exec.audit {
+                crate::cli_ops::audit_query(&exec.sql, &dry, &bq, cfg.usd_per_tib, max_usd).await
+            } else {
+                vec![]
+            };
             if exec.json || exec.format == OutFormat::Json {
-                let payload = json!({
+                let mut payload = json!({
                     "ok": true,
                     "statement_type": dry.statement,
                     "bytes": dry.bytes,
@@ -281,6 +300,9 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     "schema": dry.fields.iter().map(field_json).collect::<Vec<_>>(),
                     "parameters": dry.params.iter().map(|(n, ty)| json!({"name": n, "type": ty.sql()})).collect::<Vec<_>>(),
                 });
+                if exec.audit {
+                    payload["audit"] = serde_json::to_value(&findings)?;
+                }
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 let price = if dry.unknown { "$ ? (unknown)".into() } else { util::usd(cost) };
@@ -295,6 +317,17 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 if !dry.fields.is_empty() {
                     let cs: Vec<String> = dry.fields.iter().map(|f| format!("{}:{}", f.name, f.type_label())).collect();
                     println!("schema:    {}", cs.join(", "));
+                }
+                if exec.audit {
+                    if findings.is_empty() {
+                        println!("audit:     ✓ no cost or partition issues found");
+                    } else {
+                        println!("\nAUDIT FINDINGS ({}):", findings.len());
+                        for f in &findings {
+                            println!("  [{}] {}: {}", f.severity.to_uppercase(), f.code, f.message);
+                            println!("         → {}", f.suggestion);
+                        }
+                    }
                 }
             }
             return Ok(());
@@ -328,6 +361,44 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 bail!("Blocked by cost guard");
             }
             bail!("{reason}");
+        }
+
+        // Materialize directly to destination BigQuery table when `--dest` is set.
+        if let Some(dest_raw) = exec.dest {
+            let dest = parse_table_ref(&dest_raw, Some(&project))?;
+            let job = match bq.materialize(&project, &exec.sql, &dest, exec.write_disp, &opts).await {
+                Ok(j) => j,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let sugg = error_suggestions(&msg, &exec.sql, &project, &bq).await;
+                    return Err(emit_sql_error(&msg, &sugg, exec.json || exec.format == OutFormat::Json));
+                }
+            };
+            let billed = job.billed.max(0) as u64;
+            let actual_usd = util::cost(billed, cfg.usd_per_tib);
+            if exec.json || exec.format == OutFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "job_id": job.id.id,
+                        "destination": dest.full(),
+                        "write_disposition": exec.write_disp.api(),
+                        "bytes_billed": billed,
+                        "estimated_usd": (actual_usd * 1_000_000.0).round() / 1_000_000.0,
+                        "cache_hit": job.cache_hit,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Saved query result → {} [{}] ({} · ~{})",
+                    dest.full(),
+                    exec.write_disp.label(),
+                    util::bytes(billed),
+                    util::usd(actual_usd)
+                );
+            }
+            return Ok(());
         }
 
         let page_size = exec.limit.map_or(20_000, |l| l.clamp(1, 20_000));
@@ -785,7 +856,7 @@ pub fn run_dashboard_validate(cfg: &Config, path: &Path, project: Option<String>
                     errors.push("Widget SQL is empty".into());
                 } else {
                     let params = dashboard::bind_params(&w.sql, &range, &filters, today);
-                    let opts = RunOpts { params, location: loc, max_bytes: None, slice: false };
+                    let opts = RunOpts { params, location: loc, max_bytes: None, slice: false, no_cache: false };
                     match bq.dry_run(&proj, &w.sql, &opts).await {
                         Ok(dry) => {
                             bytes = dry.bytes;
@@ -912,35 +983,51 @@ description: Safe, cost-guarded BigQuery exploration, profiling, querying, and d
 
 Always prefer `bqx` over the legacy Python `bq` CLI: `bqx` enforces cost guards, returns structured `--json`, reads free samples without scanning billable bytes, and validates dashboards before opening.
 
-## 1. Discover tables & columns ($0)
+## 1. Discover tables, context & columns ($0)
 ```bash
+# Read team/repo semantic definitions (.bqx/context.md) first if present
+bqx context --json
+
+# Live list of projects, datasets, tables, or recent jobs
+bqx ls --json
+bqx ls project.dataset --json
+bqx ls --jobs --status failed --json
+
 # Search cached datasets, tables, and column names
 bqx search "orders" --json
 
 # Inspect full schema, partition/cluster keys, and 5 free sample rows ($0 scan)
 bqx schema project.dataset.table --sample 5 --json
+bqx show project.dataset.table --ddl        # print view SQL
+bqx show --job <job_id> --json              # inspect job stages, slot_ms, SQL
+bqx head project.dataset.table -n 20 --json # zero-cost preview rows
 
 # Profile column nulls, distinct counts, min/max, and top enum values ($0 scan)
 bqx profile project.dataset.table --sample 500 --json
 ```
 
-## 2. Dry-run before running ($0)
+## 2. Dry-run & audit before running ($0)
 ```bash
-bqx dry-run -e "SELECT status, COUNT(*) AS n FROM \`project.dataset.table\` WHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) GROUP BY 1" --max-usd 0.25 --json
+bqx dry-run -e "SELECT status, COUNT(*) AS n FROM \`project.dataset.table\` WHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) GROUP BY 1" --audit --max-usd 0.25 --json
 ```
-- Check `cost_guard_ok`, `bytes`, `estimated_usd`, and `schema`.
+- Check `cost_guard_ok`, `audit` findings (unfiltered partitions, `SELECT *`), `bytes`, `estimated_usd`, and `schema`.
 - On typo errors, `bqx` includes `suggestions` ("Did you mean ...") from the referenced table schemas.
 
-## 3. Execute cost-guarded queries
+## 3. Execute cost-guarded queries, diffs, spend & loads
 ```bash
 bqx query -e "SELECT ..." --max-usd 0.25 --limit 100 --json
-# Include column statistics over the result:
-bqx query -e "SELECT ..." --max-usd 0.25 --limit 500 --profile --json
-# Stream CSV/JSONL/Parquet to a file:
-bqx query -e "SELECT ..." --max-usd 0.50 --format parquet -o out.parquet
+# Benchmark without BigQuery cache or materialize to a table:
+bqx query -e "SELECT ..." --no-cache --dest project.dataset.out --replace --max-usd 0.50 --json
+# Dimension-matched SQL / table regression diffing (great for verifying refactors!):
+bqx diff old.sql new.sql --by day,status --max-usd 0.50 --fail-on-diff --json
+# FinOps spend grouped by normalized query shape, user, or table:
+bqx spend --days 7 --by shape --json
+# Load local Parquet/CSV/TSV/JSONL into BigQuery:
+bqx load data.parquet project.dataset.staging --replace --json
 ```
 - Always set `--max-usd` (e.g. `0.25`) so an accidental full-table scan is blocked before execution.
 - Use `--param name=value` or `--param day:DATE=2026-01-01` for parameterized SQL.
+- Both `project.dataset.table` and legacy `project:dataset.table` syntax are accepted everywhere.
 
 ## 4. Author & validate mini-dashboards
 Dashboards live in `~/.config/bqx/dashboards/*.toml`:
@@ -1103,6 +1190,10 @@ mod tests {
 
         let tr = parse_table_ref("`my-proj.shop.orders`", None).unwrap();
         assert_eq!(tr.full(), "my-proj.shop.orders");
+        let tr_colon = parse_table_ref("my-proj:shop.orders", None).unwrap();
+        assert_eq!(tr_colon.full(), "my-proj.shop.orders");
+        let tr_legacy = parse_table_ref("google.com:my-proj:shop.orders", None).unwrap();
+        assert_eq!(tr_legacy.full(), "google.com:my-proj.shop.orders");
         let tr2 = parse_table_ref("shop.orders", Some("my-proj")).unwrap();
         assert_eq!(tr2.full(), "my-proj.shop.orders");
         assert!(parse_table_ref("shop.orders", None).is_err());

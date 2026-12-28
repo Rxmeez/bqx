@@ -1,0 +1,993 @@
+//! High-leverage BigQuery CLI workflows that go beyond legacy `bq`:
+//! - `bqx diff`: dimension-matched server-side SQL/table regression diffing (reusing `grid::join`)
+//! - `bqx dry-run --audit`: automated cost/partition/`SELECT *` audit
+//! - `bqx spend`: FinOps spend attribution grouped by normalized SQL shape, user, or table
+//! - `bqx load`: smart local Parquet/CSV/TSV/JSONL upload into BigQuery
+//! - `bqx ls` / `bqx head` / `bqx show` / `bqx cancel` / `bqx wait`: thin wrappers over existing `Client` endpoints
+//! - `bqx context [init]`: inspect or scaffold `.bqx/context.md` semantic memory
+use crate::bq::client::{Client, RunOpts, Source, WriteDisposition};
+use crate::bq::types::{DryRun, Job, JobId, TableInfo, TableRef};
+use crate::cli::{OutFormat, parse_table_ref, resolve_project, write_stream_rows};
+use crate::config::{self, Config};
+use crate::grid::join::{self, Role};
+use crate::sql::{Kind, diag, lex};
+use crate::store::Store;
+use crate::util;
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+
+// ---- Query Cost / Partition Audit (`bqx dry-run --audit`) --------------
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AuditFinding {
+    pub severity: &'static str, // "warn" | "info"
+    pub code: &'static str,
+    pub message: String,
+    pub suggestion: String,
+}
+
+/// Pure static + metadata audit of a dry-run query for CI and AI agents.
+pub fn audit_findings(
+    sql: &str,
+    dry: &DryRun,
+    infos: &HashMap<String, TableInfo>,
+    usd_per_tib: f64,
+    max_usd: f64,
+) -> Vec<AuditFinding> {
+    let mut out = vec![];
+    let sql_lo = sql.to_ascii_lowercase();
+    let after_where = sql_lo.split_once("where").map_or("", |x| x.1);
+    let cost = util::cost(dry.bytes, usd_per_tib);
+
+    // 1. Unfiltered partition column on referenced tables.
+    if dry.statement == "SELECT" {
+        for tr in &dry.tables {
+            if let Some(info) = infos.get(&tr.full())
+                && let Some((col, grain)) = &info.partition
+                && info.bytes > 0
+                && !after_where.contains(&col.to_ascii_lowercase())
+            {
+                let ty = info
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(col))
+                    .map_or(crate::bq::types::Ty::Date, |f| f.ty);
+                out.push(AuditFinding {
+                    severity: "warn",
+                    code: "unfiltered_partition",
+                    message: format!("{} is partitioned by {col} ({grain}) without a WHERE filter", tr.full()),
+                    suggestion: format!("Add: {}", diag::partition_predicate(col, ty)),
+                });
+            }
+        }
+    }
+
+    // 2. SELECT * on wide/large scans.
+    let toks = lex(sql);
+    let code: Vec<&crate::sql::Token> = toks.iter().filter(|t| t.kind != Kind::Comment).collect();
+    let has_select_star = code.windows(2).any(|w| {
+        w[0].kind == Kind::Keyword
+            && w[0].text(sql).eq_ignore_ascii_case("SELECT")
+            && w[1].text(sql) == "*"
+    });
+    if has_select_star && dry.bytes > (100 << 20) && dry.fields.len() > 5 {
+        out.push(AuditFinding {
+            severity: "warn",
+            code: "select_star",
+            message: format!(
+                "SELECT * reads all {} columns ({}) — BigQuery is columnar and bills per referenced column",
+                dry.fields.len(),
+                util::bytes(dry.bytes)
+            ),
+            suggestion: "Project only the columns you need instead of SELECT *".into(),
+        });
+    }
+
+    // 3. Large un-aggregated scan without LIMIT.
+    let has_group = code.iter().any(|t| t.kind == Kind::Keyword && t.text(sql).eq_ignore_ascii_case("GROUP"));
+    let has_limit = code.iter().any(|t| t.kind == Kind::Keyword && t.text(sql).eq_ignore_ascii_case("LIMIT"));
+    if dry.statement == "SELECT" && dry.bytes > (1 << 30) && !has_group && !has_limit {
+        out.push(AuditFinding {
+            severity: "info",
+            code: "large_unbounded_scan",
+            message: format!("Un-aggregated scan of {} without LIMIT", util::bytes(dry.bytes)),
+            suggestion: "Add a partition filter or aggregate/limit if exploring interactively".into(),
+        });
+    }
+
+    // 4. Cost above threshold or unknown cost.
+    if dry.unknown {
+        out.push(AuditFinding {
+            severity: "warn",
+            code: "unknown_cost",
+            message: "BigQuery cannot determine exact scan bytes ahead of time (script or dynamic SQL)".into(),
+            suggestion: "Ensure max_gb_billed is configured before running".into(),
+        });
+    } else if cost > max_usd {
+        out.push(AuditFinding {
+            severity: "warn",
+            code: "over_cost_limit",
+            message: format!("Estimated cost {} exceeds limit {}", util::usd(cost), util::usd(max_usd)),
+            suggestion: "Filter partition columns, prune selected columns, or raise --max-usd".into(),
+        });
+    }
+
+    out
+}
+
+/// Fetches table metadata (SQLite cache first, live BigQuery fallback) and audits `dry`.
+pub async fn audit_query(
+    sql: &str,
+    dry: &DryRun,
+    bq: &Client,
+    usd_per_tib: f64,
+    max_usd: f64,
+) -> Vec<AuditFinding> {
+    let store = Store::open(&config::data_dir()).ok();
+    let mut infos = HashMap::new();
+    for tr in dry.tables.iter().take(6) {
+        if let Some(info) = store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
+            infos.insert(tr.full(), info);
+        } else if let Ok(info) = bq.table(tr).await {
+            infos.insert(tr.full(), info);
+        }
+    }
+    audit_findings(sql, dry, &infos, usd_per_tib, max_usd)
+}
+
+// ---- `bqx diff` (Server-Side SQL/Table Regression Diffing) -------------
+
+pub struct DiffOpts {
+    pub a: String,
+    pub b: String,
+    pub by: Vec<String>,
+    pub project: Option<String>,
+    pub location: Option<String>,
+    pub max_usd: Option<f64>,
+    pub limit: u64,
+    pub sql_only: bool,
+    pub fail_on_diff: bool,
+    pub yes: bool,
+    pub json: bool,
+}
+
+/// Resolves a `bqx diff` operand: `.sql` file path -> file SQL, raw SELECT/WITH -> SQL,
+/// or BigQuery table reference (`proj.ds.tbl` / `proj:ds.tbl`) -> `SELECT * FROM \`...\``.
+pub fn resolve_diff_operand(raw: &str, fallback_project: Option<&str>) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    let p = Path::new(trimmed);
+    if p.is_file() {
+        let sql = std::fs::read_to_string(p).with_context(|| format!("Could not read {}", p.display()))?;
+        let cleaned = sql.trim().trim_end_matches(';').to_string();
+        anyhow::ensure!(!cleaned.is_empty(), "SQL file is empty: {}", p.display());
+        return Ok((p.display().to_string(), cleaned));
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if up.starts_with("SELECT ") || up.starts_with("SELECT\n") || up.starts_with("WITH ") || up.starts_with("WITH\n") || trimmed.starts_with('(') {
+        return Ok((util::one_line(trimmed, 42), trimmed.trim_end_matches(';').to_string()));
+    }
+    let tr = parse_table_ref(trimmed, fallback_project)?;
+    let full = tr.full();
+    Ok((full.clone(), format!("SELECT * FROM `{full}`")))
+}
+
+/// Applies explicit `--by col1,col2` key overrides to `join::Shared` columns.
+pub fn apply_by_keys(cols: &mut [join::Shared], by: &[String]) -> Result<()> {
+    if by.is_empty() {
+        return Ok(());
+    }
+    let want: Vec<String> = by.iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+    for w in &want {
+        if !cols.iter().any(|c| c.b.name.eq_ignore_ascii_case(w)) {
+            let avail: Vec<&str> = cols.iter().map(|c| c.b.name.as_str()).collect();
+            bail!("--by column '{w}' not found in both queries (shared columns: {})", avail.join(", "));
+        }
+    }
+    for c in cols.iter_mut() {
+        if want.iter().any(|w| c.b.name.eq_ignore_ascii_case(w)) {
+            c.role = Role::Match;
+        } else if c.role == Role::Match {
+            c.role = Role::Compare;
+        }
+    }
+    Ok(())
+}
+
+pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
+    let project = resolve_project(d.project, cfg)?;
+    let (name_a, sql_a) = resolve_diff_operand(&d.a, Some(&project))?;
+    let (name_b, sql_b) = resolve_diff_operand(&d.b, Some(&project))?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let opts = RunOpts {
+            params: vec![],
+            location: d.location.or_else(|| cfg.location.clone()),
+            max_bytes: (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64),
+            slice: false,
+            no_cache: false,
+        };
+        // Step 1: Parallel free $0 dry-runs to read schemas of both sides.
+        let (dry_a, dry_b) = tokio::try_join!(
+            bq.dry_run(&project, &sql_a, &opts),
+            bq.dry_run(&project, &sql_b, &opts)
+        )?;
+        let (mut shared, notes) = join::columns(&dry_a.fields, &dry_b.fields);
+        anyhow::ensure!(!shared.is_empty(), "No shared named columns between A and B to compare");
+        apply_by_keys(&mut shared, &d.by)?;
+
+        let diff_sql = join::sql((&name_a, &sql_a), (&name_b, &sql_b), &shared);
+        if d.sql_only {
+            println!("{diff_sql}");
+            return Ok(());
+        }
+
+        // Step 2: Dry-run generated comparison query & enforce cost guard.
+        let dry_cmp = bq.dry_run(&project, &diff_sql, &opts).await?;
+        let cost = util::cost(dry_cmp.bytes, cfg.usd_per_tib);
+        let max_usd = d.max_usd.unwrap_or(cfg.confirm_above_usd);
+        let hard_block = d.max_usd.is_some() && (dry_cmp.unknown || cost > max_usd);
+        let soft_block = !d.yes && (dry_cmp.unknown || cost > max_usd);
+        if hard_block || soft_block {
+            bail!(
+                "Diff query scans {} (~{}), above limit ({}). Pass --max-usd or --yes to run",
+                util::bytes(dry_cmp.bytes),
+                util::usd(cost),
+                util::usd(max_usd)
+            );
+        }
+
+        // Step 3: Run diff query and collect totals + top diff rows.
+        let want = d.limit.clamp(1, 5_000);
+        let started = bq.start(&project, &diff_sql, &opts, want).await?;
+        let first = match started.first {
+            Some(p) => p,
+            None => bq.wait(&started.job, want).await?,
+        };
+        let f = first.frame;
+        let (mut added, mut removed, mut changed, mut same) = (0u64, 0u64, 0u64, 0u64);
+        if f.len > 0
+            && let Some(ti) = f.fields.iter().position(|c| c.name == "totals")
+            && let Ok(v) = serde_json::from_str::<Value>(&f.text(ti, 0))
+        {
+            let get = |k: &str| v[k].as_u64().or_else(|| v[k].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+            added = get("added");
+            removed = get("removed");
+            changed = get("changed");
+            same = get("same");
+        }
+        let equal = added == 0 && removed == 0 && changed == 0 && f.len == 0;
+        let keys: Vec<String> = shared.iter().filter(|c| c.role == Role::Match).map(|c| c.b.name.clone()).collect();
+
+        // Build compact diff rows excluding internal `totals` struct column.
+        let keep_cols: Vec<usize> = (0..f.fields.len()).filter(|&i| f.fields[i].name != "totals").collect();
+        let row_n = f.len.min(want as usize);
+        let rows_idx: Vec<u32> = (0..row_n as u32).collect();
+        let slim = f.take(&keep_cols, &rows_idx);
+
+        if d.json {
+            let mut diff_rows = Vec::with_capacity(slim.len);
+            let mut buf = String::new();
+            for r in 0..slim.len {
+                buf.clear();
+                crate::export::write_json_row(&slim, r, &mut buf);
+                if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+                    diff_rows.push(v);
+                }
+            }
+            let payload = json!({
+                "ok": true,
+                "equal": equal,
+                "a": name_a,
+                "b": name_b,
+                "keys": keys,
+                "added": added,
+                "removed": removed,
+                "changed": changed,
+                "same": same,
+                "bytes": dry_cmp.bytes,
+                "estimated_usd": (cost * 1_000_000.0).round() / 1_000_000.0,
+                "notes": notes,
+                "diffs": diff_rows,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!("Diff: {name_a}  →  {name_b}");
+            println!("Keys: {}", if keys.is_empty() { "(totals only)".into() } else { keys.join(", ") });
+            println!(
+                "Summary: +{added} added  -{removed} removed  ~{changed} changed  ={same} same  ({} · ~{})",
+                util::bytes(dry_cmp.bytes),
+                util::usd(cost)
+            );
+            for n in &notes {
+                println!("Note: {n}");
+            }
+            if equal {
+                println!("\n✓ Identical — no differences found.");
+            } else {
+                println!();
+                let mut out = std::io::stdout().lock();
+                let hdr: Vec<&str> = slim.fields.iter().map(|c| c.name.as_str()).collect();
+                writeln!(out, "{}", hdr.join("\t"))?;
+                write_stream_rows(&mut out, &slim, OutFormat::Tsv)?;
+            }
+        }
+        if d.fail_on_diff && !equal {
+            bail!("Differences found (+{added} -{removed} ~{changed})");
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx ls` (Live Projects / Datasets / Tables / Jobs) ---------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_ls(
+    cfg: &Config,
+    target: Option<&str>,
+    jobs: bool,
+    all_users: bool,
+    status: Option<&str>,
+    project: Option<String>,
+    limit: usize,
+    as_json: bool,
+) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        if jobs {
+            let proj = resolve_project(project.or_else(|| target.map(String::from)), cfg)?;
+            let (mut list, _) = bq.jobs(&proj, all_users, None, limit.clamp(1, 500) as u32).await?;
+            if let Some(st) = status {
+                let st_lo = st.to_ascii_lowercase();
+                list.retain(|j| match st_lo.as_str() {
+                    "running" | "pending" => j.running(),
+                    "failed" | "error" => j.error.is_some(),
+                    "done" | "ok" => !j.running() && j.error.is_none(),
+                    _ => true,
+                });
+            }
+            list.truncate(limit.max(1));
+            if as_json {
+                let items: Vec<Value> = list
+                    .iter()
+                    .map(|j| {
+                        json!({
+                            "id": j.id.id,
+                            "project": j.id.project,
+                            "location": j.id.location,
+                            "state": j.state,
+                            "user": j.user,
+                            "statement": j.statement,
+                            "bytes_billed": j.billed,
+                            "estimated_usd": util::cost(j.billed.max(0) as u64, cfg.usd_per_tib),
+                            "cache_hit": j.cache_hit,
+                            "error": j.error,
+                            "sql": util::one_line(&j.sql, 200),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "project": proj, "jobs": items }))?);
+            } else {
+                for j in &list {
+                    let st = if j.error.is_some() { "FAIL" } else if j.running() { "RUN " } else { "DONE" };
+                    let sz = util::bytes(j.billed.max(0) as u64);
+                    println!("{st}  {:<36}  {:>9}  {}", util::fit(&j.id.id, 36), sz, util::one_line(&j.sql, 68));
+                }
+            }
+            return Ok(());
+        }
+
+        // No target & no --project -> list projects; single segment -> datasets; proj.ds -> tables.
+        let clean = target.map(|s| s.trim().trim_matches('`').replace(':', "."));
+        match clean.as_deref() {
+            None if project.is_none() => {
+                let projs = bq.projects().await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "projects": projs }))?);
+                } else {
+                    for p in projs {
+                        println!("{p}");
+                    }
+                }
+            }
+            Some(s) if s.contains('.') => {
+                let (p, d) = s.split_once('.').unwrap();
+                let mut ts = bq.tables(p, d).await?;
+                ts.truncate(limit.max(1));
+                if as_json {
+                    let items: Vec<Value> = ts
+                        .iter()
+                        .map(|t| json!({"table": format!("{p}.{d}.{}", t.id), "id": t.id, "kind": t.kind, "rows": t.rows, "bytes": t.bytes}))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "dataset": format!("{p}.{d}"), "tables": items }))?);
+                } else {
+                    for t in ts {
+                        println!("{:<48} {:<10}", t.id, t.kind);
+                    }
+                }
+            }
+            other => {
+                let proj = other.map(String::from).or(project).unwrap();
+                let mut dss = bq.datasets(&proj).await?;
+                dss.truncate(limit.max(1));
+                if as_json {
+                    let items: Vec<Value> = dss.iter().map(|d| json!({"dataset": format!("{proj}.{}", d.id), "id": d.id, "location": d.location})).collect();
+                    println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "project": proj, "datasets": items }))?);
+                } else {
+                    for d in dss {
+                        println!("{:<40} {}", d.id, d.location);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx head` (Zero-Cost Free Table Preview) -------------------------
+
+pub fn run_head(
+    cfg: &Config,
+    table: &str,
+    project: Option<String>,
+    rows: u64,
+    start_row: u64,
+    format: OutFormat,
+    as_json: bool,
+) -> Result<()> {
+    let fallback = resolve_project(project, cfg).ok();
+    let tr = parse_table_ref(table, fallback.as_deref())?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let info = bq.table(&tr).await?;
+        anyhow::ensure!(info.previewable(), "{} is a {} and cannot be read with free tabledata.list; use `bqx query`", tr.full(), info.kind);
+        let want = rows.clamp(1, 10_000);
+        let (frame, total) = bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), start_row, want).await?;
+        if as_json || format == OutFormat::Json {
+            let mut out_rows = Vec::with_capacity(frame.len);
+            let mut buf = String::new();
+            for r in 0..frame.len {
+                buf.clear();
+                crate::export::write_json_row(&frame, r, &mut buf);
+                if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+                    out_rows.push(v);
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "table": tr.full(),
+                    "start_row": start_row,
+                    "returned_rows": frame.len,
+                    "total_rows": total.max(info.rows),
+                    "rows": out_rows,
+                }))?
+            );
+        } else {
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+            if format == OutFormat::Csv {
+                let mut w = csv::WriterBuilder::new().from_writer(vec![]);
+                w.write_record(frame.fields.iter().map(|f| f.name.as_str()))?;
+                out.write_all(&w.into_inner()?)?;
+            } else if format == OutFormat::Tsv {
+                let names: Vec<&str> = frame.fields.iter().map(|f| f.name.as_str()).collect();
+                writeln!(out, "{}", names.join("\t"))?;
+            }
+            write_stream_rows(&mut out, &frame, format)?;
+            out.flush()?;
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx show` / `bqx cancel` / `bqx wait` ----------------------------
+
+/// Parses a BigQuery job identifier: `project:location.job_id`, `location:job_id`, or plain `job_id`.
+pub fn parse_job_id(raw: &str, fallback_project: &str, fallback_location: Option<&str>) -> JobId {
+    let s = raw.trim();
+    if let Some((proj, rest)) = s.split_once(':') {
+        if let Some((loc, id)) = rest.split_once('.') {
+            return JobId { project: proj.into(), location: loc.into(), id: id.into() };
+        }
+        return JobId { project: fallback_project.into(), location: proj.into(), id: rest.into() };
+    }
+    JobId {
+        project: fallback_project.into(),
+        location: fallback_location.unwrap_or("US").into(),
+        id: s.into(),
+    }
+}
+
+pub fn run_show(
+    cfg: &Config,
+    target: &str,
+    is_job: bool,
+    ddl_only: bool,
+    project: Option<String>,
+    location: Option<String>,
+    as_json: bool,
+) -> Result<()> {
+    let fallback_proj = resolve_project(project.clone(), cfg).ok();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        if is_job {
+            let proj = fallback_proj.context("Job inspection needs --project or configured gcloud project")?;
+            let jid = parse_job_id(target, &proj, location.as_deref().or(cfg.location.as_deref()));
+            let j = bq.job(&jid).await?;
+            let children = if j.statement == "SCRIPT" {
+                bq.child_jobs(&jid.project, &jid.id).await.unwrap_or_default()
+            } else {
+                vec![]
+            };
+            if as_json {
+                let stages: Vec<Value> = j
+                    .stages
+                    .iter()
+                    .map(|s| json!({"name": s.name, "status": s.status, "read_rows": s.read, "written_rows": s.written, "slot_ms": s.slot_ms}))
+                    .collect();
+                let kids: Vec<Value> = children
+                    .iter()
+                    .map(|c| json!({"id": c.id.id, "statement": c.statement, "bytes_billed": c.billed, "error": c.error, "sql": util::one_line(&c.sql, 200)}))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": j.error.is_none(),
+                        "id": j.id.id,
+                        "project": j.id.project,
+                        "location": j.id.location,
+                        "state": j.state,
+                        "user": j.user,
+                        "statement": j.statement,
+                        "bytes_processed": j.bytes,
+                        "bytes_billed": j.billed,
+                        "estimated_usd": util::cost(j.billed.max(0) as u64, cfg.usd_per_tib),
+                        "slot_ms": j.slot_ms,
+                        "cache_hit": j.cache_hit,
+                        "dest": j.dest.as_ref().map(TableRef::full),
+                        "error": j.error,
+                        "sql": j.sql,
+                        "stages": stages,
+                        "child_jobs": kids,
+                    }))?
+                );
+            } else {
+                println!("Job:       {}:{}.{}", j.id.project, j.id.location, j.id.id);
+                println!("State:     {}  (user: {})", j.state, j.user);
+                println!(
+                    "Billed:    {} (~{})  ·  slot_ms: {}  ·  cache: {}",
+                    util::bytes(j.billed.max(0) as u64),
+                    util::usd(util::cost(j.billed.max(0) as u64, cfg.usd_per_tib)),
+                    j.slot_ms,
+                    j.cache_hit
+                );
+                if let Some(dest) = &j.dest {
+                    println!("Dest:      {}", dest.full());
+                }
+                if let Some(err) = &j.error {
+                    println!("Error:     {err}");
+                }
+                if !j.sql.is_empty() {
+                    println!("\nSQL:\n{}", j.sql);
+                }
+                if !children.is_empty() {
+                    println!("\nChild statements ({}):", children.len());
+                    for c in &children {
+                        println!("  - [{}] {} ({})", c.statement, util::one_line(&c.sql, 72), util::bytes(c.billed.max(0) as u64));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Dataset vs Table: `project:dataset` or `project.dataset` (2 segments) -> dataset, 3 segments -> table.
+        let norm = target.trim().trim_matches('`').replace(':', ".");
+        let segs: Vec<&str> = norm.split('.').filter(|s| !s.is_empty()).collect();
+        if segs.len() == 2 && project.is_none() && !ddl_only {
+            // Try dataset first; if that fails and we have a default project, fall back to table!
+            if let Ok(ds) = bq.dataset(segs[0], segs[1]).await {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&ds)?);
+                } else {
+                    println!("Dataset:  {}.{}", segs[0], segs[1]);
+                    println!("Location: {}", ds["location"].as_str().unwrap_or("–"));
+                    if let Some(desc) = ds["description"].as_str().filter(|s| !s.is_empty()) {
+                        println!("Notes:    {desc}");
+                    }
+                    if let Some(exp) = ds["defaultTableExpirationMs"].as_str() {
+                        println!("Default table TTL (ms): {exp}");
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        let tr = parse_table_ref(target, fallback_proj.as_deref())?;
+        let info = bq.table(&tr).await?;
+        if ddl_only {
+            if let Some(vsql) = &info.view_sql {
+                println!("{vsql}");
+                return Ok(());
+            }
+            bail!("{} ({}) does not have a view SQL definition", tr.full(), info.kind);
+        }
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "table": tr.full(),
+                    "kind": info.kind,
+                    "rows": info.rows,
+                    "bytes": info.bytes,
+                    "location": info.location,
+                    "description": info.description,
+                    "partition": info.partition,
+                    "clustering": info.clustering,
+                    "view_sql": info.view_sql,
+                    "fields": info.fields.iter().map(|f| json!({"name": f.name, "type": f.type_label()})).collect::<Vec<_>>(),
+                }))?
+            );
+        } else {
+            println!("{} ({}) · {} rows · {}", tr.full(), info.kind, util::count(info.rows), util::bytes(info.bytes));
+            if let Some((col, g)) = &info.partition {
+                println!("Partition:  {col} ({g})");
+            }
+            if !info.clustering.is_empty() {
+                println!("Clustering: {}", info.clustering.join(", "));
+            }
+            if let Some(vsql) = &info.view_sql {
+                println!("\nVIEW SQL:\n{vsql}");
+            }
+            println!("\nCOLUMNS ({}):", info.fields.len());
+            for f in &info.fields {
+                println!("  {:<32} {}", f.name, f.type_label());
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn run_cancel(cfg: &Config, raw_job: &str, project: Option<String>, location: Option<String>, as_json: bool) -> Result<()> {
+    let proj = resolve_project(project, cfg)?;
+    let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        bq.cancel(&jid).await?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "cancelled": jid.id, "project": jid.project, "location": jid.location}))?);
+        } else {
+            println!("Cancelled job {}:{}.{}", jid.project, jid.location, jid.id);
+        }
+        Ok(())
+    })
+}
+
+pub fn run_wait(cfg: &Config, raw_job: &str, project: Option<String>, location: Option<String>, as_json: bool) -> Result<()> {
+    let proj = resolve_project(project, cfg)?;
+    let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let mut job = bq.job(&jid).await?;
+        while job.running() {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            job = bq.job(&jid).await?;
+        }
+        let cost = util::cost(job.billed.max(0) as u64, cfg.usd_per_tib);
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": job.error.is_none(),
+                    "id": job.id.id,
+                    "state": job.state,
+                    "bytes_billed": job.billed,
+                    "estimated_usd": cost,
+                    "error": job.error,
+                }))?
+            );
+        } else {
+            println!("Job {} finished: {} · {} (~{})", job.id.id, job.state, util::bytes(job.billed.max(0) as u64), util::usd(cost));
+        }
+        if let Some(e) = job.error {
+            bail!("{e}");
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx spend` (FinOps Spend Grouped by Shape / User / Table) --------
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SpendBucket {
+    pub key: String,
+    pub runs: usize,
+    pub bytes_billed: u64,
+    pub estimated_usd: f64,
+    pub slot_sec: f64,
+    pub sample_sql: String,
+}
+
+/// Pure FinOps aggregator over BigQuery job records, grouped by `shape`, `user`, or `table`.
+pub fn aggregate_spend(jobs: &[Job], by: &str, usd_per_tib: f64) -> Vec<SpendBucket> {
+    let mut map: HashMap<String, SpendBucket> = HashMap::new();
+    for j in jobs {
+        if j.billed <= 0 {
+            continue;
+        }
+        let billed = j.billed as u64;
+        let slot_sec = j.slot_ms.max(0) as f64 / 1000.0;
+        let keys: Vec<(String, String)> = match by {
+            "user" => vec![(if j.user.is_empty() { "(unknown)".into() } else { j.user.clone() }, util::one_line(&j.sql, 100))],
+            "table" => {
+                if j.tables.is_empty() {
+                    vec![("(no table)".into(), util::one_line(&j.sql, 100))]
+                } else {
+                    j.tables.iter().map(|t| (t.full(), util::one_line(&j.sql, 100))).collect()
+                }
+            }
+            _ => {
+                let fp = format!("{:016x}", crate::sql::shape(&j.sql));
+                vec![(fp, util::one_line(crate::sql::skip_comments(&j.sql), 100))]
+            }
+        };
+        for (k, sample) in keys {
+            let e = map.entry(k.clone()).or_insert_with(|| SpendBucket {
+                key: if by == "shape" { sample.clone() } else { k },
+                runs: 0,
+                bytes_billed: 0,
+                estimated_usd: 0.0,
+                slot_sec: 0.0,
+                sample_sql: sample,
+            });
+            e.runs += 1;
+            e.bytes_billed += billed;
+            e.slot_sec += slot_sec;
+        }
+    }
+    let mut out: Vec<SpendBucket> = map
+        .into_values()
+        .map(|mut b| {
+            let c = util::cost(b.bytes_billed, usd_per_tib);
+            b.estimated_usd = (c * 10_000.0).round() / 10_000.0;
+            b.slot_sec = (b.slot_sec * 10.0).round() / 10.0;
+            b
+        })
+        .collect();
+    out.sort_by(|a, b| b.bytes_billed.cmp(&a.bytes_billed).then_with(|| b.runs.cmp(&a.runs)));
+    out
+}
+
+pub fn run_spend(
+    cfg: &Config,
+    project: Option<String>,
+    days: u64,
+    by: &str,
+    all_users: bool,
+    limit: usize,
+    as_json: bool,
+) -> Result<()> {
+    let proj = resolve_project(project, cfg)?;
+    let by_norm = match by.to_ascii_lowercase().as_str() {
+        "user" | "users" => "user",
+        "table" | "tables" => "table",
+        "shape" | "query" | "queries" => "shape",
+        other => bail!("Unknown --by '{other}'. Use shape, user, or table"),
+    };
+    let since_ms = util::now_ms().saturating_sub((days.max(1) as i64) * 86_400_000);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let mut all_jobs = vec![];
+        let mut page = None;
+        for _ in 0..8 {
+            let (batch, next) = bq.jobs_since(&proj, all_users, page, 500, since_ms).await?;
+            all_jobs.extend(batch);
+            page = next;
+            if page.is_none() || all_jobs.len() >= 3_000 {
+                break;
+            }
+        }
+        let total_bytes: u64 = all_jobs.iter().map(|j| j.billed.max(0) as u64).sum();
+        let total_usd = util::cost(total_bytes, cfg.usd_per_tib);
+        let mut buckets = aggregate_spend(&all_jobs, by_norm, cfg.usd_per_tib);
+        buckets.truncate(limit.max(1));
+
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "project": proj,
+                    "days": days,
+                    "grouped_by": by_norm,
+                    "jobs_scanned": all_jobs.len(),
+                    "total_bytes_billed": total_bytes,
+                    "total_estimated_usd": (total_usd * 10_000.0).round() / 10_000.0,
+                    "buckets": buckets,
+                }))?
+            );
+        } else {
+            println!(
+                "BigQuery spend for {proj} (last {days}d · {} jobs · {} · ~{}) grouped by {by_norm}:\n",
+                all_jobs.len(),
+                util::bytes(total_bytes),
+                util::usd(total_usd)
+            );
+            println!("{:>9}  {:>9}  {:>5}  GROUP", "EST USD", "BILLED", "RUNS");
+            for b in &buckets {
+                println!("{:>9}  {:>9}  {:>5}  {}", util::usd(b.estimated_usd), util::bytes(b.bytes_billed), b.runs, util::fit(&b.key, 84));
+            }
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx load` (Smart Local Parquet/CSV/TSV/JSONL Upload) -------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_load(
+    cfg: &Config,
+    file: &Path,
+    dest_raw: &str,
+    project: Option<String>,
+    location: Option<String>,
+    disp: WriteDisposition,
+    skip_rows: Option<u32>,
+    as_json: bool,
+) -> Result<()> {
+    anyhow::ensure!(file.is_file(), "Local file not found: {}", file.display());
+    let proj = resolve_project(project, cfg)?;
+    let dest = parse_table_ref(dest_raw, Some(&proj))?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let job = bq
+            .load_file(&proj, &dest, file, disp, skip_rows, location.as_deref().or(cfg.location.as_deref()))
+            .await?;
+        let info = bq.table(&dest).await.ok();
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "job_id": job.id.id,
+                    "source": file,
+                    "destination": dest.full(),
+                    "write_disposition": disp.api(),
+                    "table_rows": info.as_ref().map(|i| i.rows),
+                    "table_bytes": info.as_ref().map(|i| i.bytes),
+                }))?
+            );
+        } else {
+            let extra = info
+                .map(|i| format!(" ({} total rows · {})", util::count(i.rows), util::bytes(i.bytes)))
+                .unwrap_or_default();
+            println!("Loaded {} → {} [{}]{extra}", file.display(), dest.full(), disp.label());
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx context [init]` ----------------------------------------------
+
+pub fn run_context(init: bool, as_json: bool) -> Result<()> {
+    if init {
+        let cwd = std::env::current_dir()?;
+        let path = crate::context::init(&cwd)?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "path": path}))?);
+        } else {
+            println!("Initialized team context at {}", path.display());
+        }
+        return Ok(());
+    }
+    let loaded = crate::context::load();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "sources": loaded.sources,
+                "context": loaded.text,
+            }))?
+        );
+    } else if loaded.sources.is_empty() {
+        println!("No .bqx/context.md or ~/.config/bqx/context.md found.\nRun `bqx context init` to create one for this repo.");
+    } else {
+        for s in &loaded.sources {
+            println!("# source: {}", s.display());
+        }
+        println!("\n{}", loaded.text);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bq::types::{Field, Ty};
+
+    #[test]
+    fn audits_unfiltered_partition_and_select_star() {
+        let tr = TableRef::new("p", "shop", "orders");
+        let mut infos = HashMap::new();
+        infos.insert(
+            tr.full(),
+            TableInfo {
+                r: tr.clone(),
+                bytes: 5 << 30,
+                partition: Some(("created_at".into(), "DAY".into())),
+                fields: (0..8).map(|i| Field::new(&format!("c{i}"), Ty::String)).chain([Field::new("created_at", Ty::Timestamp)]).collect(),
+                ..Default::default()
+            },
+        );
+        let dry = DryRun {
+            bytes: 2 << 30,
+            precise: true,
+            statement: "SELECT".into(),
+            tables: vec![tr],
+            fields: (0..8).map(|i| Field::new(&format!("c{i}"), Ty::String)).collect(),
+            ..Default::default()
+        };
+        let findings = audit_findings("SELECT * FROM `p.shop.orders`", &dry, &infos, 6.25, 0.5);
+        let codes: Vec<&str> = findings.iter().map(|f| f.code).collect();
+        assert!(codes.contains(&"unfiltered_partition"), "{codes:?}");
+        assert!(codes.contains(&"select_star"), "{codes:?}");
+        assert!(codes.contains(&"large_unbounded_scan"), "{codes:?}");
+    }
+
+    #[test]
+    fn resolves_diff_operands_and_by_keys() {
+        let (n, sql) = resolve_diff_operand("proj:ds.tbl", None).unwrap();
+        assert_eq!(n, "proj.ds.tbl");
+        assert_eq!(sql, "SELECT * FROM `proj.ds.tbl`");
+
+        let (_n2, sql2) = resolve_diff_operand("SELECT 1 AS a;", Some("p")).unwrap();
+        assert_eq!(sql2, "SELECT 1 AS a");
+
+        let fields = vec![Field::new("city", Ty::String), Field::new("rev", Ty::Float)];
+        let (mut shared, _) = join::columns(&fields, &fields);
+        apply_by_keys(&mut shared, &["city".into()]).unwrap();
+        assert_eq!(shared[0].role, Role::Match);
+        assert_eq!(shared[1].role, Role::Compare);
+        assert!(apply_by_keys(&mut shared, &["missing".into()]).is_err());
+    }
+
+    #[test]
+    fn aggregates_spend_by_shape_and_user() {
+        let jobs = vec![
+            Job { user: "alice@ex.com".into(), billed: 1 << 30, sql: "SELECT * FROM t WHERE id = 1".into(), ..Default::default() },
+            Job { user: "alice@ex.com".into(), billed: 2 << 30, sql: "SELECT * FROM t WHERE id = 99".into(), ..Default::default() },
+            Job { user: "bob@ex.com".into(), billed: 512 << 20, sql: "SELECT COUNT(*) FROM u".into(), ..Default::default() },
+        ];
+        let by_shape = aggregate_spend(&jobs, "shape", 6.25);
+        assert_eq!(by_shape.len(), 2);
+        assert_eq!(by_shape[0].runs, 2);
+        assert_eq!(by_shape[0].bytes_billed, 3 << 30);
+
+        let by_user = aggregate_spend(&jobs, "user", 6.25);
+        assert_eq!(by_user[0].key, "alice@ex.com");
+        assert_eq!(by_user[0].runs, 2);
+    }
+
+    #[test]
+    fn parses_job_ids() {
+        let j1 = parse_job_id("my-p:EU.job_123", "fallback", Some("US"));
+        assert_eq!((j1.project.as_str(), j1.location.as_str(), j1.id.as_str()), ("my-p", "EU", "job_123"));
+        let j2 = parse_job_id("job_456", "fallback", Some("US"));
+        assert_eq!((j2.project.as_str(), j2.location.as_str(), j2.id.as_str()), ("fallback", "US", "job_456"));
+    }
+}

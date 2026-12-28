@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
+const UPLOAD_BASE: &str = "https://bigquery.googleapis.com/upload/bigquery/v2";
 
 #[derive(Clone)]
 pub struct Client {
@@ -72,6 +73,8 @@ pub struct RunOpts {
     pub max_bytes: Option<u64>,
     /// Marks the job as a step of the grid rather than a query of the user.
     pub slice: bool,
+    /// Disables BigQuery's 24h query result cache (`useQueryCache: false`).
+    pub no_cache: bool,
 }
 
 /// Percent-encodes a path segment. Legacy project ids look like `domain.com:id`.
@@ -175,6 +178,10 @@ impl Client {
             .collect())
     }
 
+    pub async fn dataset(&self, project: &str, dataset: &str) -> Result<Value> {
+        self.json(Method::GET, &format!("projects/{}/datasets/{}", seg(project), seg(dataset)), &[], None).await
+    }
+
     pub async fn tables(&self, project: &str, dataset: &str) -> Result<Vec<TableItem>> {
         let path = format!("projects/{}/datasets/{}/tables", seg(project), seg(dataset));
         let q = [
@@ -197,7 +204,7 @@ impl Client {
     pub async fn sizes(&self, billing: &str, project: &str, location: &str, datasets: &[String]) -> Result<Vec<(String, TableItem)>> {
         let one = |d: &String| format!("select dataset_id, table_id, type, row_count, size_bytes, last_modified_time from `{project}.{d}.__TABLES__`");
         let sql = datasets.iter().map(one).collect::<Vec<_>>().join("\nunion all\n");
-        let o = RunOpts { params: vec![], location: Some(location.into()), max_bytes: Some(1), slice: true };
+        let o = RunOpts { params: vec![], location: Some(location.into()), max_bytes: Some(1), slice: true, no_cache: false };
         let s = self.start(billing, &sql, &o, 5000).await?;
         let mut p = match s.first {
             Some(p) => p,
@@ -277,6 +284,9 @@ impl Client {
         }
         if let Some(m) = o.max_bytes {
             body["maximumBytesBilled"] = m.to_string().into();
+        }
+        if o.no_cache {
+            body["useQueryCache"] = false.into();
         }
         let b = self.call(Method::POST, &format!("projects/{}/queries", seg(project)), &[], Some(&body)).await?;
         parse_first(b, project).await
@@ -409,6 +419,9 @@ impl Client {
         if let Some(m) = o.max_bytes {
             query["maximumBytesBilled"] = m.to_string().into();
         }
+        if o.no_cache {
+            query["useQueryCache"] = false.into();
+        }
         let mut body = json!({
             "configuration": {
                 "query": query,
@@ -419,6 +432,94 @@ impl Client {
             body["jobReference"] = json!({"projectId": billing, "location": l});
         }
         let v = self.json(Method::POST, &format!("projects/{}/jobs", seg(billing)), &[], Some(&body)).await?;
+        let mut job = Job::from_api(&v);
+        if let Some(e) = &job.error {
+            return Err(anyhow!("{e}"));
+        }
+        while job.running() {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            job = self.job(&job.id).await?;
+        }
+        if let Some(e) = &job.error {
+            return Err(anyhow!("{e}"));
+        }
+        Ok(job)
+    }
+
+    /// Loads a local Parquet, CSV, TSV, or JSONL file into `dest` via BigQuery
+    /// multipart upload (`uploadType=multipart`) and waits for completion.
+    pub async fn load_file(
+        &self,
+        billing: &str,
+        dest: &TableRef,
+        path: &std::path::Path,
+        disp: WriteDisposition,
+        skip_leading_rows: Option<u32>,
+        location: Option<&str>,
+    ) -> Result<Job> {
+        let (source_format, field_delim) = load_format_for(path)?;
+        let file_bytes = tokio::fs::read(path).await.with_context(|| format!("Could not read {}", path.display()))?;
+        let mut load_cfg = json!({
+            "destinationTable": {
+                "projectId": dest.project,
+                "datasetId": dest.dataset,
+                "tableId": dest.table,
+            },
+            "sourceFormat": source_format,
+            "writeDisposition": disp.api(),
+            "createDisposition": "CREATE_IF_NEEDED",
+        });
+        if source_format != "PARQUET" {
+            load_cfg["autodetect"] = true.into();
+        }
+        if let Some(delim) = field_delim {
+            load_cfg["fieldDelimiter"] = delim.into();
+        }
+        if let Some(skip) = skip_leading_rows
+            && source_format == "CSV"
+        {
+            load_cfg["skipLeadingRows"] = skip.into();
+        }
+        let mut meta = json!({
+            "configuration": {
+                "load": load_cfg,
+                "labels": {"client": "bqx"},
+            }
+        });
+        if let Some(l) = location {
+            meta["jobReference"] = json!({"projectId": billing, "location": l});
+        }
+        let boundary = format!("bqx_load_{}", request_id());
+        let body = build_multipart(&boundary, &meta, &file_bytes);
+        let url = format!("{UPLOAD_BASE}/projects/{}/jobs?uploadType=multipart", seg(billing));
+
+        let mut attempt = 0;
+        let v: Value = loop {
+            let token = self.auth.token().await?;
+            attempt += 1;
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(token)
+                .header(reqwest::header::CONTENT_TYPE, format!("multipart/related; boundary={boundary}"))
+                .body(body.clone())
+                .send()
+                .await
+                .map_err(|e| anyhow!("Upload error: {}", e.without_url()))?;
+            let status = resp.status();
+            let raw = resp.bytes().await?;
+            if status.is_success() {
+                break serde_json::from_slice(&raw)?;
+            }
+            if status == StatusCode::UNAUTHORIZED && attempt == 1 {
+                self.auth.invalidate().await;
+                continue;
+            }
+            let err_v: Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let msg = err_v["error"]["message"].as_str().map_or_else(|| format!("BigQuery load returned {status}"), Into::into);
+            return Err(anyhow!(msg));
+        };
+
         let mut job = Job::from_api(&v);
         if let Some(e) = &job.error {
             return Err(anyhow!("{e}"));
@@ -483,4 +584,48 @@ fn request_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let r = || std::collections::hash_map::RandomState::new().build_hasher().finish();
     format!("bqx-{:016x}{:016x}", r(), r())
+}
+
+pub fn load_format_for(path: &std::path::Path) -> Result<(&'static str, Option<&'static str>)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "parquet" | "pq" => Ok(("PARQUET", None)),
+        "jsonl" | "ndjson" | "json" => Ok(("NEWLINE_DELIMITED_JSON", None)),
+        "csv" => Ok(("CSV", None)),
+        "tsv" => Ok(("CSV", Some("\t"))),
+        other => anyhow::bail!("Unsupported load file format '.{other}'. Use .parquet, .csv, .tsv, or .jsonl"),
+    }
+}
+
+pub fn build_multipart(boundary: &str, meta: &Value, payload: &[u8]) -> Vec<u8> {
+    let meta_bytes = serde_json::to_vec(meta).unwrap_or_default();
+    let mut out = Vec::with_capacity(meta_bytes.len() + payload.len() + 180);
+    out.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_load_formats_and_builds_multipart() {
+        assert_eq!(load_format_for(std::path::Path::new("a.parquet")).unwrap(), ("PARQUET", None));
+        assert_eq!(load_format_for(std::path::Path::new("a.jsonl")).unwrap(), ("NEWLINE_DELIMITED_JSON", None));
+        assert_eq!(load_format_for(std::path::Path::new("a.csv")).unwrap(), ("CSV", None));
+        assert_eq!(load_format_for(std::path::Path::new("a.tsv")).unwrap(), ("CSV", Some("\t")));
+        assert!(load_format_for(std::path::Path::new("a.xlsx")).is_err());
+
+        let body = build_multipart("bnd", &json!({"a": 1}), b"hello");
+        let s = String::from_utf8(body).unwrap();
+        assert!(s.starts_with("--bnd\r\nContent-Type: application/json") && s.contains("hello\r\n--bnd--\r\n"));
+    }
 }

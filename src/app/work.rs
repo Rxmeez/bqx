@@ -158,7 +158,7 @@ impl App {
 
     pub(super) fn opts(&self, params: Vec<Param>) -> RunOpts {
         let gb = self.cfg.max_gb_billed;
-        RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64), slice: false }
+        RunOpts { params, location: self.cfg.location.clone(), max_bytes: (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64), slice: false, no_cache: false }
     }
 
     pub(super) fn start_dry(&mut self) {
@@ -692,7 +692,8 @@ impl App {
             for t in &tables {
                 notes += &schema_note(t, &infos[t], &project);
             }
-            let mut user = format!("Tables:\n{notes}{}\n{}Request: {request}", crate::values::notes(&values, &used), ai::recipes(&request));
+            let team_ctx = crate::context::prompt_block();
+            let mut user = format!("{team_ctx}Tables:\n{notes}{}\n{}Request: {request}", crate::values::notes(&values, &used), ai::recipes(&request));
             // What the query at hand already says counts as asked for.
             let mut asked = request.clone();
             if !current.is_empty() {
