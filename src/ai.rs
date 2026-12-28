@@ -558,7 +558,8 @@ impl Ai {
             }
             Provider::Antigravity => {
                 let mut a = vec![
-                    "-p".into(),
+                    "--input-format".into(),
+                    "stream-json".into(),
                     "--output-format".into(),
                     "stream-json".into(),
                     "--disable-slash-commands".into(),
@@ -569,7 +570,9 @@ impl Ai {
                     a.push("--model".into());
                     a.push(m);
                 }
-                (a, format!("System instructions:\n{system}\n\n{user}"))
+                let content = format!("System instructions:\n{system}\n\n{user}");
+                let line = format!("{}\n", json!({"event": "user", "message": {"content": content}}));
+                (a, line)
             }
             _ => unreachable!(),
         };

@@ -333,6 +333,15 @@ impl App {
     // ---- Phase 2: AI Mini-Dashboard Builder ----------------------------
 
     pub fn open_ai_dashboard(&mut self, append_to_active: bool) {
+        if let Some((saved_prompt, saved_append)) = self.ai.pending_dash_prompt.take() {
+            let mut st = AiDashState::new(saved_append && matches!(self.tab().kind, TabKind::Dashboard(_)));
+            st.prompt = Input::new(saved_prompt);
+            self.overlay = Some(Overlay::AiDash(Box::new(st)));
+            if self.need_ai(Action::AiDashboard) {
+                self.ai_dash_start_plan(None);
+            }
+            return;
+        }
         let append = append_to_active && matches!(self.tab().kind, TabKind::Dashboard(_));
         self.overlay = Some(Overlay::AiDash(Box::new(AiDashState::new(append))));
     }
@@ -356,9 +365,11 @@ impl App {
                         self.overlay = Some(Overlay::AiDash(st));
                         return;
                     }
+                    let append = st.append_to_active;
                     self.overlay = Some(Overlay::AiDash(st));
                     if !self.need_ai(Action::AiDashboard) {
-                        // `need_ai` may open ConfirmRemoteAi overlay; if so, keep it.
+                        // Preserve the typed prompt so approving remote AI resumes planning immediately.
+                        self.ai.pending_dash_prompt = Some((req, append));
                         return;
                     }
                     self.ai_dash_start_plan(None);

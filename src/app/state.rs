@@ -65,11 +65,13 @@ pub struct AiSession {
     pub work: Option<AiWork>,
     /// Hosted provider key (`provider:url`) the user explicitly approved sending schemas to.
     pub confirmed_remote: Option<String>,
+    /// Dashboard prompt preserved across one-time privacy confirmation / model probe.
+    pub pending_dash_prompt: Option<(String, bool)>,
 }
 
 impl AiSession {
     pub fn new(client: crate::ai::Ai) -> Self {
-        Self { client, ready: false, ask_ready: false, want: None, models: vec![], detected: vec![], work: None, confirmed_remote: None }
+        Self { client, ready: false, ask_ready: false, want: None, models: vec![], detected: vec![], work: None, confirmed_remote: None, pending_dash_prompt: None }
     }
 }
 
