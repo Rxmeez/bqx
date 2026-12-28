@@ -1361,14 +1361,12 @@ fn big_counts_leave_the_screen_alone() {
     r.typed("lF");
     assert!(r.app.grid().unwrap().counting.is_some());
     assert!(r.screen().contains("counting 120,000 rows"));
-    let m = r._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
-    r.app.update(m);
+    r.wait_derived();
     let g = r.app.grid().unwrap();
     assert!(g.counting.is_none() && g.sheets.len() == 2);
     // Leaving first makes the answer stale.
     r.typed("qFq");
-    let m = r._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
-    r.app.update(m);
+    r.wait_derived();
     assert_eq!(r.app.grid().unwrap().sheets.len(), 1);
 }
 
@@ -1442,8 +1440,7 @@ fn a_late_count_stays_off_another_sheet() {
     let mut r = Rig::with_rows(120_000);
     r.typed("FVjo");
     assert_eq!(r.app.grid().unwrap().sheets.len(), 2);
-    let m = r._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
-    r.app.update(m);
+    r.wait_derived();
     assert_eq!(r.app.grid().unwrap().sheets.len(), 2);
 }
 
@@ -1705,6 +1702,17 @@ impl Rig {
         while self.app.grid().is_some_and(|g| g.counting.is_some()) {
             let m = self._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
             self.app.update(m);
+        }
+    }
+    /// Waits for the next `Msg::Derived`, draining unrelated background messages (e.g. missing ADC on CI).
+    fn wait_derived(&mut self) {
+        loop {
+            let m = self._rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+            let done = matches!(m, Msg::Derived { .. });
+            self.app.update(m);
+            if done {
+                return;
+            }
         }
     }
     fn order(&mut self) -> Vec<u32> {
