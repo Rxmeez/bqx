@@ -861,8 +861,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider};
     use crate::app::ai_dash::AiSetupFocus;
 
-    let w = area.width.saturating_sub(6).clamp(74, 120);
-    let h = 26u16.min(area.height.saturating_sub(2));
+    let w = area.width.saturating_sub(6).clamp(76, 122);
+    let h = 28u16.min(area.height.saturating_sub(2));
     if w < 56 || h < 16 {
         return None;
     }
@@ -957,7 +957,7 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     let tw = rp.right().saturating_sub(tx + 2);
     put(b, tx, rp.y + 2, tw, title_str, t.bold(t.text));
     for (i, l) in wrap(subtitle, tw as usize).iter().take(2).enumerate() {
-        put(b, tx, rp.y + 3 + i as u16, tw, l, t.s(t.dim));
+        put(b, tx, rp.y + 4 + i as u16, tw, l, t.s(t.dim));
     }
 
     let mut caret = None;
@@ -975,8 +975,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             },
         };
         let (badge, bcol) = if avail { ("✓ Ready", t.good) } else { ("! Setup", t.warn) };
-        let bx = put(b, tx, rp.y + 6, 10, badge, t.bold(bcol));
-        put(b, bx + 2, rp.y + 6, rp.right().saturating_sub(bx + 4), &util::fit(&status_txt, tw.saturating_sub(10) as usize), t.s(t.dim));
+        let bx = put(b, tx, rp.y + 7, 10, badge, t.bold(bcol));
+        put(b, bx + 2, rp.y + 7, rp.right().saturating_sub(bx + 4), &util::fit(&status_txt, tw.saturating_sub(10) as usize), t.s(t.dim));
 
         // Model selector section
         let m_focus = st.focus == AiSetupFocus::Model || st.editing_model;
