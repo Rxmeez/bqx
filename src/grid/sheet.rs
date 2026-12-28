@@ -382,6 +382,45 @@ impl Sheet {
             return (from..f.len).filter(|&r| preds.iter().all(|p| p.matches(r, &mut buf))).map(|r| r as u32).collect();
         }
         let chunk = total.div_ceil(nt);
+        // Fast path for a single numeric equality/range filter (the most common 1M-row filter).
+        if let [p] = preds.as_slice()
+            && !p.col.has_nulls()
+            && let (super::frame::Data::Int(vals), Some(n)) = (&p.col.data, p.num_i64)
+            && matches!(p.op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge)
+        {
+            let op = p.op.clone();
+            let parts: Vec<Vec<u32>> = std::thread::scope(|s| {
+                let jobs: Vec<_> = (0..nt)
+                    .map(|t| {
+                        let a = from + t * chunk;
+                        let z = (a + chunk).min(f.len);
+                        let op = op.clone();
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity((z - a) / 8);
+                            let slice = &vals[a..z];
+                            let base = a as u32;
+                            match op {
+                                Op::Eq => { for (i, &v) in slice.iter().enumerate() { if v == n { out.push(base + i as u32); } } }
+                                Op::Ne => { for (i, &v) in slice.iter().enumerate() { if v != n { out.push(base + i as u32); } } }
+                                Op::Lt => { for (i, &v) in slice.iter().enumerate() { if v < n { out.push(base + i as u32); } } }
+                                Op::Le => { for (i, &v) in slice.iter().enumerate() { if v <= n { out.push(base + i as u32); } } }
+                                Op::Gt => { for (i, &v) in slice.iter().enumerate() { if v > n { out.push(base + i as u32); } } }
+                                Op::Ge => { for (i, &v) in slice.iter().enumerate() { if v >= n { out.push(base + i as u32); } } }
+                                _ => {}
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().map(|j| j.join().expect("filter scan does not panic")).collect()
+            });
+            let cap: usize = parts.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(cap);
+            for p in parts {
+                out.extend(p);
+            }
+            return out;
+        }
         let parts: Vec<Vec<u32>> = std::thread::scope(|s| {
             let jobs: Vec<_> = (0..nt)
                 .map(|t| {
@@ -390,10 +429,18 @@ impl Sheet {
                     let preds = &preds;
                     s.spawn(move || {
                         let mut buf = String::new();
-                        let mut out = Vec::new();
-                        for r in a..z {
-                            if preds.iter().all(|p| p.matches(r, &mut buf)) {
-                                out.push(r as u32);
+                        let mut out = Vec::with_capacity((z - a) / 8);
+                        if let [p] = preds.as_slice() {
+                            for r in a..z {
+                                if p.matches(r, &mut buf) {
+                                    out.push(r as u32);
+                                }
+                            }
+                        } else {
+                            for r in a..z {
+                                if preds.iter().all(|p| p.matches(r, &mut buf)) {
+                                    out.push(r as u32);
+                                }
                             }
                         }
                         out
@@ -646,10 +693,15 @@ impl Sheet {
 
     /// Rows an action applies to: the selection in display order, else all.
     pub fn targets(&self) -> Vec<u32> {
+        self.target_rows().into_owned()
+    }
+
+    /// Borrows `&self.rows` with zero copy when nothing is selected.
+    pub fn target_rows(&self) -> std::borrow::Cow<'_, [u32]> {
         if self.selected.is_empty() {
-            self.rows.clone()
+            std::borrow::Cow::Borrowed(&self.rows)
         } else {
-            self.rows.iter().copied().filter(|r| self.selected.contains(r)).collect()
+            std::borrow::Cow::Owned(self.rows.iter().copied().filter(|r| self.selected.contains(r)).collect())
         }
     }
 

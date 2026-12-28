@@ -129,6 +129,30 @@ pub fn width(s: &str) -> usize {
     if s.is_ascii() { s.len() } else { s.chars().map(|c| c.width().unwrap_or(0)).sum() }
 }
 
+/// Truncates `buf` in place to at most `w` display columns, ending in `…`
+/// when cut, with zero heap allocation on the hot UI render path.
+pub fn fit_in_place(buf: &mut String, w: usize) {
+    if width(buf) <= w {
+        return;
+    }
+    if w == 0 {
+        buf.clear();
+        return;
+    }
+    let mut used = 0usize;
+    let mut cut = 0usize;
+    for (i, c) in buf.char_indices() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw + 1 > w {
+            break;
+        }
+        used += cw;
+        cut = i + c.len_utf8();
+    }
+    buf.truncate(cut);
+    buf.push('…');
+}
+
 /// Truncates to `w` columns, ending in `…` when something was cut.
 pub fn fit(s: &str, w: usize) -> String {
     if width(s) <= w {

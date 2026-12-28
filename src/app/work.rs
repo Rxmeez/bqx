@@ -363,17 +363,83 @@ impl App {
         });
     }
 
-    /// Extends the root sheet of a tab's grid up to `upto` rows, fetching
-    /// several pages at once and delivering them in order.
+    /// Extends the root sheet of a tab's grid up to `upto` rows, using the
+    /// BigQuery Storage Read API Arrow stream when enabled for large full loads,
+    /// and otherwise fetching several REST pages in parallel.
     pub fn load_rows(&mut self, tab: u64, upto: u64) {
+        let use_storage = self.cfg.storage_read_api;
+        let billing = self.bill_to();
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
         let Some(g) = t.grid() else { return };
-        let (from, to) = (g.loaded(), g.total.min(upto));
+        let (from, total) = (g.loaded(), g.total);
+        let to = total.min(upto);
         let Some(src) = g.source.clone().filter(|_| !g.loading && from < to) else { return };
         g.loading = true;
         let (gen_id, fields, bq) = (g.gen_id, g.fields.clone(), self.bq.clone());
+        let try_storage = use_storage && to == total && to.saturating_sub(from) >= PAGE * 2;
         self.spawn(|tx| async move {
-            let mut s = pages(bq, src, fields, from, to);
+            let mut rest_from = from;
+            if try_storage {
+                let table = match &src {
+                    Source::Table(t) => Some(t.clone()),
+                    Source::Job(j) => bq.job(j).await.ok().and_then(|j| j.dest),
+                };
+                if let Some(table) = table {
+                    let expected = crate::grid::frame::Frame::new((*fields).clone());
+                    let mut seen = 0u64;
+                    let mut delivered = from;
+                    let mut compat_checked = false;
+                    let tx_s = tx.clone();
+                    let res = bq
+                        .read_table_storage(&billing, &table, &[], None, |f| {
+                            if !compat_checked {
+                                let ok = f.cols.len() == expected.cols.len()
+                                    && f.cols
+                                        .iter()
+                                        .zip(&expected.cols)
+                                        .all(|(a, b)| std::mem::discriminant(&a.data) == std::mem::discriminant(&b.data));
+                                anyhow::ensure!(ok, "Storage API schema differs from REST frame");
+                                compat_checked = true;
+                            }
+                            let flen = f.len as u64;
+                            if seen + flen <= from {
+                                seen += flen;
+                                return Ok(());
+                            }
+                            let chunk = if seen < from {
+                                let skip = (from - seen) as usize;
+                                let cols: Vec<usize> = (0..f.cols.len()).collect();
+                                let rows: Vec<u32> = (skip as u32..f.len as u32).collect();
+                                f.take(&cols, &rows)
+                            } else {
+                                f
+                            };
+                            seen += flen;
+                            let got = chunk.len as u64;
+                            if got > 0 {
+                                let start = delivered;
+                                delivered += got;
+                                tx_s.send(Msg::Rows { tab, gen_id, start, res: Ok((chunk, total.max(delivered))), last: false })
+                                    .map_err(|_| anyhow::anyhow!("UI closed"))?;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    if res.is_ok() {
+                        let empty = crate::grid::frame::Frame::new((*fields).clone());
+                        _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, res: Ok((empty, total.max(delivered))), last: true });
+                        return;
+                    }
+                    // If Storage API failed before delivering any rows (or partway), resume cleanly via REST.
+                    rest_from = delivered;
+                    if rest_from >= to {
+                        let empty = crate::grid::frame::Frame::new((*fields).clone());
+                        _ = tx.send(Msg::Rows { tab, gen_id, start: rest_from, res: Ok((empty, total)), last: true });
+                        return;
+                    }
+                }
+            }
+            let mut s = pages(bq, src, fields, rest_from, to);
             while let Some((start, res)) = s.next().await {
                 let (bad, last) = (res.is_err(), start + PAGE >= to);
                 if tx.send(Msg::Rows { tab, gen_id, start, res, last }).is_err() || bad {
@@ -646,6 +712,7 @@ impl App {
         let stop = self.spawn(|tx| async move {
             let step = |s: &str, why: Option<String>| _ = tx.send(Msg::AiStep { id, step: s.into(), why });
             let write = |s: &str| _ = tx.send(Msg::AiText { id, text: s.into() });
+            let think = |s: &str| _ = tx.send(Msg::AiThink { id, text: s.into() });
             let missing: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| !infos.contains_key(t)).cloned().collect();
             let mut found = futures::stream::iter(missing.into_iter().map(|t| { let bq = bq.clone(); async move { (bq.table(&t).await, t) } })).buffer_unordered(8);
             while let Some((i, t)) = found.next().await {
@@ -693,6 +760,11 @@ impl App {
                 notes += &schema_note(t, &infos[t], &project);
             }
             let team_ctx = crate::context::prompt_block();
+            let _ = tx.send(Msg::AiGrounded {
+                id,
+                tables: tables.iter().map(|t| t.table.clone()).collect(),
+                has_context: !team_ctx.is_empty(),
+            });
             let mut user = format!("{team_ctx}Tables:\n{notes}{}\n{}Request: {request}", crate::values::notes(&values, &used), ai::recipes(&request));
             // What the query at hand already says counts as asked for.
             let mut asked = request.clone();
@@ -707,7 +779,7 @@ impl App {
                     let (bq, project, o) = (bq.clone(), project.clone(), o.clone());
                     async move { bq.dry_run(&project, &s, &o).await.map(|_| ()) }.boxed()
                 };
-                let (sql, wrong) = ai::draft(&ai, &m, &user, &asked, &values, check, step, write).await?;
+                let (sql, wrong) = ai::draft(&ai, &m, &user, &asked, &values, check, step, write, think).await?;
                 bad = wrong.is_some();
                 if !bad {
                     note = crate::values::assumes(&asked, &sql, &values);
@@ -719,7 +791,7 @@ impl App {
             .await;
             _ = tx.send(Msg::AiDone { id, res, sql: true, bad, note });
         });
-        self.ai.work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version, stop });
+        self.ai.work = Some(AiWork::new(id, tab, true, "reading tables", version, stop));
     }
 
     /// Whether the model can start. When it was not there the last time, asks
@@ -787,7 +859,7 @@ impl App {
             let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { id, text: s.into() })).await;
             _ = tx.send(Msg::AiDone { id, res, sql: false, bad: false, note: Default::default() });
         });
-        self.ai.work = Some(AiWork { id, tab, sql: false, since: Instant::now(), step: "reading the query".into(), why: None, draft: String::new(), waiting: true, version: 0, stop });
+        self.ai.work = Some(AiWork::new(id, tab, false, "reading the query", 0, stop));
     }
 }
 

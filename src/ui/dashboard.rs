@@ -133,6 +133,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
     let scroll = d.scroll;
     let sel = d.sel;
 
+    let total_w = d.def.widgets.len();
     for (wi, vr) in items {
         let top = vr.y as usize;
         let bot = top + vr.height as usize;
@@ -149,10 +150,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
         let cr = Rect { x: vr.x, y: sy, width: vr.width, height: avail_h };
         let focused = wi == sel;
         let hovered_card = hover.is_some_and(|(hx, hy)| cr.contains((hx, hy).into()));
-        let wdef = d.def.widgets[wi].clone();
-        let total_w = d.def.widgets.len();
         hits.push((cr, Hit::DashWidget(wi)));
-        draw_card(b, cr, &t, wi, total_w, &wdef, &mut d.widgets[wi], focused, hovered_card, hover, &mut hits);
+        draw_card(b, cr, &t, wi, total_w, &d.def.widgets[wi], &mut d.widgets[wi], focused, hovered_card, hover, &mut hits);
     }
     scrollbar(b, body, &t, d.scroll, d.content_h);
     app.pointer.hits.extend(hits);
@@ -426,13 +425,22 @@ pub fn draw_table_body(b: &mut Buffer, r: Rect, t: &Theme, frame: &crate::grid::
         let cx = r.x + 1 + c as u16 * cw;
         put(b, cx, r.y, cw.saturating_sub(1), &util::fit(&field.name, cw.saturating_sub(1) as usize), t.bold(t.dim));
     }
+    let mut buf = String::new();
     for row in 0..frame.len.min(r.height.saturating_sub(1) as usize) {
         let y = r.y + 1 + row as u16;
         for c in 0..max_cols {
             let cx = r.x + 1 + c as u16 * cw;
-            let txt = if frame.cols[c].is_null(row) { "null".into() } else { frame.text(c, row) };
-            let st = if frame.cols[c].is_null(row) { t.s(t.faint) } else if frame.fields[c].ty.numeric() { t.s(t.num) } else { t.s(t.text) };
-            put(b, cx, y, cw.saturating_sub(1), &util::fit(&txt, cw.saturating_sub(1) as usize), st);
+            let null = frame.cols[c].is_null(row);
+            let st = if null { t.s(t.faint) } else if frame.fields[c].ty.numeric() { t.s(t.num) } else { t.s(t.text) };
+            let max_w = cw.saturating_sub(1);
+            if null {
+                put(b, cx, y, max_w, "null", st);
+            } else {
+                buf.clear();
+                frame.cols[c].write(row, &mut buf);
+                util::fit_in_place(&mut buf, max_w as usize);
+                put(b, cx, y, max_w, &buf, st);
+            }
         }
     }
 }
@@ -831,12 +839,12 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
 
 pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut crate::app::ai_dash::AiDashState) -> Option<(u16, u16)> {
     use crate::app::ai_dash::AiDashPhase;
-    let w = area.width.saturating_sub(6).clamp(52, 108);
+    let w = area.width.saturating_sub(6).clamp(56, 110);
     let h = match st.phase {
         AiDashPhase::Prompt => 13,
-        AiDashPhase::Planning => 10,
+        AiDashPhase::Planning => 17,
         AiDashPhase::Blueprint | AiDashPhase::Revising => 26,
-        AiDashPhase::Generating => 18,
+        AiDashPhase::Generating => (11 + st.progress.len() as u16 * 2).clamp(16, 24),
     }
     .min(area.height.saturating_sub(2));
     let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
@@ -890,9 +898,51 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
             put_right(b, gx + 2, right, r.bottom() - 2, "Ctrl+P switch AI   Esc close", t.s(t.dim));
         }
         AiDashPhase::Planning => {
-            put(b, x, r.y + 4, inner_w, &format!("{} {}", spin(), st.step_msg), t.bold(t.accent));
-            put(b, x, r.y + 6, inner_w, &format!("Prompt: {}", util::fit(&st.prompt.text, inner_w.saturating_sub(8) as usize)), t.s(t.dim));
-            put(b, x, r.bottom() - 2, inner_w, "Esc: cancel", t.s(t.dim));
+            let brand = super::logos::brand_color(Some(prov), t);
+            let elapsed = st.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+            let mut y = r.y + 3;
+            let stats = if st.plan_chars > 0 {
+                format!("{elapsed:.1}s · {} chars", util::count(st.plan_chars as u64))
+            } else {
+                format!("{elapsed:.1}s")
+            };
+            let rx = put_right(b, x + 20, right, y, &stats, t.s(t.dim)).saturating_sub(2);
+            put(b, x, y, rx.saturating_sub(x), &format!("Prompt: {}", util::fit(&st.prompt.text, rx.saturating_sub(x + 8) as usize)), t.s(t.dim));
+            y += 2;
+
+            // Live step checklist for grounding + blueprint design.
+            for (label, done) in st.plan_steps.iter().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
+                if y >= r.bottom().saturating_sub(3) {
+                    break;
+                }
+                let (icon, ic, tc) = if *done {
+                    ("✓", t.s(t.good), t.s(t.dim))
+                } else {
+                    (spin(), t.bold(brand), t.bold(t.text))
+                };
+                runs(b, x, y, right, &[(icon, ic), (" ", Style::new()), (label, tc)]);
+                y += 1;
+            }
+            if st.plan_steps.is_empty() && y < r.bottom().saturating_sub(3) {
+                put(b, x, y, inner_w, &format!("{} {}", spin(), st.step_msg), t.bold(brand));
+                y += 1;
+            }
+
+            // Rolling thinking viewport (folds to `✓ Thought for X.Xs` once JSON begins streaming).
+            if y < r.bottom().saturating_sub(3) {
+                y += 1;
+                let max_th = r.bottom().saturating_sub(y + 3).min(3);
+                y = draw_thinking_box(b, x, y, inner_w, max_th, t, &st.thinking, st.thought_ms, st.think_since, st.plan_chars > 0);
+            }
+            if y + 1 < r.bottom().saturating_sub(2) {
+                pulse_bar(b, x, y + 1, inner_w.min(48), t, brand, app.cfg.animations);
+            }
+
+            let cancel_lbl = " Esc Cancel ";
+            let cw = width(cancel_lbl) as u16;
+            let cx = put_right(b, x + 20, right, r.bottom() - 2, cancel_lbl, t.s(t.text).bg(t.panel));
+            app.pointer.hits.push((Rect { x: cx, y: r.bottom() - 2, width: cw, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
+            put(b, x, r.bottom() - 2, cx.saturating_sub(x + 2), "Building editable Blueprint Preview (no SQL run yet)", t.s(t.faint));
         }
         AiDashPhase::Blueprint | AiDashPhase::Revising => {
             if let Some(bp) = &st.blueprint {
@@ -974,12 +1024,41 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
             }
         }
         AiDashPhase::Generating => {
-            put(b, x, r.y + 3, inner_w, &format!("{} {}", spin(), st.step_msg), t.bold(t.accent));
-            for (i, wp) in st.progress.iter().enumerate() {
-                let y = r.y + 5 + i as u16 * 2;
-                if y + 1 >= r.bottom() - 2 {
+            let brand = super::logos::brand_color(Some(prov), t);
+            let total_w = st.progress.len().max(1);
+            let done_w = st.progress.iter().filter(|w| w.done).count();
+            let est_bytes: u64 = st.progress.iter().filter_map(|w| w.bytes).sum();
+            let elapsed = st.since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+
+            // Overall progress bar row: [██████░░░░░░] 3/5 verified · 12.4 MB · 8.1s
+            let bar_w = 14usize;
+            let filled = (done_w * bar_w) / total_w;
+            let bar_fill = "█".repeat(filled);
+            let bar_rest = "░".repeat(bar_w - filled);
+            let bytes_s = if est_bytes > 0 { format!(" · {}", util::bytes(est_bytes)) } else { String::new() };
+            let summary = format!(" {done_w}/{total_w} verified{bytes_s} · {elapsed:.1}s");
+            runs(
+                b,
+                x,
+                r.y + 3,
+                right,
+                &[
+                    ("[", t.s(t.dim)),
+                    (&bar_fill, t.s(t.good)),
+                    (&bar_rest, t.s(t.border)),
+                    ("]", t.s(t.dim)),
+                    (&summary, t.bold(t.text)),
+                ],
+            );
+
+            // Per-widget live status rows + streaming SQL / thinking preview under active widget.
+            let mut y = r.y + 5;
+            let max_y = r.bottom().saturating_sub(3);
+            for wp in &st.progress {
+                if y >= max_y {
                     break;
                 }
+                let active = !wp.done && wp.step != "queued";
                 let (icon, col) = if wp.done && !wp.failed {
                     ("✓", t.good)
                 } else if wp.failed {
@@ -987,15 +1066,62 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                 } else if wp.step == "queued" {
                     ("·", t.faint)
                 } else {
-                    (spin(), t.accent)
+                    (spin(), brand)
                 };
-                let right_s = wp.bytes.map(util::bytes).unwrap_or_default();
-                let rx = if right_s.is_empty() { right } else { put_right(b, x + 20, right, y, &right_s, t.s(t.dim)).saturating_sub(2) };
+                let mut right_parts = vec![];
+                if let Some(ms) = wp.took_ms {
+                    right_parts.push(format!("{:.1}s", ms as f64 / 1000.0));
+                } else if let Some(s) = wp.started {
+                    right_parts.push(format!("{:.1}s", s.elapsed().as_secs_f64()));
+                }
+                if let Some(bytes) = wp.bytes {
+                    right_parts.push(util::bytes(bytes));
+                }
+                let right_s = right_parts.join(" · ");
+                let rx = if right_s.is_empty() { right } else { put_right(b, x + 22, right, y, &right_s, t.s(t.dim)).saturating_sub(2) };
                 let mut wx = put(b, x, y, 2, icon, t.bold(col));
-                wx = put(b, wx + 1, y, rx.saturating_sub(wx + 1), &wp.title, t.bold(t.text));
-                put(b, wx + 2, y, rx.saturating_sub(wx + 2), &wp.step, t.s(col));
+                wx = put(b, wx + 1, y, rx.saturating_sub(wx + 1), &wp.title, if active { t.bold(t.text) } else { t.s(t.text) });
+                let attempt_s = if wp.attempt > 1 && !wp.done { format!(" (attempt {})", wp.attempt) } else { String::new() };
+                let step_lbl = format!("{}{attempt_s}", wp.step);
+                put(b, wx + 2, y, rx.saturating_sub(wx + 2), &step_lbl, t.s(col));
+                y += 1;
+
+                // Show live 1–2 line SQL or thinking preview directly under the active widget.
+                if active && y < max_y {
+                    let sql_preview = crate::ai::partial_sql(&wp.draft);
+                    if !sql_preview.is_empty() {
+                        let lines: Vec<&str> = sql_preview.lines().filter(|l| !l.trim().is_empty()).collect();
+                        let take = (max_y - y).min(2) as usize;
+                        let skip = lines.len().saturating_sub(take);
+                        for (li, line) in lines.into_iter().skip(skip).enumerate() {
+                            if y >= max_y {
+                                break;
+                            }
+                            let trimmed = util::fit(line, inner_w.saturating_sub(4) as usize);
+                            put(b, x + 2, y, 1, "│", t.s(t.border));
+                            let end_x = put(b, x + 4, y, inner_w.saturating_sub(5), &trimmed, t.s(t.dim));
+                            if li + 1 == take && end_x < right {
+                                put(b, end_x, y, 1, "▍", t.bold(brand));
+                            }
+                            y += 1;
+                        }
+                    } else if !st.thinking.is_empty() {
+                        let last_th = st.thinking.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                        if !last_th.is_empty() {
+                            put(b, x + 2, y, 1, "│", t.s(t.border));
+                            let snippet = format!("◈ {}", util::fit(last_th, inner_w.saturating_sub(8) as usize));
+                            put(b, x + 4, y, inner_w.saturating_sub(5), &snippet, t.s(t.dim).add_modifier(Modifier::ITALIC));
+                            y += 1;
+                        }
+                    }
+                }
             }
-            put(b, x, r.bottom() - 2, inner_w, "Every widget is verified with a $0 BigQuery dry-run before opening · Esc cancels", t.s(t.dim));
+
+            let cancel_lbl = " Esc Cancel ";
+            let cw = width(cancel_lbl) as u16;
+            let cx = put_right(b, x + 20, right, r.bottom() - 2, cancel_lbl, t.s(t.text).bg(t.panel));
+            app.pointer.hits.push((Rect { x: cx, y: r.bottom() - 2, width: cw, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
+            put(b, x, r.bottom() - 2, cx.saturating_sub(x + 2), "Every widget is verified with a $0 BigQuery dry-run before opening", t.s(t.faint));
         }
     }
     caret

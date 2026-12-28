@@ -1865,7 +1865,7 @@ fn a_draft_shows_what_it_is_doing() {
     r.typed("select 1");
     let (id, tab) = (77, r.app.tab().id);
     let stop = r._rt.spawn(async {}).abort_handle();
-    r.app.ai.work = Some(AiWork { id, tab, sql: true, since: Instant::now(), step: "reading tables".into(), why: None, draft: String::new(), waiting: true, version: r.app.q().unwrap().ed.version, stop });
+    r.app.ai.work = Some(AiWork::new(id, tab, true, "reading tables", r.app.q().unwrap().ed.version, stop));
     assert!(r.screen().contains("reading tables"));
     let step = |s: &str, why: Option<&str>| Msg::AiStep { id, step: s.into(), why: why.map(Into::into) };
     let text = |s: &str| Msg::AiText { id, text: s.into() };
@@ -1888,6 +1888,146 @@ fn a_draft_shows_what_it_is_doing() {
     r.app.update(Msg::AiDone { id, res: Ok("select town".into()), sql: true, bad: false, note: Default::default() });
     assert!(r.app.ai.work.is_none());
     assert_eq!(r.text(), "select 1");
+}
+
+#[test]
+fn ai_thinking_viewport_folds_on_sql_and_dash_shows_live_progress() {
+    let dump_dir = std::env::var("BQX_DUMP_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(136, 34).in_colour();
+    r.app.cfg.ai.provider = "claude".into();
+    r.app.cfg.ai.ask_model = "sonnet".into();
+    r.app.cfg.ai.effort = "high".into();
+    r.app.ai.client = crate::ai::Ai::configured(&r.app.cfg.ai.url, "claude", "", "high");
+    r.typed("SELECT\n  status,\n  COUNT(*) AS orders\nFROM `acme-prod.analytics.orders`\nWHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)\nGROUP BY 1");
+    let (id, tab) = (91, r.app.tab().id);
+    let stop = r._rt.spawn(async {}).abort_handle();
+    r.app.ai.work = Some(AiWork::new(id, tab, true, "reading tables", r.app.q().unwrap().ed.version, stop));
+
+    // Grounded tables + thinking stream + branded footer (no "local model").
+    r.app.update(Msg::AiGrounded { id, tables: vec!["orders".into(), "users".into()], has_context: true });
+    r.app.update(Msg::AiStep { id, step: "writing".into(), why: None });
+    r.app.update(Msg::AiThink {
+        id,
+        text: "Checking partition filter on created_at and joining users on user_id.\nComputing daily revenue and cancellation rate with safe_divide(cancelled, total).\nGrouping by day and country with a clean CTE structure.".into(),
+    });
+    let s = r.screen();
+    dump_buf(&mut r, "01_sql_thinking");
+    assert!(s.contains("Claude"), "expected branded provider in footer/header:\n{s}");
+    assert!(!s.contains("local model"), "should not hardcode 'local model':\n{s}");
+    assert!(s.contains("2 tables + context.md"), "expected grounded indicator:\n{s}");
+    assert!(s.contains("Thinking") && s.contains("Computing daily revenue"), "expected live thinking viewport:\n{s}");
+    assert!(s.contains("Esc Cancel"), "expected clickable Cancel pill:\n{s}");
+
+    // Once SQL tokens start arriving, thinking collapses cleanly to `Thought for ...` and caret appears.
+    r.app.update(Msg::AiText {
+        id,
+        text: "```sql\nWITH daily AS (\n  SELECT\n    DATE(o.created_at) AS day,\n    u.country,\n    COUNT(*) AS orders,\n    SUM(o.revenue_usd) AS revenue\n  FROM `acme-prod.analytics.orders` o\n  JOIN `acme-prod.analytics.users` u USING (user_id)\n  WHERE o.created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)\n  GROUP BY 1, 2\n)\nSELECT * FROM daily ORDER BY day DESC".into(),
+    });
+    let s = r.screen();
+    dump_buf(&mut r, "02_sql_streaming_folded");
+    assert!(s.contains("Thought for "), "thinking should fold into summary once SQL streams:\n{s}");
+    assert!(s.contains("SELECT * FROM daily ORDER BY day DESC") && s.contains("▍"), "expected streaming SQL + caret:\n{s}");
+
+    // AI Dashboard Planning + Generating redesigned progress UI.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    let mut st = crate::app::ai_dash::AiDashState::new(false);
+    st.gen_id = 55;
+    st.prompt = crate::app::overlay::Input::new("Track daily revenue, cancellation rate, and top countries over the last 14 days");
+    st.phase = crate::app::ai_dash::AiDashPhase::Planning;
+    st.since = Some(Instant::now());
+    st.plan_steps = vec![
+        ("Finding relevant tables & schemas…".into(), true),
+        ("Grounded 3 tables + context.md · designing blueprint…".into(), false),
+    ];
+    r.app.overlay = Some(Overlay::AiDash(Box::new(st)));
+    r.app.update(Msg::AiDashThink {
+        id: 55,
+        text: "Selecting 2 top KPI tiles (Total Revenue, Cancellation Rate) and 2 charts (Daily Revenue by Status, Top Countries) sharing @date_range and @country filters.".into(),
+    });
+    let s = r.screen();
+    dump_buf(&mut r, "03_dash_planning_thinking");
+    assert!(s.contains("Grounded 3 tables") && s.contains("Thinking") && s.contains("Selecting 2 top KPI tiles"), "{s}");
+
+    // Transition to Generating with progress bar & live widget SQL preview.
+    if let Some(Overlay::AiDash(st)) = &mut r.app.overlay {
+        st.phase = crate::app::ai_dash::AiDashPhase::Generating;
+        st.progress = vec![
+            crate::app::ai_dash::WidgetProgress {
+                title: "Total Orders & Revenue".into(),
+                step: "ready".into(),
+                bytes: Some(4 << 20),
+                done: true,
+                failed: false,
+                started: Some(Instant::now()),
+                took_ms: Some(1200),
+                attempt: 1,
+                draft: String::new(),
+            },
+            crate::app::ai_dash::WidgetProgress {
+                title: "Cancellation Rate".into(),
+                step: "ready".into(),
+                bytes: Some(3 << 20),
+                done: true,
+                failed: false,
+                started: Some(Instant::now()),
+                took_ms: Some(900),
+                attempt: 1,
+                draft: String::new(),
+            },
+            crate::app::ai_dash::WidgetProgress {
+                title: "Daily Revenue by Status".into(),
+                step: "writing".into(),
+                bytes: None,
+                done: false,
+                failed: false,
+                started: Some(Instant::now()),
+                took_ms: None,
+                attempt: 1,
+                draft: String::new(),
+            },
+            crate::app::ai_dash::WidgetProgress {
+                title: "Top Countries".into(),
+                step: "queued".into(),
+                bytes: None,
+                done: false,
+                failed: false,
+                started: None,
+                took_ms: None,
+                attempt: 1,
+                draft: String::new(),
+            },
+        ];
+    }
+    r.app.update(Msg::AiDashText {
+        id: 55,
+        idx: 2,
+        text: "```sql\nSELECT DATE(created_at) AS day, status, SUM(revenue_usd) AS revenue\nFROM `acme-prod.analytics.orders` WHERE created_at BETWEEN @start_date AND @end_date".into(),
+    });
+    let s = r.screen();
+    dump_buf(&mut r, "04_dash_generating_progress");
+    assert!(s.contains("2/4 verified") && s.contains("7.0 MB") && s.contains("SELECT DATE(created_at)"), "{s}");
 }
 
 impl Rig {
@@ -2668,6 +2808,50 @@ fn perf_bench() {
     s.add_filter(crate::grid::sheet::Filter::parse(3, ">1000000").unwrap());
     s.add_filter(crate::grid::sheet::Filter::parse(1, "em").unwrap());
     eprintln!("BENCH filter_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    // 9. BigQuery REST JSON row page decode (20,000 rows x 6 cols = 120,000 cells)
+    let fields = f100.fields.clone();
+    let mut body = String::from(r#"{"totalRows":"20000","rows":["#);
+    for i in 0..20_000usize {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!(
+            r#"{{"f":[{{"v":"2026-12-{:02}"}},{{"v":"{}"}},{{"v":"{}"}},{{"v":"{}"}},{{"v":"{:.2}"}},{{"v":"{}.{:02}"}}]}}"#,
+            (i % 28) + 1,
+            ["AMER", "EMEA", "APAC", "LATAM"][i % 4],
+            ["web", "ios", "android", "pos"][(i / 4) % 4],
+            i * 7919,
+            (i % 1000) as f64 * 1.37,
+            (i * 37) % 100_000,
+            i % 100,
+        ));
+    }
+    body.push_str("]}");
+    let body_bytes = body.as_bytes();
+    let t0 = Instant::now();
+    for _ in 0..5 {
+        let _ = crate::bq::decode::decode_rows_page(body_bytes, &fields).unwrap();
+    }
+    eprintln!("BENCH decode_20k_rows: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0 / 5.0);
+
+    // 10. 1M-row filter, freq, and group
+    let f1m = build_frame(1_000_000);
+    let mut s1m = Sheet::new("t1m", Kind::Data, f1m.clone());
+    let t0 = Instant::now();
+    s1m.add_filter(crate::grid::sheet::Filter::parse(3, ">500000000").unwrap());
+    s1m.add_filter(crate::grid::sheet::Filter::parse(1, "em").unwrap());
+    eprintln!("BENCH filter_1m: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    let mut s1m_fg = Sheet::new("t1m", Kind::Data, f1m);
+    s1m_fg.col = 1;
+    let t0 = Instant::now();
+    let _fr = ops::freq(&s1m_fg).unwrap();
+    eprintln!("BENCH freq_1m: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
+
+    let t0 = Instant::now();
+    let _gr = ops::group(&s1m_fg).unwrap();
+    eprintln!("BENCH group_1m: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
 }
 
 #[test]

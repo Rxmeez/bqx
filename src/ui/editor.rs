@@ -225,7 +225,13 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let lint = app.lint();
     let part_target = app.lint_target();
     let tab = app.tabs[app.active].id;
-    let work = app.ai.work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| (w.step.clone(), w.since.elapsed().as_secs()));
+    let prov = app.ai.client.provider();
+    let effort = app.ai.client.effort();
+    let ask_model = app.cfg.ai.ask_model.clone();
+    let work = app.ai.work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| {
+        let thinking_now = !w.thinking.is_empty() && w.thought_ms.is_none() && w.chars == 0;
+        (w.step.clone(), w.since.elapsed().as_secs_f64(), w.chars, thinking_now)
+    });
     let ai_busy = work.is_some();
     let mut right = r.right() - 1;
     let mut lint = lint;
@@ -257,10 +263,40 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let chip = scanned.map(|n| app.fx.chip(tab, t.cost(util::cost(n, usd)), on));
     let Some(q) = app.q() else { return };
     let x = r.x + 2;
-    if let Some((step, secs)) = work {
-        let e = runs(b, x, r.y, right, &[(spin(), t.s(t.accent2)), (" local model: ", t.s(t.dim)), (&step, t.s(t.text)), (&format!(" · {secs}s"), t.s(t.dim))]);
-        let end = runs(b, e + 3, r.y, right, &[("Esc", t.s(t.accent)), (" cancels", t.s(t.dim))]);
-        app.pointer.hits.push((Rect { x: e + 3, y: r.y, width: end.saturating_sub(e + 3), height: 1 }, Hit::Do(Action::Cancel)));
+    if let Some((step, secs, chars, thinking_now)) = work {
+        let cancel_lbl = " Esc Cancel ";
+        let cw = width(cancel_lbl) as u16;
+        let cancel_x = right.saturating_sub(cw);
+        if cancel_x > x + 16 {
+            put(b, cancel_x, r.y, cw, cancel_lbl, t.s(t.text).bg(t.raised));
+            app.pointer.hits.push((Rect { x: cancel_x, y: r.y, width: cw, height: 1 }, Hit::Do(Action::Cancel)));
+            right = cancel_x.saturating_sub(2);
+        }
+        let brand = super::logos::brand_color(Some(prov), t);
+        let model_tag = if ask_model.is_empty() || ask_model == "default" {
+            effort.id().to_string()
+        } else {
+            format!("{} · {}", util::fit(&ask_model, 18), effort.id())
+        };
+        let label = format!(" {} {} ({model_tag}): ", prov.icon(), prov.badge());
+        let activity = if thinking_now { "thinking…" } else { step.as_str() };
+        let stats = if chars > 0 {
+            format!(" · {secs:.1}s · {} chars", util::count(chars as u64))
+        } else {
+            format!(" · {secs:.1}s")
+        };
+        runs(
+            b,
+            x,
+            r.y,
+            right,
+            &[
+                (spin(), t.bold(brand)),
+                (&label, t.bold(brand)),
+                (activity, t.s(t.text)),
+                (&stats, t.s(t.dim)),
+            ],
+        );
         return;
     }
     let sig = signature_at(q.ed.text(), q.ed.toks(), q.ed.cur);

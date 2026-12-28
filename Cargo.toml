@@ -1,6 +1,6 @@
 [package]
 name = "bqx"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A fast, beautiful BigQuery TUI for power users"
 license = "MIT"
@@ -40,7 +40,7 @@ tempfile = "3"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = "symbols"

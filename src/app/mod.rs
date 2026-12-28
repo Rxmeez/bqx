@@ -71,6 +71,10 @@ pub enum Msg {
     ConfigChanged,
     /// The next piece of what the model is writing.
     AiText { id: u64, text: String },
+    /// Live thinking/reasoning delta streamed by the model.
+    AiThink { id: u64, text: String },
+    /// Grounded tables & `.bqx/context.md` indicator ready for the AI prompt.
+    AiGrounded { id: u64, tables: Vec<String>, has_context: bool },
     /// What a draft has got to, with the error it is about.
     AiStep { id: u64, step: String, why: Option<String> },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
@@ -120,6 +124,10 @@ pub enum Msg {
     AiDashBlueprint { id: u64, res: Result<Box<ai_dash::BlueprintReady>> },
     /// Live per-widget progress during AI Mini-Dashboard generation.
     AiDashStep { id: u64, idx: usize, step: String, bytes: Option<u64>, err: Option<String> },
+    /// Live thinking/reasoning delta during AI Mini-Dashboard planning.
+    AiDashThink { id: u64, text: String },
+    /// Live streamed text/SQL delta during AI Mini-Dashboard planning or widget generation.
+    AiDashText { id: u64, idx: usize, text: String },
     /// Final generated AI Mini-Dashboard definition + dry-run estimates.
     AiDashDone { id: u64, res: Result<(crate::dashboard::DashboardDef, Vec<Option<DryRun>>)> },
     /// Upstream/downstream table lineage loaded for a `TabKind::Table` tab.
@@ -817,7 +825,8 @@ impl App {
     pub fn update(&mut self, m: Msg) {
         // Pointer movement decides for itself; it arrives in floods.
         // The pieces of a draft come with the frames of its spinner.
-        self.redraw |= !matches!(&m, Msg::AiText { .. }) && !matches!(&m, Msg::Input(Event::Mouse(e)) if e.kind == ratatui::crossterm::event::MouseEventKind::Moved);
+        self.redraw |= !matches!(&m, Msg::AiText { .. } | Msg::AiThink { .. } | Msg::AiDashThink { .. } | Msg::AiDashText { .. })
+            && !matches!(&m, Msg::Input(Event::Mouse(e)) if e.kind == ratatui::crossterm::event::MouseEventKind::Moved);
         self.handle(m);
         self.tutorial_observe();
         self.think();
@@ -1107,6 +1116,8 @@ impl App {
             }
             Msg::AiDashBlueprint { id, res } => self.on_ai_dash_blueprint(id, res),
             Msg::AiDashStep { id, idx, step, bytes, err } => self.on_ai_dash_step(id, idx, step, bytes, err),
+            Msg::AiDashThink { id, text } => self.on_ai_dash_think(id, text),
+            Msg::AiDashText { id, idx, text } => self.on_ai_dash_text(id, idx, text),
             Msg::AiDashDone { id, res } => self.on_ai_dash_done(id, res),
             Msg::TableLineage(r, res) => {
                 let res = res.map_err(|e| e.to_string());
@@ -1149,18 +1160,25 @@ impl App {
             Msg::AiText { id, text } => {
                 let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) else { return };
                 if w.sql {
-                    if std::mem::take(&mut w.waiting) {
-                        w.draft.clear();
-                    }
-                    w.draft.push_str(&text);
+                    w.push_text(&text);
                 } else if let Some(Overlay::Cell { text: t, .. }) = &mut self.overlay {
                     t.push_str(&text);
                 }
             }
+            Msg::AiThink { id, text } => {
+                if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
+                    w.push_think(&text);
+                }
+            }
+            Msg::AiGrounded { id, tables, has_context } => {
+                if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
+                    w.grounded = tables;
+                    w.has_context = has_context;
+                }
+            }
             Msg::AiStep { id, step, why } => {
                 if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
-                    // The last draft stays up until the next one starts.
-                    (w.step, w.why, w.waiting) = (step, why, true);
+                    w.push_step(step, why);
                 }
             }
             Msg::Samples(t, s) => _ = self.cat.samples.insert(t, s),
@@ -1184,7 +1202,7 @@ impl App {
                         }
                     }
                     Ok(_) => {}
-                    Err(e) => self.toast(Tone::Bad, format!("Local AI: {e}")),
+                    Err(e) => self.toast(Tone::Bad, format!("{} error: {e}", self.ai.client.provider().badge())),
                 }
             }
             Msg::ExportProgress(a, b) => self.exporting = Some((a, b)),

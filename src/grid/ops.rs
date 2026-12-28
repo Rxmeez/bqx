@@ -17,62 +17,300 @@ fn key(f: &Frame, cols: &[usize], r: usize, buf: &mut String) {
     }
 }
 
-fn grouped<K: std::hash::Hash + Eq>(rows: &[u32], key: impl Fn(usize) -> K) -> Vec<(u32, Vec<u32>)> {
-    let mut idx: FxHashMap<K, usize> = FxHashMap::default();
-    let mut out: Vec<(u32, Vec<u32>)> = vec![];
-    for &r in rows {
-        let i = *idx.entry(key(r as usize)).or_insert(out.len());
-        match out.get_mut(i) {
-            Some(g) => g.1.push(r),
-            None => out.push((r, vec![r])),
+/// Counts occurrences per distinct key in parallel without allocating member row lists.
+fn par_counts<K>(rows: &[u32], key: impl Fn(usize) -> K + Sync) -> Vec<(u32, usize)>
+where
+    K: std::hash::Hash + Eq + Send,
+{
+    let nt = super::threads(rows.len());
+    if nt == 1 {
+        let mut idx: FxHashMap<K, usize> = FxHashMap::default();
+        let mut out: Vec<(u32, usize)> = vec![];
+        for &r in rows {
+            let k = key(r as usize);
+            match idx.get(&k) {
+                Some(&i) => out[i].1 += 1,
+                None => {
+                    idx.insert(k, out.len());
+                    out.push((r, 1));
+                }
+            }
+        }
+        out.sort_by_key(|g| std::cmp::Reverse(g.1));
+        return out;
+    }
+    let chunk = rows.len().div_ceil(nt);
+    let locals: Vec<FxHashMap<K, (u32, usize)>> = std::thread::scope(|sc| {
+        let key_ref = &key;
+        let jobs: Vec<_> = rows
+            .chunks(chunk)
+            .map(|ch| {
+                sc.spawn(move || {
+                    let mut map: FxHashMap<K, (u32, usize)> = FxHashMap::default();
+                    for &r in ch {
+                        map.entry(key_ref(r as usize))
+                            .and_modify(|e| e.1 += 1)
+                            .or_insert((r, 1));
+                    }
+                    map
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().expect("freq worker does not panic")).collect()
+    });
+    let mut merged: FxHashMap<K, (u32, usize)> = FxHashMap::default();
+    for map in locals {
+        for (k, (first, cnt)) in map {
+            merged.entry(k).and_modify(|e| e.1 += cnt).or_insert((first, cnt));
         }
     }
-    out.sort_by_key(|g| std::cmp::Reverse(g.1.len()));
+    let mut out: Vec<(u32, usize)> = merged.into_values().collect();
+    out.sort_by_key(|g| std::cmp::Reverse(g.1));
     out
 }
 
-/// Groups target rows by `cols`; returns `(first row, member rows)` per group.
-fn groups(s: &Sheet, cols: &[usize]) -> Vec<(u32, Vec<u32>)> {
-    // One column is the usual case, and needs no text key.
-    if let [c] = cols {
-        let col = &s.frame.cols[*c];
-        let rows = s.targets();
-        return match &col.data {
-            Data::Int(v) | Data::Ts(v) => grouped(&rows, |r| (!col.is_null(r)).then(|| v[r])),
-            Data::Float(v) => grouped(&rows, |r| (!col.is_null(r)).then(|| v[r].to_bits())),
-            Data::Bool(v) => grouped(&rows, |r| (!col.is_null(r)).then(|| v[r])),
-            Data::Text(_) => grouped(&rows, |r| col.str(r)),
-        };
+/// Single-pass parallel group-by aggregation: computes `(first_row, count, [(sum, non_null_cnt); nums.len()])`
+/// without storing per-group row lists.
+struct GroupAgg {
+    first: u32,
+    count: usize,
+    /// Stride = `nums.len()`; entry `j` is `(sum, non_null_count)`.
+    sums: Vec<(f64, u32)>,
+}
+
+fn par_group_by_key<K>(
+    frame: &Frame,
+    rows: &[u32],
+    nums: &[usize],
+    key: impl Fn(usize) -> K + Sync,
+) -> Vec<GroupAgg>
+where
+    K: std::hash::Hash + Eq + Send,
+{
+    let m = nums.len();
+    let nt = super::threads(rows.len());
+    let run_chunk = |ch: &[u32]| {
+        let mut idx: FxHashMap<K, usize> = FxHashMap::default();
+        let mut firsts: Vec<(u32, usize)> = vec![];
+        let mut sums: Vec<(f64, u32)> = vec![];
+        for &r in ch {
+            let ri = r as usize;
+            let k = key(ri);
+            let gi = match idx.get(&k) {
+                Some(&i) => {
+                    firsts[i].1 += 1;
+                    i
+                }
+                None => {
+                    let i = firsts.len();
+                    idx.insert(k, i);
+                    firsts.push((r, 1));
+                    sums.resize(sums.len() + m, (0.0, 0));
+                    i
+                }
+            };
+            let base = gi * m;
+            for (j, &c) in nums.iter().enumerate() {
+                if let Some(v) = frame.cols[c].num(ri) {
+                    sums[base + j].0 += v;
+                    sums[base + j].1 += 1;
+                }
+            }
+        }
+        (idx, firsts, sums)
+    };
+
+    if nt == 1 {
+        let (_, firsts, sums) = run_chunk(rows);
+        let mut out: Vec<GroupAgg> = firsts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (first, count))| GroupAgg {
+                first,
+                count,
+                sums: if m == 0 { vec![] } else { sums[i * m..(i + 1) * m].to_vec() },
+            })
+            .collect();
+        out.sort_by_key(|g| std::cmp::Reverse(g.count));
+        return out;
     }
-    let mut idx: FxHashMap<String, usize> = FxHashMap::default();
-    let mut out: Vec<(u32, Vec<u32>)> = vec![];
-    let mut k = String::new();
-    for r in s.targets() {
-        key(&s.frame, cols, r as usize, &mut k);
-        match idx.get(&k) {
-            Some(&i) => out[i].1.push(r),
-            None => {
-                idx.insert(k.clone(), out.len());
-                out.push((r, vec![r]));
+
+    let chunk = rows.len().div_ceil(nt);
+    type LocalGroup<K> = (FxHashMap<K, usize>, Vec<(u32, usize)>, Vec<(f64, u32)>);
+    let locals: Vec<LocalGroup<K>> = std::thread::scope(|sc| {
+        let key_ref = &key;
+        let jobs: Vec<_> = rows
+            .chunks(chunk)
+            .map(|ch| {
+                sc.spawn(move || {
+                    let mut idx: FxHashMap<K, usize> = FxHashMap::default();
+                    let mut firsts: Vec<(u32, usize)> = vec![];
+                    let mut sums: Vec<(f64, u32)> = vec![];
+                    for &r in ch {
+                        let ri = r as usize;
+                        let k = key_ref(ri);
+                        let gi = match idx.get(&k) {
+                            Some(&i) => {
+                                firsts[i].1 += 1;
+                                i
+                            }
+                            None => {
+                                let i = firsts.len();
+                                idx.insert(k, i);
+                                firsts.push((r, 1));
+                                sums.resize(sums.len() + m, (0.0, 0));
+                                i
+                            }
+                        };
+                        let base = gi * m;
+                        for (j, &c) in nums.iter().enumerate() {
+                            if let Some(v) = frame.cols[c].num(ri) {
+                                sums[base + j].0 += v;
+                                sums[base + j].1 += 1;
+                            }
+                        }
+                    }
+                    (idx, firsts, sums)
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().expect("group worker does not panic")).collect()
+    });
+
+    let mut merged_idx: FxHashMap<K, usize> = FxHashMap::default();
+    let mut out: Vec<GroupAgg> = vec![];
+    for (idx, firsts, sums) in locals {
+        for (k, li) in idx {
+            let (first, count) = firsts[li];
+            let lbase = li * m;
+            match merged_idx.get(&k) {
+                Some(&gi) => {
+                    let g = &mut out[gi];
+                    g.count += count;
+                    for j in 0..m {
+                        g.sums[j].0 += sums[lbase + j].0;
+                        g.sums[j].1 += sums[lbase + j].1;
+                    }
+                }
+                None => {
+                    let gi = out.len();
+                    merged_idx.insert(k, gi);
+                    out.push(GroupAgg {
+                        first,
+                        count,
+                        sums: if m == 0 { vec![] } else { sums[lbase..lbase + m].to_vec() },
+                    });
+                }
             }
         }
     }
-    out.sort_by_key(|g| std::cmp::Reverse(g.1.len()));
+    out.sort_by_key(|g| std::cmp::Reverse(g.count));
+    out
+}
+
+fn par_group_multi(frame: &Frame, rows: &[u32], by: &[usize], nums: &[usize]) -> Vec<GroupAgg> {
+    let m = nums.len();
+    let nt = super::threads(rows.len());
+    let run_chunk = |ch: &[u32]| {
+        let mut idx: FxHashMap<String, usize> = FxHashMap::default();
+        let mut firsts: Vec<(u32, usize)> = vec![];
+        let mut sums: Vec<(f64, u32)> = vec![];
+        let mut k = String::new();
+        for &r in ch {
+            let ri = r as usize;
+            key(frame, by, ri, &mut k);
+            let gi = match idx.get(&k) {
+                Some(&i) => {
+                    firsts[i].1 += 1;
+                    i
+                }
+                None => {
+                    let i = firsts.len();
+                    idx.insert(k.clone(), i);
+                    firsts.push((r, 1));
+                    sums.resize(sums.len() + m, (0.0, 0));
+                    i
+                }
+            };
+            let base = gi * m;
+            for (j, &c) in nums.iter().enumerate() {
+                if let Some(v) = frame.cols[c].num(ri) {
+                    sums[base + j].0 += v;
+                    sums[base + j].1 += 1;
+                }
+            }
+        }
+        (idx, firsts, sums)
+    };
+    if nt == 1 {
+        let (_, firsts, sums) = run_chunk(rows);
+        let mut out: Vec<GroupAgg> = firsts
+            .into_iter()
+            .enumerate()
+            .map(|(i, (first, count))| GroupAgg {
+                first,
+                count,
+                sums: if m == 0 { vec![] } else { sums[i * m..(i + 1) * m].to_vec() },
+            })
+            .collect();
+        out.sort_by_key(|g| std::cmp::Reverse(g.count));
+        return out;
+    }
+    let chunk = rows.len().div_ceil(nt);
+    let locals: Vec<_> = std::thread::scope(|sc| {
+        let jobs: Vec<_> = rows.chunks(chunk).map(|ch| sc.spawn(move || run_chunk(ch))).collect();
+        jobs.into_iter().map(|j| j.join().expect("group worker does not panic")).collect()
+    });
+    let mut merged_idx: FxHashMap<String, usize> = FxHashMap::default();
+    let mut out: Vec<GroupAgg> = vec![];
+    for (idx, firsts, sums) in locals {
+        for (k, li) in idx {
+            let (first, count) = firsts[li];
+            let lbase = li * m;
+            match merged_idx.get(&k) {
+                Some(&gi) => {
+                    let g = &mut out[gi];
+                    g.count += count;
+                    for j in 0..m {
+                        g.sums[j].0 += sums[lbase + j].0;
+                        g.sums[j].1 += sums[lbase + j].1;
+                    }
+                }
+                None => {
+                    let gi = out.len();
+                    merged_idx.insert(k, gi);
+                    out.push(GroupAgg {
+                        first,
+                        count,
+                        sums: if m == 0 { vec![] } else { sums[lbase..lbase + m].to_vec() },
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by_key(|g| std::cmp::Reverse(g.count));
     out
 }
 
 /// VisiData's `F`: value, count and share, most common first.
 pub fn freq(s: &Sheet) -> Option<Sheet> {
     let c = s.src()?;
-    let g = groups(s, &[c]);
-    let total: usize = g.iter().map(|x| x.1.len()).sum();
+    let rows = s.target_rows();
+    let col = &s.frame.cols[c];
+    let g = match &col.data {
+        Data::Int(v) | Data::Ts(v) => par_counts(&rows, |r| (!col.is_null(r)).then(|| v[r])),
+        Data::Float(v) => par_counts(&rows, |r| (!col.is_null(r)).then(|| v[r].to_bits())),
+        Data::Bool(v) => par_counts(&rows, |r| (!col.is_null(r)).then(|| v[r])),
+        Data::Text(_) => par_counts(&rows, |r| col.str(r)),
+    };
+    let total: usize = rows.len();
     let mut f = Frame::new(vec![s.frame.fields[c].clone(), Field::new("count", Ty::Int), Field::new("percent", Ty::Float), Field::new("share", Ty::String)]);
-    let top = g.first().map_or(1, |x| x.1.len()).max(1);
-    for (first, rows) in &g {
+    let top = g.first().map_or(1, |x| x.1).max(1);
+    for (first, cnt) in &g {
         f.cols[0].push_from(&s.frame.cols[c], *first as usize);
-        f.cols[1].push_int(rows.len() as i64);
-        f.cols[2].push_float((rows.len() as f64 / total as f64 * 10_000.0).round() / 100.0);
-        f.cols[3].push_str(&bar(rows.len() as f64 / top as f64, 24));
+        f.cols[1].push_int(*cnt as i64);
+        f.cols[2].push_float((*cnt as f64 / total.max(1) as f64 * 10_000.0).round() / 100.0);
+        f.cols[3].push_str(&bar(*cnt as f64 / top as f64, 24));
         f.len += 1;
     }
     Some(Sheet::new(format!("freq {}", s.frame.fields[c].name), Kind::Freq(c), Arc::new(f)))
@@ -100,18 +338,25 @@ pub fn group(s: &Sheet) -> Option<Sheet> {
         let unit = s.frame.fields[c].unit;
         fields.iter_mut().rev().take(2).for_each(|f| f.unit = unit);
     }
-    let mut f = Frame::new(fields);
-    for (first, rows) in groups(s, &by) {
-        for (i, &c) in by.iter().enumerate() {
-            f.cols[i].push_from(&s.frame.cols[c], first as usize);
+    let rows = s.target_rows();
+    let aggs = if let [c] = by.as_slice() {
+        let col = &s.frame.cols[*c];
+        match &col.data {
+            Data::Int(v) | Data::Ts(v) => par_group_by_key(&s.frame, &rows, &nums, |r| (!col.is_null(r)).then(|| v[r])),
+            Data::Float(v) => par_group_by_key(&s.frame, &rows, &nums, |r| (!col.is_null(r)).then(|| v[r].to_bits())),
+            Data::Bool(v) => par_group_by_key(&s.frame, &rows, &nums, |r| (!col.is_null(r)).then(|| v[r])),
+            Data::Text(_) => par_group_by_key(&s.frame, &rows, &nums, |r| col.str(r)),
         }
-        f.cols[by.len()].push_int(rows.len() as i64);
-        for (j, &c) in nums.iter().enumerate() {
-            let (mut sum, mut n) = (0.0, 0u32);
-            for v in rows.iter().filter_map(|&r| s.frame.cols[c].num(r as usize)) {
-                sum += v;
-                n += 1;
-            }
+    } else {
+        par_group_multi(&s.frame, &rows, &by, &nums)
+    };
+    let mut f = Frame::new(fields);
+    for g in aggs {
+        for (i, &c) in by.iter().enumerate() {
+            f.cols[i].push_from(&s.frame.cols[c], g.first as usize);
+        }
+        f.cols[by.len()].push_int(g.count as i64);
+        for (j, &(sum, n)) in g.sums.iter().enumerate() {
             let at = by.len() + 1 + j * 2;
             if n == 0 {
                 f.cols[at].push_null();
@@ -136,11 +381,11 @@ pub fn describe(s: &Sheet) -> Sheet {
     let names = ["column", "type", "nulls", "null_pct", "distinct", "min", "max", "mean", "median"];
     let tys = [Ty::String, Ty::String, Ty::Int, Ty::Float, Ty::Int, Ty::String, Ty::String, Ty::Float, Ty::Float];
     let mut f = Frame::new(names.iter().zip(tys).map(|(n, t)| Field::new(n, t)).collect());
-    let rows = s.targets();
+    let rows = s.target_rows();
     let cols = s.visible_src();
     let profiles: Vec<Profile> = if rows.len() >= 10_000 && cols.len() > 1 {
         let frame = &s.frame;
-        let rows = &rows;
+        let rows: &[u32] = &rows;
         std::thread::scope(|sc| {
             let jobs: Vec<_> = cols.iter().map(|&c| sc.spawn(move || profile(frame, c, rows))).collect();
             jobs.into_iter().map(|j| j.join().expect("profile does not panic")).collect()

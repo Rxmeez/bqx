@@ -166,7 +166,20 @@ impl Ai {
     }
 
     /// Streams a chat answer, calling `on` with each piece of text.
-    pub async fn chat(&self, model: &str, system: &str, user: &str, temperature: f32, mut on: impl FnMut(&str)) -> Result<String> {
+    pub async fn chat(&self, model: &str, system: &str, user: &str, temperature: f32, on: impl FnMut(&str)) -> Result<String> {
+        self.chat_stream(model, system, user, temperature, on, |_| {}).await
+    }
+
+    /// Streams a chat answer, emitting answer tokens to `on` and live thinking/reasoning deltas to `on_think`.
+    pub async fn chat_stream(
+        &self,
+        model: &str,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        mut on: impl FnMut(&str),
+        mut on_think: impl FnMut(&str),
+    ) -> Result<String> {
         match self.provider {
             Provider::Ollama => {
                 let think = matches!(self.effort, Effort::High | Effort::Max);
@@ -185,7 +198,14 @@ impl Ai {
                         if let Some(e) = v["error"].as_str() {
                             bail!("{e}");
                         }
-                        if let Some(t) = v["message"]["content"].as_str() {
+                        if let Some(th) = v["message"]["thinking"].as_str()
+                            && !th.is_empty()
+                        {
+                            on_think(th);
+                        }
+                        if let Some(t) = v["message"]["content"].as_str()
+                            && !t.is_empty()
+                        {
                             out.push_str(t);
                             on(t);
                         }
@@ -220,9 +240,17 @@ impl Ai {
                     buf.extend_from_slice(&b);
                     while let Some(i) = buf.iter().position(|&c| c == b'\n') {
                         let line: Vec<u8> = buf.drain(..=i).collect();
-                        if let Some(tok) = parse_sse_line(&String::from_utf8_lossy(&line))? {
-                            out.push_str(&tok);
-                            on(&tok);
+                        match parse_sse_line(&String::from_utf8_lossy(&line))? {
+                            Some(CliChunk::Delta(tok)) => {
+                                out.push_str(&tok);
+                                on(&tok);
+                            }
+                            Some(CliChunk::Thinking(th)) => on_think(&th),
+                            Some(CliChunk::Full(tok)) => {
+                                out.push_str(&tok);
+                                on(&tok);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -264,21 +292,37 @@ impl Ai {
                     buf.extend_from_slice(&b);
                     while let Some(i) = buf.iter().position(|&c| c == b'\n') {
                         let line: Vec<u8> = buf.drain(..=i).collect();
-                        if let Some(tok) = parse_anthropic_sse_line(&String::from_utf8_lossy(&line))? {
-                            out.push_str(&tok);
-                            on(&tok);
+                        match parse_anthropic_sse_line(&String::from_utf8_lossy(&line))? {
+                            Some(CliChunk::Delta(tok)) => {
+                                out.push_str(&tok);
+                                on(&tok);
+                            }
+                            Some(CliChunk::Thinking(th)) => on_think(&th),
+                            Some(CliChunk::Full(tok)) => {
+                                out.push_str(&tok);
+                                on(&tok);
+                            }
+                            None => {}
                         }
                     }
                 }
                 Ok(out)
             }
-            Provider::ClaudeCli => self.cli_chat(Provider::ClaudeCli, model, system, user, on).await,
-            Provider::CodexCli => self.cli_chat(Provider::CodexCli, model, system, user, on).await,
-            Provider::Antigravity => self.cli_chat(Provider::Antigravity, model, system, user, on).await,
+            Provider::ClaudeCli => self.cli_chat(Provider::ClaudeCli, model, system, user, on, on_think).await,
+            Provider::CodexCli => self.cli_chat(Provider::CodexCli, model, system, user, on, on_think).await,
+            Provider::Antigravity => self.cli_chat(Provider::Antigravity, model, system, user, on, on_think).await,
         }
     }
 
-    async fn cli_chat(&self, kind: Provider, model: &str, system: &str, user: &str, mut on: impl FnMut(&str)) -> Result<String> {
+    async fn cli_chat(
+        &self,
+        kind: Provider,
+        model: &str,
+        system: &str,
+        user: &str,
+        mut on: impl FnMut(&str),
+        mut on_think: impl FnMut(&str),
+    ) -> Result<String> {
         let bin = kind.cli_bin().context("Not a CLI provider")?;
         let use_model = (!model.is_empty() && model != "default" && !model.contains(':')).then(|| model.to_string());
         let (args, stdin_payload): (Vec<String>, String) = match kind {
@@ -419,6 +463,9 @@ impl Ai {
                 CliChunk::Delta(t) => {
                     out.push_str(&t);
                     on(&t);
+                }
+                CliChunk::Thinking(th) => {
+                    on_think(&th);
                 }
                 CliChunk::Full(t) => {
                     if out.is_empty() {
@@ -599,9 +646,19 @@ pub fn repair(request: &str, sql: &str, error: &str) -> String {
 /// Writes a query and corrects it until `check` accepts it. Returns what is
 /// still wrong when it never does. `asked` is all that the user said.
 #[allow(clippy::too_many_arguments)]
-pub async fn draft(ai: &Ai, m: &str, user: &str, asked: &str, values: &[Column], check: impl Fn(String) -> BoxFuture<'static, Result<()>>, step: impl Fn(&str, Option<String>), write: impl Fn(&str)) -> Result<(String, Option<anyhow::Error>)> {
+pub async fn draft(
+    ai: &Ai,
+    m: &str,
+    user: &str,
+    asked: &str,
+    values: &[Column],
+    check: impl Fn(String) -> BoxFuture<'static, Result<()>>,
+    step: impl Fn(&str, Option<String>),
+    write: impl Fn(&str),
+    think: impl Fn(&str),
+) -> Result<(String, Option<anyhow::Error>)> {
     step("writing", None);
-    let mut sql = extract_sql(&ai.chat(m, SYSTEM, user, 0.1, &write).await?);
+    let mut sql = extract_sql(&ai.chat_stream(m, SYSTEM, user, 0.1, &write, &think).await?);
     step("checking", None);
     let mut wrong = check(sql.clone()).await.err();
     // Repair, start afresh, repair: small models repeat their mistakes.
@@ -615,7 +672,7 @@ pub async fn draft(ai: &Ai, m: &str, user: &str, asked: &str, values: &[Column],
         let Some(e) = &wrong else { break };
         let (ask, heat) = if n == 1 { (user.to_string(), 0.7) } else { (repair(user, &sql, &e.to_string()), 0.1) };
         step(&format!("{}, attempt {}", if n == 1 { "starting over" } else { "repairing" }, n + 2), Some(e.to_string()));
-        sql = extract_sql(&ai.chat(m, SYSTEM, &ask, heat, &write).await?);
+        sql = extract_sql(&ai.chat_stream(m, SYSTEM, &ask, heat, &write, &think).await?);
         step("checking", None);
         wrong = check(sql.clone()).await.err();
     }
@@ -624,7 +681,7 @@ pub async fn draft(ai: &Ai, m: &str, user: &str, asked: &str, values: &[Column],
         sql = values::correct(&sql, values);
         if let Some(e) = values::complaint(asked, &sql, values) {
             step("correcting a condition", Some(e.clone()));
-            let other = extract_sql(&ai.chat(m, SYSTEM, &revise(user, &sql, &e), 0.1, &write).await?);
+            let other = extract_sql(&ai.chat_stream(m, SYSTEM, &revise(user, &sql, &e), 0.1, &write, &think).await?);
             step("checking", None);
             let other = values::correct(&other, values);
             if values::faithful(asked, &sql, &other) && check(other.clone()).await.is_ok() {
@@ -747,7 +804,7 @@ mod tests {
                         async move { bq.dry_run(&project, &s, &o).await.map(|_| ()) }.boxed()
                     };
                     let first_word = |_: &str| if seen.get().is_none() { seen.set(Some(t.elapsed())) };
-                    let (sql, res) = match draft(&ai, m, &user, q, &values, check, |_, _| (), first_word).await {
+                    let (sql, res) = match draft(&ai, m, &user, q, &values, check, |_, _| (), first_word, |_| ()).await {
                         Ok((s, None)) => (s.clone(), Ok(s)),
                         Ok((s, Some(e))) => (s, Err(e)),
                         Err(e) => (String::new(), Err(e)),
@@ -800,7 +857,8 @@ mod tests {
         assert!(!is_local_url("https://api.openai.com/v1"));
         assert!(!is_local_url("http://gpu-box.internal:11434"));
 
-        assert_eq!(parse_sse_line("data: {\"choices\":[{\"delta\":{\"content\":\"select \"}}]}").unwrap().as_deref(), Some("select "));
+        assert_eq!(parse_sse_line("data: {\"choices\":[{\"delta\":{\"content\":\"select \"}}]}").unwrap(), Some(CliChunk::Delta("select ".into())));
+        assert_eq!(parse_sse_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"checking joins\"}}]}").unwrap(), Some(CliChunk::Thinking("checking joins".into())));
         assert_eq!(parse_sse_line("data: [DONE]").unwrap(), None);
         assert_eq!(parse_sse_line(": keep-alive").unwrap(), None);
         assert!(parse_sse_line("data: {\"error\":{\"message\":\"rate limit\"}}").is_err());
@@ -809,11 +867,19 @@ mod tests {
     #[test]
     fn cli_and_anthropic_stream_parsers() {
         assert_eq!(
-            parse_anthropic_sse_line("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"SELECT 1\"}}").unwrap().as_deref(),
-            Some("SELECT 1")
+            parse_anthropic_sse_line("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"SELECT 1\"}}").unwrap(),
+            Some(CliChunk::Delta("SELECT 1".into()))
+        );
+        assert_eq!(
+            parse_anthropic_sse_line("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"filter by partition\"}}").unwrap(),
+            Some(CliChunk::Thinking("filter by partition".into()))
         );
         assert!(parse_anthropic_sse_line("data: {\"type\":\"error\",\"error\":{\"message\":\"bad key\"}}").is_err());
 
+        assert_eq!(
+            parse_claude_stream_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan CTE\"}}}", false).unwrap(),
+            Some(CliChunk::Thinking("plan CTE".into()))
+        );
         assert_eq!(
             parse_claude_stream_line("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}}", false).unwrap(),
             Some(CliChunk::Delta("hi".into()))
@@ -832,8 +898,20 @@ mod tests {
             parse_codex_stream_line("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"SELECT 2\"}}").unwrap(),
             Some(CliChunk::Full("SELECT 2".into()))
         );
+        assert_eq!(
+            parse_codex_stream_line("{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"check schema\"}}").unwrap(),
+            Some(CliChunk::Thinking("check schema".into()))
+        );
+        assert_eq!(
+            parse_codex_stream_line("{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"join orders\"}").unwrap(),
+            Some(CliChunk::Thinking("join orders".into()))
+        );
         assert!(parse_codex_stream_line("{\"type\":\"turn.failed\",\"error\":{\"message\":\"boom\"}}").is_err());
 
+        assert_eq!(
+            parse_agy_stream_line("{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"thinking\",\"text_delta\":\"inspecting orders\"}}", false).unwrap(),
+            Some(CliChunk::Thinking("inspecting orders".into()))
+        );
         assert_eq!(
             parse_agy_stream_line("{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"SELECT 3\"}}", false).unwrap(),
             Some(CliChunk::Delta("SELECT 3".into()))

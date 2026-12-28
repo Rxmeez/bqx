@@ -301,7 +301,7 @@ impl Col {
             Data::Int(v) => _ = write!(out, "{}", v[i]),
             Data::Float(v) => _ = write!(out, "{}", v[i]),
             Data::Bool(v) => out.push_str(if v[i] { "true" } else { "false" }),
-            Data::Ts(v) => out.push_str(&fmt_ts(v[i])),
+            Data::Ts(v) => write_ts(v[i], out),
             Data::Text(t) => out.push_str(t.get(i)),
         }
     }
@@ -423,12 +423,20 @@ impl Frame {
 }
 
 /// `2024-01-31 09:30:00[.ffffff]`, always UTC.
-pub fn fmt_ts(us: i64) -> String {
+pub fn write_ts(us: i64, out: &mut String) {
+    use std::fmt::Write;
     match chrono::DateTime::from_timestamp_micros(us) {
-        Some(t) if us % 1_000_000 == 0 => t.format("%Y-%m-%d %H:%M:%S").to_string(),
-        Some(t) => t.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
-        None => us.to_string(),
+        Some(t) if us % 1_000_000 == 0 => _ = write!(out, "{}", t.format("%Y-%m-%d %H:%M:%S")),
+        Some(t) => _ = write!(out, "{}", t.format("%Y-%m-%d %H:%M:%S%.f")),
+        None => _ = write!(out, "{us}"),
     }
+}
+
+/// `2024-01-31 09:30:00[.ffffff]`, always UTC.
+pub fn fmt_ts(us: i64) -> String {
+    let mut s = String::with_capacity(26);
+    write_ts(us, &mut s);
+    s
 }
 
 #[cfg(test)]

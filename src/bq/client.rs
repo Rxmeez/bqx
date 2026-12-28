@@ -1,5 +1,5 @@
 use super::auth::Auth;
-use super::decode::{RowsPage, into_frame};
+use super::decode::{RowsPage, decode_rows_page, into_frame};
 use super::types::*;
 use crate::grid::frame::Frame;
 use anyhow::{Context, Result, anyhow};
@@ -405,8 +405,7 @@ impl Client {
             let b = self.call(Method::GET, &path, &q, None).await?;
             let fields = fields.clone();
             let (frame, t) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let p: RowsPage = serde_json::from_slice(&b).context("Unexpected row format")?;
-                Ok((into_frame(&fields, &p.rows), p.total_rows.and_then(|t| t.parse().ok()).unwrap_or(0)))
+                decode_rows_page(&b, &fields).context("Unexpected row format")
             })
             .await??;
             total = total.max(t);
@@ -690,9 +689,10 @@ impl Client {
             }
         }
 
-        // Downstream views in the same dataset referencing this table.
+        // Downstream views in the same dataset referencing this table (fetched concurrently).
         let mut downstream_views = vec![];
         if let Ok(items) = self.tables(&tr.project, &tr.dataset).await {
+            use futures::stream::{self, StreamExt};
             let needle_full = tr.full().to_ascii_lowercase();
             let needle_short = format!("{}.{}", tr.dataset, tr.table).to_ascii_lowercase();
             let views: Vec<TableRef> = items
@@ -701,19 +701,24 @@ impl Client {
                 .take(40)
                 .map(|t| TableRef::new(&tr.project, &tr.dataset, &t.id))
                 .collect();
-            for vr in views {
-                if let Ok(vi) = self.table(&vr).await
-                    && let Some(vsql) = &vi.view_sql
-                {
-                    let lo = vsql.to_ascii_lowercase();
-                    if lo.contains(&needle_full) || lo.contains(&needle_short) {
-                        downstream_views.push(LineageView {
-                            table: vr.full(),
-                            snippet: crate::util::one_line(vsql, 120),
-                        });
-                    }
+            let fetched: Vec<_> = stream::iter(views.into_iter().map(|vr| async move {
+                let vi = self.table(&vr).await.ok()?;
+                let vsql = vi.view_sql?;
+                Some((vr, vsql))
+            }))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+            for (vr, vsql) in fetched.into_iter().flatten() {
+                let lo = vsql.to_ascii_lowercase();
+                if lo.contains(&needle_full) || lo.contains(&needle_short) {
+                    downstream_views.push(LineageView {
+                        table: vr.full(),
+                        snippet: crate::util::one_line(&vsql, 120),
+                    });
                 }
             }
+            downstream_views.sort_by(|a, b| a.table.cmp(&b.table));
         }
 
         // Frequent queries reading this table from free recent `jobs_since` history.

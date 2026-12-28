@@ -716,15 +716,21 @@ pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usiz
     {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         if let Ok(live) = rt.block_on(async {
+            use futures::stream::{self, StreamExt};
             let bq = Client::new()?;
             let dss = bq.datasets(&p).await?;
-            let mut out = vec![];
-            for d in dss.into_iter().take(20) {
-                if let Ok(ts) = bq.tables(&p, &d.id).await {
-                    out.push((p.clone(), d.id, ts));
+            let fetched: Vec<_> = stream::iter(dss.into_iter().take(20).map(|d| {
+                let bq = bq.clone();
+                let p = p.clone();
+                async move {
+                    let ts = bq.tables(&p, &d.id).await.ok()?;
+                    Some((p, d.id, ts))
                 }
-            }
-            anyhow::Ok(out)
+            }))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+            anyhow::Ok(fetched.into_iter().flatten().collect::<Vec<_>>())
         }) {
             tables = live;
         }

@@ -77,6 +77,330 @@ pub struct RowsPage<'a> {
     pub num_dml_affected_rows: Option<String>,
 }
 
+/// Decodes a `rows` page JSON response directly into `(Frame, total_rows)` in a
+/// single streaming pass, pushing cells straight into `Frame::cols[i]` with zero
+/// intermediate `RawRow` / `RawCell` `Vec` allocations.
+pub fn decode_rows_page(bytes: &[u8], fields: &[Field]) -> anyhow::Result<(Frame, u64)> {
+    let mut frame = Frame::new(fields.to_vec());
+    let mut scratch = String::new();
+    let mut total = 0u64;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    serde::de::DeserializeSeed::deserialize(
+        PageSeed {
+            fields,
+            frame: &mut frame,
+            scratch: &mut scratch,
+            total: &mut total,
+        },
+        &mut de,
+    )?;
+    de.end()?;
+    Ok((frame, total))
+}
+
+struct PageSeed<'a> {
+    fields: &'a [Field],
+    frame: &'a mut Frame,
+    scratch: &'a mut String,
+    total: &'a mut u64,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for PageSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(PageVisitor(self))
+    }
+}
+
+struct PageVisitor<'a>(PageSeed<'a>);
+
+impl<'de> Visitor<'de> for PageVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a BigQuery rows page object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let PageSeed { fields, frame, scratch, total } = self.0;
+        let mut reserved = false;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "totalRows" => {
+                    if let Some(s) = map.next_value::<Option<Cow<'de, str>>>()?
+                        && let Ok(n) = s.parse::<u64>()
+                    {
+                        *total = n;
+                        if !reserved && n > 0 {
+                            frame.reserve((n as usize).min(20_000));
+                            reserved = true;
+                        }
+                    }
+                }
+                "rows" => {
+                    if !reserved {
+                        frame.reserve(256);
+                        reserved = true;
+                    }
+                    map.next_value_seed(RowsSeqSeed { fields, frame, scratch })?;
+                }
+                _ => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RowsSeqSeed<'a> {
+    fields: &'a [Field],
+    frame: &'a mut Frame,
+    scratch: &'a mut String,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for RowsSeqSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RowsSeqSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("rows array or null")
+    }
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(RowMapSeed {
+                fields: self.fields,
+                frame: self.frame,
+                scratch: self.scratch,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+struct RowMapSeed<'a> {
+    fields: &'a [Field],
+    frame: &'a mut Frame,
+    scratch: &'a mut String,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for RowMapSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RowMapSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a BigQuery row object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut saw_f = false;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key.as_ref() == "f" {
+                saw_f = true;
+                map.next_value_seed(CellsSeqSeed {
+                    fields: self.fields,
+                    frame: self.frame,
+                    scratch: self.scratch,
+                })?;
+            } else {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        if !saw_f {
+            for col in &mut self.frame.cols {
+                col.push_null();
+            }
+            self.frame.len += 1;
+        }
+        Ok(())
+    }
+}
+
+struct CellsSeqSeed<'a> {
+    fields: &'a [Field],
+    frame: &'a mut Frame,
+    scratch: &'a mut String,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for CellsSeqSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CellsSeqSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a BigQuery row cell array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut col_idx = 0usize;
+        let ncols = self.fields.len();
+        while col_idx < ncols {
+            let hit = seq.next_element_seed(CellObjSeed {
+                field: &self.fields[col_idx],
+                col: &mut self.frame.cols[col_idx],
+                scratch: self.scratch,
+            })?;
+            if hit.is_none() {
+                break;
+            }
+            col_idx += 1;
+        }
+        // Drain any extra cells beyond schema width, or pad missing trailing cells with NULL.
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        while col_idx < ncols {
+            self.frame.cols[col_idx].push_null();
+            col_idx += 1;
+        }
+        self.frame.len += 1;
+        Ok(())
+    }
+}
+
+struct CellObjSeed<'a> {
+    field: &'a Field,
+    col: &'a mut crate::grid::frame::Col,
+    scratch: &'a mut String,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for CellObjSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CellObjSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a BigQuery cell object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut saw_v = false;
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            if key.as_ref() == "v" {
+                saw_v = true;
+                map.next_value_seed(CellValSeed {
+                    field: self.field,
+                    col: self.col,
+                    scratch: self.scratch,
+                })?;
+            } else {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        if !saw_v {
+            self.col.push_null();
+        }
+        Ok(())
+    }
+}
+
+struct CellValSeed<'a> {
+    field: &'a Field,
+    col: &'a mut crate::grid::frame::Col,
+    scratch: &'a mut String,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for CellValSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CellValSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a BigQuery cell value")
+    }
+    #[inline]
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        self.col.push_null();
+        Ok(())
+    }
+    #[inline]
+    fn visit_borrowed_str<E: Error>(self, s: &'de str) -> Result<(), E> {
+        push_scalar(self.field, self.col, s);
+        Ok(())
+    }
+    #[inline]
+    fn visit_str<E: Error>(self, s: &str) -> Result<(), E> {
+        push_scalar(self.field, self.col, s);
+        Ok(())
+    }
+    #[inline]
+    fn visit_bool<E: Error>(self, b: bool) -> Result<(), E> {
+        push_scalar(self.field, self.col, if b { "true" } else { "false" });
+        Ok(())
+    }
+    #[inline]
+    fn visit_i64<E: Error>(self, n: i64) -> Result<(), E> {
+        if self.field.repeated || self.field.ty == Ty::Record {
+            self.scratch.clear();
+            let _ = std::fmt::Write::write_fmt(self.scratch, format_args!("{n}"));
+            self.col.push_str(self.scratch);
+        } else {
+            self.col.push_int(n);
+        }
+        Ok(())
+    }
+    #[inline]
+    fn visit_u64<E: Error>(self, n: u64) -> Result<(), E> {
+        self.scratch.clear();
+        let _ = std::fmt::Write::write_fmt(self.scratch, format_args!("{n}"));
+        push_scalar(self.field, self.col, self.scratch);
+        Ok(())
+    }
+    #[inline]
+    fn visit_f64<E: Error>(self, n: f64) -> Result<(), E> {
+        if self.field.repeated || self.field.ty == Ty::Record {
+            self.scratch.clear();
+            let _ = std::fmt::Write::write_fmt(self.scratch, format_args!("{n}"));
+            self.col.push_str(self.scratch);
+        } else {
+            self.col.push_float(n);
+        }
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<(), A::Error> {
+        let v = Value::deserialize(serde::de::value::SeqAccessDeserializer::new(a))?;
+        self.scratch.clear();
+        nested(self.field, &v, self.field.repeated, self.scratch);
+        self.col.push_str(self.scratch);
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<(), A::Error> {
+        let v = Value::deserialize(serde::de::value::MapAccessDeserializer::new(a))?;
+        self.scratch.clear();
+        nested(self.field, &v, self.field.repeated, self.scratch);
+        self.col.push_str(self.scratch);
+        Ok(())
+    }
+}
+
+#[inline]
+fn push_scalar(field: &Field, col: &mut crate::grid::frame::Col, s: &str) {
+    if field.repeated || field.ty == Ty::Record {
+        col.push_str(s);
+    } else {
+        col.push_api(s);
+    }
+}
+
 pub fn into_frame(fields: &[Field], rows: &[RawRow]) -> Frame {
     let mut f = Frame::new(fields.to_vec());
     f.reserve(rows.len());
@@ -165,5 +489,23 @@ mod tests {
         assert_eq!(f.text(4, 0), "1970-01-01 00:00:00");
         assert!(f.cols[0].is_null(1) && f.cols[3].is_null(1));
         assert_eq!(f.text(2, 1), "[]");
+
+        // Verify streaming decode_rows_page matches into_frame identically,
+        // including missing trailing cells and totalRows appearing after rows.
+        let (f2, total) = decode_rows_page(body.as_bytes(), &fields).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(f2.len, 2);
+        for c in 0..fields.len() {
+            for r in 0..2 {
+                assert_eq!(f2.cols[c].is_null(r), f.cols[c].is_null(r));
+                assert_eq!(f2.text(c, r), f.text(c, r));
+            }
+        }
+        let body_trailing = r#"{"rows":[{"f":[{"v":"9"}]}],"totalRows":"1"}"#;
+        let (f3, total3) = decode_rows_page(body_trailing.as_bytes(), &fields).unwrap();
+        assert_eq!(total3, 1);
+        assert_eq!(f3.len, 1);
+        assert_eq!(f3.text(0, 0), "9");
+        assert!(f3.cols[1].is_null(0) && f3.cols[4].is_null(0));
     }
 }

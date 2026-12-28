@@ -30,6 +30,107 @@ pub fn spin() -> &'static str {
     SPIN[(util::now_ms() / 80) as usize % SPIN.len()]
 }
 
+/// Sleek animated indeterminate progress bar for AI thinking / waiting states.
+pub fn pulse_bar(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, accent: Color, moving: bool) {
+    if w < 4 || y >= b.area.bottom() {
+        return;
+    }
+    let w_usize = w as usize;
+    let bar_len = (w_usize / 4).clamp(4, 14);
+    let pos = if moving {
+        let cycle = w_usize + bar_len;
+        ((util::now_ms() / 55) as usize % cycle.max(1)).saturating_sub(bar_len / 2)
+    } else {
+        0
+    };
+    for i in 0..w_usize {
+        let hot = moving && i >= pos && i < pos + bar_len;
+        let ch = if hot { "━" } else { "─" };
+        let col = if hot { accent } else { t.border };
+        put(b, x + i as u16, y, 1, ch, t.s(col));
+    }
+}
+
+/// Renders either a live rolling dim-italic thinking viewport or a folded
+/// `✓ Thought for X.Xs` summary line once answer tokens have arrived.
+/// Returns the next available row `y`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_thinking_box(
+    b: &mut Buffer,
+    x: u16,
+    y: u16,
+    w: u16,
+    max_lines: u16,
+    t: &Theme,
+    thinking: &str,
+    thought_ms: Option<u64>,
+    think_since: Option<std::time::Instant>,
+    collapsed: bool,
+) -> u16 {
+    if w < 12 || y >= b.area.bottom() {
+        return y;
+    }
+    if collapsed {
+        if let Some(ms) = thought_ms {
+            let secs = format!("{:.1}s", ms as f64 / 1000.0);
+            runs(
+                b,
+                x,
+                y,
+                x + w,
+                &[
+                    ("✓ ", t.s(t.good)),
+                    ("Thought for ", t.s(t.dim)),
+                    (&secs, t.s(t.text)),
+                ],
+            );
+            return y + 1;
+        }
+        return y;
+    }
+    if thinking.is_empty() {
+        return y;
+    }
+    let elapsed = think_since.map_or(0.0, |s| s.elapsed().as_secs_f64());
+    let hdr_time = format!(" · {elapsed:.1}s");
+    runs(
+        b,
+        x,
+        y,
+        x + w,
+        &[
+            ("◈ ", t.s(t.accent2)),
+            ("Thinking", t.bold(t.accent2)),
+            (&hdr_time, t.s(t.dim)),
+        ],
+    );
+    let mut cy = y + 1;
+    let body_w = w.saturating_sub(2) as usize;
+    if body_w >= 8 && max_lines > 0 {
+        let clean = thinking.replace('\r', "");
+        let mut lines: Vec<String> = vec![];
+        for raw in clean.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            lines.extend(wrap(trimmed, body_w));
+        }
+        let take = max_lines as usize;
+        let skip = lines.len().saturating_sub(take);
+        let style = t.s(t.dim).add_modifier(Modifier::ITALIC);
+        for l in lines.into_iter().skip(skip) {
+            if cy >= b.area.bottom() {
+                break;
+            }
+            put(b, x, cy, 1, "│", t.s(t.border));
+            put(b, x + 2, cy, body_w as u16, &l, style);
+            cy += 1;
+        }
+    }
+    cy
+}
+
 /// Writes text clipped to `max` columns and returns the next free column.
 pub fn put(b: &mut Buffer, x: u16, y: u16, max: u16, s: &str, st: Style) -> u16 {
     if y >= b.area.bottom() || x >= b.area.right() || max == 0 {

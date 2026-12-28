@@ -14,7 +14,7 @@ use futures::stream::StreamExt;
 use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +94,10 @@ pub struct WidgetProgress {
     pub bytes: Option<u64>,
     pub done: bool,
     pub failed: bool,
+    pub started: Option<Instant>,
+    pub took_ms: Option<u64>,
+    pub attempt: u8,
+    pub draft: String,
 }
 
 /// Completed Stage 1 output: structured blueprint + grounded table context.
@@ -117,6 +121,12 @@ pub struct AiDashState {
     pub tables: Vec<TableRef>,
     pub gen_id: u64,
     pub step_msg: String,
+    pub since: Option<Instant>,
+    pub plan_steps: Vec<(String, bool)>,
+    pub thinking: String,
+    pub think_since: Option<Instant>,
+    pub thought_ms: Option<u64>,
+    pub plan_chars: usize,
     pub progress: Vec<WidgetProgress>,
     pub error: Option<String>,
     pub stop: Option<AbortHandle>,
@@ -138,6 +148,12 @@ impl AiDashState {
             tables: vec![],
             gen_id: 0,
             step_msg: String::new(),
+            since: None,
+            plan_steps: vec![],
+            thinking: String::new(),
+            think_since: None,
+            thought_ms: None,
+            plan_chars: 0,
             progress: vec![],
             error: None,
             stop: None,
@@ -479,11 +495,18 @@ impl App {
         st.gen_id = gen_id;
         st.phase = AiDashPhase::Planning;
         st.error = None;
-        st.step_msg = if revision.is_some() {
+        st.since = Some(Instant::now());
+        st.thinking.clear();
+        st.think_since = None;
+        st.thought_ms = None;
+        st.plan_chars = 0;
+        let init_step = if revision.is_some() {
             format!("Revising blueprint with {}…", self.ai.client.provider().badge())
         } else {
             "Finding relevant tables & schemas…".into()
         };
+        st.step_msg = init_step.clone();
+        st.plan_steps = vec![(init_step, false)];
 
         let project = self.project.clone();
         let mut seed_tables = vec![];
@@ -591,7 +614,13 @@ impl App {
             };
 
             let team_ctx = crate::context::prompt_block();
-            let _ = tx.send(Msg::AiDashStep { id: gen_id, idx: usize::MAX, step: format!("Designing blueprint with {}…", ai_client.provider().badge()), bytes: None, err: None });
+            let ground_step = if tables.is_empty() {
+                format!("Designing blueprint with {}…", ai_client.provider().badge())
+            } else {
+                let ctx_tag = if team_ctx.is_empty() { "" } else { " + context.md" };
+                format!("Grounded {} table{}{ctx_tag} · designing blueprint…", tables.len(), if tables.len() == 1 { "" } else { "s" })
+            };
+            let _ = tx.send(Msg::AiDashStep { id: gen_id, idx: usize::MAX, step: ground_step, bytes: None, err: None });
             let user_prompt = if let (Some(tweak), Some(bp)) = (revision, prev_bp) {
                 let prev_json = serde_json::to_string_pretty(&bp).unwrap_or_default();
                 format!("{team_ctx}Tables:\n{tables_notes}{value_notes}\nOriginal problem: {request}\n\nCurrent blueprint:\n```json\n{prev_json}\n```\n\nUser revision request: {tweak}\nReply with the updated JSON blueprint only.")
@@ -602,7 +631,18 @@ impl App {
             };
 
             let res = async {
-                let raw = ai_client.chat(&model, ai::BLUEPRINT_SYSTEM, &user_prompt, 0.2, |_| {}).await?;
+                let tx_t = tx.clone();
+                let tx_th = tx.clone();
+                let raw = ai_client
+                    .chat_stream(
+                        &model,
+                        ai::BLUEPRINT_SYSTEM,
+                        &user_prompt,
+                        0.2,
+                        |s| _ = tx_t.send(Msg::AiDashText { id: gen_id, idx: usize::MAX, text: s.into() }),
+                        |th| _ = tx_th.send(Msg::AiDashThink { id: gen_id, text: th.into() }),
+                    )
+                    .await?;
                 let blueprint = ai::parse_blueprint(&raw)?;
                 anyhow::Ok(Box::new(BlueprintReady { blueprint, tables_notes, value_notes, values, tables }))
             }
@@ -629,6 +669,10 @@ impl App {
         st.gen_id = gen_id;
         st.phase = AiDashPhase::Generating;
         st.error = None;
+        st.since = Some(Instant::now());
+        st.thinking.clear();
+        st.think_since = None;
+        st.thought_ms = None;
         st.step_msg = format!("Generating {} widgets with {}…", enabled.len(), self.ai.client.provider().badge());
         st.progress = enabled
             .iter()
@@ -638,6 +682,10 @@ impl App {
                 bytes: None,
                 done: false,
                 failed: false,
+                started: None,
+                took_ms: None,
+                attempt: 1,
+                draft: String::new(),
             })
             .collect();
 
@@ -677,7 +725,15 @@ impl App {
                 let step_cb = move |s: &str, why: Option<String>| {
                     let _ = tx_step.send(Msg::AiDashStep { id: gen_id, idx, step: s.into(), bytes: None, err: why });
                 };
-                match ai::draft(&ai_client, &model, &prompt, &w.goal, &values, check, step_cb, |_| {}).await {
+                let tx_text = tx.clone();
+                let write_cb = move |s: &str| {
+                    let _ = tx_text.send(Msg::AiDashText { id: gen_id, idx, text: s.into() });
+                };
+                let tx_think = tx.clone();
+                let think_cb = move |th: &str| {
+                    let _ = tx_think.send(Msg::AiDashThink { id: gen_id, text: th.into() });
+                };
+                match ai::draft(&ai_client, &model, &prompt, &w.goal, &values, check, step_cb, write_cb, think_cb).await {
                     Ok((sql, wrong)) => {
                         let sql = sql.trim().trim_end_matches(';').trim_end();
                         let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
@@ -758,23 +814,78 @@ impl App {
             return;
         }
         if idx == usize::MAX {
+            if let Some(last) = st.plan_steps.last_mut() {
+                last.1 = true;
+            }
+            st.plan_steps.push((step.clone(), false));
+            if st.plan_steps.len() > 6 {
+                st.plan_steps.remove(0);
+            }
             st.step_msg = step;
             return;
         }
         if let Some(p) = st.progress.get_mut(idx) {
+            if p.started.is_none() && step != "queued" {
+                p.started = Some(Instant::now());
+            }
+            if step.contains("attempt") || step.starts_with("repairing") || step.starts_with("starting over") {
+                p.attempt = p.attempt.saturating_add(1);
+                p.draft.clear();
+            }
             p.step = step.clone();
             if bytes.is_some() {
                 p.bytes = bytes;
             }
-            if step == "ready" || step == "needs SQL tweak" {
+            if step == "ready" || step == "needs SQL tweak" || step == "failed" {
                 p.done = true;
                 p.failed = step != "ready";
-            } else if step == "failed" {
-                p.done = true;
-                p.failed = true;
+                if let Some(t0) = p.started {
+                    p.took_ms = Some(t0.elapsed().as_millis() as u64);
+                }
             }
             if let Some(e) = err {
                 st.step_msg = format!("{}: {}", p.title, crate::util::one_line(&e, 72));
+            }
+        }
+    }
+
+    pub(super) fn on_ai_dash_think(&mut self, id: u64, text: String) {
+        let Some(Overlay::AiDash(st)) = &mut self.overlay else { return };
+        if st.gen_id != id {
+            return;
+        }
+        if st.think_since.is_none() {
+            st.think_since = Some(Instant::now());
+        }
+        st.thought_ms = None;
+        st.thinking.push_str(&text);
+        if st.thinking.len() > 2400 {
+            let cut = st.thinking.len() - 1800;
+            let at = st.thinking.ceil_char_boundary(cut);
+            st.thinking.drain(..at);
+        }
+    }
+
+    pub(super) fn on_ai_dash_text(&mut self, id: u64, idx: usize, text: String) {
+        let Some(Overlay::AiDash(st)) = &mut self.overlay else { return };
+        if st.gen_id != id {
+            return;
+        }
+        if st.thought_ms.is_none()
+            && let Some(t0) = st.think_since
+        {
+            st.thought_ms = Some(t0.elapsed().as_millis() as u64);
+        }
+        if idx == usize::MAX {
+            st.plan_chars += text.chars().count();
+            return;
+        }
+        if let Some(p) = st.progress.get_mut(idx) {
+            p.draft.push_str(&text);
+            if p.draft.len() > 2000 {
+                let cut = p.draft.len() - 1500;
+                let at = p.draft.ceil_char_boundary(cut);
+                p.draft.drain(..at);
             }
         }
     }

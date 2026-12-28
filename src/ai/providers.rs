@@ -243,11 +243,13 @@ pub fn is_local_url(url: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CliChunk {
     Delta(String),
+    Thinking(String),
     Full(String),
 }
 
 /// Parses one Server-Sent Event line from an OpenAI-compatible `/v1/chat/completions` stream.
-pub fn parse_sse_line(line: &str) -> Result<Option<String>> {
+/// Extracts both answer tokens (`delta.content`) and reasoning tokens (`delta.reasoning_content` / `delta.reasoning`).
+pub fn parse_sse_line(line: &str) -> Result<Option<CliChunk>> {
     let line = line.trim();
     let Some(data) = line.strip_prefix("data:") else { return Ok(None) };
     let data = data.trim();
@@ -258,11 +260,22 @@ pub fn parse_sse_line(line: &str) -> Result<Option<String>> {
     if let Some(e) = v["error"]["message"].as_str().or_else(|| v["error"].as_str()) {
         bail!("{e}");
     }
-    Ok(v["choices"][0]["delta"]["content"].as_str().map(String::from))
+    let delta = &v["choices"][0]["delta"];
+    if let Some(t) = delta["content"].as_str()
+        && !t.is_empty()
+    {
+        return Ok(Some(CliChunk::Delta(t.to_string())));
+    }
+    if let Some(th) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str())
+        && !th.is_empty()
+    {
+        return Ok(Some(CliChunk::Thinking(th.to_string())));
+    }
+    Ok(None)
 }
 
-/// Parses one SSE line from Anthropic's `/v1/messages` stream.
-pub fn parse_anthropic_sse_line(line: &str) -> Result<Option<String>> {
+/// Parses one SSE line from Anthropic's `/v1/messages` stream (both `text_delta` and `thinking_delta`).
+pub fn parse_anthropic_sse_line(line: &str) -> Result<Option<CliChunk>> {
     let line = line.trim();
     let Some(data) = line.strip_prefix("data:") else { return Ok(None) };
     let data = data.trim();
@@ -274,10 +287,19 @@ pub fn parse_anthropic_sse_line(line: &str) -> Result<Option<String>> {
         let msg = v["error"]["message"].as_str().unwrap_or("Anthropic stream error");
         bail!("{msg}");
     }
-    if v["type"].as_str() == Some("content_block_delta")
-        && let Some(t) = v["delta"]["text"].as_str()
-    {
-        return Ok(Some(t.to_string()));
+    if v["type"].as_str() == Some("content_block_delta") {
+        let d = &v["delta"];
+        if d["type"].as_str() == Some("thinking_delta")
+            && let Some(th) = d["thinking"].as_str()
+            && !th.is_empty()
+        {
+            return Ok(Some(CliChunk::Thinking(th.to_string())));
+        }
+        if let Some(t) = d["text"].as_str()
+            && !t.is_empty()
+        {
+            return Ok(Some(CliChunk::Delta(t.to_string())));
+        }
     }
     Ok(None)
 }
@@ -292,11 +314,19 @@ pub fn parse_claude_stream_line(line: &str, already_streamed: bool) -> Result<Op
     match v["type"].as_str() {
         Some("stream_event") => {
             let ev = &v["event"];
-            if ev["type"].as_str() == Some("content_block_delta")
-                && let Some(t) = ev["delta"]["text"].as_str()
-                && !t.is_empty()
-            {
-                return Ok(Some(CliChunk::Delta(t.to_string())));
+            if ev["type"].as_str() == Some("content_block_delta") {
+                let d = &ev["delta"];
+                if d["type"].as_str() == Some("thinking_delta")
+                    && let Some(th) = d["thinking"].as_str()
+                    && !th.is_empty()
+                {
+                    return Ok(Some(CliChunk::Thinking(th.to_string())));
+                }
+                if let Some(t) = d["text"].as_str()
+                    && !t.is_empty()
+                {
+                    return Ok(Some(CliChunk::Delta(t.to_string())));
+                }
             }
         }
         Some("assistant") if !already_streamed => {
@@ -338,11 +368,24 @@ pub fn parse_codex_stream_line(line: &str) -> Result<Option<CliChunk>> {
         }
         Some("item.completed") => {
             let item = &v["item"];
-            if matches!(item["type"].as_str(), Some("agent_message" | "message"))
-                && let Some(t) = item["text"].as_str()
-                && !t.is_empty()
-            {
-                return Ok(Some(CliChunk::Full(t.to_string())));
+            match item["type"].as_str() {
+                Some("agent_message" | "message") => {
+                    if let Some(t) = item["text"].as_str()
+                        && !t.is_empty()
+                    {
+                        return Ok(Some(CliChunk::Full(t.to_string())));
+                    }
+                }
+                Some("reasoning") => {
+                    if let Some(t) = item["text"]
+                        .as_str()
+                        .or_else(|| item["summary"].as_array().and_then(|a| a.first()).and_then(|x| x["text"].as_str()))
+                        && !t.is_empty()
+                    {
+                        return Ok(Some(CliChunk::Thinking(t.to_string())));
+                    }
+                }
+                _ => {}
             }
         }
         Some("agent_message_delta") | Some("response.output_text.delta") => {
@@ -352,12 +395,19 @@ pub fn parse_codex_stream_line(line: &str) -> Result<Option<CliChunk>> {
                 return Ok(Some(CliChunk::Delta(t.to_string())));
             }
         }
+        Some("reasoning_delta") | Some("response.reasoning_summary_text.delta") | Some("response.reasoning_text.delta") => {
+            if let Some(t) = v["delta"].as_str()
+                && !t.is_empty()
+            {
+                return Ok(Some(CliChunk::Thinking(t.to_string())));
+            }
+        }
         _ => {}
     }
     Ok(None)
 }
 
-/// Parses one NDJSON line from `agy -p --output-format stream-json`.
+/// Parses one NDJSON line from `agy --input-format stream-json --output-format stream-json`.
 pub fn parse_agy_stream_line(line: &str, already_streamed: bool) -> Result<Option<CliChunk>> {
     let line = line.trim();
     if line.is_empty() {
@@ -367,7 +417,21 @@ pub fn parse_agy_stream_line(line: &str, already_streamed: bool) -> Result<Optio
     match v["event"].as_str() {
         Some("step_update") => {
             let su = &v["step_update"];
-            if su["step_type"].as_str() == Some("agent_response")
+            let stype = su["step_type"].as_str().unwrap_or("");
+            if matches!(stype, "thinking" | "thought" | "reasoning") {
+                if let Some(th) = su["thought_delta"]
+                    .as_str()
+                    .or_else(|| su["text_delta"].as_str())
+                    .or_else(|| su["text"].as_str())
+                    && !th.is_empty()
+                {
+                    return Ok(Some(CliChunk::Thinking(th.to_string())));
+                }
+            } else if let Some(th) = su["thought_delta"].as_str()
+                && !th.is_empty()
+            {
+                return Ok(Some(CliChunk::Thinking(th.to_string())));
+            } else if stype == "agent_response"
                 && let Some(t) = su["text_delta"].as_str()
                 && !t.is_empty()
             {

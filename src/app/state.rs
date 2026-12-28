@@ -219,7 +219,8 @@ pub struct Grid {
     /// When opened from a local file (`bqx data.parquet`), stores its path for `W` upload.
     pub source_file: Option<std::path::PathBuf>,
 }
-/// What the local model is doing for the user.
+/// What the active AI model is doing for the user, including live step timeline
+/// and streamed reasoning/thinking text.
 pub struct AiWork {
     pub id: u64,
     pub tab: u64,
@@ -227,6 +228,21 @@ pub struct AiWork {
     pub sql: bool,
     pub since: std::time::Instant,
     pub step: String,
+    /// Ordered step timeline: `(label, completed)`.
+    pub steps: Vec<(String, bool)>,
+    /// Live streamed thinking/reasoning text (rolling tail, capped at ~2.4 KB).
+    pub thinking: String,
+    pub think_since: Option<std::time::Instant>,
+    /// Total time spent thinking once answer tokens start arriving.
+    pub thought_ms: Option<u64>,
+    /// Characters streamed in the current draft attempt.
+    pub chars: usize,
+    /// Current draft / repair attempt (1-based).
+    pub attempt: u8,
+    /// Short names of grounded tables injected into the prompt.
+    pub grounded: Vec<String>,
+    /// True when `.bqx/context.md` team context was included.
+    pub has_context: bool,
     /// The error being repaired.
     pub why: Option<String>,
     pub draft: String,
@@ -235,6 +251,80 @@ pub struct AiWork {
     /// Text version at the start. Whoever typed since needs Esc for vim.
     pub version: u64,
     pub stop: tokio::task::AbortHandle,
+}
+
+impl AiWork {
+    pub fn new(id: u64, tab: u64, sql: bool, step: impl Into<String>, version: u64, stop: tokio::task::AbortHandle) -> Self {
+        let step = step.into();
+        Self {
+            id,
+            tab,
+            sql,
+            since: std::time::Instant::now(),
+            steps: vec![(step.clone(), false)],
+            step,
+            thinking: String::new(),
+            think_since: None,
+            thought_ms: None,
+            chars: 0,
+            attempt: 1,
+            grounded: vec![],
+            has_context: false,
+            why: None,
+            draft: String::new(),
+            waiting: true,
+            version,
+            stop,
+        }
+    }
+
+    pub fn push_step(&mut self, step: String, why: Option<String>) {
+        if let Some(last) = self.steps.last_mut() {
+            last.1 = true;
+        }
+        if step.contains("attempt") || step.starts_with("repairing") || step.starts_with("starting over") {
+            self.attempt = self.attempt.saturating_add(1);
+            // Reset thinking state for the new repair pass.
+            self.thinking.clear();
+            self.think_since = None;
+            self.thought_ms = None;
+            self.chars = 0;
+        }
+        self.steps.push((step.clone(), false));
+        if self.steps.len() > 8 {
+            self.steps.remove(0);
+        }
+        self.step = step;
+        self.why = why;
+        self.waiting = true;
+    }
+
+    pub fn push_think(&mut self, delta: &str) {
+        if self.think_since.is_none() {
+            self.think_since = Some(std::time::Instant::now());
+        }
+        self.thought_ms = None;
+        self.thinking.push_str(delta);
+        if self.thinking.len() > 2400 {
+            let cut = self.thinking.len() - 1800;
+            let at = self.thinking.ceil_char_boundary(cut);
+            self.thinking.drain(..at);
+        }
+    }
+
+    pub fn push_text(&mut self, delta: &str) {
+        if self.thought_ms.is_none()
+            && let Some(t0) = self.think_since
+        {
+            self.thought_ms = Some(t0.elapsed().as_millis() as u64);
+        }
+        if std::mem::take(&mut self.waiting) {
+            self.draft.clear();
+            self.chars = 0;
+        }
+        self.draft.push_str(delta);
+        self.chars += delta.chars().count();
+    }
 }
 
 /// A change to the order or the filters of a sheet.

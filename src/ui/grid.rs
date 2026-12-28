@@ -10,9 +10,9 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme;
     let tab = app.tabs[app.active].id;
     if app.focus == Focus::Editor
-        && let Some(w) = app.ai.work.as_ref().filter(|w| w.sql && w.tab == tab)
+        && app.ai.work.as_ref().is_some_and(|w| w.sql && w.tab == tab)
     {
-        return draft(b, r, &t, w, &app.cfg.ai.ask_model);
+        return draft(b, r, app);
     }
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
@@ -121,31 +121,144 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
     }
 }
 
-/// The query a model is writing. Results come back once it is done, or as soon
-/// as they have the focus.
-fn draft(b: &mut Buffer, r: Rect, t: &Theme, w: &crate::app::state::AiWork, model: &str) {
-    let x = title(b, r, t, "DRAFT", false);
-    put(b, x + 2, r.y, r.right().saturating_sub(x + 4), &w.step, t.s(t.accent2));
-    let (x, room) = (r.x + 2, r.width.saturating_sub(4));
-    let mut y = r.y + 2;
-    if let Some(e) = &w.why {
-        for l in wrap(&util::one_line(e, 400), room.saturating_sub(2) as usize).iter().take(2) {
-            put(b, x, y, 1, "▌", t.s(t.bad));
-            put(b, x + 2, y, room - 2, l, t.s(t.dim));
-            y += 1;
-        }
-        y += 1;
+/// The query a model is writing, with live step timeline, streaming thinking
+/// preview (which folds once SQL begins), animated progress bar, and caret.
+fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
+    let t = app.theme;
+    let prov = app.ai.client.provider();
+    let effort = app.ai.client.effort();
+    let model = app.cfg.ai.ask_model.clone();
+    let moving = app.cfg.animations;
+    let brand = super::logos::brand_color(Some(prov), &t);
+    let Some(w) = app.ai.work.as_ref() else { return };
+
+    // Header row: DRAFT + provider/model/effort pill + grounded tag + elapsed + Cancel button.
+    let x0 = title(b, r, &t, "DRAFT", false);
+    let mut right = r.right().saturating_sub(1);
+    let cancel_lbl = " Esc Cancel ";
+    let cw = width(cancel_lbl) as u16;
+    if right > x0 + cw + 12 {
+        let cx = right - cw;
+        put(b, cx, r.y, cw, cancel_lbl, t.s(t.text).bg(t.raised));
+        app.pointer.hits.push((Rect { x: cx, y: r.y, width: cw, height: 1 }, Hit::Do(crate::app::Action::Cancel)));
+        right = cx.saturating_sub(2);
     }
-    let sql = crate::ai::partial_sql(&w.draft);
-    if sql.is_empty() && y < r.bottom() {
-        let what = if w.step.starts_with("reading") { "Finding the tables and values this is about".into() } else { format!("Waiting for {model}") };
-        put(b, x, y, room, &what, t.s(t.dim));
+    let elapsed = format!("{:.1}s", w.since.elapsed().as_secs_f64());
+    let stats = if w.chars > 0 {
+        format!("{elapsed} · {} chars", util::count(w.chars as u64))
+    } else {
+        elapsed
+    };
+    if right > x0 + width(&stats) as u16 + 10 {
+        right = put_right(b, x0 + 8, right, r.y, &stats, t.s(t.dim)).saturating_sub(2);
+    }
+    let model_short = if model.is_empty() || model == "default" {
+        effort.id().to_string()
+    } else {
+        format!("{} · {}", util::fit(&model, 18), effort.id())
+    };
+    let badge = format!(" {} {} · {model_short} ", prov.icon(), prov.badge());
+    let mut hx = put(b, x0, r.y, right.saturating_sub(x0), &badge, t.bold(brand).bg(t.raised));
+    if !w.grounded.is_empty() && hx + 12 < right {
+        let ctx_tag = if w.has_context { " + context.md" } else { "" };
+        let g = format!("  {} table{}{ctx_tag}", w.grounded.len(), if w.grounded.len() == 1 { "" } else { "s" });
+        hx = put(b, hx, r.y, right.saturating_sub(hx), &g, t.s(t.dim));
+    }
+    if hx + 4 < right {
+        put(b, hx + 2, r.y, right.saturating_sub(hx + 2), &w.step, t.s(t.accent2));
+    }
+
+    let (x, room) = (r.x + 2, r.width.saturating_sub(4));
+    if room < 12 || r.height < 4 {
         return;
     }
-    // The end is where it is being written.
+    let mut y = r.y + 2;
+
+    // Live step timeline (show up to 3 most recent steps so the SQL pane stays generous).
+    let max_steps = if r.height >= 16 { 3 } else if r.height >= 10 { 2 } else { 1 };
+    let skip_steps = w.steps.len().saturating_sub(max_steps);
+    for (label, done) in w.steps.iter().skip(skip_steps) {
+        if y >= r.bottom().saturating_sub(1) {
+            break;
+        }
+        let (icon, ic, tc) = if *done {
+            ("✓", t.s(t.good), t.s(t.dim))
+        } else {
+            (spin(), t.bold(brand), t.bold(t.text))
+        };
+        let extra = if label == "reading tables" && !w.grounded.is_empty() {
+            format!(" ({})", util::fit(&w.grounded.join(", "), 36))
+        } else {
+            String::new()
+        };
+        runs(b, x, y, x + room, &[(icon, ic), (" ", Style::new()), (label, tc), (&extra, t.s(t.faint))]);
+        y += 1;
+    }
+
+    // Repair error callout, if BigQuery rejected the previous attempt.
+    if let Some(e) = &w.why {
+        for l in wrap(&util::one_line(e, 400), room.saturating_sub(2) as usize).iter().take(2) {
+            if y >= r.bottom().saturating_sub(1) {
+                break;
+            }
+            put(b, x, y, 1, "▌", t.s(t.bad));
+            put(b, x + 2, y, room.saturating_sub(2), l, t.s(t.dim));
+            y += 1;
+        }
+    }
+
+    let sql = crate::ai::partial_sql(&w.draft);
+    let has_sql = !sql.is_empty();
+
+    // Live rolling thinking viewport (folds to `✓ Thought for X.Xs` once SQL starts streaming).
+    if y < r.bottom().saturating_sub(1) {
+        let max_think = if r.height >= 16 { 3 } else { 2 };
+        let next_y = draw_thinking_box(b, x, y, room, max_think, &t, &w.thinking, w.thought_ms, w.think_since, has_sql);
+        if next_y > y {
+            y = next_y;
+        }
+    }
+
+    if !has_sql {
+        if y + 1 < r.bottom() {
+            y += 1;
+            let wait_txt = if w.step.starts_with("reading") {
+                "Finding the tables and values this is about".into()
+            } else if !w.thinking.is_empty() {
+                format!("{} is reasoning through the query…", prov.badge())
+            } else {
+                format!("Waiting for {} ({model})", prov.badge())
+            };
+            put(b, x, y, room, &wait_txt, t.s(t.dim));
+            if y + 1 < r.bottom() {
+                pulse_bar(b, x, y + 1, room.min(44), &t, brand, moving);
+            }
+        }
+        return;
+    }
+
+    // Leave a 1-row separator before the live streaming SQL block when space permits.
+    if y + 2 < r.bottom() {
+        y += 1;
+    }
     let h = r.bottom().saturating_sub(y);
-    let top = sql.lines().count().saturating_sub(h as usize);
-    sql_block(b, Rect { x, y, width: room, height: h }, t, &sql, top);
+    if h == 0 {
+        return;
+    }
+    let total_lines = sql.lines().count();
+    let top = total_lines.saturating_sub(h as usize);
+    sql_block(b, Rect { x, y, width: room, height: h }, &t, &sql, top);
+    // Streaming caret at the end of the last visible SQL line while tokens are flowing.
+    if w.step != "checking"
+        && let Some(last_line) = sql.lines().last()
+    {
+        let visible_row = total_lines.saturating_sub(1).saturating_sub(top) as u16;
+        let cy = y + visible_row;
+        let cx = x + (width(last_line) as u16).min(room.saturating_sub(1));
+        if cy < r.bottom() && cx < x + room {
+            put(b, cx, cy, 1, "▍", t.bold(brand));
+        }
+    }
 }
 
 /// Before anything has run: past queries one key away.
@@ -683,8 +796,8 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             } else if !search.is_empty() && util::contains_ci(&buf, &search) {
                 st = st.fg(t.warn).add_modifier(Modifier::UNDERLINED);
             }
-            let txt = util::fit(&buf, w as usize);
-            if numeric { put_right(b, x, x + w, y, &txt, st) } else { put(b, x, y, w, &txt, st) };
+            util::fit_in_place(&mut buf, w as usize);
+            if numeric { put_right(b, x, x + w, y, &buf, st) } else { put(b, x, y, w, &buf, st) };
         }
         x += w + 2;
         if ci + 1 == pinned && x < right {
@@ -694,11 +807,13 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             x += 1;
         }
     }
-    // Row numbers
+    // Row numbers (reuse scratch buffer so zero per-row String allocations occur)
     for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
         let i = s.top + row;
         let st = if i == s.row { t.bold(t.text).bg(t.line) } else { t.s(t.faint) };
-        put_right(b, r.x, r.x + gutter - 2, r.y + 1 + row as u16, &(i + 1).to_string(), st);
+        buf.clear();
+        let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{}", i + 1));
+        put_right(b, r.x, r.x + gutter - 2, r.y + 1 + row as u16, &buf, st);
         if s.selected.contains(&s.rows[i]) {
             put(b, r.x, r.y + 1 + row as u16, 1, "▌", t.s(t.good));
         }
@@ -730,7 +845,8 @@ fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid) {
     let (name, ty) = (s.frame.fields[c].name.clone(), s.frame.fields[c].type_label());
     if g.profile.as_ref().is_none_or(|p| p.0 != key) {
         let s = g.top();
-        let p = ops::profile(&s.frame, c, &s.targets());
+        let rows = s.target_rows();
+        let p = ops::profile(&s.frame, c, &rows);
         g.profile = Some((key, p));
     }
     let p = &g.profile.as_ref().unwrap().1;
