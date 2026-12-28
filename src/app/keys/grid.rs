@@ -34,6 +34,11 @@ impl App {
                         self.toast(Tone::Good, "Copied error message");
                     }
                 }
+                K::Char('F') => {
+                    if self.q().is_some_and(|q| matches!(q.state, RunState::Failed(_))) {
+                        self.act(Action::Fix);
+                    }
+                }
                 K::Down | K::Char('j') => self.start_sel.1 += 1,
                 K::Up | K::Char('k') => self.start_sel.1 = self.start_sel.1.saturating_sub(1),
                 // The next draw clamps the row, and the column when one is empty.

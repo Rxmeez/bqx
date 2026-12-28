@@ -513,6 +513,25 @@ impl App {
             Hit::DashDate => return self.open_dash_filter(super::dashboard::FilterMode::Date),
             Hit::DashFilter(i) => return self.open_dash_filter(super::dashboard::FilterMode::Param(i)),
             Hit::DashAddFilter => return self.open_dash_filter(super::dashboard::FilterMode::AddNew),
+            Hit::DashCardAct(i, act) => {
+                self.focus = Focus::Results;
+                let tab = self.tab().id;
+                if let Some(d) = self.active_dash() {
+                    d.sel = i;
+                }
+                match act {
+                    DashCardAct::MoveLeft => self.dash_move_widget(i, -1),
+                    DashCardAct::MoveRight => self.dash_move_widget(i, 1),
+                    DashCardAct::Refresh => self.dash_refresh_one(tab, i),
+                    DashCardAct::Edit => self.open_widget_studio(Some(i)),
+                    DashCardAct::Zoom => self.dash_zoom(i),
+                }
+                return;
+            }
+            Hit::QueryParam(name) => {
+                self.open_params_overlay(Some(&name));
+                return;
+            }
             Hit::DashWidget(i) => {
                 self.focus = Focus::Results;
                 if let Some(d) = self.active_dash() {
@@ -659,6 +678,9 @@ impl App {
                         ("Toggle Half / Full width", 'w', Key('w')),
                         ("Add widget…", '+', Key('+')),
                         ("Add widgets with AI…", 'a', Key('a')),
+                        ("Move widget left", 'H', Key('H')),
+                        ("Move widget right", 'L', Key('L')),
+                        ("Copy Markdown snapshot", 'M', Act(Action::DashCopyMarkdown)),
                         ("Filters…", 'f', Key('f')),
                     ]);
                     if let Some(sql) = sel_sql {
@@ -710,6 +732,9 @@ impl App {
                     if let TabKind::Query(q) = &self.tabs[self.active].kind
                         && let RunState::Failed(err) = &q.state
                     {
+                        if self.cfg.ai.enabled {
+                            v.push(("Fix error with AI", 'F', Act(Action::Fix)));
+                        }
                         v.push(("Copy error message", 'y', MenuDo::CopyStr(err.clone())));
                     }
                     v.push(("Open in web console", 'o', Act(Action::WebConsole)));

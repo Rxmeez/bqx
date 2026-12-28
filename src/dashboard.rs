@@ -368,6 +368,87 @@ pub fn extract_kpi(f: &Frame) -> KpiSummary {
     KpiSummary { value, delta, spark: vals, subtitle: f.fields[y].name.clone() }
 }
 
+const MD_SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Renders a dashboard's current widget results into a crisp GitHub-Flavored
+/// Markdown snapshot (KPI table with deltas/sparklines + chart/table previews).
+pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> String {
+    let mut out = format!("# {}\n", def.name);
+    let mut meta = vec![format!("Date: {}", date_range_label(&def.date_range))];
+    for f in &def.filters {
+        let v = if f.value.is_empty() { "All" } else { &f.value };
+        meta.push(format!("@{}: {}", f.name, v));
+    }
+    out.push_str(&format!("_{}_\n\n", meta.join(" · ")));
+
+    let tiles: Vec<(usize, &WidgetDef)> = def.widgets.iter().enumerate().filter(|(_, w)| w.kind == WidgetKind::Tile).collect();
+    if !tiles.is_empty() {
+        out.push_str("## KPIs\n| Metric | Value | Delta | Trend |\n| --- | ---: | ---: | --- |\n");
+        for (i, w) in tiles {
+            let (val, delta, trend) = match frames.get(i).and_then(|x| *x) {
+                Some(f) => {
+                    let k = extract_kpi(f);
+                    let d = k.delta.map(|(s, _)| s).unwrap_or_default();
+                    let sp = if k.spark.is_empty() {
+                        k.subtitle
+                    } else {
+                        let lo = k.spark.iter().copied().fold(f64::INFINITY, f64::min);
+                        let hi = k.spark.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let span = (hi - lo).max(1e-12);
+                        k.spark
+                            .iter()
+                            .take(16)
+                            .map(|&v| MD_SPARK[(((v - lo) / span) * 7.0).round().clamp(0.0, 7.0) as usize])
+                            .collect()
+                    };
+                    (k.value, d, sp)
+                }
+                None => ("_not run_".into(), String::new(), String::new()),
+            };
+            out.push_str(&format!("| {} | {} | {} | {} |\n", md_cell(&w.title), md_cell(&val), md_cell(&delta), md_cell(&trend)));
+        }
+        out.push('\n');
+    }
+
+    for (i, w) in def.widgets.iter().enumerate().filter(|(_, w)| w.kind != WidgetKind::Tile) {
+        out.push_str(&format!("## {}\n", w.title));
+        match frames.get(i).and_then(|x| *x) {
+            Some(f) if !f.fields.is_empty() && f.len > 0 => {
+                let cols = f.fields.len().min(8);
+                out.push('|');
+                for field in f.fields.iter().take(cols) {
+                    out.push_str(&format!(" {} |", md_cell(&field.name)));
+                }
+                out.push('\n');
+                out.push('|');
+                for field in f.fields.iter().take(cols) {
+                    out.push_str(if field.ty.numeric() { " ---: |" } else { " --- |" });
+                }
+                out.push('\n');
+                for r in 0..f.len.min(15) {
+                    out.push('|');
+                    for c in 0..cols {
+                        let txt = if f.cols[c].is_null(r) { String::new() } else { f.text(c, r) };
+                        out.push_str(&format!(" {} |", md_cell(&txt)));
+                    }
+                    out.push('\n');
+                }
+                if f.len > 15 {
+                    out.push_str(&format!("\n_… {} more rows_\n", f.len - 15));
+                }
+                out.push('\n');
+            }
+            Some(_) => out.push_str("_0 rows_\n\n"),
+            None => out.push_str("_not run_\n\n"),
+        }
+    }
+    out
+}
+
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
 fn fmt_hero(f: &Frame, c: usize, r: usize) -> String {
     if f.cols[c].is_null(r) {
         return "NULL".into();

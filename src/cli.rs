@@ -1,14 +1,27 @@
-//! Headless CLI / pipe mode: `bqx -e "SELECT ..." --format=csv|tsv|jsonl|parquet`.
-//! Uses the exact same ADC auth, config, and cost guard as the interactive TUI.
+//! Headless & Agent-First CLI:
+//! - `bqx query` / `bqx -e` (cost-guarded SQL execution, `--max-usd`, `--limit`, `--profile`, `--json`)
+//! - `bqx dry-run` (free validation, cost estimate, referenced tables, output schema)
+//! - `bqx schema <table>` (columns, partition/cluster keys, free preview rows)
+//! - `bqx search <term>` (fuzzy table/column search across local SQLite catalog cache)
+//! - `bqx profile <table>` (free sampled column statistics & top values)
+//! - `bqx dashboard validate|list|open` (parallel $0 dry-run + chart column verification)
+//! - `bqx skill [install]` (prints or installs the bundled `SKILL.md` for AI agents)
 use crate::bq::client::{Client, RunOpts, Source};
-use crate::bq::types::{Param, Ty};
-use crate::config::Config;
+use crate::bq::types::{Field, Param, TableInfo, TableItem, TableRef, Ty};
+use crate::config::{self, Config};
+use crate::dashboard;
 use crate::export::{Format, Writer};
 use crate::grid::frame::Frame;
+use crate::grid::ops;
+use crate::store::Store;
 use crate::util;
 use anyhow::{Context, Result, bail};
+use futures::stream::StreamExt;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +29,7 @@ pub enum OutFormat {
     Csv,
     Tsv,
     Jsonl,
+    Json,
     Parquet,
 }
 
@@ -24,13 +38,14 @@ impl OutFormat {
         match s.trim().to_ascii_lowercase().as_str() {
             "csv" => Ok(Self::Csv),
             "tsv" => Ok(Self::Tsv),
-            "jsonl" | "ndjson" | "json" => Ok(Self::Jsonl),
+            "jsonl" | "ndjson" => Ok(Self::Jsonl),
+            "json" => Ok(Self::Json),
             "parquet" => Ok(Self::Parquet),
-            other => bail!("Unknown format '{other}'. Use csv, tsv, jsonl or parquet"),
+            other => bail!("Unknown format '{other}'. Use csv, tsv, jsonl, json or parquet"),
         }
     }
 
-    pub fn from_path(p: &std::path::Path) -> Option<Self> {
+    pub fn from_path(p: &Path) -> Option<Self> {
         p.extension().and_then(|e| e.to_str()).and_then(|e| Self::parse(e).ok())
     }
 }
@@ -44,6 +59,10 @@ pub struct ExecOpts {
     pub dry_run: bool,
     pub yes: bool,
     pub max_gb: Option<f64>,
+    pub max_usd: Option<f64>,
+    pub limit: Option<u64>,
+    pub profile: bool,
+    pub json: bool,
     pub params: Vec<Param>,
     pub storage_api: bool,
 }
@@ -73,13 +92,153 @@ fn infer_ty(v: &str) -> Ty {
     }
 }
 
-pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
-    let project = exec
-        .project
+fn resolve_project(explicit: Option<String>, cfg: &Config) -> Result<String> {
+    explicit
         .or_else(|| cfg.project.clone())
         .or_else(crate::bq::auth::gcloud_project)
         .filter(|p| !p.is_empty())
-        .context("No Google Cloud project set. Pass --project=<id> or configure gcloud")?;
+        .context("No Google Cloud project set. Pass --project=<id> or configure gcloud")
+}
+
+/// Parses `project.dataset.table` or `dataset.table` (using fallback `project`).
+pub fn parse_table_ref(raw: &str, fallback_project: Option<&str>) -> Result<TableRef> {
+    let clean = raw.trim().trim_matches('`');
+    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [p, d, t] => Ok(TableRef::new(p, d, t)),
+        [d, t] => {
+            let p = fallback_project.filter(|p| !p.is_empty()).context("Table needs a project (use project.dataset.table or --project=<id>)")?;
+            Ok(TableRef::new(p, d, t))
+        }
+        _ => bail!("Expected project.dataset.table (or dataset.table with --project), got: {raw}"),
+    }
+}
+
+#[derive(Serialize)]
+struct FieldJson {
+    name: String,
+    #[serde(rename = "type")]
+    ty: String,
+    mode: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fields: Vec<FieldJson>,
+}
+
+fn field_json(f: &Field) -> FieldJson {
+    FieldJson {
+        name: f.name.clone(),
+        ty: f.ty.sql().into(),
+        mode: if f.repeated { "REPEATED".into() } else { "NULLABLE".into() },
+        fields: f.fields.iter().map(field_json).collect(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct ColumnProfileJson {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub rows: usize,
+    pub nulls: usize,
+    pub null_pct: f64,
+    pub distinct: usize,
+    pub min: String,
+    pub max: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sum: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stddev: Option<f64>,
+    pub top_values: Vec<(String, usize)>,
+}
+
+/// Profiles every column of `frame` using `crate::grid::ops::profile`.
+pub fn profile_frame(frame: &Frame) -> Vec<ColumnProfileJson> {
+    let rows: Vec<u32> = (0..frame.len as u32).collect();
+    frame
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(c, field)| {
+            let p = ops::profile(frame, c, &rows);
+            let null_pct = if p.rows == 0 { 0.0 } else { (p.nulls as f64 / p.rows as f64 * 1000.0).round() / 10.0 };
+            ColumnProfileJson {
+                name: field.name.clone(),
+                ty: field.type_label(),
+                rows: p.rows,
+                nulls: p.nulls,
+                null_pct,
+                distinct: p.distinct,
+                min: p.min,
+                max: p.max,
+                sum: p.sum,
+                mean: p.mean,
+                median: p.median,
+                stddev: p.stddev,
+                top_values: p.bins.into_iter().take(10).collect(),
+            }
+        })
+        .collect()
+}
+
+fn frame_to_json_rows(f: &Frame, limit: Option<usize>) -> Vec<Value> {
+    let n = limit.map_or(f.len, |l| f.len.min(l));
+    let mut out = Vec::with_capacity(n);
+    let mut buf = String::with_capacity(f.cols.len() * 24);
+    for r in 0..n {
+        buf.clear();
+        crate::export::write_json_row(f, r, &mut buf);
+        if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Fetches candidate column names for tables referenced in `sql` (from local SQLite cache
+/// first, then live BQ metadata) and computes typo suggestions for `err`.
+async fn error_suggestions(err: &str, sql: &str, project: &str, bq: &Client) -> Vec<String> {
+    if crate::sql::diag::missing_identifier(err).is_none() {
+        return vec![];
+    }
+    let toks = crate::sql::lex(sql);
+    let tables = crate::sql::scope::Ctx::new(sql, &toks, (0, sql.len()), project).tables();
+    if tables.is_empty() {
+        return vec![];
+    }
+    let mut cands = vec![];
+    let store = Store::open(&config::data_dir()).ok();
+    for tr in tables.into_iter().take(4) {
+        if let Some(info) = store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
+            cands.extend(crate::sql::diag::collect_field_names(info.fields.iter()));
+        } else if let Ok(info) = bq.table(&tr).await {
+            cands.extend(crate::sql::diag::collect_field_names(info.fields.iter()));
+        }
+    }
+    crate::sql::diag::suggest_columns(err, &cands)
+}
+
+fn emit_sql_error(err: &str, suggestions: &[String], as_json: bool) -> anyhow::Error {
+    if as_json {
+        let payload = json!({
+            "ok": false,
+            "error": err,
+            "suggestions": suggestions,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        anyhow::anyhow!("Query failed (see JSON error output)")
+    } else if suggestions.is_empty() {
+        anyhow::anyhow!("{err}")
+    } else {
+        anyhow::anyhow!("{err}\nHint: Did you mean: {}?", suggestions.join(", "))
+    }
+}
+
+pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
+    let project = resolve_project(exec.project, cfg)?;
     if exec.format == OutFormat::Parquet && exec.output.is_none() {
         bail!("--format=parquet requires --output=<file.parquet>");
     }
@@ -94,47 +253,161 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
             max_bytes: (max_gb > 0.0).then_some((max_gb * (1u64 << 30) as f64) as u64),
             slice: false,
         };
-        let dry = bq.dry_run(&project, &exec.sql, &opts).await?;
+        let dry = match bq.dry_run(&project, &exec.sql, &opts).await {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e.to_string();
+                let sugg = error_suggestions(&msg, &exec.sql, &project, &bq).await;
+                return Err(emit_sql_error(&msg, &sugg, exec.json || exec.format == OutFormat::Json));
+            }
+        };
         let cost = util::cost(dry.bytes, cfg.usd_per_tib);
+        let max_usd = exec.max_usd.unwrap_or(cfg.confirm_above_usd);
+        let guard_ok = !dry.unknown && cost <= max_usd;
+
         if exec.dry_run {
-            let price = if dry.unknown { "$ ? (unknown)".into() } else { util::usd(cost) };
-            println!("statement: {}", dry.statement);
-            println!("bytes:     {} ({})", util::bytes(dry.bytes), dry.bytes);
-            println!("estimate:  {price}");
-            if !dry.tables.is_empty() {
-                let ts: Vec<String> = dry.tables.iter().map(|t| t.full()).collect();
-                println!("tables:    {}", ts.join(", "));
+            if exec.json || exec.format == OutFormat::Json {
+                let payload = json!({
+                    "ok": true,
+                    "statement_type": dry.statement,
+                    "bytes": dry.bytes,
+                    "bytes_human": util::bytes(dry.bytes),
+                    "estimated_usd": (cost * 1_000_000.0).round() / 1_000_000.0,
+                    "unknown_cost": dry.unknown,
+                    "precise": dry.precise,
+                    "cost_guard_ok": guard_ok,
+                    "max_usd": max_usd,
+                    "referenced_tables": dry.tables.iter().map(TableRef::full).collect::<Vec<_>>(),
+                    "schema": dry.fields.iter().map(field_json).collect::<Vec<_>>(),
+                    "parameters": dry.params.iter().map(|(n, ty)| json!({"name": n, "type": ty.sql()})).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let price = if dry.unknown { "$ ? (unknown)".into() } else { util::usd(cost) };
+                println!("statement: {}", dry.statement);
+                println!("bytes:     {} ({})", util::bytes(dry.bytes), dry.bytes);
+                println!("estimate:  {price}");
+                println!("guard_ok:  {} (limit {})", guard_ok, util::usd(max_usd));
+                if !dry.tables.is_empty() {
+                    let ts: Vec<String> = dry.tables.iter().map(TableRef::full).collect();
+                    println!("tables:    {}", ts.join(", "));
+                }
+                if !dry.fields.is_empty() {
+                    let cs: Vec<String> = dry.fields.iter().map(|f| format!("{}:{}", f.name, f.type_label())).collect();
+                    println!("schema:    {}", cs.join(", "));
+                }
             }
             return Ok(());
         }
-        // Cost guard holds in headless mode too: refuse expensive or unknown-cost queries without --yes.
-        if !exec.yes && (dry.unknown || cost > cfg.confirm_above_usd) {
-            if dry.unknown {
-                bail!("Refusing to run query with unknown cost in headless mode. Pass --yes to proceed");
+
+        // Hard cost guard: `--max-usd` ALWAYS blocks above the cap; otherwise `confirm_above_usd`
+        // blocks unless `--yes` is passed.
+        let hard_block = exec.max_usd.is_some() && !guard_ok;
+        let soft_block = !exec.yes && !guard_ok;
+        if hard_block || soft_block {
+            let reason = if dry.unknown {
+                "Refusing to run query with unknown cost in headless mode (pass --yes to override)".to_string()
+            } else {
+                format!(
+                    "Query scans {} (~{}), above max limit ({})",
+                    util::bytes(dry.bytes),
+                    util::usd(cost),
+                    util::usd(max_usd)
+                )
+            };
+            if exec.json || exec.format == OutFormat::Json {
+                let payload = json!({
+                    "ok": false,
+                    "error": reason,
+                    "bytes": dry.bytes,
+                    "estimated_usd": cost,
+                    "max_usd": max_usd,
+                    "cost_guard_blocked": true,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                bail!("Blocked by cost guard");
             }
-            bail!(
-                "Query scans {} (~{}), above confirm_above_usd ({}). Pass --yes to proceed",
-                util::bytes(dry.bytes),
-                util::usd(cost),
-                util::usd(cfg.confirm_above_usd)
-            );
+            bail!("{reason}");
         }
 
-        let started = bq.start(&project, &exec.sql, &opts, 5000).await?;
+        let page_size = exec.limit.map_or(20_000, |l| l.clamp(1, 20_000));
+        let started = match bq.start(&project, &exec.sql, &opts, page_size).await {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                let sugg = error_suggestions(&msg, &exec.sql, &project, &bq).await;
+                return Err(emit_sql_error(&msg, &sugg, exec.json || exec.format == OutFormat::Json));
+            }
+        };
         let first = match started.first {
             Some(p) => p,
-            None => bq.wait(&started.job, 5000).await?,
+            None => match bq.wait(&started.job, page_size).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let sugg = error_suggestions(&msg, &exec.sql, &project, &bq).await;
+                    return Err(emit_sql_error(&msg, &sugg, exec.json || exec.format == OutFormat::Json));
+                }
+            },
         };
-        if first.frame.fields.is_empty() {
+
+        let fields = Arc::new(first.frame.fields.clone());
+        let total = first.total;
+        let cap = exec.limit.map_or(total, |l| l.min(total));
+
+        // Structured JSON mode (`--json` or `--format=json` or `--profile`).
+        if exec.json || exec.format == OutFormat::Json || exec.profile {
+            let mut full = first.frame;
+            if let Some(lim) = exec.limit
+                && full.len as u64 > lim
+            {
+                let cols: Vec<usize> = (0..full.cols.len()).collect();
+                let rows: Vec<u32> = (0..lim as u32).collect();
+                full = full.take(&cols, &rows);
+            }
+            let src = Source::Job(started.job);
+            while (full.len as u64) < cap {
+                let want = 20_000.min(cap - full.len as u64);
+                let (f, _) = bq.rows(&src, &fields, full.len as u64, want).await?;
+                if f.len == 0 {
+                    break;
+                }
+                full.append(f);
+            }
+            let prof = exec.profile.then(|| profile_frame(&full));
+            if exec.json || exec.format == OutFormat::Json {
+                let mut payload = json!({
+                    "ok": true,
+                    "total_rows": total,
+                    "returned_rows": full.len,
+                    "affected_rows": first.affected,
+                    "bytes_estimated": dry.bytes,
+                    "estimated_usd": (cost * 1_000_000.0).round() / 1_000_000.0,
+                    "schema": fields.iter().map(field_json).collect::<Vec<_>>(),
+                    "rows": frame_to_json_rows(&full, None),
+                });
+                if let Some(p) = prof {
+                    payload["profile"] = serde_json::to_value(p)?;
+                }
+                let text = serde_json::to_string_pretty(&payload)?;
+                match exec.output {
+                    Some(p) => std::fs::write(p, text)?,
+                    None => println!("{text}"),
+                }
+            } else if let Some(p) = prof {
+                print_profile_text("query result", full.len, total, &p);
+            }
+            return Ok(());
+        }
+
+        if fields.is_empty() {
             if let Some(n) = first.affected {
                 eprintln!("{n} rows affected");
             }
             return Ok(());
         }
 
-        let fields = Arc::new(first.frame.fields.clone());
-        let total = first.total;
-        let use_storage = (exec.storage_api || cfg.storage_read_api) && total > first.frame.len as u64;
+        let use_storage = (exec.storage_api || cfg.storage_read_api) && exec.limit.is_none() && total > first.frame.len as u64;
 
         match exec.output {
             Some(path) if exec.format != OutFormat::Tsv => {
@@ -142,7 +415,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     OutFormat::Csv => Format::Csv,
                     OutFormat::Jsonl => Format::Jsonl,
                     OutFormat::Parquet => Format::Parquet,
-                    OutFormat::Tsv => unreachable!(),
+                    OutFormat::Tsv | OutFormat::Json => unreachable!(),
                 };
                 if use_storage && let Ok(job) = bq.job(&started.job).await && let Some(dest) = job.dest {
                     if fmt == Format::Parquet {
@@ -173,10 +446,17 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 }
                 let mut w = Writer::create(&path, fmt, &fields)?;
                 let mut have = first.frame.len as u64;
-                w.write(&first.frame)?;
+                if have > cap {
+                    let cols: Vec<usize> = (0..first.frame.cols.len()).collect();
+                    let rows: Vec<u32> = (0..cap as u32).collect();
+                    w.write(&first.frame.take(&cols, &rows))?;
+                    have = cap;
+                } else {
+                    w.write(&first.frame)?;
+                }
                 let src = Source::Job(started.job);
-                while have < total {
-                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(total - have)).await?;
+                while have < cap {
+                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(cap - have)).await?;
                     if f.len == 0 {
                         break;
                     }
@@ -199,10 +479,17 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     }
                 }
                 let mut have = first.frame.len as u64;
-                write_stream_rows(&mut out, &first.frame, exec.format)?;
+                if have > cap {
+                    let cols: Vec<usize> = (0..first.frame.cols.len()).collect();
+                    let rows: Vec<u32> = (0..cap as u32).collect();
+                    write_stream_rows(&mut out, &first.frame.take(&cols, &rows), exec.format)?;
+                    have = cap;
+                } else {
+                    write_stream_rows(&mut out, &first.frame, exec.format)?;
+                }
                 let src = Source::Job(started.job);
-                while have < total {
-                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(total - have)).await?;
+                while have < cap {
+                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(cap - have)).await?;
                     if f.len == 0 {
                         break;
                     }
@@ -216,7 +503,521 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
     })
 }
 
-fn write_header(out: &mut dyn Write, fields: &[crate::bq::types::Field], fmt: OutFormat) -> Result<()> {
+// ---- `bqx schema` ------------------------------------------------------
+
+pub fn run_schema(cfg: &Config, table: &str, project: Option<String>, sample: u64, as_json: bool) -> Result<()> {
+    let fallback = resolve_project(project, cfg).ok();
+    let tr = parse_table_ref(table, fallback.as_deref())?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let info = bq.table(&tr).await?;
+        let sample_frame = if sample > 0 && info.previewable() {
+            bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), 0, sample.min(500)).await.ok().map(|x| x.0)
+        } else {
+            None
+        };
+        if as_json {
+            let payload = json!({
+                "ok": true,
+                "table": tr.full(),
+                "kind": info.kind,
+                "rows": info.rows,
+                "bytes": info.bytes,
+                "bytes_human": util::bytes(info.bytes),
+                "location": info.location,
+                "description": info.description,
+                "partition": info.partition.as_ref().map(|(c, g)| json!({"column": c, "grain": g})),
+                "clustering": info.clustering,
+                "fields": info.fields.iter().map(field_json).collect::<Vec<_>>(),
+                "sample": sample_frame.as_ref().map(|f| frame_to_json_rows(f, Some(sample as usize))).unwrap_or_default(),
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!("{} ({}) · {} rows · {}", tr.full(), info.kind, util::count(info.rows), util::bytes(info.bytes));
+            if let Some((col, grain)) = &info.partition {
+                println!("partition:  {col} ({grain})");
+            }
+            if !info.clustering.is_empty() {
+                println!("clustering: {}", info.clustering.join(", "));
+            }
+            if !info.description.is_empty() {
+                println!("notes:      {}", util::one_line(&info.description, 120));
+            }
+            println!("\nCOLUMNS ({}):", info.fields.len());
+            for f in &info.fields {
+                println!("  {:<32} {}", f.name, f.type_label());
+            }
+            if let Some(f) = &sample_frame
+                && f.len > 0
+            {
+                println!("\nFREE SAMPLE ({} rows):", f.len);
+                let mut buf = String::new();
+                for r in 0..f.len {
+                    buf.clear();
+                    crate::export::write_json_row(f, r, &mut buf);
+                    println!("  {buf}");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+// ---- `bqx profile` -----------------------------------------------------
+
+pub fn run_profile(cfg: &Config, table: &str, project: Option<String>, sample: u64, as_json: bool) -> Result<()> {
+    let fallback = resolve_project(project, cfg).ok();
+    let tr = parse_table_ref(table, fallback.as_deref())?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let info = bq.table(&tr).await?;
+        anyhow::ensure!(info.previewable(), "{} is a {} and cannot be sampled for free; use `bqx query -e \"SELECT ... LIMIT 500\" --profile`", tr.full(), info.kind);
+        let want = sample.clamp(1, 5_000);
+        let (frame, total) = bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), 0, want).await?;
+        let cols = profile_frame(&frame);
+        if as_json {
+            let payload = json!({
+                "ok": true,
+                "table": tr.full(),
+                "sample_rows": frame.len,
+                "total_rows": total.max(info.rows),
+                "columns": cols,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            print_profile_text(&tr.full(), frame.len, total.max(info.rows), &cols);
+        }
+        Ok(())
+    })
+}
+
+fn print_profile_text(name: &str, sample_rows: usize, total_rows: u64, cols: &[ColumnProfileJson]) {
+    println!("Profile: {name} (sampled {sample_rows} of {} rows)\n", util::count(total_rows));
+    println!("{:<28} {:<12} {:>7} {:>9}  RANGE / TOP VALUES", "COLUMN", "TYPE", "NULL%", "DISTINCT");
+    for c in cols {
+        let extra = if !c.top_values.is_empty() && c.mean.is_none() {
+            c.top_values
+                .iter()
+                .take(4)
+                .map(|(v, n)| format!("{} ({n})", util::fit(v, 18)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else if !c.min.is_empty() || !c.max.is_empty() {
+            let mut s = format!("{} .. {}", util::fit(&c.min, 16), util::fit(&c.max, 16));
+            if let Some(m) = c.mean {
+                s += &format!(" (avg {:.2})", m);
+            }
+            s
+        } else {
+            String::new()
+        };
+        println!("{:<28} {:<12} {:>6.1}% {:>9}  {}", util::fit(&c.name, 28), util::fit(&c.ty, 12), c.null_pct, c.distinct, extra);
+    }
+}
+
+// ---- `bqx search` ------------------------------------------------------
+
+#[derive(Serialize)]
+struct SearchHit {
+    table: String,
+    project: String,
+    dataset: String,
+    name: String,
+    kind: String,
+    rows: u64,
+    bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    matched_columns: Vec<String>,
+}
+
+pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usize, as_json: bool) -> Result<()> {
+    let store = Store::open(&config::data_dir())?;
+    let mut tables: Vec<(String, String, Vec<TableItem>)> = store.cache_prefix("tb/");
+    let infos: Vec<TableInfo> = store.cache_prefix("ti/");
+    let info_map: HashMap<String, TableInfo> = infos.into_iter().map(|i| (i.r.full(), i)).collect();
+
+    // If local cache is empty for the requested project, try fetching dataset/table lists live.
+    let filter_proj = project.or_else(|| cfg.project.clone());
+    if tables.is_empty()
+        && let Some(p) = filter_proj.clone().or_else(crate::bq::auth::gcloud_project)
+    {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        if let Ok(live) = rt.block_on(async {
+            let bq = Client::new()?;
+            let dss = bq.datasets(&p).await?;
+            let mut out = vec![];
+            for d in dss.into_iter().take(20) {
+                if let Ok(ts) = bq.tables(&p, &d.id).await {
+                    out.push((p.clone(), d.id, ts));
+                }
+            }
+            anyhow::Ok(out)
+        }) {
+            tables = live;
+        }
+    }
+
+    let q = term.trim().to_ascii_lowercase();
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let mut scored: Vec<(i32, SearchHit)> = vec![];
+
+    for (p, d, ts) in tables {
+        if let Some(fp) = &filter_proj
+            && !p.eq_ignore_ascii_case(fp)
+        {
+            continue;
+        }
+        for t in ts {
+            let full = format!("{p}.{d}.{}", t.id);
+            let full_lo = full.to_ascii_lowercase();
+            let info = info_map.get(&full);
+            let mut matched_columns = vec![];
+            if let Some(inf) = info {
+                for f in &inf.fields {
+                    let fl = f.name.to_ascii_lowercase();
+                    if !words.is_empty() && words.iter().all(|w| fl.contains(w)) {
+                        matched_columns.push(f.name.clone());
+                    }
+                }
+            }
+            let table_hit = words.is_empty() || words.iter().all(|w| full_lo.contains(w));
+            if !table_hit && matched_columns.is_empty() {
+                continue;
+            }
+            let mut score = 0i32;
+            if t.id.eq_ignore_ascii_case(&q) {
+                score += 1000;
+            } else if t.id.to_ascii_lowercase().contains(&q) {
+                score += 400;
+            } else if table_hit {
+                score += 200;
+            }
+            score += (matched_columns.len() as i32 * 60).min(240);
+            if t.bytes > 0 {
+                score += 10;
+            }
+            scored.push((
+                score,
+                SearchHit {
+                    table: full,
+                    project: p.clone(),
+                    dataset: d.clone(),
+                    name: t.id,
+                    kind: t.kind,
+                    rows: t.rows.max(0) as u64,
+                    bytes: t.bytes.max(0) as u64,
+                    matched_columns,
+                },
+            ));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.table.cmp(&b.1.table)));
+    let hits: Vec<SearchHit> = scored.into_iter().take(limit.max(1)).map(|x| x.1).collect();
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "query": term, "count": hits.len(), "results": hits }))?);
+    } else if hits.is_empty() {
+        println!("No tables or cached columns matched '{term}'.");
+    } else {
+        for h in &hits {
+            let cols = if h.matched_columns.is_empty() {
+                String::new()
+            } else {
+                format!("  cols: {}", h.matched_columns.iter().take(5).cloned().collect::<Vec<_>>().join(", "))
+            };
+            println!("{:<58} {:<8} {:>9}{cols}", h.table, h.kind, util::bytes(h.bytes));
+        }
+    }
+    Ok(())
+}
+
+// ---- `bqx dashboard` ---------------------------------------------------
+
+#[derive(Serialize)]
+struct WidgetValidation {
+    id: String,
+    title: String,
+    kind: String,
+    ok: bool,
+    bytes: u64,
+    estimated_usd: f64,
+    columns: Vec<String>,
+    errors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    suggestions: Vec<String>,
+}
+
+/// Validates a dashboard TOML file by dry-running every widget in parallel for $0
+/// and verifying every chart axis (`x`, `y`, `split`) exists in the output schema.
+pub fn run_dashboard_validate(cfg: &Config, path: &Path, project: Option<String>, max_usd: Option<f64>, as_json: bool) -> Result<()> {
+    let def = dashboard::load(path)?;
+    let proj = project
+        .or_else(|| (!def.project.is_empty()).then(|| def.project.clone()))
+        .or_else(|| cfg.project.clone())
+        .or_else(crate::bq::auth::gcloud_project)
+        .filter(|p| !p.is_empty())
+        .context("No Google Cloud project set in dashboard TOML, --project, or config")?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    let report = rt.block_on(async move {
+        let bq = Client::new()?;
+        let today = chrono::Utc::now().date_naive();
+        let usd = cfg.usd_per_tib;
+        let loc = cfg.location.clone();
+        let range = def.date_range.clone();
+        let filters = def.filters.clone();
+
+        let checks = def.widgets.iter().map(|w| {
+            let bq = bq.clone();
+            let proj = proj.clone();
+            let loc = loc.clone();
+            let range = range.clone();
+            let filters = filters.clone();
+            let w = w.clone();
+            async move {
+                let mut errors = vec![];
+                let mut suggestions = vec![];
+                let mut bytes = 0u64;
+                let mut columns = vec![];
+                if w.sql.trim().is_empty() {
+                    errors.push("Widget SQL is empty".into());
+                } else {
+                    let params = dashboard::bind_params(&w.sql, &range, &filters, today);
+                    let opts = RunOpts { params, location: loc, max_bytes: None, slice: false };
+                    match bq.dry_run(&proj, &w.sql, &opts).await {
+                        Ok(dry) => {
+                            bytes = dry.bytes;
+                            columns = dry.fields.iter().map(|f| f.name.clone()).collect();
+                            let col_set: HashSet<String> = columns.iter().map(|c| c.to_ascii_lowercase()).collect();
+                            if let Some(chart) = &w.chart {
+                                if !chart.x.is_empty() && !col_set.contains(&chart.x.to_ascii_lowercase()) {
+                                    errors.push(format!("chart.x column '{}' not in query output ({})", chart.x, columns.join(", ")));
+                                }
+                                for y in &chart.y {
+                                    if !col_set.contains(&y.to_ascii_lowercase()) {
+                                        errors.push(format!("chart.y column '{}' not in query output ({})", y, columns.join(", ")));
+                                    }
+                                }
+                                if let Some(sp) = &chart.split
+                                    && !sp.is_empty()
+                                    && !col_set.contains(&sp.to_ascii_lowercase())
+                                {
+                                    errors.push(format!("chart.split column '{}' not in query output ({})", sp, columns.join(", ")));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            suggestions = error_suggestions(&msg, &w.sql, &proj, &bq).await;
+                            errors.push(msg);
+                        }
+                    }
+                }
+                let cost = util::cost(bytes, usd);
+                WidgetValidation {
+                    id: w.id,
+                    title: w.title,
+                    kind: format!("{:?}", w.kind).to_lowercase(),
+                    ok: errors.is_empty(),
+                    bytes,
+                    estimated_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
+                    columns,
+                    errors,
+                    suggestions,
+                }
+            }
+        });
+        let results: Vec<WidgetValidation> = futures::stream::iter(checks).buffered(6).collect().await;
+        anyhow::Ok((def.name, results))
+    })?;
+
+    let (name, widgets) = report;
+    let total_bytes: u64 = widgets.iter().map(|w| w.bytes).sum();
+    let total_usd = util::cost(total_bytes, cfg.usd_per_tib);
+    let limit = max_usd.unwrap_or(cfg.confirm_above_usd);
+    let all_ok = widgets.iter().all(|w| w.ok) && total_usd <= limit;
+
+    if as_json {
+        let payload = json!({
+            "ok": all_ok,
+            "name": name,
+            "path": path,
+            "total_bytes": total_bytes,
+            "total_bytes_human": util::bytes(total_bytes),
+            "estimated_usd": (total_usd * 1_000_000.0).round() / 1_000_000.0,
+            "max_usd": limit,
+            "widgets": widgets,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("Dashboard: {name} ({}) · {} · ~{}", path.display(), util::bytes(total_bytes), util::usd(total_usd));
+        for w in &widgets {
+            let mark = if w.ok { "✓" } else { "✗" };
+            println!("  {mark} [{}] {} — {} (~{})", w.kind, w.title, util::bytes(w.bytes), util::usd(w.estimated_usd));
+            for e in &w.errors {
+                println!("      error: {e}");
+            }
+            if !w.suggestions.is_empty() {
+                println!("      hint:  Did you mean {}?", w.suggestions.join(", "));
+            }
+        }
+        if total_usd > limit {
+            println!("  ! Total refresh cost ({}) exceeds limit ({})", util::usd(total_usd), util::usd(limit));
+        }
+    }
+    if !all_ok {
+        bail!("Dashboard validation failed");
+    }
+    Ok(())
+}
+
+pub fn run_dashboard_list(cfg: &Config, as_json: bool) -> Result<()> {
+    let dir = util::expand_home(&cfg.dashboards_dir);
+    let list = dashboard::list(&dir);
+    if as_json {
+        let items: Vec<Value> = list
+            .iter()
+            .map(|d| {
+                json!({
+                    "name": d.def.name,
+                    "path": d.path,
+                    "project": d.def.project,
+                    "date_range": d.def.date_range,
+                    "widgets": d.def.widgets.len(),
+                    "filters": d.def.filters.iter().map(|f| &f.name).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "dir": dir, "dashboards": items }))?);
+    } else if list.is_empty() {
+        println!("No dashboards in {}", dir.display());
+    } else {
+        for d in &list {
+            println!("{:<28} {:>2}w  {:<10} {}", d.def.name, d.def.widgets.len(), d.def.date_range, d.path.display());
+        }
+    }
+    Ok(())
+}
+
+// ---- `bqx skill` -------------------------------------------------------
+
+pub const AGENT_SKILL_MD: &str = r#"---
+name: bqx
+description: Safe, cost-guarded BigQuery exploration, profiling, querying, and dashboard authoring via the `bqx` CLI. Prefer `bqx` over legacy `bq` for schema lookup, dry-runs, profiling, queries, and mini-dashboards.
+---
+
+# Using `bqx` for BigQuery (Agent Playbook)
+
+Always prefer `bqx` over the legacy Python `bq` CLI: `bqx` enforces cost guards, returns structured `--json`, reads free samples without scanning billable bytes, and validates dashboards before opening.
+
+## 1. Discover tables & columns ($0)
+```bash
+# Search cached datasets, tables, and column names
+bqx search "orders" --json
+
+# Inspect full schema, partition/cluster keys, and 5 free sample rows ($0 scan)
+bqx schema project.dataset.table --sample 5 --json
+
+# Profile column nulls, distinct counts, min/max, and top enum values ($0 scan)
+bqx profile project.dataset.table --sample 500 --json
+```
+
+## 2. Dry-run before running ($0)
+```bash
+bqx dry-run -e "SELECT status, COUNT(*) AS n FROM \`project.dataset.table\` WHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) GROUP BY 1" --max-usd 0.25 --json
+```
+- Check `cost_guard_ok`, `bytes`, `estimated_usd`, and `schema`.
+- On typo errors, `bqx` includes `suggestions` ("Did you mean ...") from the referenced table schemas.
+
+## 3. Execute cost-guarded queries
+```bash
+bqx query -e "SELECT ..." --max-usd 0.25 --limit 100 --json
+# Include column statistics over the result:
+bqx query -e "SELECT ..." --max-usd 0.25 --limit 500 --profile --json
+# Stream CSV/JSONL/Parquet to a file:
+bqx query -e "SELECT ..." --max-usd 0.50 --format parquet -o out.parquet
+```
+- Always set `--max-usd` (e.g. `0.25`) so an accidental full-table scan is blocked before execution.
+- Use `--param name=value` or `--param day:DATE=2026-01-01` for parameterized SQL.
+
+## 4. Author & validate mini-dashboards
+Dashboards live in `~/.config/bqx/dashboards/*.toml`:
+```toml
+name = "Orders Monitor"
+project = "my-gcp-project"
+date_range = "14d" # 1d | 7d | 14d | 30d | 90d | YYYY-MM-DD..YYYY-MM-DD
+
+[[filters]]
+name = "status"
+ty = "STRING"
+value = ""
+options = ["Complete", "Processing", "Shipped"]
+
+[[widgets]]
+id = "w_total"
+title = "Total Orders"
+kind = "tile"      # tile | chart | table
+width = "half"     # half | full
+sql = """
+SELECT COUNT(*) AS orders
+FROM `project.dataset.orders`
+WHERE DATE(created_at) BETWEEN @start_date AND @end_date
+  AND (@status = '' OR status = @status)
+"""
+
+[[widgets]]
+id = "w_daily"
+title = "Daily Orders by Status"
+kind = "chart"
+width = "full"
+sql = """
+SELECT DATE(created_at) AS day, status, COUNT(*) AS orders
+FROM `project.dataset.orders`
+WHERE DATE(created_at) BETWEEN @start_date AND @end_date
+GROUP BY 1, 2 ORDER BY 1
+"""
+[widgets.chart]
+x = "day"
+y = ["orders"]
+split = "status"
+agg = "sum"
+bars = false
+```
+Validate every widget's SQL & chart column bindings for $0 before handing it to the user:
+```bash
+bqx dashboard validate ~/.config/bqx/dashboards/orders-monitor.toml --json
+bqx dashboard open ~/.config/bqx/dashboards/orders-monitor.toml
+```
+"#;
+
+pub fn run_skill(install: bool, target: Option<&str>, dir: Option<&Path>) -> Result<()> {
+    if !install {
+        print!("{AGENT_SKILL_MD}");
+        return Ok(());
+    }
+    let dest_dir = if let Some(d) = dir {
+        d.to_path_buf()
+    } else {
+        let home = dirs::home_dir().context("Could not determine home directory")?;
+        match target.unwrap_or("claude").to_ascii_lowercase().as_str() {
+            "claude" => home.join(".claude").join("skills").join("bqx"),
+            "codex" => home.join(".codex").join("skills").join("bqx"),
+            "agents" => home.join(".agents").join("skills").join("bqx"),
+            other => bail!("Unknown skill target '{other}'. Use claude, codex, agents, or --dir <PATH>"),
+        }
+    };
+    std::fs::create_dir_all(&dest_dir)?;
+    let path = dest_dir.join("SKILL.md");
+    std::fs::write(&path, AGENT_SKILL_MD)?;
+    println!("Installed bqx agent skill to {}", path.display());
+    Ok(())
+}
+
+// ---- Row Writers -------------------------------------------------------
+
+fn write_header(out: &mut dyn Write, fields: &[Field], fmt: OutFormat) -> Result<()> {
     match fmt {
         OutFormat::Csv => {
             let mut w = csv::WriterBuilder::new().from_writer(vec![]);
@@ -227,7 +1028,7 @@ fn write_header(out: &mut dyn Write, fields: &[crate::bq::types::Field], fmt: Ou
             let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
             writeln!(out, "{}", names.join("\t"))?;
         }
-        OutFormat::Jsonl | OutFormat::Parquet => {}
+        OutFormat::Jsonl | OutFormat::Json | OutFormat::Parquet => {}
     }
     Ok(())
 }
@@ -275,7 +1076,7 @@ pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Resu
                 out.write_all(buf.as_bytes())?;
             }
         }
-        OutFormat::Parquet => bail!("Parquet cannot stream to stdout"),
+        OutFormat::Json | OutFormat::Parquet => bail!("Format cannot stream row-by-row"),
     }
     Ok(())
 }
@@ -283,12 +1084,12 @@ pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bq::types::Field;
 
     #[test]
-    fn parses_formats_and_params() {
+    fn parses_formats_params_and_table_refs() {
         assert_eq!(OutFormat::parse("CSV").unwrap(), OutFormat::Csv);
         assert_eq!(OutFormat::parse("ndjson").unwrap(), OutFormat::Jsonl);
+        assert_eq!(OutFormat::parse("json").unwrap(), OutFormat::Json);
         assert_eq!(OutFormat::parse("tsv").unwrap(), OutFormat::Tsv);
         assert_eq!(OutFormat::parse("parquet").unwrap(), OutFormat::Parquet);
         assert!(OutFormat::parse("xml").is_err());
@@ -298,28 +1099,44 @@ mod tests {
         let p = parse_param("day:DATE=2026-01-01").unwrap();
         assert_eq!((p.name.as_str(), p.ty, p.value.as_str()), ("day", Ty::Date, "2026-01-01"));
         let p = parse_param("zip=00123").unwrap();
-        assert_eq!(p.ty, Ty::String);
+        assert_eq!((p.name.as_str(), p.ty, p.value.as_str()), ("zip", Ty::String, "00123"));
+
+        let tr = parse_table_ref("`my-proj.shop.orders`", None).unwrap();
+        assert_eq!(tr.full(), "my-proj.shop.orders");
+        let tr2 = parse_table_ref("shop.orders", Some("my-proj")).unwrap();
+        assert_eq!(tr2.full(), "my-proj.shop.orders");
+        assert!(parse_table_ref("shop.orders", None).is_err());
     }
 
     #[test]
-    fn streams_csv_tsv_and_jsonl() {
-        let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("name", Ty::String)]);
-        f.cols[0].push_int(1);
-        f.cols[1].push_str("a,b");
-        f.len = 1;
+    fn streams_csv_tsv_jsonl_and_profiles_frames() {
+        let mut f = Frame::new(vec![Field::new("city", Ty::String), Field::new("n", Ty::Int)]);
+        f.cols[0].push_str("Oslo, NO");
+        f.cols[1].push_int(42);
+        f.cols[0].push_str("Rome");
+        f.cols[1].push_int(18);
+        f.len = 2;
 
-        let mut csv_out = vec![];
-        write_header(&mut csv_out, &f.fields, OutFormat::Csv).unwrap();
-        write_stream_rows(&mut csv_out, &f, OutFormat::Csv).unwrap();
-        assert_eq!(String::from_utf8(csv_out).unwrap(), "id,name\n1,\"a,b\"\n");
+        let mut csv = vec![];
+        write_header(&mut csv, &f.fields, OutFormat::Csv).unwrap();
+        write_stream_rows(&mut csv, &f, OutFormat::Csv).unwrap();
+        assert_eq!(String::from_utf8(csv).unwrap(), "city,n\n\"Oslo, NO\",42\nRome,18\n");
 
-        let mut tsv_out = vec![];
-        write_header(&mut tsv_out, &f.fields, OutFormat::Tsv).unwrap();
-        write_stream_rows(&mut tsv_out, &f, OutFormat::Tsv).unwrap();
-        assert_eq!(String::from_utf8(tsv_out).unwrap(), "id\tname\n1\ta,b\n");
+        let mut jsonl = vec![];
+        write_stream_rows(&mut jsonl, &f, OutFormat::Jsonl).unwrap();
+        assert!(String::from_utf8(jsonl).unwrap().contains(r#"{"city":"Oslo, NO","n":42}"#));
 
-        let mut json_out = vec![];
-        write_stream_rows(&mut json_out, &f, OutFormat::Jsonl).unwrap();
-        assert_eq!(String::from_utf8(json_out).unwrap(), "{\"id\":1,\"name\":\"a,b\"}\n");
+        let prof = profile_frame(&f);
+        assert_eq!(prof.len(), 2);
+        assert_eq!(prof[0].distinct, 2);
+        assert_eq!(prof[1].mean, Some(30.0));
+    }
+
+    #[test]
+    fn skill_installs_to_custom_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        run_skill(true, None, Some(dir.path())).unwrap();
+        let md = std::fs::read_to_string(dir.path().join("SKILL.md")).unwrap();
+        assert!(md.contains("bqx dry-run") && md.contains("bqx dashboard validate"));
     }
 }

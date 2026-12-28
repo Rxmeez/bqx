@@ -1704,20 +1704,100 @@ impl App {
     pub fn lint(&self) -> Option<String> {
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
         let Dry::Ok(d) = &q.dry else { return None };
-        if d.statement != "SELECT" {
+        if d.statement != "SELECT" || d.bytes <= next::MIN_BILL {
             return None;
         }
-        // Scans this small are billed the same with or without a filter.
-        if d.bytes <= next::MIN_BILL {
-            return None;
-        }
-        let sql = q.statement_text().to_lowercase();
-        d.tables.iter().find_map(|t| {
-            let i = self.cat.infos.get(t)?;
+        let (table, col, _) = self.lint_target()?;
+        Some(format!("{table} is partitioned by {col}: filter on it to scan less"))
+    }
+
+    /// Returns `(table_name, partition_col, col_ty)` when the current SELECT
+    /// references a partitioned table without filtering on its partition column.
+    pub fn lint_target(&self) -> Option<(String, String, Ty)> {
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
+        let sql = q.statement_text();
+        let sql_lo = sql.to_lowercase();
+        let after = sql_lo.split_once("where").map_or("", |x| x.1);
+        let tables: Vec<TableRef> = match &q.dry {
+            Dry::Ok(d) if d.statement == "SELECT" => d.tables.clone(),
+            _ => {
+                if !sql_lo.trim_start().starts_with("select") && !sql_lo.trim_start().starts_with("with") {
+                    return None;
+                }
+                sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &self.project).tables()
+            }
+        };
+        tables.iter().find_map(|t| {
+            let i = self.cat.infos.get(&self.cat.concrete(t))?;
             let (c, _) = i.partition.as_ref()?;
-            let after = sql.split_once("where").map_or("", |x| x.1);
-            (!after.contains(&c.to_lowercase()) && i.bytes > 0).then(|| format!("{} is partitioned by {c}: filter on it to scan less", t.table))
+            if after.contains(&c.to_lowercase()) || i.bytes == 0 {
+                return None;
+            }
+            let ty = i
+                .fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(c))
+                .map_or(Ty::Date, |f| f.ty);
+            Some((t.table.clone(), c.clone(), ty))
         })
+    }
+
+    /// Injects a default 7-day partition filter into the active SELECT statement.
+    pub fn add_partition_filter(&mut self) {
+        let Some((table, col, ty)) = self.lint_target() else {
+            return self.toast(Tone::Info, "No unfiltered partitioned table detected");
+        };
+        let Some(q) = self.q() else { return };
+        let (a, b) = q.target();
+        let stmt = q.ed.text()[a..b].to_string();
+        let updated = sql::diag::inject_partition_filter(&stmt, &col, ty);
+        if updated == stmt {
+            return;
+        }
+        q.ed.replace(a..b, &updated);
+        self.after_input();
+        self.toast(Tone::Good, format!("Added partition filter on {table}.{col}"));
+    }
+
+    /// Suggests likely column names for BigQuery "Unrecognized name" errors
+    /// using cached schemas of the tables referenced in the current query.
+    pub fn error_suggestions(&self, err: &str) -> Vec<String> {
+        if sql::diag::missing_identifier(err).is_none() {
+            return vec![];
+        }
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return vec![] };
+        let tables = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &self.project).tables();
+        let mut cands = vec![];
+        for t in tables {
+            if let Some(info) = self.cat.infos.get(&self.cat.concrete(&t)) {
+                cands.extend(sql::diag::collect_field_names(info.fields.iter()));
+            }
+        }
+        sql::diag::suggest_columns(err, &cands)
+    }
+
+    /// Opens the `@param` editor overlay, optionally pre-selecting `focus_param`.
+    pub fn open_params_overlay(&mut self, focus_param: Option<&str>) {
+        let Some(q) = self.q() else { return };
+        let all = q.detected_params();
+        if all.is_empty() {
+            return self.toast(Tone::Info, "No @parameters in this query");
+        }
+        let sel = focus_param
+            .and_then(|name| all.iter().position(|p| p.name.eq_ignore_ascii_case(name)))
+            .unwrap_or(0);
+        let items = all
+            .into_iter()
+            .map(|p| {
+                let v = if p.value.is_empty() {
+                    self.store.get(&format!("param/{}", p.name)).unwrap_or_default()
+                } else {
+                    p.value.clone()
+                };
+                (p, overlay::Input::new(v))
+            })
+            .collect();
+        self.overlay = Some(overlay::Overlay::Params { items, sel });
     }
 }
 
@@ -1760,6 +1840,35 @@ impl QueryTab {
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
+    }
+
+    /// Returns all `@param` placeholders in the current statement, merging known
+    /// dry-run types/values with newly typed `@param` tokens before dry-run finishes.
+    pub fn detected_params(&self) -> Vec<Param> {
+        let text = self.statement_text();
+        let mut by_lo: HashMap<String, Param> = HashMap::new();
+        for (n, (ty, v)) in &self.params {
+            by_lo.insert(n.to_lowercase(), Param { name: n.clone(), ty: *ty, value: v.clone() });
+        }
+        let mut out: Vec<Param> = vec![];
+        let mut seen: HashSet<String> = HashSet::new();
+        for t in sql::lex(text) {
+            if t.kind != sql::Kind::Param {
+                continue;
+            }
+            let raw = t.text(text);
+            if raw.starts_with("@@") || raw.len() < 2 {
+                continue;
+            }
+            let name = &raw[1..];
+            let lo = name.to_lowercase();
+            if !seen.insert(lo.clone()) {
+                continue;
+            }
+            let p = by_lo.remove(&lo).unwrap_or_else(|| Param { name: name.into(), ty: Ty::String, value: String::new() });
+            out.push(p);
+        }
+        out
     }
 }
 

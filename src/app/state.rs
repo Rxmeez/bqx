@@ -538,6 +538,19 @@ pub enum Hit {
     DashFilterRow(usize),
     StudioRow(usize),
     AiDashWidget(usize),
+    /// Quick-action button inside a dashboard widget card header.
+    DashCardAct(usize, DashCardAct),
+    /// Clickable `@param` pill in the query editor parameter bar.
+    QueryParam(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashCardAct {
+    MoveLeft,
+    MoveRight,
+    Refresh,
+    Edit,
+    Zoom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

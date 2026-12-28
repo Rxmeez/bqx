@@ -3042,3 +3042,169 @@ fn dashboard_mouse_filters_studio_and_blueprint_work() {
         panic!("expected AiDash");
     }
 }
+
+#[test]
+fn error_pane_shows_column_suggestions_and_fix_with_ai() {
+    let mut r = Rig::new(140, 40);
+    r.app.ai.ask_ready = true;
+    let tr = TableRef::new("p", "shop", "orders");
+    r.app.cat.infos.insert(
+        tr.clone(),
+        Arc::new(TableInfo {
+            r: tr,
+            kind: "TABLE".into(),
+            bytes: 100 << 20,
+            fields: vec![
+                Field::new("order_id", Ty::Int),
+                Field::new("revenue", Ty::Float),
+                Field::new("status", Ty::String),
+            ],
+            ..Default::default()
+        }),
+    );
+    r.typed("SELECT revnue FROM `p.shop.orders`");
+    r.dry(10, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::First {
+        tab,
+        run,
+        job: JobId::default(),
+        res: Err(anyhow::anyhow!("Unrecognized name: revnue at [1:8]")),
+    });
+    let s = r.screen();
+    assert!(s.contains("Did you mean: revenue?"), "expected typo suggestion:\n{s}");
+    assert!(s.contains("Fix with AI") && s.contains("Copy error"), "{s}");
+
+    // Clicking Fix with AI starts AI repair and focuses Editor so draft streams visibly.
+    r.click(MouseButton::Left, &Hit::Do(Action::Fix));
+    assert!(r.app.ai.work.is_some());
+    assert_eq!(r.app.focus, Focus::Editor);
+}
+
+#[test]
+fn editor_param_bar_partition_filter_and_mouse_toggle() {
+    let mut r = Rig::new(140, 40);
+    let tr = TableRef::new("p", "shop", "orders");
+    r.app.cat.infos.insert(
+        tr.clone(),
+        Arc::new(TableInfo {
+            r: tr.clone(),
+            kind: "TABLE".into(),
+            bytes: 10 << 30,
+            partition: Some(("created_at".into(), "DAY".into())),
+            fields: vec![
+                Field::new("created_at", Ty::Timestamp),
+                Field::new("status", Ty::String),
+            ],
+            ..Default::default()
+        }),
+    );
+
+    // 1. Parameterized SQL immediately shows clickable @param bar.
+    r.typed("SELECT * FROM `p.shop.orders` WHERE status = @status");
+    let s = r.screen();
+    assert!(s.contains("Params:") && s.contains("@status: unset"), "{s}");
+    r.click(MouseButton::Left, &Hit::QueryParam("status".into()));
+    assert!(matches!(r.app.overlay, Some(Overlay::Params { sel: 0, .. })));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 2. Dry run on partitioned table without partition filter shows 1-click Filter button.
+    let mut dr = DryRun { bytes: 1 << 40, precise: true, statement: "SELECT".into(), tables: vec![tr], ..Default::default() };
+    dr.fields = vec![Field::new("status", Ty::String)];
+    let (tab, key) = (r.app.tab().id, r.app.q().unwrap().dry_key);
+    r.app.update(Msg::Dry { tab, key, offset: 0, res: Ok(dr) });
+    let s2 = r.screen();
+    assert!(s2.contains("partitioned by created_at") && s2.contains("+ Filter created_at"), "{s2}");
+    r.click(MouseButton::Left, &Hit::Do(Action::AddPartitionFilter));
+    assert!(
+        r.text().contains("created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)"),
+        "{}",
+        r.text()
+    );
+
+    // 3. Alt+M toggles mouse capture (App <-> Select text) with amber status pill.
+    assert!(r.app.cfg.mouse);
+    r.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    assert!(!r.app.cfg.mouse);
+    let s3 = r.screen();
+    assert!(s3.contains("Mouse: Select (Alt+M)"), "{s3}");
+    r.key(KeyCode::Char('m'), KeyModifiers::ALT);
+    assert!(r.app.cfg.mouse);
+}
+
+#[test]
+fn dashboard_card_quick_actions_reorder_and_markdown_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(140, 40);
+    r.app.cfg.dashboards_dir = dir.path().to_string_lossy().into_owned();
+    let p = dir.path().join("sales.toml");
+    let def = crate::dashboard::DashboardDef {
+        name: "Sales".into(),
+        project: "p".into(),
+        date_range: "14d".into(),
+        filters: vec![crate::dashboard::DashFilter {
+            name: "status".into(),
+            ty: "STRING".into(),
+            value: "Complete".into(),
+            options: vec![],
+            options_sql: String::new(),
+        }],
+        widgets: vec![
+            crate::dashboard::WidgetDef {
+                id: "w1".into(),
+                title: "Total Orders".into(),
+                kind: crate::dashboard::WidgetKind::Tile,
+                width: crate::dashboard::CardWidth::Half,
+                sql: "SELECT 1420 AS orders".into(),
+                chart: None,
+            },
+            crate::dashboard::WidgetDef {
+                id: "w2".into(),
+                title: "Daily Revenue".into(),
+                kind: crate::dashboard::WidgetKind::Table,
+                width: crate::dashboard::CardWidth::Full,
+                sql: "SELECT '2026-12-22' AS day, 142 AS orders".into(),
+                chart: None,
+            },
+        ],
+    };
+    crate::dashboard::save_at(&p, &def).unwrap();
+    r.app.open_dashboard_path(p);
+
+    // Populate cached frames so Markdown snapshot renders real numbers.
+    let mut f1 = Frame::new(vec![Field::new("orders", Ty::Int)]);
+    f1.cols[0].push_int(1420);
+    f1.len = 1;
+    let mut f2 = Frame::new(vec![Field::new("day", Ty::String), Field::new("orders", Ty::Int)]);
+    f2.cols[0].push_str("2026-12-22");
+    f2.cols[1].push_int(142);
+    f2.len = 1;
+    if let Some(d) = r.app.active_dash() {
+        d.widgets[0].frame = Some(Arc::new(f1.clone()));
+        d.widgets[1].frame = Some(Arc::new(f2.clone()));
+    }
+
+    let s = r.screen();
+    assert!(s.contains("⎘ MD"), "expected Markdown export button in dashboard header:\n{s}");
+    assert!(
+        r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::DashCardAct(0, DashCardAct::MoveRight)),
+        "expected MoveRight quick-action button on focused card 0"
+    );
+
+    // Click MoveRight quick-action -> swaps widget 0 & 1!
+    r.click(MouseButton::Left, &Hit::DashCardAct(0, DashCardAct::MoveRight));
+    assert_eq!(r.app.active_dash().unwrap().def.widgets[0].id, "w2");
+    assert_eq!(r.app.active_dash().unwrap().sel, 1);
+
+    // Press H -> moves it back!
+    r.typed("H");
+    assert_eq!(r.app.active_dash().unwrap().def.widgets[0].id, "w1");
+    assert_eq!(r.app.active_dash().unwrap().sel, 0);
+
+    // Press M -> copies Markdown snapshot!
+    r.typed("M");
+    assert!(r.app.toast.as_ref().unwrap().text.contains("Copied Markdown snapshot"));
+    let md = crate::dashboard::snapshot_markdown(&def, &[Some(&f1), Some(&f2)]);
+    assert!(md.contains("# Sales") && md.contains("1,420") && md.contains("2026-12-22") && md.contains("@status: Complete"), "{md}");
+}

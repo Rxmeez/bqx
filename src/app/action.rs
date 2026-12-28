@@ -99,6 +99,14 @@ pub enum Action {
     AiProvider,
     /// Create a mini-dashboard with AI (Blueprint Preview -> dry-run verified widgets).
     AiDashboard,
+    /// Inject a default partition filter into the current SELECT query.
+    AddPartitionFilter,
+    /// Open the @parameter form for the current query tab.
+    EditParams,
+    /// Toggle terminal mouse capture (App mouse mode vs native Select text mode).
+    ToggleMouse,
+    /// Copy the active dashboard's KPIs, charts, and tables as Markdown.
+    DashCopyMarkdown,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -144,6 +152,10 @@ pub const SPECS: &[Spec] = &[
     s(A::ExternalEditor, "Edit query in $EDITOR", "Ctrl+X Ctrl+E", "qx", "Query"),
     s(A::Complete, "Suggest completions", "Ctrl+Space", "", "Query"),
     s(A::Cheaper, "Make this query cheaper", "click the cost", "q$", "Query"),
+    s(A::AddPartitionFilter, "Add partition filter to query", "Alt+P", "qp", "Query"),
+    s(A::EditParams, "Edit query @parameters", "", "qP", "Query"),
+    s(A::DashCopyMarkdown, "Copy dashboard snapshot as Markdown", "M", "dM", "Results"),
+    s(A::ToggleMouse, "Toggle mouse mode (App / Select text)", "Alt+M", "um", "View"),
     s(A::Find, "Find in query", "Ctrl+F", "q/", "Query"),
     s(A::Replace, "Replace all in query", "Ctrl+H", "qr", "Query"),
     s(A::Comment, "Toggle comment", "Ctrl+/", "qc", "Query"),
@@ -208,6 +220,10 @@ impl Action {
             A::Tutorial => "walkthrough onboarding guide learn tour intro help",
         A::AiProvider => "ai provider claude codex gemini ollama openai anthropic model connect login switch",
         A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",
+            A::AddPartitionFilter => "partition filter where date timestamp scan cost cheaper",
+            A::EditParams => "parameters params query template form variables",
+            A::ToggleMouse => "mouse capture select copy highlight text native terminal",
+            A::DashCopyMarkdown => "dashboard snapshot markdown share slack copy export summary",
             A::PinToDashboard => "dashboard pin tile widget chart monitor save",
             A::Freq => "count values distinct histogram unique",
             A::Group => "pivot aggregate sum summarise summarize",

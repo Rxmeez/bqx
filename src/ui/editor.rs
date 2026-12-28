@@ -14,11 +14,35 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let zoomed = app.layout.zoom && app.focus == Focus::Editor;
     let ln = app.q().map_or(0, |q| q.ed.line_count());
     let gw = ln.to_string().len().max(2) as u16 + 3;
-    let body = Rect { x: r.x + gw, y: r.y + 1, width: r.width.saturating_sub(gw + 1), height: r.height.saturating_sub(2) };
+    let detected_params = app.q().map_or_else(Vec::new, |q| q.detected_params());
+    let show_param_bar = !detected_params.is_empty() && r.height >= 6;
+    let body_top = r.y + 1 + u16::from(show_param_bar);
+    let body = Rect { x: r.x + gw, y: body_top, width: r.width.saturating_sub(gw + 1), height: r.height.saturating_sub(2 + u16::from(show_param_bar)) };
     app.pointer.hits.push((body, Hit::EditorPane));
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
     let mut header_hits = vec![(Rect { x: r.x, y: r.y, width: x.saturating_sub(r.x), height: 1 }, Hit::PaneHeader(Focus::Editor))];
+    if show_param_bar {
+        let py = r.y + 1;
+        let mut px = put(b, r.x + 2, py, r.width.saturating_sub(4), "Params:", t.s(t.dim)) + 1;
+        for p in &detected_params {
+            let val = if p.value.is_empty() {
+                app.store.get(&format!("param/{}", p.name)).unwrap_or_default()
+            } else {
+                p.value.clone()
+            };
+            let shown = if val.is_empty() { "unset".into() } else { util::fit(&val, 14) };
+            let pill = format!(" @{}: {shown} ▾ ", p.name);
+            let pw = width(&pill) as u16;
+            if px + pw >= r.right() - 1 {
+                break;
+            }
+            let st = if val.is_empty() { t.s(t.warn).bg(t.raised) } else { t.s(t.text).bg(t.raised) };
+            put(b, px, py, pw, &pill, st);
+            header_hits.push((Rect { x: px, y: py, width: pw, height: 1 }, Hit::QueryParam(p.name.clone())));
+            px += pw + 1;
+        }
+    }
     let (copied, flash) = app.q().map(|q| q.ed.version).map_or((vec![], 0.0), |v| app.fx.copied(v));
     let q = app.q()?;
     {
@@ -199,6 +223,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
 fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let usd = app.cfg.usd_per_tib;
     let lint = app.lint();
+    let part_target = app.lint_target();
     let tab = app.tabs[app.active].id;
     let work = app.ai.work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| (w.step.clone(), w.since.elapsed().as_secs()));
     let ai_busy = work.is_some();
@@ -279,8 +304,21 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
             if !d.fields.is_empty() {
                 x = runs(b, x, r.y, right, &[(&format!("  {} column{}", d.fields.len(), if d.fields.len() == 1 { "" } else { "s" }), t.s(t.dim))]);
             }
+            let mut part_hit = None;
+            if let Some((_, col, _)) = &part_target {
+                let btn = format!(" + Filter {col} ");
+                let bw = width(&btn) as u16;
+                if right > x + bw + 12 {
+                    let px = put_right(b, x + 2, right, r.y, &btn, t.bold(t.bg).bg(t.warn));
+                    part_hit = Some(Rect { x: px, y: r.y, width: right.saturating_sub(px), height: 1 });
+                    right = px.saturating_sub(1);
+                }
+            }
             if let Some(l) = lint {
-                x = runs(b, x, r.y, right, &[("  ▲ ", t.s(t.warn)), (&l, t.s(t.warn))]);
+                let avail = right.saturating_sub(x + 4) as usize;
+                if avail > 6 {
+                    x = runs(b, x, r.y, right, &[("  ▲ ", t.s(t.warn)), (&util::fit(&l, avail), t.s(t.warn))]);
+                }
             }
             let ps = q.param_list();
             if !ps.is_empty() {
@@ -295,6 +333,9 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
                 }
             }
             app.pointer.hits.push((chip, Hit::Do(Action::Cheaper)));
+            if let Some(ph) = part_hit {
+                app.pointer.hits.push((ph, Hit::Do(Action::AddPartitionFilter)));
+            }
             return;
         }
     }

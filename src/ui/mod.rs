@@ -575,6 +575,19 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         app.pointer.hits.push((Rect { x: ax, y: r.y, width: aw, height: 1 }, Hit::AiBadge));
         right = ax.saturating_sub(2);
     }
+    if r.width >= 108 {
+        let (mlbl, mst) = if app.cfg.mouse {
+            (" Mouse: App ", t.s(t.faint))
+        } else {
+            (" Mouse: Select (Alt+M) ", t.bold(t.bg).bg(t.warn))
+        };
+        let mw = width(mlbl) as u16;
+        if right > x + mw + 16 {
+            let mx = put_right(b, x, right, r.y, mlbl, mst);
+            app.pointer.hits.push((Rect { x: mx, y: r.y, width: mw, height: 1 }, Hit::Do(crate::app::action::Action::ToggleMouse)));
+            right = mx.saturating_sub(1);
+        }
+    }
     if let Some((a, z)) = app.exporting {
         right = put_right(b, x, right, r.y, &format!("{} exporting {}/{}", spin(), util::short_count(a), util::short_count(z)), t.s(t.warn)).saturating_sub(2);
     }
@@ -705,6 +718,17 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::DashDate => Some(("Change shared date range filter".into(), "f".into())),
         Hit::DashFilter(_) => Some(("Edit shared @param filter".into(), "f".into())),
         Hit::DashAddFilter => Some(("Add a new shared @param filter".into(), "f".into())),
+        Hit::DashCardAct(_, act) => {
+            let (tip, key) = match act {
+                DashCardAct::MoveLeft => ("Move widget earlier in dashboard", "H"),
+                DashCardAct::MoveRight => ("Move widget later in dashboard", "L"),
+                DashCardAct::Refresh => ("Refresh only this widget", "R"),
+                DashCardAct::Edit => ("Edit widget SQL & chart in Studio", "e"),
+                DashCardAct::Zoom => ("Zoom / inspect widget full screen", "Enter"),
+            };
+            Some((tip.into(), key.into()))
+        }
+        Hit::QueryParam(p) => Some((format!("Set value for @{p} parameter"), "Space q P".into())),
         Hit::CopyText(_) => Some(("Click to copy to clipboard".into(), "y".into())),
         Hit::Toast => Some(("Click to dismiss message".into(), String::new())),
         _ => None,

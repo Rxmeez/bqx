@@ -1,5 +1,6 @@
 //! GoogleSQL tooling. Pure functions over text: no I/O and no UI types.
 pub mod complete;
+pub mod diag;
 pub mod dict;
 pub mod format;
 pub mod lexer;

@@ -148,9 +148,11 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
         }
         let cr = Rect { x: vr.x, y: sy, width: vr.width, height: avail_h };
         let focused = wi == sel;
+        let hovered_card = hover.is_some_and(|(hx, hy)| cr.contains((hx, hy).into()));
         let wdef = d.def.widgets[wi].clone();
+        let total_w = d.def.widgets.len();
         hits.push((cr, Hit::DashWidget(wi)));
-        draw_card(b, cr, &t, &wdef, &mut d.widgets[wi], focused, hover, &mut hits);
+        draw_card(b, cr, &t, wi, total_w, &wdef, &mut d.widgets[wi], focused, hovered_card, hover, &mut hits);
     }
     scrollbar(b, body, &t, d.scroll, d.content_h);
     app.pointer.hits.extend(hits);
@@ -194,7 +196,18 @@ fn header(b: &mut Buffer, r: Rect, t: &Theme, d: &DashboardTab, usd: f64, limit:
             if rx > r.x + ww + 16 {
                 let wx = put_right(b, r.x + 10, rx, y0, add_w_lbl, t.s(t.text).bg(t.raised));
                 hits.push((Rect { x: wx, y: y0, width: ww, height: 1 }, Hit::Press(KeyCode::Char('+'), KeyModifiers::NONE)));
-                rx = wx.saturating_sub(2);
+                rx = wx.saturating_sub(1);
+            }
+            if r.width >= 122 && !d.def.widgets.is_empty() {
+                let md_lbl = " ⎘ MD ";
+                let mw = width(md_lbl) as u16;
+                if rx > r.x + mw + 18 {
+                    let mx = put_right(b, r.x + 10, rx, y0, md_lbl, t.s(t.dim).bg(t.raised));
+                    hits.push((Rect { x: mx, y: y0, width: mw, height: 1 }, Hit::Do(crate::app::action::Action::DashCopyMarkdown)));
+                    rx = mx.saturating_sub(2);
+                } else {
+                    rx = rx.saturating_sub(1);
+                }
             } else {
                 rx = rx.saturating_sub(1);
             }
@@ -269,7 +282,19 @@ fn header(b: &mut Buffer, r: Rect, t: &Theme, d: &DashboardTab, usd: f64, limit:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_card(b: &mut Buffer, r: Rect, t: &Theme, def: &WidgetDef, run: &mut WidgetRun, focused: bool, hover: Option<(u16, u16)>, hits: &mut Vec<(Rect, Hit)>) {
+fn draw_card(
+    b: &mut Buffer,
+    r: Rect,
+    t: &Theme,
+    wi: usize,
+    total_w: usize,
+    def: &WidgetDef,
+    run: &mut WidgetRun,
+    focused: bool,
+    hovered_card: bool,
+    hover: Option<(u16, u16)>,
+    hits: &mut Vec<(Rect, Hit)>,
+) {
     fill(b, r, t.panel);
     // Top accent edge marks the focused card clearly without heavy box borders.
     let top_col = if focused { t.accent } else if run.stale { t.warn } else { t.border };
@@ -277,6 +302,30 @@ fn draw_card(b: &mut Buffer, r: Rect, t: &Theme, def: &WidgetDef, run: &mut Widg
         put(b, x, r.y, 1, "▔", t.s(top_col).bg(t.panel));
     }
     let (x, right) = (r.x + 2, r.right().saturating_sub(1));
+    let mut rx = right;
+    // Quick-action toolbar on focused or hovered cards so mouse users never need to memorize keys.
+    if (focused || hovered_card) && r.width >= 34 {
+        let mut acts: Vec<(&str, DashCardAct)> = vec![
+            (" ⤢ ", DashCardAct::Zoom),
+            (" ✎ ", DashCardAct::Edit),
+            (" ↻ ", DashCardAct::Refresh),
+        ];
+        if total_w > 1 && wi + 1 < total_w {
+            acts.push((" ▶ ", DashCardAct::MoveRight));
+        }
+        if total_w > 1 && wi > 0 {
+            acts.push((" ◀ ", DashCardAct::MoveLeft));
+        }
+        for (lbl, act) in acts {
+            let aw = width(lbl) as u16;
+            if rx <= x + aw + 10 {
+                break;
+            }
+            let ax = put_right(b, x + 8, rx, r.y + 1, lbl, t.s(t.dim).bg(t.raised));
+            hits.push((Rect { x: ax, y: r.y + 1, width: aw, height: 1 }, Hit::DashCardAct(wi, act)));
+            rx = ax.saturating_sub(1);
+        }
+    }
     let badge = if run.running {
         (format!("{} running", spin()), t.accent)
     } else if run.error.is_some() {
@@ -288,7 +337,7 @@ fn draw_card(b: &mut Buffer, r: Rect, t: &Theme, def: &WidgetDef, run: &mut Widg
     } else {
         ("not run".into(), t.faint)
     };
-    let bx = if badge.0.is_empty() { right } else { put_right(b, x + 6, right, r.y + 1, &badge.0, t.s(badge.1)).saturating_sub(1) };
+    let bx = if badge.0.is_empty() || rx <= x + 12 { rx } else { put_right(b, x + 6, rx, r.y + 1, &badge.0, t.s(badge.1)).saturating_sub(1) };
     put(b, r.x + 1, r.y + 1, 1, if focused { "▌" } else { " " }, t.s(t.accent));
     put(b, x, r.y + 1, bx.saturating_sub(x), &util::fit(&def.title, bx.saturating_sub(x) as usize), if focused { t.bold(t.text) } else { t.s(t.text) });
 

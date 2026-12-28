@@ -91,6 +91,8 @@ impl App {
             K::Tab if ctrl => Some(if shift { Action::PrevTab } else { Action::NextTab }),
             K::Char('t') if alt => Some(Action::ReopenTab),
             K::Char('z') if alt => Some(Action::Zoom),
+            K::Char('p') if alt => Some(Action::AddPartitionFilter),
+            K::Char('m') if alt => Some(Action::ToggleMouse),
             K::Right if alt && self.tutorial.is_some() => return self.tutorial_next(),
             K::Left if alt && self.tutorial.is_some() => return self.tutorial_prev(),
             K::Char('f') if alt && !shift && self.focus == Focus::Editor => Some(Action::Format),
@@ -650,15 +652,37 @@ impl App {
                 self.prompt(PromptKind::Ask, &format!("Ask {}", self.ai.client.provider().badge()), hint, "");
             }
             A::Fix => {
-                let e = self.q().and_then(|q| match &q.dry {
-                    Dry::Err(m, _) => Some(m.clone()),
+                let e = self.q().and_then(|q| match (&q.state, &q.dry) {
+                    (RunState::Failed(m), _) => Some(m.clone()),
+                    (_, Dry::Err(m, _)) => Some(m.clone()),
                     _ => None,
                 });
                 match e {
-                    Some(e) => self.ask(&format!("Fix this error without changing what the query does: {e}")),
+                    Some(e) => {
+                        let sugg = self.error_suggestions(&e);
+                        let hint = if sugg.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (Likely column match: {})", sugg.join(", "))
+                        };
+                        self.focus = Focus::Editor;
+                        self.ask(&format!("Fix this BigQuery error without changing what the query does: {e}{hint}"));
+                    }
                     None => self.toast(Tone::Info, "No error to fix"),
                 }
             }
+            A::AddPartitionFilter => self.add_partition_filter(),
+            A::EditParams => self.open_params_overlay(None),
+            A::ToggleMouse => {
+                self.cfg.mouse = !self.cfg.mouse;
+                let msg = if self.cfg.mouse {
+                    "Mouse mode: App (clicks & wheel active)"
+                } else {
+                    "Mouse mode: Select text (drag to copy natively · Alt+M to restore)"
+                };
+                self.toast(Tone::Info, msg);
+            }
+            A::DashCopyMarkdown => self.dash_copy_markdown(),
             A::Explain => self.explain(),
             A::ToggleGhost => {
                 let on = !self.cfg.ai.ghost;

@@ -55,14 +55,22 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             let w = r.width.saturating_sub(6) as usize;
             let mut y = r.y + 2;
             let err_text = m.clone();
+            let ai_enabled = app.cfg.ai.enabled;
+            let sugg = app.error_suggestions(&err_text);
             let err_start_y = r.y + 2;
-            for l in wrap(m, w).iter().take(r.height.saturating_sub(5) as usize) {
+            let max_err_rows = r.height.saturating_sub(if sugg.is_empty() { 5 } else { 7 }) as usize;
+            for l in wrap(&err_text, w).iter().take(max_err_rows.max(1)) {
                 put(b, r.x + 2, y, 1, "▌", t.s(t.bad));
                 put(b, r.x + 4, y, w as u16, l, t.s(t.text));
                 y += 1;
             }
             if y > err_start_y {
                 app.pointer.hits.push((Rect { x: r.x + 2, y: err_start_y, width: r.width.saturating_sub(4), height: y - err_start_y }, Hit::CopyText(err_text.clone())));
+            }
+            if !sugg.is_empty() && y + 1 < r.bottom() {
+                let hint = format!("Did you mean: {}?", sugg.join(", "));
+                put(b, r.x + 4, y + 1, r.width.saturating_sub(6), &util::fit(&hint, w), t.bold(t.warn));
+                y += 2;
             }
             if y + 1 < r.bottom() {
                 let mut bx = r.x + 4;
@@ -71,6 +79,15 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
                     let e = put(b, bx, y + 1, r.right().saturating_sub(bx + 1), &l, t.bold(t.bg).bg(t.accent2));
                     app.pointer.hits.push((Rect { x: bx, y: y + 1, width: e - bx, height: 1 }, Hit::Do(crate::app::Action::Next)));
                     bx = e + 2;
+                }
+                if ai_enabled {
+                    let fix_lbl = " F  Fix with AI ";
+                    let fw = width(fix_lbl) as u16;
+                    if bx + fw < r.right() {
+                        let fe = put(b, bx, y + 1, r.right().saturating_sub(bx + 1), fix_lbl, t.bold(t.bg).bg(t.accent));
+                        app.pointer.hits.push((Rect { x: bx, y: y + 1, width: fe - bx, height: 1 }, Hit::Do(crate::app::Action::Fix)));
+                        bx = fe + 2;
+                    }
                 }
                 let copy_lbl = " y  Copy error ";
                 let cw = width(copy_lbl) as u16;

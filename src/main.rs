@@ -28,18 +28,27 @@ use std::time::Instant;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "bqx: a BigQuery terminal client
+const USAGE: &str = "bqx: a BigQuery terminal client & agent-first CLI
 
-Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql]
-       bqx -e \"SELECT ...\" [--format=csv|tsv|jsonl|parquet] [-o path]
-       echo \"SELECT 1\" | bqx [--format=jsonl]
-       bqx update [--check|--source]  download latest binary (or check / build main)
+Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
+       bqx query   -e \"SELECT ...\" [--max-usd=0.25] [--limit=100] [--profile] [--json]
+       bqx dry-run -e \"SELECT ...\" [--max-usd=0.25] [--json]
+       bqx schema  <project.dataset.table> [--sample=5] [--json]
+       bqx search  <term> [--project=<id>] [--limit=20] [--json]
+       bqx profile <project.dataset.table> [--sample=500] [--json]
+       bqx dashboard validate <board.toml> [--json] | list [--json] | open <board.toml>
+       bqx skill   [install [--target=claude|codex|agents|--dir=<path>]]
+       bqx update  [--check|--source]
 
   -p, --project=<id>       Google Cloud billing project
   -e, --exec=<sql>         run SQL headlessly (use '-' to read stdin)
-      --format=<fmt>       headless output: csv (default), tsv, jsonl, parquet
+      --format=<fmt>       headless output: csv (default), tsv, jsonl, json, parquet
   -o, --output=<path>      write headless output to a file
       --dry-run            print estimated bytes/cost and exit without running
+      --json               structured machine-readable JSON output
+      --max-usd=<n>        hard cost limit in USD (blocks expensive runs)
+      --limit=<n>          cap returned rows in headless mode
+      --profile            compute column statistics (nulls, distinct, min/max, top values)
   -y, --yes                allow headless runs above confirm_above_usd
       --max-gb=<n>         override maximumBytesBilled (GB) for this run
       --location=<loc>     override job location (e.g. US, EU)
@@ -52,7 +61,21 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql]
 Credentials come from: gcloud auth application-default login
 Press F1 inside the app for keyboard shortcuts.";
 
+enum SubCmd {
+    None,
+    Query,
+    DryRun,
+    Schema(String),
+    Search(String),
+    Profile(String),
+    DashValidate(std::path::PathBuf),
+    DashList,
+    DashOpen(std::path::PathBuf),
+    Skill { install: bool, target: Option<String>, dir: Option<std::path::PathBuf> },
+}
+
 struct Args {
+    cmd: SubCmd,
     project: Option<String>,
     file: Option<std::path::PathBuf>,
     exec: Option<String>,
@@ -60,7 +83,12 @@ struct Args {
     output: Option<std::path::PathBuf>,
     dry_run: bool,
     yes: bool,
+    json: bool,
+    profile: bool,
     max_gb: Option<f64>,
+    max_usd: Option<f64>,
+    limit: Option<u64>,
+    sample: Option<u64>,
     location: Option<String>,
     params: Vec<bq::types::Param>,
     storage_api: bool,
@@ -68,6 +96,7 @@ struct Args {
 
 fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
     let mut a = Args {
+        cmd: SubCmd::None,
         project: None,
         file: None,
         exec: None,
@@ -75,7 +104,12 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
         output: None,
         dry_run: false,
         yes: false,
+        json: false,
+        profile: false,
         max_gb: None,
+        max_usd: None,
+        limit: None,
+        sample: None,
         location: None,
         params: vec![],
         storage_api: false,
@@ -86,7 +120,82 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             .map(String::from)
             .ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))
     };
+    let mut first = true;
     while let Some(s) = it.next() {
+        if first {
+            first = false;
+            match s.as_str() {
+                "update" => {
+                    let flags: Vec<String> = it.collect();
+                    let source = flags.iter().any(|x| x == "--source");
+                    let check = flags.iter().any(|x| x == "--check");
+                    update::run(source, check)?;
+                    return Ok(None);
+                }
+                "query" => {
+                    a.cmd = SubCmd::Query;
+                    continue;
+                }
+                "dry-run" => {
+                    a.cmd = SubCmd::DryRun;
+                    a.dry_run = true;
+                    continue;
+                }
+                "schema" => {
+                    let tbl = it.next().ok_or_else(|| anyhow::anyhow!("bqx schema needs <table> (e.g. project.dataset.table)"))?;
+                    a.cmd = SubCmd::Schema(tbl);
+                    continue;
+                }
+                "search" => {
+                    let term = it.next().ok_or_else(|| anyhow::anyhow!("bqx search needs a search term"))?;
+                    a.cmd = SubCmd::Search(term);
+                    continue;
+                }
+                "profile" => {
+                    let tbl = it.next().ok_or_else(|| anyhow::anyhow!("bqx profile needs <table> (e.g. project.dataset.table)"))?;
+                    a.cmd = SubCmd::Profile(tbl);
+                    continue;
+                }
+                "dashboard" => {
+                    let sub = it.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx dashboard <validate|list|open> [path.toml]"))?;
+                    match sub.as_str() {
+                        "validate" => {
+                            let p = it.next().ok_or_else(|| anyhow::anyhow!("bqx dashboard validate needs <path.toml>"))?;
+                            a.cmd = SubCmd::DashValidate(p.into());
+                        }
+                        "list" => a.cmd = SubCmd::DashList,
+                        "open" => {
+                            let p = it.next().ok_or_else(|| anyhow::anyhow!("bqx dashboard open needs <path.toml>"))?;
+                            a.cmd = SubCmd::DashOpen(p.into());
+                        }
+                        other => anyhow::bail!("Unknown dashboard subcommand '{other}'. Use validate, list, or open"),
+                    }
+                    continue;
+                }
+                "skill" => {
+                    let mut install = false;
+                    let mut target = None;
+                    let mut dir = None;
+                    while let Some(arg) = it.next() {
+                        match arg.as_str() {
+                            "install" => install = true,
+                            "--target" => target = Some(val("--target", it.next().as_deref())?),
+                            s if s.starts_with("--target=") => target = Some(val("--target", s.split_once('=').map(|x| x.1))?),
+                            "--dir" => dir = Some(val("--dir", it.next().as_deref())?.into()),
+                            s if s.starts_with("--dir=") => dir = Some(val("--dir", s.split_once('=').map(|x| x.1))?.into()),
+                            "-h" | "--help" => {
+                                println!("Usage: bqx skill [install [--target=claude|codex|agents|--dir=<path>]]");
+                                return Ok(None);
+                            }
+                            other => anyhow::bail!("Unknown skill argument '{other}'"),
+                        }
+                    }
+                    a.cmd = SubCmd::Skill { install, target, dir };
+                    return Ok(Some(a));
+                }
+                _ => {}
+            }
+        }
         match s.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -94,13 +203,6 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             }
             "-V" | "--version" => {
                 println!("bqx {}", env!("BQX_VERSION"));
-                return Ok(None);
-            }
-            "update" => {
-                let flags: Vec<String> = it.collect();
-                let source = flags.iter().any(|x| x == "--source");
-                let check = flags.iter().any(|x| x == "--check");
-                update::run(source, check)?;
                 return Ok(None);
             }
             "--config" => {
@@ -117,9 +219,17 @@ fn args(mut it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             s if s.starts_with("--output=") || s.starts_with("-o=") => a.output = Some(val("--output", s.split_once('=').map(|x| x.1))?.into()),
             "--dry-run" => a.dry_run = true,
             "-y" | "--yes" => a.yes = true,
+            "--json" => a.json = true,
+            "--profile" => a.profile = true,
             "--storage-api" => a.storage_api = true,
             "--max-gb" => a.max_gb = Some(val("--max-gb", it.next().as_deref())?.parse::<f64>().map_err(|_| anyhow::anyhow!("--max-gb needs a number"))?),
             s if s.starts_with("--max-gb=") => a.max_gb = Some(s.split_once('=').map_or("", |x| x.1).parse::<f64>().map_err(|_| anyhow::anyhow!("--max-gb needs a number"))?),
+            "--max-usd" => a.max_usd = Some(val("--max-usd", it.next().as_deref())?.parse::<f64>().map_err(|_| anyhow::anyhow!("--max-usd needs a number"))?),
+            s if s.starts_with("--max-usd=") => a.max_usd = Some(s.split_once('=').map_or("", |x| x.1).parse::<f64>().map_err(|_| anyhow::anyhow!("--max-usd needs a number"))?),
+            "--limit" => a.limit = Some(val("--limit", it.next().as_deref())?.parse::<u64>().map_err(|_| anyhow::anyhow!("--limit needs an integer"))?),
+            s if s.starts_with("--limit=") => a.limit = Some(s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--limit needs an integer"))?),
+            "--sample" => a.sample = Some(val("--sample", it.next().as_deref())?.parse::<u64>().map_err(|_| anyhow::anyhow!("--sample needs an integer"))?),
+            s if s.starts_with("--sample=") => a.sample = Some(s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--sample needs an integer"))?),
             "--location" => a.location = Some(val("--location", it.next().as_deref())?),
             s if s.starts_with("--location=") => a.location = Some(val("--location", s.split_once('=').map(|x| x.1))?),
             "--param" => a.params.push(cli::parse_param(&val("--param", it.next().as_deref())?)?),
@@ -135,9 +245,31 @@ fn main() -> Result<()> {
     let Some(args) = args(std::env::args().skip(1))? else { return Ok(()) };
     let cfg = config::Config::load()?;
 
-    // Headless CLI / pipe mode: `-e`, `--dry-run`, `--format`, `--output`, or piped stdin.
-    let piped = !std::io::stdin().is_terminal() && args.file.is_none();
-    let headless = args.exec.is_some() || args.dry_run || args.format.is_some() || args.output.is_some() || piped;
+    match args.cmd {
+        SubCmd::Skill { install, target, dir } => return cli::run_skill(install, target.as_deref(), dir.as_deref()),
+        SubCmd::Schema(tbl) => return cli::run_schema(&cfg, &tbl, args.project, args.sample.unwrap_or(5), args.json),
+        SubCmd::Search(term) => return cli::run_search(&cfg, &term, args.project, args.limit.unwrap_or(20) as usize, args.json),
+        SubCmd::Profile(tbl) => return cli::run_profile(&cfg, &tbl, args.project, args.sample.unwrap_or(500), args.json),
+        SubCmd::DashValidate(p) => return cli::run_dashboard_validate(&cfg, &p, args.project, args.max_usd, args.json),
+        SubCmd::DashList => return cli::run_dashboard_list(&cfg, args.json),
+        SubCmd::DashOpen(_) | SubCmd::Query | SubCmd::DryRun | SubCmd::None => {}
+    }
+
+    // Headless CLI / pipe mode: `query`, `dry-run`, `-e`, `--dry-run`, `--format`, `--output`, `--json`, `--profile`, or piped stdin.
+    let open_dash = match &args.cmd {
+        SubCmd::DashOpen(p) => Some(p.clone()),
+        _ => args.file.as_ref().filter(|f| f.extension().is_some_and(|e| e == "toml")).cloned(),
+    };
+    let piped = !std::io::stdin().is_terminal() && args.file.is_none() && open_dash.is_none();
+    let headless = open_dash.is_none()
+        && (matches!(args.cmd, SubCmd::Query | SubCmd::DryRun)
+            || args.exec.is_some()
+            || args.dry_run
+            || args.format.is_some()
+            || args.output.is_some()
+            || args.json
+            || args.profile
+            || piped);
     if headless {
         let sql = match args.exec.as_deref() {
             Some("-") | None => {
@@ -154,6 +286,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(!sql.trim().is_empty(), "No SQL provided. Pass -e \"SELECT ...\" or pipe SQL on stdin");
         let format = args
             .format
+            .or_else(|| args.json.then_some(cli::OutFormat::Json))
             .or_else(|| args.output.as_deref().and_then(cli::OutFormat::from_path))
             .unwrap_or(cli::OutFormat::Csv);
         return cli::run(
@@ -167,6 +300,10 @@ fn main() -> Result<()> {
                 dry_run: args.dry_run,
                 yes: args.yes,
                 max_gb: args.max_gb,
+                max_usd: args.max_usd,
+                limit: args.limit,
+                profile: args.profile,
+                json: args.json,
                 params: args.params,
                 storage_api: args.storage_api,
             },
@@ -181,7 +318,9 @@ fn main() -> Result<()> {
     if let Some(p) = &args.project {
         app.open_in(p);
     }
-    if let Some(f) = &args.file {
+    if let Some(d) = open_dash {
+        app.open_dashboard_path(d);
+    } else if let Some(f) = &args.file {
         if f.extension().is_some_and(|e| e == "sql") {
             let name = f.file_stem().map(|s| s.to_string_lossy().into_owned());
             app.new_query(&std::fs::read_to_string(f)?, name);

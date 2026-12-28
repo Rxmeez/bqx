@@ -1352,20 +1352,15 @@ impl App {
                 d.rebuild_widget(i);
                 self.save_active_dash();
             }
-            K::Char('{') if n > 1 && d.sel > 0 => {
+            K::Char('{' | 'H') if n > 1 && d.sel > 0 => {
                 let i = d.sel;
-                d.def.widgets.swap(i, i - 1);
-                d.widgets.swap(i, i - 1);
-                d.sel -= 1;
-                self.save_active_dash();
+                self.dash_move_widget(i, -1);
             }
-            K::Char('}') if n > 1 && d.sel + 1 < n => {
+            K::Char('}' | 'L') if n > 1 && d.sel + 1 < n => {
                 let i = d.sel;
-                d.def.widgets.swap(i, i + 1);
-                d.widgets.swap(i, i + 1);
-                d.sel += 1;
-                self.save_active_dash();
+                self.dash_move_widget(i, 1);
             }
+            K::Char('M') => self.dash_copy_markdown(),
             K::Char('d') if n > 0 => {
                 let i = d.sel;
                 let title = d.def.widgets.remove(i).title;
@@ -1381,6 +1376,33 @@ impl App {
             K::Char('q') => self.close_tab(),
             _ => {}
         }
+    }
+
+    /// Moves widget `idx` left (`-1`) or right (`+1`) in the active dashboard and saves TOML.
+    pub(super) fn dash_move_widget(&mut self, idx: usize, dir: isize) {
+        let Some(d) = self.active_dash() else { return };
+        let n = d.def.widgets.len();
+        let next = idx as isize + dir;
+        if next < 0 || next as usize >= n {
+            return;
+        }
+        let next = next as usize;
+        d.def.widgets.swap(idx, next);
+        d.widgets.swap(idx, next);
+        d.sel = next;
+        self.save_active_dash();
+    }
+
+    /// Copies a GitHub-Flavored Markdown snapshot of the active dashboard to the clipboard.
+    pub(super) fn dash_copy_markdown(&mut self) {
+        let Some(d) = self.active_dash() else {
+            return self.toast(Tone::Info, "Open a dashboard tab first to copy a Markdown snapshot");
+        };
+        let frames: Vec<Option<&Frame>> = d.widgets.iter().map(|w| w.frame.as_deref()).collect();
+        let md = dashboard::snapshot_markdown(&d.def, &frames);
+        let name = d.def.name.clone();
+        util::copy(&md);
+        self.toast(Tone::Good, format!("Copied Markdown snapshot for \"{name}\""));
     }
 
     pub(super) fn dash_zoom(&mut self, idx: usize) {
