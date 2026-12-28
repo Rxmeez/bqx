@@ -14,6 +14,7 @@ pub mod script;
 pub mod settings;
 pub mod slice;
 pub mod state;
+pub mod tutorial;
 pub mod versus;
 mod web;
 mod work;
@@ -182,6 +183,8 @@ pub struct App {
     pub dashboards: Vec<crate::dashboard::DashEntry>,
     /// Most recently run commands (MRU, up to 4) surfaced at the top of `Ctrl+K`.
     pub recent_actions: Vec<Action>,
+    /// Active interactive first-run walkthrough (if open).
+    pub tutorial: Option<tutorial::Tutorial>,
     /// Set by `Action::ExternalEditor` so the main event loop suspends the TUI for `$EDITOR`.
     pub edit_external: bool,
     pub frame_no: u64,
@@ -254,6 +257,7 @@ impl App {
             saved_files: vec![],
             dashboards: vec![],
             recent_actions: vec![],
+            tutorial: None,
             edit_external: false,
             frame_no: 0,
             quit: false,
@@ -508,9 +512,13 @@ impl App {
     }
 
     pub fn save_tabs(&mut self) {
+        let sandbox = self.tutorial.as_ref().map(|t| t.sandbox_tab);
         let mut active = 0;
         let mut v = vec![];
         for (i, t) in self.tabs.iter().enumerate() {
+            if Some(t.id) == sandbox {
+                continue;
+            }
             if let TabKind::Query(q) = &t.kind {
                 if i <= self.active {
                     active = v.len();
@@ -612,6 +620,8 @@ impl App {
     /// Runs after every input: schedules the dry run and predictions when the
     /// statement under the cursor changed.
     pub(super) fn after_input(&mut self) {
+        let tid = self.tab().id;
+        let sandbox = self.tutorial.as_ref().is_some_and(|t| t.sandbox_tab == tid);
         let Some(q) = self.q() else { return };
         let seen = (q.ed.version, q.ed.cur);
         if seen == q.seen {
@@ -619,6 +629,9 @@ impl App {
         }
         let edited = seen.0 != q.seen.0;
         q.seen = seen;
+        if sandbox {
+            return;
+        }
         let key = dry_key(q);
         let changed = key != q.dry_key;
         if changed {
@@ -773,6 +786,7 @@ impl App {
         // The pieces of a draft come with the frames of its spinner.
         self.redraw |= !matches!(&m, Msg::AiText { .. }) && !matches!(&m, Msg::Input(Event::Mouse(e)) if e.kind == ratatui::crossterm::event::MouseEventKind::Moved);
         self.handle(m);
+        self.tutorial_observe();
         self.think();
     }
 

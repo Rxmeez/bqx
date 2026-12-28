@@ -27,6 +27,8 @@ pub struct Config {
     pub mouse: bool,
     /// Short fades that point at what changed.
     pub animations: bool,
+    /// Show the first-run walkthrough tutorial (automatically set to false once completed or skipped).
+    pub tutorial: bool,
     /// Where exports are written.
     pub export_dir: String,
     /// Folder of `.sql` files searchable in Ctrl+K and suitable for git.
@@ -88,6 +90,7 @@ impl Default for Config {
             vim: true,
             mouse: true,
             animations: true,
+            tutorial: true,
             export_dir: "~/Downloads".into(),
             queries_dir: "~/.config/bqx/queries".into(),
             dashboards_dir: "~/.config/bqx/dashboards".into(),
@@ -149,6 +152,7 @@ pub const SETTINGS: &[Setting] = &[
     s("vim", "Vim keys", "Appearance & Editor", Kind::Bool, "Modal editing. New tabs start in insert mode either way"),
     s("mouse", "Mouse", "Appearance & Editor", Kind::Bool, "Off leaves the pointer to the terminal, for selecting text"),
     s("animations", "Animations", "Appearance & Editor", Kind::Bool, "Short fades that point at what changed. Off suits slow connections"),
+    s("tutorial", "Show walkthrough", "Appearance & Editor", Kind::Bool, "Interactive first-run walkthrough; turns off automatically once finished or skipped"),
     s("confirm_above_usd", "Ask before runs above", "BigQuery & Cost Guard", Kind::Number("$", ""), "Queries estimated to cost more than this need a confirmation"),
     s("max_gb_billed", "Hard limit per query", "BigQuery & Cost Guard", Kind::Number("", " GB"), "BigQuery refuses anything that would bill more. 0 means no limit"),
     s("usd_per_tib", "Price per TiB", "BigQuery & Cost Guard", Kind::Number("$", ""), "Used for every estimate. On-demand price of your region"),

@@ -163,6 +163,9 @@ impl App {
 
     pub(super) fn start_dry(&mut self) {
         let tab = self.tab().id;
+        if self.tutorial.as_ref().is_some_and(|t| t.sandbox_tab == tab) {
+            return;
+        }
         let Some(q) = self.q() else { return };
         let (key, project) = (q.dry_key, q.project.clone());
         let (offset, end) = q.target();

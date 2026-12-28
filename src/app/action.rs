@@ -93,6 +93,8 @@ pub enum Action {
     PinToDashboard,
     /// Confirmed refresh of all widgets on the active dashboard above cost limit.
     ForceDashRefresh,
+    /// Launch the interactive walkthrough tutorial.
+    Tutorial,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -182,6 +184,7 @@ pub const SPECS: &[Spec] = &[
     s(A::Palette, "Find anything", "Ctrl+K / Ctrl+Shift+P / :", " ", "App"),
     s(A::Config, "Settings", "", ",", "App"),
     s(A::Help, "Keyboard shortcuts", "F1 / ?", "?", "App"),
+    s(A::Tutorial, "Start walkthrough tutorial", "", "", "App"),
     s(A::Quit, "Quit", "Ctrl+Q", "Q", "App"),
 ];
 
@@ -196,6 +199,7 @@ impl Action {
             A::SaveFile => "write sql file git disk snippet",
             A::ExternalEditor => "vim nvim vscode editor external open",
             A::Dashboards => "dashboard board monitor kpi tile widgets temp mini",
+            A::Tutorial => "walkthrough onboarding guide learn tour intro help",
             A::PinToDashboard => "dashboard pin tile widget chart monitor save",
             A::Freq => "count values distinct histogram unique",
             A::Group => "pivot aggregate sum summarise summarize",

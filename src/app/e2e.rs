@@ -1799,7 +1799,7 @@ fn settings_are_changed_in_the_app_and_kept_in_the_file() {
     r.typed("lj ");
     assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.vim), ("mocha", true));
     assert!(r.app.q().unwrap().ed.vim.on);
-    r.typed("jjj\n");
+    r.typed("jjjj\n");
     r.ctrl('u');
     r.typed("abc\n");
     assert!(r.screen().contains("A number, 0 or more"));
@@ -2523,6 +2523,63 @@ fn fullscreen_toggle_editor_run_autosplit_results_and_esc() {
     assert!(!r.app.layout.zoom && r.app.focus == Focus::Results);
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(r.app.focus, Focus::Editor);
+}
+
+#[test]
+fn walkthrough_tutorial_sandbox_try_it_and_persists_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "theme = \"midnight\"\n").unwrap();
+
+    let mut r = Rig::new(150, 40);
+    r.app.use_config_file(cfg_path.clone());
+    r.app.maybe_start_tutorial();
+    assert!(r.app.tutorial.is_some());
+    let s1 = r.screen();
+    assert!(s1.contains("Walkthrough 1/5") && s1.contains("Welcome to bqx") && s1.contains("Next"), "{s1}");
+    assert!(s1.contains("AMER") && s1.contains("4.2 MB"), "sandbox rows and cost chip visible\n{s1}");
+
+    // Advance to Step 2 and try Alt+Z fullscreen live.
+    r.click(MouseButton::Left, &Hit::TutNext);
+    assert_eq!(r.app.tutorial.as_ref().unwrap().step, 1);
+    r.key(KeyCode::Char('z'), KeyModifiers::ALT);
+    assert!(r.app.tutorial.as_ref().unwrap().tried[1]);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.tutorial.is_some() && !r.app.layout.zoom);
+    let s2 = r.screen();
+    assert!(s2.contains("Nice! You tried it"), "{s2}");
+
+    // Advance via Alt+Right to Step 3 (Results) and try `t` Chart live.
+    r.key(KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(r.app.tutorial.as_ref().unwrap().step, 2);
+    assert_eq!(r.app.focus, Focus::Results);
+    r.typed("t");
+    assert!(r.app.tutorial.as_ref().unwrap().tried[2]);
+
+    // Step through to Step 5 and click Finish.
+    r.key(KeyCode::Right, KeyModifiers::ALT);
+    r.key(KeyCode::Right, KeyModifiers::ALT);
+    let s5 = r.screen();
+    assert!(s5.contains("Walkthrough 5/5") && s5.contains("Finish"), "{s5}");
+    r.click(MouseButton::Left, &Hit::TutNext);
+    assert!(r.app.tutorial.is_none());
+    assert!(!r.app.cfg.tutorial);
+    assert_eq!(r.app.tabs.len(), 1, "sandbox tab cleaned up");
+
+    // Verify `tutorial = false` was persisted to config.toml and never auto-starts again.
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("tutorial = false"), "{saved}");
+    let parsed = Config::parse(&saved).unwrap();
+    assert!(!parsed.tutorial);
+    r.app.maybe_start_tutorial();
+    assert!(r.app.tutorial.is_none(), "never auto-starts again once turned off");
+
+    // Still replayable manually via Ctrl+K / Action::Tutorial, and Skip dismisses cleanly.
+    r.app.act(Action::Tutorial);
+    assert!(r.app.tutorial.is_some());
+    r.screen();
+    r.click(MouseButton::Left, &Hit::TutSkip);
+    assert!(r.app.tutorial.is_none());
 }
 
 #[test]

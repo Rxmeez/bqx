@@ -519,6 +519,10 @@ pub enum Hit {
     ZoomPane(Focus),
     /// Pane title bar: single-click focuses, double-click toggles fullscreen.
     PaneHeader(Focus),
+    /// Walkthrough coach card navigation buttons.
+    TutPrev,
+    TutNext,
+    TutSkip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

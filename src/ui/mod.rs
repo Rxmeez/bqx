@@ -249,8 +249,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 | crate::app::overlay::Overlay::Cell { .. }
         )
     );
-    if !modal_full {
+    if !modal_full && (app.tutorial.is_none() || app.overlay.is_some()) {
         toast(b, area, app);
+    }
+    if app.tutorial.is_some() && app.overlay.is_none() {
+        tutorial_card(b, area, app);
     }
     hover(b, app);
     if let Some(p) = caret.filter(|_| app.prefix.is_none()) {
@@ -669,6 +672,9 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::PaneMenu(_) => Some(("Open context menu for this pane".into(), "Right-click  ·  Space m".into())),
         Hit::ZoomPane(_) => Some(("Toggle fullscreen / split screen".into(), "Alt+Z  ·  z  ·  Esc".into())),
         Hit::PaneHeader(_) => Some(("Double-click to toggle fullscreen".into(), "Alt+Z  ·  Esc".into())),
+        Hit::TutPrev => Some(("Previous walkthrough step".into(), "Alt+←".into())),
+        Hit::TutNext => Some(("Next walkthrough step (or Finish)".into(), "Alt+→".into())),
+        Hit::TutSkip => Some(("Dismiss walkthrough and turn it off in config.toml".into(), String::new())),
         Hit::GridHead(_) => Some(("Click to sort · Right-click for column menu · Drag edge to resize".into(), "s / S".into())),
         Hit::Project => Some(("Switch Google Cloud billing project".into(), "Ctrl+P".into())),
         Hit::Tab(_) => Some(("Click to switch · Middle-click to close · Right-click for tab menu".into(), "Ctrl+G".into())),
@@ -681,6 +687,106 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::DashAddFilter => Some(("Add a new shared @param filter".into(), "f".into())),
         Hit::Toast => Some(("Click to dismiss message".into(), String::new())),
         _ => None,
+    }
+}
+
+/// Floating, non-blocking walkthrough coach card anchored in the bottom-right
+/// corner so the user can interact with the live sandbox while reading.
+fn tutorial_card(b: &mut Buffer, area: Rect, app: &mut App) {
+    use crate::app::tutorial::{STEP_INFO, STEPS};
+    let Some(tut) = &app.tutorial else { return };
+    let step = tut.step.min(STEPS - 1);
+    let tried = tut.tried[step];
+    let info = &STEP_INFO[step];
+    let t = app.theme;
+
+    let w = 64u16.min(area.width.saturating_sub(4));
+    if w < 32 || area.height < 12 {
+        return;
+    }
+    let inner_w = (w - 4) as usize;
+    let body_lines = wrap(info.body, inner_w);
+    let try_lines = if tried {
+        vec!["✓ Nice! You tried it".to_string()]
+    } else {
+        wrap(info.try_hint, inner_w)
+    };
+    let h = (6 + body_lines.len() + try_lines.len()).min(area.height.saturating_sub(4) as usize) as u16;
+    let r = Rect {
+        x: area.right().saturating_sub(w + 2),
+        y: area.bottom().saturating_sub(h + 2),
+        width: w,
+        height: h,
+    };
+    fill(b, r, t.raised);
+    for x in r.x..r.right() {
+        put(b, x, r.y, 1, "▔", t.s(t.accent2).bg(t.raised));
+    }
+    app.pointer.hits.push((r, Hit::Card));
+
+    // Row 1: Walkthrough badge + progress dots + Skip button.
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let skip_lbl = " Skip × ";
+    let sx = put_right(b, x, right, r.y + 1, skip_lbl, t.s(t.dim).bg(t.panel));
+    app.pointer.hits.push((Rect { x: sx, y: r.y + 1, width: width(skip_lbl) as u16, height: 1 }, Hit::TutSkip));
+
+    let dots: String = (0..STEPS).map(|i| if i <= step { "● " } else { "○ " }).collect();
+    let head_x = runs(
+        b,
+        x,
+        r.y + 1,
+        sx.saturating_sub(1),
+        &[
+            ("✦ Walkthrough ", t.bold(t.accent2)),
+            (&format!("{}/{STEPS}  ", step + 1), t.s(t.dim)),
+            (dots.trim_end(), t.s(t.accent)),
+        ],
+    );
+    let _ = head_x;
+
+    // Step title + body.
+    let mut y = r.y + 3;
+    put(b, x, y, right.saturating_sub(x), &util::fit(info.title, inner_w), t.bold(t.text));
+    y += 1;
+    for l in &body_lines {
+        if y + 2 >= r.bottom() {
+            break;
+        }
+        put(b, x, y, right.saturating_sub(x), l, t.s(t.dim));
+        y += 1;
+    }
+
+    // Try-it status line.
+    if y + 2 <= r.bottom() {
+        let tst = if tried { t.bold(t.good) } else { t.s(t.accent) };
+        for l in &try_lines {
+            if y + 1 >= r.bottom() {
+                break;
+            }
+            put(b, x, y, right.saturating_sub(x), l, tst);
+            y += 1;
+        }
+    }
+
+    // Bottom navigation buttons.
+    let by = r.bottom() - 1;
+    let mut bx = x;
+    if step > 0 {
+        let prev = " ← Back ";
+        let pw = width(prev) as u16;
+        put(b, bx, by, pw, prev, t.s(t.text).bg(t.panel));
+        app.pointer.hits.push((Rect { x: bx, y: by, width: pw, height: 1 }, Hit::TutPrev));
+        bx += pw + 1;
+    }
+    let last = step + 1 == STEPS;
+    let next = if last { " ✓ Finish " } else { " Next → " };
+    let nw = width(next) as u16;
+    let nst = if last { t.bold(t.bg).bg(t.good) } else { t.bold(t.bg).bg(t.accent) };
+    put(b, bx, by, nw, next, nst);
+    app.pointer.hits.push((Rect { x: bx, y: by, width: nw, height: 1 }, Hit::TutNext));
+    bx += nw + 2;
+    if bx + 10 < right {
+        put_right(b, bx, right, by, "Alt+← / Alt+→", t.s(t.faint));
     }
 }
 

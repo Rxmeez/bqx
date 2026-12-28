@@ -34,6 +34,9 @@ def encode(s):
         if k.startswith("c-"):
             return chr(ord(k[2]) & 0x1F)
         if k.startswith("a-"):
+            arrows = {"up": "\x1b[1;3A", "down": "\x1b[1;3B", "right": "\x1b[1;3C", "left": "\x1b[1;3D"}
+            if k[2:] in arrows:
+                return arrows[k[2:]]
             return "\x1b" + KEYS.get(k[2:], k[2:])
         return m.group(0)
     return re.sub(r"\{([^{}]+)\}", key, s)

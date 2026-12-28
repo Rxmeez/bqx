@@ -190,6 +190,8 @@ fn main() -> Result<()> {
         } else {
             app.open_file(f)?;
         }
+    } else {
+        app.maybe_start_tutorial();
     }
     let mut term = ratatui::init();
     enter(app.cfg.mouse)?;

@@ -91,6 +91,8 @@ impl App {
             K::Tab if ctrl => Some(if shift { Action::PrevTab } else { Action::NextTab }),
             K::Char('t') if alt => Some(Action::ReopenTab),
             K::Char('z') if alt => Some(Action::Zoom),
+            K::Right if alt && self.tutorial.is_some() => return self.tutorial_next(),
+            K::Left if alt && self.tutorial.is_some() => return self.tutorial_prev(),
             K::Char('f') if alt && !shift && self.focus == Focus::Editor => Some(Action::Format),
             K::Char(c @ '1'..='9') if alt => return self.switch(c as usize - '1' as usize),
             _ => None,
@@ -451,7 +453,7 @@ impl App {
 
     pub fn act(&mut self, a: Action) {
         use Action as A;
-        if !matches!(a, A::Palette | A::Help | A::Quit | A::FocusExplorer | A::FocusEditor | A::FocusResults | A::CycleFocus | A::NextTab | A::PrevTab | A::ForceRun | A::ForceDashRefresh | A::ConfirmRemoteAi | A::Menu) {
+        if !matches!(a, A::Palette | A::Help | A::Tutorial | A::Quit | A::FocusExplorer | A::FocusEditor | A::FocusResults | A::CycleFocus | A::NextTab | A::PrevTab | A::ForceRun | A::ForceDashRefresh | A::ConfirmRemoteAi | A::Menu) {
             self.recent_actions.retain(|&x| x != a);
             self.recent_actions.insert(0, a);
             self.recent_actions.truncate(4);
@@ -502,6 +504,7 @@ impl App {
             }
             A::Jobs => self.open_jobs(),
             A::Help => self.overlay = Some(Overlay::Help { top: 0, filter: Input::default() }),
+            A::Tutorial => self.start_tutorial(),
             A::ToggleExplorer => {
                 self.layout.show_explorer = !self.layout.show_explorer;
                 self.store.set("explorer_pinned", if self.layout.show_explorer { "1" } else { "0" });
