@@ -705,6 +705,7 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::DashDate => Some(("Change shared date range filter".into(), "f".into())),
         Hit::DashFilter(_) => Some(("Edit shared @param filter".into(), "f".into())),
         Hit::DashAddFilter => Some(("Add a new shared @param filter".into(), "f".into())),
+        Hit::CopyText(_) => Some(("Click to copy to clipboard".into(), "y".into())),
         Hit::Toast => Some(("Click to dismiss message".into(), String::new())),
         _ => None,
     }

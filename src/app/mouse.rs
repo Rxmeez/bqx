@@ -80,6 +80,31 @@ impl App {
                 }
                 Overlay::Settings(s) if s.edit.is_none() => s.sel = s.sel.saturating_add_signed(d.signum()).min(crate::config::SETTINGS.len() - 1),
                 Overlay::Cell { top, .. } | Overlay::Help { top, .. } => *top = top.saturating_add_signed(d),
+                Overlay::DashFilter(df) if !df.editing => match df.mode {
+                    super::dashboard::FilterMode::Date => {
+                        let n = crate::dashboard::DATE_PRESETS.len() + 1;
+                        df.sel = df.sel.saturating_add_signed(d.signum()).min(n - 1);
+                    }
+                    super::dashboard::FilterMode::Param(_) if !df.choices.is_empty() => {
+                        df.sel = df.sel.saturating_add_signed(d.signum()).min(df.choices.len() - 1);
+                    }
+                    _ => {}
+                },
+                Overlay::WidgetStudio(s) => {
+                    if s.focus == super::dashboard::StudioFocus::Sql {
+                        s.ed.wheel(d);
+                    } else if !s.editing_text {
+                        let n = s.control_rows().len().max(1);
+                        s.ctrl_sel = s.ctrl_sel.saturating_add_signed(d.signum()).min(n - 1);
+                    }
+                }
+                Overlay::AiDash(st) => {
+                    if let Some(bp) = &st.blueprint
+                        && !bp.widgets.is_empty()
+                    {
+                        st.sel = st.sel.saturating_add_signed(d.signum()).min(bp.widgets.len() - 1);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -197,6 +222,71 @@ impl App {
                 Some((_, Hit::AiSetupGhost)) => {
                     if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
                         st.ghost = !st.ghost;
+                    }
+                }
+                Some((_, Hit::CopyText(s))) => {
+                    crate::util::copy(&s);
+                    self.toast(Tone::Good, format!("Copied {}", crate::util::one_line(&s, 48)));
+                }
+                Some((_, Hit::DashFilterRow(idx))) => {
+                    let mut submit = false;
+                    if let Some(Overlay::DashFilter(df)) = &mut self.overlay {
+                        match df.mode {
+                            super::dashboard::FilterMode::Date => {
+                                df.sel = idx.min(crate::dashboard::DATE_PRESETS.len());
+                                df.editing = false;
+                                submit = true;
+                            }
+                            super::dashboard::FilterMode::Param(_) => {
+                                if idx < df.choices.len() {
+                                    df.sel = idx;
+                                    df.editing = false;
+                                    submit = true;
+                                }
+                            }
+                            super::dashboard::FilterMode::AddNew => {
+                                df.new_field = idx.min(2);
+                                if idx == 1 {
+                                    df.new_ty = (df.new_ty + 1) % 4;
+                                }
+                            }
+                        }
+                    }
+                    if submit {
+                        self.overlay_key(KeyEvent::from(K::Enter));
+                    }
+                }
+                Some((_, Hit::StudioRow(idx))) => {
+                    let mut send: Option<K> = None;
+                    if let Some(Overlay::WidgetStudio(s)) = &mut self.overlay {
+                        s.focus = super::dashboard::StudioFocus::Controls;
+                        s.editing_text = false;
+                        let rows = s.control_rows();
+                        let idx = idx.min(rows.len().saturating_sub(1));
+                        let already = s.ctrl_sel == idx;
+                        let row_name = rows.get(idx).copied().unwrap_or("");
+                        s.ctrl_sel = idx;
+                        match row_name {
+                            "title" => s.editing_text = true,
+                            "dashboard" if already && s.dash_choices.get(s.dash_sel).is_some_and(|c| c.0.is_none()) => {
+                                s.editing_text = true;
+                            }
+                            _ => send = Some(K::Right),
+                        }
+                    }
+                    if let Some(k) = send {
+                        self.overlay_key(KeyEvent::from(k));
+                    }
+                }
+                Some((r, Hit::AiDashWidget(idx))) => {
+                    if let Some(Overlay::AiDash(st)) = &mut self.overlay
+                        && let Some(bp) = &mut st.blueprint
+                        && idx < bp.widgets.len()
+                    {
+                        if st.sel == idx || twice || m.column < r.x + 5 {
+                            bp.widgets[idx].enabled = !bp.widgets[idx].enabled;
+                        }
+                        st.sel = idx;
                     }
                 }
                 Some((_, Hit::Card)) => {}
@@ -435,7 +525,19 @@ impl App {
                     return;
                 }
             }
-            Hit::PickItem(_) | Hit::Leader(_) | Hit::Role(_) | Hit::Card | Hit::Format(_) | Hit::Rows(_) | Hit::AiSetupProvider(_) | Hit::AiSetupModel(_) | Hit::AiSetupEffort(_) | Hit::AiSetupGhost => {}
+            Hit::PickItem(_)
+            | Hit::Leader(_)
+            | Hit::Role(_)
+            | Hit::Card
+            | Hit::Format(_)
+            | Hit::Rows(_)
+            | Hit::AiSetupProvider(_)
+            | Hit::AiSetupModel(_)
+            | Hit::AiSetupEffort(_)
+            | Hit::AiSetupGhost
+            | Hit::DashFilterRow(_)
+            | Hit::StudioRow(_)
+            | Hit::AiDashWidget(_) => {}
         }
         if right {
             self.open_menu(Some((m.column, m.row)));
@@ -543,7 +645,11 @@ impl App {
                 if self.browsed().is_some() {
                     v.extend([("Open table", 'l', MenuDo::Key('\n')), ("Open in web console", 'o', Act(Action::WebConsole))]);
                 }
-                if matches!(self.tabs[self.active].kind, TabKind::Dashboard(ref d) if d.zoomed.is_none()) {
+                if let TabKind::Dashboard(d) = &self.tabs[self.active].kind
+                    && d.zoomed.is_none()
+                {
+                    let sel_sql = d.def.widgets.get(d.sel).map(|w| w.sql.clone()).filter(|s| !s.trim().is_empty());
+                    let sel_err = d.widgets.get(d.sel).and_then(|w| w.error.clone());
                     v.extend([
                         ("Zoom / inspect widget", 'l', MenuDo::Key('\n')),
                         ("Edit in Widget Studio…", 'e', Key('e')),
@@ -552,9 +658,16 @@ impl App {
                         ("Cycle view (Tile/Chart/Table)", 'v', Key('v')),
                         ("Toggle Half / Full width", 'w', Key('w')),
                         ("Add widget…", '+', Key('+')),
+                        ("Add widgets with AI…", 'a', Key('a')),
                         ("Filters…", 'f', Key('f')),
-                        ("Remove widget", 'd', Key('d')),
                     ]);
+                    if let Some(sql) = sel_sql {
+                        v.push(("Copy widget SQL", 'y', MenuDo::CopyStr(sql)));
+                    }
+                    if let Some(err) = sel_err {
+                        v.push(("Copy widget error", 'E', MenuDo::CopyStr(err)));
+                    }
+                    v.push(("Remove widget", 'd', Key('d')));
                 } else if self.grid().is_some_and(|g| g.top().chart.is_some()) {
                     let row = self.grid().map_or(0, |g| g.top().row);
                     want = Some(Hit::Point(row));
@@ -594,6 +707,11 @@ impl App {
                         ("Pin to dashboard…", 'p', Act(Action::PinToDashboard)),
                     ]);
                 } else {
+                    if let TabKind::Query(q) = &self.tabs[self.active].kind
+                        && let RunState::Failed(err) = &q.state
+                    {
+                        v.push(("Copy error message", 'y', MenuDo::CopyStr(err.clone())));
+                    }
                     v.push(("Open in web console", 'o', Act(Action::WebConsole)));
                 }
             }

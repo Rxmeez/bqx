@@ -534,6 +534,10 @@ pub enum Hit {
     AiSetupModel(usize),
     AiSetupEffort(usize),
     AiSetupGhost,
+    /// Click targets inside Dashboard Filter, Widget Studio, and AI Blueprint overlays.
+    DashFilterRow(usize),
+    StudioRow(usize),
+    AiDashWidget(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -25,6 +25,15 @@ impl App {
         }
         if self.grid().is_none() {
             match k.code {
+                K::Char('y') => {
+                    if let Some(err) = self.q().and_then(|q| match &q.state {
+                        RunState::Failed(m) => Some(m.clone()),
+                        _ => None,
+                    }) {
+                        util::copy(&err);
+                        self.toast(Tone::Good, "Copied error message");
+                    }
+                }
                 K::Down | K::Char('j') => self.start_sel.1 += 1,
                 K::Up | K::Char('k') => self.start_sel.1 = self.start_sel.1.saturating_sub(1),
                 // The next draw clamps the row, and the column when one is empty.

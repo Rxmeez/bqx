@@ -54,20 +54,33 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             let placed = matches!(q.dry, Dry::Err(_, Some(_)));
             let w = r.width.saturating_sub(6) as usize;
             let mut y = r.y + 2;
-            for l in wrap(m, w).iter().take(r.height.saturating_sub(4) as usize) {
+            let err_text = m.clone();
+            let err_start_y = r.y + 2;
+            for l in wrap(m, w).iter().take(r.height.saturating_sub(5) as usize) {
                 put(b, r.x + 2, y, 1, "▌", t.s(t.bad));
                 put(b, r.x + 4, y, w as u16, l, t.s(t.text));
                 y += 1;
             }
+            if y > err_start_y {
+                app.pointer.hits.push((Rect { x: r.x + 2, y: err_start_y, width: r.width.saturating_sub(4), height: y - err_start_y }, Hit::CopyText(err_text.clone())));
+            }
             if y + 1 < r.bottom() {
-                match app.next.as_ref().filter(|n| n.ready) {
-                    Some(n) => {
-                        let l = format!(" Ctrl+N  {} ", n.label);
-                        let e = put(b, r.x + 4, y + 1, r.width - 5, &l, t.bold(t.bg).bg(t.accent2));
-                        app.pointer.hits.push((Rect { x: r.x + 4, y: y + 1, width: e - r.x - 4, height: 1 }, Hit::Do(crate::app::Action::Next)));
-                    }
-                    None if !placed => {}
-                    None => _ = put(b, r.x + 4, y + 1, r.width - 5, "The failing token is underlined in the editor", t.s(t.dim)),
+                let mut bx = r.x + 4;
+                if let Some(n) = app.next.as_ref().filter(|n| n.ready) {
+                    let l = format!(" Ctrl+N  {} ", n.label);
+                    let e = put(b, bx, y + 1, r.right().saturating_sub(bx + 1), &l, t.bold(t.bg).bg(t.accent2));
+                    app.pointer.hits.push((Rect { x: bx, y: y + 1, width: e - bx, height: 1 }, Hit::Do(crate::app::Action::Next)));
+                    bx = e + 2;
+                }
+                let copy_lbl = " y  Copy error ";
+                let cw = width(copy_lbl) as u16;
+                if bx + cw < r.right() {
+                    let ce = put(b, bx, y + 1, r.right().saturating_sub(bx + 1), copy_lbl, t.s(t.text).bg(t.raised));
+                    app.pointer.hits.push((Rect { x: bx, y: y + 1, width: ce - bx, height: 1 }, Hit::CopyText(err_text)));
+                    bx = ce + 2;
+                }
+                if placed && bx + 16 < r.right() {
+                    put(b, bx, y + 1, r.right().saturating_sub(bx + 1), "Failing token underlined in editor", t.s(t.dim));
                 }
             }
         }

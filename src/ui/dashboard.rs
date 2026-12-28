@@ -30,27 +30,40 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
     let mut hits = vec![];
     let TabKind::Dashboard(d) = &mut app.tabs[app.active].kind else { return };
 
-    // 1. Responsive header bar (1 row at >=120 cols, 2 rows below).
+    // 1. Responsive header bar with 1-row top breathing room below the tab strip.
+    let top_pad = u16::from(area.height > 10);
     let two_rows = area.width < 120;
     let hdr_h = if two_rows { 2 } else { 1 };
-    let hdr = Rect { height: hdr_h.min(area.height), ..area };
+    let hdr = Rect { y: area.y + top_pad, height: hdr_h.min(area.height.saturating_sub(top_pad)), ..area };
     header(b, hdr, &t, d, usd, limit, two_rows, &mut hits);
 
-    if area.height <= hdr_h + 1 {
+    if area.height <= top_pad + hdr_h + 1 {
         app.pointer.hits.extend(hits);
         return;
     }
 
     // 2. Body: responsive KPI strip + responsive 1/2/3-column bento grid.
-    let body = Rect { y: area.y + hdr_h + 1, height: area.height.saturating_sub(hdr_h + 1), ..area };
+    let body = Rect { y: area.y + top_pad + hdr_h + 1, height: area.height.saturating_sub(top_pad + hdr_h + 1), ..area };
     d.view_h = body.height as usize;
 
     if d.def.widgets.is_empty() {
         fill(b, body, t.panel);
         let cy = body.y + body.height / 2;
-        let msg = "Empty mini-dashboard. Press + to create a widget, or Space d P from any query tab to pin one.";
+        let msg = "Empty mini-dashboard. Add a widget, build with AI, or pin any query result (Space d P).";
         let x = body.x + body.width.saturating_sub(width(msg) as u16) / 2;
-        put(b, x, cy, body.width.saturating_sub(2), msg, t.s(t.dim));
+        put(b, x, cy.saturating_sub(1), body.width.saturating_sub(2), msg, t.s(t.dim));
+        if cy + 1 < body.bottom() {
+            let b1 = " + Add Widget ";
+            let b2 = " ✦ Build with AI ";
+            let total_w = (width(b1) + 2 + width(b2)) as u16;
+            let bx = body.x + body.width.saturating_sub(total_w) / 2;
+            let w1 = width(b1) as u16;
+            let w2 = width(b2) as u16;
+            put(b, bx, cy + 1, w1, b1, t.bold(t.bg).bg(t.accent));
+            hits.push((Rect { x: bx, y: cy + 1, width: w1, height: 1 }, Hit::Press(KeyCode::Char('+'), KeyModifiers::NONE)));
+            put(b, bx + w1 + 2, cy + 1, w2, b2, t.bold(t.bg).bg(t.accent2));
+            hits.push((Rect { x: bx + w1 + 2, y: cy + 1, width: w2, height: 1 }, Hit::Press(KeyCode::Char('a'), KeyModifiers::NONE)));
+        }
         app.pointer.hits.extend(hits);
         return;
     }
@@ -136,8 +149,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
         let cr = Rect { x: vr.x, y: sy, width: vr.width, height: avail_h };
         let focused = wi == sel;
         let wdef = d.def.widgets[wi].clone();
-        draw_card(b, cr, &t, &wdef, &mut d.widgets[wi], focused, hover, &mut hits);
         hits.push((cr, Hit::DashWidget(wi)));
+        draw_card(b, cr, &t, &wdef, &mut d.widgets[wi], focused, hover, &mut hits);
     }
     scrollbar(b, body, &t, d.scroll, d.content_h);
     app.pointer.hits.extend(hits);
@@ -173,7 +186,20 @@ fn header(b: &mut Buffer, r: Rect, t: &Theme, d: &DashboardTab, usd: f64, limit:
         if rx > r.x + aw + 14 {
             let ax = put_right(b, r.x + 10, rx, y0, ai_lbl, t.s(t.accent2).bg(t.raised));
             hits.push((Rect { x: ax, y: y0, width: aw, height: 1 }, Hit::Press(KeyCode::Char('a'), KeyModifiers::NONE)));
-            rx = ax.saturating_sub(2);
+            rx = ax.saturating_sub(1);
+        }
+        if r.width >= 104 {
+            let add_w_lbl = " + Widget ";
+            let ww = width(add_w_lbl) as u16;
+            if rx > r.x + ww + 16 {
+                let wx = put_right(b, r.x + 10, rx, y0, add_w_lbl, t.s(t.text).bg(t.raised));
+                hits.push((Rect { x: wx, y: y0, width: ww, height: 1 }, Hit::Press(KeyCode::Char('+'), KeyModifiers::NONE)));
+                rx = wx.saturating_sub(2);
+            } else {
+                rx = rx.saturating_sub(1);
+            }
+        } else {
+            rx = rx.saturating_sub(1);
         }
     } else {
         rx = bx.saturating_sub(2);
@@ -271,8 +297,18 @@ fn draw_card(b: &mut Buffer, r: Rect, t: &Theme, def: &WidgetDef, run: &mut Widg
         return;
     }
     if let Some(err) = &run.error {
-        for (i, l) in wrap(err, body.width.saturating_sub(2) as usize).iter().take(body.height as usize).enumerate() {
+        let copy_row = body.height >= 2;
+        let max_lines = if copy_row { (body.height - 1) as usize } else { body.height as usize };
+        for (i, l) in wrap(err, body.width.saturating_sub(2) as usize).iter().take(max_lines).enumerate() {
             put(b, body.x + 1, body.y + i as u16, body.width - 2, l, t.s(t.bad));
+        }
+        if copy_row {
+            let btn = " Copy error ";
+            let bw = width(btn) as u16;
+            if body.width > bw + 2 {
+                let cx = put_right(b, body.x + 1, body.right().saturating_sub(1), body.bottom() - 1, btn, t.s(t.text).bg(t.raised));
+                hits.push((Rect { x: cx, y: body.bottom() - 1, width: bw, height: 1 }, Hit::CopyText(err.clone())));
+            }
         }
         return;
     }
@@ -404,6 +440,7 @@ pub fn draw_studio(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut
         if on {
             fill(b, line, t.sel);
         }
+        app.pointer.hits.push((line, Hit::StudioRow(i)));
         let label = match *row {
             "dashboard" => "Dashboard",
             "title" => "Title",
@@ -507,8 +544,21 @@ pub fn draw_studio(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut
         height: right_pane.height.saturating_sub(3),
     };
     if let Some(err) = &s.error {
-        for (i, l) in wrap(err, pbody.width.saturating_sub(2) as usize).iter().take(pbody.height as usize).enumerate() {
+        let lines = wrap(err, pbody.width.saturating_sub(2) as usize);
+        let copy_row = pbody.height >= 2;
+        let max_lines = if copy_row { (pbody.height - 1) as usize } else { pbody.height as usize };
+        let shown = lines.len().min(max_lines);
+        for (i, l) in lines.iter().take(shown).enumerate() {
             put(b, pbody.x + 1, pbody.y + i as u16, pbody.width - 2, l, t.s(t.bad));
+        }
+        if copy_row {
+            let cy = (pbody.y + shown as u16 + 1).min(pbody.bottom() - 1);
+            let btn = " Copy error ";
+            let bw = width(btn) as u16;
+            if pbody.width > bw + 2 {
+                put(b, pbody.x + 1, cy, bw, btn, t.s(t.text).bg(t.raised));
+                app.pointer.hits.push((Rect { x: pbody.x + 1, y: cy, width: bw, height: 1 }, Hit::CopyText(err.clone())));
+            }
         }
     } else if s.running {
         put(b, pbody.x + 1, pbody.y, pbody.width - 2, &format!("{} running preview query…", spin()), t.s(t.accent));
@@ -607,6 +657,7 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
                     fill(b, line, t.sel);
                 }
                 put(b, x, y, inner_w, &format!("{:<12} ({k})", lbl), t.s(t.text));
+                app.pointer.hits.push((line, Hit::DashFilterRow(i)));
             }
             let cy = r.y + 3 + DATE_PRESETS.len() as u16;
             if o.editing {
@@ -620,8 +671,22 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
                     fill(b, line, t.sel);
                 }
                 put(b, x, cy, inner_w, "Custom range (YYYY-MM-DD..YYYY-MM-DD)…", t.s(t.dim));
+                app.pointer.hits.push((line, Hit::DashFilterRow(DATE_PRESETS.len())));
             }
-            put(b, x, r.bottom() - 2, inner_w, "Enter: select   Tab: next filter   +: add @param filter   Esc: close", t.s(t.dim));
+            let fy = r.bottom() - 2;
+            let mut bx = x;
+            for (lbl, key) in [
+                (" Tab Next ", KeyCode::Tab),
+                (" + Add @param ", KeyCode::Char('+')),
+                (" Esc Close ", KeyCode::Esc),
+            ] {
+                let bw = width(lbl) as u16;
+                if bx + bw <= right {
+                    put(b, bx, fy, bw, lbl, t.s(t.dim).bg(t.panel));
+                    app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+                    bx += bw + 1;
+                }
+            }
         }
         FilterMode::Param(idx) => {
             let name = match &app.tabs[app.active].kind {
@@ -646,12 +711,28 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
                         fill(b, line, t.sel);
                     }
                     put(b, x, y, inner_w, if val.is_empty() { "All (empty)" } else { val }, t.s(if val.is_empty() { t.dim } else { t.text }));
+                    app.pointer.hits.push((line, Hit::DashFilterRow(row)));
                 }
             }
             if let Some(e) = &o.error {
                 put(b, x, r.bottom() - 3, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));
             }
-            put(b, x, r.bottom() - 2, inner_w, "Enter: pick   e: type value   r: load from SQL   d: remove   Tab: next", t.s(t.dim));
+            let fy = r.bottom() - 2;
+            let mut bx = x;
+            for (lbl, key) in [
+                (" e Type ", KeyCode::Char('e')),
+                (" r Load SQL ", KeyCode::Char('r')),
+                (" d Remove ", KeyCode::Char('d')),
+                (" Tab Next ", KeyCode::Tab),
+                (" Esc Close ", KeyCode::Esc),
+            ] {
+                let bw = width(lbl) as u16;
+                if bx + bw <= right {
+                    put(b, bx, fy, bw, lbl, t.s(t.dim).bg(t.panel));
+                    app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+                    bx += bw + 1;
+                }
+            }
         }
         FilterMode::AddNew => {
             put(b, x, r.y + 1, inner_w, "Add shared @param filter", t.bold(t.text));
@@ -663,6 +744,8 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
             ];
             for (i, (lbl, val, on)) in fields.iter().enumerate() {
                 let y = r.y + 3 + i as u16 * 2;
+                let row_r = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+                app.pointer.hits.push((row_r, Hit::DashFilterRow(i)));
                 put(b, x, y, 20, lbl, t.s(if *on { t.accent } else { t.dim }));
                 let fx = x + 21;
                 let fw = inner_w.saturating_sub(21);
@@ -676,7 +759,17 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
             if let Some(e) = &o.error {
                 put(b, x, r.bottom() - 3, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));
             }
-            put(b, x, r.bottom() - 2, inner_w, "Enter: add filter   Tab: next field   ←/→: type   Esc: cancel", t.s(t.dim));
+            let fy = r.bottom() - 2;
+            let add_btn = " Enter · Add filter ";
+            let aw = width(add_btn) as u16;
+            put(b, x, fy, aw, add_btn, t.bold(t.bg).bg(t.good));
+            app.pointer.hits.push((Rect { x, y: fy, width: aw, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            let cancel_btn = " Esc Cancel ";
+            let cw = width(cancel_btn) as u16;
+            if x + aw + 2 + cw <= right {
+                put(b, x + aw + 2, fy, cw, cancel_btn, t.s(t.dim).bg(t.panel));
+                app.pointer.hits.push((Rect { x: x + aw + 2, y: fy, width: cw, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
+            }
         }
     }
     caret
@@ -781,6 +874,7 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                     if on {
                         fill(b, row1, t.sel);
                     }
+                    app.pointer.hits.push((row1, Hit::AiDashWidget(i)));
                     let chk = if wdef.enabled { "[✓]" } else { "[ ]" };
                     let kind_tag = format!(" {} ", wdef.kind.to_uppercase());
                     let width_tag = format!(" {} ", if wdef.width.eq_ignore_ascii_case("full") { "FULL" } else { "HALF" });
@@ -811,7 +905,21 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
             let go_lbl = " ▶ Enter · Generate SQL & Dry-Run ";
             let gx = put(b, x, r.bottom() - 2, inner_w, go_lbl, t.bold(t.bg).bg(t.good));
             app.pointer.hits.push((Rect { x, y: r.bottom() - 2, width: gx.saturating_sub(x), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
-            put_right(b, gx + 2, right, r.bottom() - 2, "Space toggle  v view  w width  d dates  r revise", t.s(t.dim));
+            let mut bx = right;
+            for (lbl, key) in [
+                (" r Revise ", KeyCode::Char('r')),
+                (" d Dates ", KeyCode::Char('d')),
+                (" w Width ", KeyCode::Char('w')),
+                (" v View ", KeyCode::Char('v')),
+                (" Space Toggle ", KeyCode::Char(' ')),
+            ] {
+                let bw = width(lbl) as u16;
+                if bx >= gx + 2 + bw {
+                    let px = put_right(b, gx + 2, bx, r.bottom() - 2, lbl, t.s(t.dim).bg(t.panel));
+                    app.pointer.hits.push((Rect { x: px, y: r.bottom() - 2, width: bw, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+                    bx = px.saturating_sub(1);
+                }
+            }
         }
         AiDashPhase::Generating => {
             put(b, x, r.y + 3, inner_w, &format!("{} {}", spin(), st.step_msg), t.bold(t.accent));

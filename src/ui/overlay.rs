@@ -312,6 +312,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         Overlay::Params { items, sel } => {
             let r = card(b, area, &t, 72, items.len() as u16 + 5);
+            app.pointer.hits.push((r, Hit::Card));
             put(b, r.x + 2, r.y + 1, r.width - 4, "Query parameters", t.bold(t.text));
             let nw = items.iter().map(|i| width(&i.0.name)).max().unwrap_or(4).min(24) as u16 + 3;
             let mut caret = None;
@@ -326,6 +327,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 }
             }
             put(b, r.x + 2, r.bottom() - 2, r.width - 4, "Enter: next, then run   Ctrl+T: change type   Esc: cancel", t.s(t.dim));
+            app.pointer.hits.push((Rect { x: r.x + 2, y: r.bottom() - 2, width: 21, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             caret
         }
         Overlay::Export { format, all, can_all, path, view_rows, total } => {
@@ -365,8 +367,22 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 Some(i) => explorer::quick_look(b, inner, &t, i),
                 None => _ = put(b, inner.x, inner.y, inner.width, "Loading columns", t.s(t.dim)),
             }
-            put(b, r.x + 2, r.bottom() - 1, r.width - 4, "Enter: open   p: preview   s: query it   Esc: close", t.s(t.dim));
             app.pointer.hits.push((r, Hit::Card));
+            let fy = r.bottom() - 1;
+            let mut bx = r.x + 2;
+            for (lbl, key) in [
+                (" Enter Open ", KeyCode::Enter),
+                (" p Preview ", KeyCode::Char('p')),
+                (" s Query ", KeyCode::Char('s')),
+                (" Esc Close ", KeyCode::Esc),
+            ] {
+                let bw = width(lbl) as u16;
+                if bx + bw <= r.right().saturating_sub(2) {
+                    put(b, bx, fy, bw, lbl, t.s(t.dim).bg(t.panel));
+                    app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+                    bx += bw + 1;
+                }
+            }
             None
         }
         Overlay::Scope(s) => {
@@ -482,6 +498,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             let wrapped = if *sql { vec![] } else { wrap(text, w as usize - 5) };
             let n = if *sql { text.lines().count() } else { wrapped.len() };
             let r = card(b, area, &t, w, (n as u16).saturating_add(4).min(area.height * 8 / 10));
+            app.pointer.hits.push((r, Hit::Card));
             let inner = Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: r.height.saturating_sub(4) };
             put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.accent));
             put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} character{}", util::count(text.chars().count() as u64), if text.chars().count() == 1 { "" } else { "s" }), t.s(t.faint));
@@ -498,7 +515,19 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 put(b, inner.x, inner.y, inner.width, &format!("{} thinking", spin()), t.s(t.dim));
             }
             scrollbar(b, Rect { width: r.width, x: r.x, ..inner }, &t, *top, n);
-            put(b, r.x + 2, r.bottom() - 1, r.width - 4, "y: copy   j/k: scroll   Esc: close", t.s(t.dim));
+            let fy = r.bottom() - 1;
+            let mut bx = r.x + 2;
+            for (lbl, key) in [(" y Copy ", KeyCode::Char('y')), (" Esc Close ", KeyCode::Esc)] {
+                let bw = width(lbl) as u16;
+                if bx + bw <= r.right().saturating_sub(2) {
+                    put(b, bx, fy, bw, lbl, t.s(t.text).bg(t.panel));
+                    app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+                    bx += bw + 1;
+                }
+            }
+            if bx + 12 < r.right().saturating_sub(2) {
+                put(b, bx + 1, fy, r.right().saturating_sub(bx + 3), "j/k or wheel to scroll", t.s(t.dim));
+            }
             None
         }
         Overlay::Help { top, filter } => help(b, area, app, &t, top, filter),

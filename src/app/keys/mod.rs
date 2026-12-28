@@ -39,6 +39,11 @@ impl App {
                 p.refresh();
             }
             Some(Overlay::Prompt { input, .. } | Overlay::Export { path: input, .. }) => input.paste(s),
+            Some(Overlay::Help { filter, top }) => {
+                filter.paste(s);
+                *top = 0;
+            }
+            Some(Overlay::SaveTable(st)) => st.dest.paste(s),
             Some(Overlay::Params { items, sel }) => items[*sel].1.paste(s),
             Some(Overlay::Settings(d)) => {
                 if let Some(i) = &mut d.edit {
@@ -49,12 +54,55 @@ impl App {
                 if st.focus == super::dashboard::StudioFocus::Sql {
                     st.ed.insert(s);
                 } else if st.editing_text {
-                    st.title.paste(s);
+                    let rows = st.control_rows();
+                    if rows.get(st.ctrl_sel) == Some(&"dashboard") {
+                        st.new_dash_name.paste(s);
+                    } else {
+                        st.title.paste(s);
+                    }
+                }
+            }
+            Some(Overlay::AiDash(st)) => match st.phase {
+                super::ai_dash::AiDashPhase::Prompt => {
+                    st.error = None;
+                    st.prompt.paste(s);
+                }
+                super::ai_dash::AiDashPhase::Revising => st.revise.paste(s),
+                _ => {}
+            },
+            Some(Overlay::AiSetup(st)) => {
+                if st.editing_model {
+                    st.custom_model.paste(s);
+                }
+            }
+            Some(Overlay::DashFilter(df)) => {
+                if df.editing {
+                    df.custom_input.paste(s);
+                } else if df.mode == super::dashboard::FilterMode::AddNew {
+                    match df.new_field {
+                        0 => df.new_name.paste(s),
+                        2 => df.new_sql.paste(s),
+                        _ => {}
+                    }
                 }
             }
             Some(_) => {}
             None => {
-                if let (Focus::Editor, Some(q)) = (self.focus, self.q()) {
+                if self.is_filtering() {
+                    let clean = s.replace(['\n', '\r'], " ");
+                    match (self.focus, &mut self.tabs[self.active].kind) {
+                        (Focus::Explorer, _) => {
+                            self.explorer.filter.push_str(&clean);
+                            self.rebuild_nodes();
+                        }
+                        (_, TabKind::Table(t)) => t.filter.push_str(&clean),
+                        (_, TabKind::Jobs(j)) => {
+                            j.filter.push_str(&clean);
+                            j.refilter();
+                        }
+                        _ => {}
+                    }
+                } else if let (Focus::Editor, Some(q)) = (self.focus, self.q()) {
                     q.ed.insert(s);
                     q.popup = None;
                     q.ghost = None;

@@ -2858,3 +2858,187 @@ fn ai_dashboard_blueprint_preview_edit_and_open() {
     assert!(s_dash.contains("ORDERS MONITOR") && s_dash.contains("8.0 MB") && s_dash.contains("Refresh"), "{s_dash}");
     assert!(dir.path().join("orders-monitor.toml").exists());
 }
+
+#[test]
+fn paste_works_in_ai_dash_filter_and_widget_studio() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(140, 40);
+    r.app.cfg.dashboards_dir = dir.path().to_string_lossy().into_owned();
+    r.app.ai.ask_ready = true;
+
+    // 1. Paste into AI Mini-Dashboard Builder prompt box.
+    r.app.act(Action::AiDashboard);
+    r.app.input(Event::Paste("Daily revenue by status\nfor last 14 days".into()));
+    match &r.app.overlay {
+        Some(Overlay::AiDash(st)) => assert_eq!(st.prompt.text, "Daily revenue by status for last 14 days"),
+        _ => panic!("expected AiDash prompt"),
+    }
+
+    // 2. Paste into AI Dashboard blueprint revision input.
+    if let Some(Overlay::AiDash(st)) = &mut r.app.overlay {
+        st.phase = super::ai_dash::AiDashPhase::Revising;
+    }
+    r.app.input(Event::Paste("add a conversion KPI tile".into()));
+    match &r.app.overlay {
+        Some(Overlay::AiDash(st)) => assert_eq!(st.revise.text, "add a conversion KPI tile"),
+        _ => panic!("expected AiDash revising"),
+    }
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 3. Paste into Widget Studio SQL editor.
+    let p = dir.path().join("board.toml");
+    crate::dashboard::save_at(
+        &p,
+        &crate::dashboard::DashboardDef {
+            name: "Ops".into(),
+            project: "p".into(),
+            date_range: "14d".into(),
+            filters: vec![],
+            widgets: vec![],
+        },
+    )
+    .unwrap();
+    r.app.open_dashboard_path(p);
+    r.typed("+");
+    r.app.input(Event::Paste("SELECT 1 AS a\nFROM shop.orders".into()));
+    match &r.app.overlay {
+        Some(Overlay::WidgetStudio(s)) => assert_eq!(s.ed.text(), "SELECT 1 AS a\nFROM shop.orders"),
+        _ => panic!("expected WidgetStudio"),
+    }
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 4. Paste into DashFilter AddNew param name field.
+    r.app.open_dash_filter(super::dashboard::FilterMode::AddNew);
+    r.app.input(Event::Paste("country_code".into()));
+    match &r.app.overlay {
+        Some(Overlay::DashFilter(df)) => assert_eq!(df.new_name.text, "country_code"),
+        _ => panic!("expected DashFilter"),
+    }
+}
+
+#[test]
+fn failed_query_shows_clickable_copy_error_and_y_copies() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select bad_col from shop.orders");
+    r.dry(10, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    let err_msg = "Unrecognized name: bad_col at [1:8]";
+    r.app.update(Msg::First { tab, run, job: JobId::default(), res: Err(anyhow::anyhow!(err_msg)) });
+    let s = r.screen();
+    assert!(s.contains(err_msg) && s.contains("Copy error"), "{s}");
+
+    // Click the Copy error pill.
+    let hit = r
+        .app
+        .pointer
+        .hits
+        .iter()
+        .find(|(_, h)| matches!(h, Hit::CopyText(txt) if txt.contains("bad_col")))
+        .expect("CopyText hit for query error")
+        .1
+        .clone();
+    r.click(MouseButton::Left, &hit);
+    assert!(r.app.toast.as_ref().unwrap().text.contains("Copied"), "{:?}", r.app.toast.as_ref().map(|t| &t.text));
+
+    // Pressing `y` in the Results pane also copies the full error message.
+    r.app.focus = Focus::Results;
+    r.app.toast = None;
+    r.typed("y");
+    assert_eq!(r.app.toast.as_ref().map(|t| t.text.as_str()), Some("Copied error message"));
+}
+
+#[test]
+fn dashboard_mouse_filters_studio_and_blueprint_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = Rig::new(140, 40);
+    r.app.cfg.dashboards_dir = dir.path().to_string_lossy().into_owned();
+    let p = dir.path().join("sales.toml");
+    crate::dashboard::save_at(
+        &p,
+        &crate::dashboard::DashboardDef {
+            name: "Sales".into(),
+            project: "p".into(),
+            date_range: "14d".into(),
+            filters: vec![crate::dashboard::DashFilter {
+                name: "status".into(),
+                ty: "STRING".into(),
+                value: String::new(),
+                options: vec!["Complete".into(), "Pending".into()],
+                options_sql: String::new(),
+            }],
+            widgets: vec![crate::dashboard::WidgetDef {
+                id: "w1".into(),
+                title: "Revenue".into(),
+                kind: crate::dashboard::WidgetKind::Tile,
+                width: crate::dashboard::CardWidth::Half,
+                sql: "SELECT 42 AS rev".into(),
+                chart: None,
+            }],
+        },
+    )
+    .unwrap();
+    r.app.open_dashboard_path(p);
+
+    // 1. Header has top spacing below the tab bar (row 1 is blank, SALES header is on row 2) and shows + Widget.
+    let s = r.screen();
+    let lines: Vec<&str> = s.lines().collect();
+    assert!(lines[1].trim().is_empty(), "expected 1 blank row above dashboard header:\n{s}");
+    assert!(lines[2].contains("SALES") && lines[2].contains("+ Widget"), "expected SALES header on row 2:\n{s}");
+
+    // 2. Click Date pill -> click first preset row (1d) with mouse!
+    r.click(MouseButton::Left, &Hit::DashDate);
+    assert!(matches!(r.app.overlay, Some(Overlay::DashFilter(_))));
+    let _ = r.screen();
+    r.click(MouseButton::Left, &Hit::DashFilterRow(0));
+    assert!(r.app.overlay.is_none(), "clicking date preset should apply & close");
+    assert_eq!(r.app.active_dash().unwrap().def.date_range, "1d");
+
+    // 3. Click @status pill -> click "Complete" (row 1) with mouse!
+    let _ = r.screen();
+    r.click(MouseButton::Left, &Hit::DashFilter(0));
+    let s_param = r.screen();
+    assert!(s_param.contains("Complete") && s_param.contains("Pending"), "{s_param}");
+    r.click(MouseButton::Left, &Hit::DashFilterRow(1));
+    assert!(r.app.overlay.is_none(), "clicking param dropdown choice should apply & close");
+    assert_eq!(r.app.active_dash().unwrap().def.filters[0].value, "Complete");
+
+    // 4. Click + Widget header button -> Widget Studio opens; click View row to cycle view by mouse!
+    let _ = r.screen();
+    r.click(MouseButton::Left, &Hit::Press(KeyCode::Char('+'), KeyModifiers::NONE));
+    assert!(matches!(r.app.overlay, Some(Overlay::WidgetStudio(_))));
+    let _ = r.screen();
+    // Row 0 = Dashboard, Row 1 = Title, Row 2 = View (when adding a new widget).
+    let before = match &r.app.overlay {
+        Some(Overlay::WidgetStudio(st)) => (st.kind, st.bars),
+        _ => panic!("expected studio"),
+    };
+    r.click(MouseButton::Left, &Hit::StudioRow(2));
+    let after = match &r.app.overlay {
+        Some(Overlay::WidgetStudio(st)) => (st.kind, st.bars),
+        _ => panic!("expected studio"),
+    };
+    assert_ne!(before, after, "clicking View row in Widget Studio should cycle view");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 5. Blueprint Preview: clicking a widget card selects it and clicking checkbox/twice toggles enabled!
+    r.app.ai.ask_ready = true;
+    r.app.act(Action::AiDashboard);
+    if let Some(Overlay::AiDash(st)) = &mut r.app.overlay {
+        st.phase = super::ai_dash::AiDashPhase::Blueprint;
+        st.blueprint = Some(
+            crate::ai::parse_blueprint(
+                r#"{"name":"Test","date_range":"14d","filters":[],"widgets":[{"title":"One","kind":"tile","width":"half","goal":"g1"},{"title":"Two","kind":"line","width":"full","goal":"g2"}]}"#,
+            )
+            .unwrap(),
+        );
+    }
+    let _ = r.screen();
+    r.click(MouseButton::Left, &Hit::AiDashWidget(1));
+    if let Some(Overlay::AiDash(st)) = &r.app.overlay {
+        assert_eq!(st.sel, 1);
+    } else {
+        panic!("expected AiDash");
+    }
+}
