@@ -667,6 +667,8 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::PaneKey(Focus::Results, 'f') => Some(("Filter current column".into(), "f".into())),
         Hit::PaneKey(Focus::Explorer, '/') => Some(("Filter projects, datasets, and tables".into(), "/".into())),
         Hit::PaneMenu(_) => Some(("Open context menu for this pane".into(), "Right-click  ·  Space m".into())),
+        Hit::ZoomPane(_) => Some(("Toggle fullscreen / split screen".into(), "Alt+Z  ·  z  ·  Esc".into())),
+        Hit::PaneHeader(_) => Some(("Double-click to toggle fullscreen".into(), "Alt+Z  ·  Esc".into())),
         Hit::GridHead(_) => Some(("Click to sort · Right-click for column menu · Drag edge to resize".into(), "s / S".into())),
         Hit::Project => Some(("Switch Google Cloud billing project".into(), "Ctrl+P".into())),
         Hit::Tab(_) => Some(("Click to switch · Middle-click to close · Right-click for tab menu".into(), "Ctrl+G".into())),

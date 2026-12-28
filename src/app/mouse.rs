@@ -248,6 +248,30 @@ impl App {
                 self.focus = f;
                 return self.pane_key(KeyEvent::from(K::Char(c)));
             }
+            Hit::ZoomPane(f) => {
+                if self.layout.zoom && self.focus == f {
+                    self.layout.zoom = false;
+                } else {
+                    self.focus = f;
+                    self.layout.zoom = true;
+                }
+                return;
+            }
+            Hit::PaneHeader(f) => {
+                if twice && !right {
+                    if self.layout.zoom && self.focus == f {
+                        self.layout.zoom = false;
+                    } else {
+                        self.focus = f;
+                        self.layout.zoom = true;
+                    }
+                    return;
+                }
+                self.focus = f;
+                if !right {
+                    return;
+                }
+            }
             Hit::Do(a) => return self.act(a),
             Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),

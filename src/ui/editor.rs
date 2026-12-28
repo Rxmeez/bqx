@@ -11,13 +11,14 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     footer(b, foot, app, &t);
     let title_s = app.tab().title.to_uppercase();
     let x = title(b, r, &t, &title_s, focused && app.overlay.is_none());
+    let zoomed = app.layout.zoom && app.focus == Focus::Editor;
     let ln = app.q().map_or(0, |q| q.ed.line_count());
     let gw = ln.to_string().len().max(2) as u16 + 3;
     let body = Rect { x: r.x + gw, y: r.y + 1, width: r.width.saturating_sub(gw + 1), height: r.height.saturating_sub(2) };
     app.pointer.hits.push((body, Hit::EditorPane));
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
-    let mut header_hits = vec![];
+    let mut header_hits = vec![(Rect { x: r.x, y: r.y, width: x.saturating_sub(r.x), height: 1 }, Hit::PaneHeader(Focus::Editor))];
     let (copied, flash) = app.q().map(|q| q.ed.version).map_or((vec![], 0.0), |v| app.fx.copied(v));
     let q = app.q()?;
     {
@@ -32,7 +33,17 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let bx = put_right(b, x, r.right() - 1, r.y, l, t.bold(t.bg).bg(c));
         header_hits.push((Rect { x: bx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Do(a)));
         let mut rx = bx.saturating_sub(1);
-        if r.width >= 90 {
+        if r.width >= 60 {
+            let zlbl = if zoomed { " ⤡ Split " } else { " ⤢ Full " };
+            let zw = width(zlbl) as u16;
+            if rx >= x + zw + 6 {
+                let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+                let zx = put_right(b, x, rx, r.y, zlbl, zst);
+                header_hits.push((Rect { x: zx, y: r.y, width: zw, height: 1 }, Hit::ZoomPane(Focus::Editor)));
+                rx = zx.saturating_sub(1);
+            }
+        }
+        if r.width >= 94 {
             let pills: &[(&str, Hit)] = &[
                 (" ⋯ ", Hit::PaneMenu(Focus::Editor)),
                 (" ◫ Pin ", Hit::Do(Action::PinToDashboard)),

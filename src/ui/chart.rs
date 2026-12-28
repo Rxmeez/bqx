@@ -45,10 +45,21 @@ fn full(v: f64) -> String {
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let t = app.theme;
     let hover = app.pointer.hover.filter(|_| app.overlay.is_none());
+    let zoomed = app.layout.zoom && app.focus == Focus::Results;
+    let can_zoom = app.q().is_some();
     let mut hits = vec![];
     let Some(g) = app.grid() else { return };
     let s = g.top();
     draw_sheet(b, r, &t, s, hover, focused, false, &mut hits);
+    if can_zoom && r.height > 7 && r.width >= 50 {
+        let zlbl = if zoomed { " ⤡ Split z " } else { " ⤢ Full z " };
+        let zw = width(zlbl) as u16;
+        let zx = r.right().saturating_sub(zw + 1);
+        let zy = r.y;
+        let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+        put(b, zx, zy, zw, zlbl, zst);
+        hits.push((Rect { x: zx, y: zy, width: zw, height: 1 }, Hit::ZoomPane(Focus::Results)));
+    }
     app.pointer.hits.extend(hits);
 }
 

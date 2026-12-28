@@ -155,7 +155,7 @@ pub const SPECS: &[Spec] = &[
     s(A::FocusEditor, "Focus editor", "", "", "Navigate"),
     s(A::FocusResults, "Focus results", "Ctrl+W j", "", "Navigate"),
     s(A::ToggleExplorer, "Pin the explorer as a sidebar, or unpin it", "Ctrl+B", "ue", "View"),
-    s(A::Zoom, "Zoom current pane", "F7 / z", "uz", "View"),
+    s(A::Zoom, "Fullscreen / split current pane", "Alt+Z / z / F11", "uz", "View"),
     s(A::Theme, "Change theme", "", "ut", "View"),
     s(A::ToggleVim, "Toggle vim keys", "", "uv", "View"),
     s(A::ToggleGhost, "Toggle AI ghost text", "", "ug", "View"),

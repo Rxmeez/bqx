@@ -220,7 +220,11 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
     let want = app.layout.show_profile;
+    let zoomed = app.layout.zoom && app.focus == Focus::Results;
     let x = title(b, r, &t, name, focused);
+    if !plain {
+        app.pointer.hits.push((Rect { x: r.x, y: r.y, width: x.saturating_sub(r.x), height: 1 }, Hit::PaneHeader(Focus::Results)));
+    }
     let run = app.q().map(|q| (q.took, q.job.as_ref().map(|j| (j.billed, j.cache_hit)), q.children.len(), q.active_child));
     let Some(g) = app.grid() else { return };
 
@@ -394,7 +398,18 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         ];
         let items = if plain { file_items } else { query_items };
         let mut ax = bar.x + 1;
-        let aright = bar.right().saturating_sub(1);
+        let mut aright = bar.right().saturating_sub(1);
+        if !plain {
+            let zlbl = if zoomed { " ⤡ Split z " } else { " ⤢ Full z " };
+            let zw = width(zlbl) as u16;
+            if aright > ax + zw + 8 {
+                let zx = aright - zw;
+                let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+                put(b, zx, bar.y, zw, zlbl, zst);
+                chips.push((Rect { x: zx, y: bar.y, width: zw, height: 1 }, Hit::ZoomPane(Focus::Results)));
+                aright = zx.saturating_sub(1);
+            }
+        }
         for (label, key, hit) in items {
             let show_k = show_keys && !key.is_empty();
             let pw = (width(label) + 2 + if show_k { width(key) + 1 } else { 0 }) as u16;

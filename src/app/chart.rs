@@ -202,6 +202,7 @@ impl App {
             }
             K::Char('e') => self.act(Action::Export),
             K::Char('Y') => self.act(Action::CopyTsv),
+            K::Esc if self.layout.zoom => self.layout.zoom = false,
             K::Char('q' | 'u') | K::Backspace | K::Esc => _ = self.grid_back(),
             _ => {}
         }

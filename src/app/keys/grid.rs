@@ -40,6 +40,7 @@ impl App {
                         self.open_history(i, false);
                     }
                 }
+                K::Esc if self.layout.zoom => self.layout.zoom = false,
                 K::Esc | K::Char('i') | K::Enter => self.focus_main(),
                 K::Char('s') => {
                     if let TabKind::Table(t) = &self.tab().kind {
@@ -163,6 +164,8 @@ impl App {
                 if !s.selected.is_empty() || s.visual.is_some() {
                     s.selected.clear();
                     s.visual = None;
+                } else if self.layout.zoom {
+                    self.layout.zoom = false;
                 } else if !self.grid_back() {
                     self.focus_main();
                 }

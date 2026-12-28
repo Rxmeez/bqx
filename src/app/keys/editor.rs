@@ -179,9 +179,15 @@ impl App {
         let mut retrigger = false;
         match k.code {
             K::Esc => {
-                // With vim keys Esc is a reflex, so it never leaves the editor.
-                if q.ghost.take().is_none() && q.ed.anchor.take().is_none() && !q.ed.vim.on {
-                    self.focus = Focus::Results;
+                // In fullscreen, Esc always returns to split screen first.
+                // With vim keys Esc is a reflex, so when already split it stays in the editor.
+                let vim_on = q.ed.vim.on;
+                if q.ghost.take().is_none() && q.ed.anchor.take().is_none() {
+                    if self.layout.zoom {
+                        self.layout.zoom = false;
+                    } else if !vim_on {
+                        self.focus = Focus::Results;
+                    }
                 }
                 return;
             }

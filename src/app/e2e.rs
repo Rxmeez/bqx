@@ -2477,6 +2477,55 @@ fn polish_hover_coach_toast_dismiss_tab_menu_interactive_views_and_grouped_setti
 }
 
 #[test]
+fn fullscreen_toggle_editor_run_autosplit_results_and_esc() {
+    let mut r = Rig::with_rows(20);
+    // Start in Editor, split screen: both Full pills visible.
+    r.app.focus = Focus::Editor;
+    let split_s = r.screen();
+    assert!(split_s.contains("Full") && split_s.contains("RESULTS"), "{split_s}");
+
+    // 1. Alt+Z fullscreens Editor (hides RESULTS, shows Split pill).
+    r.key(KeyCode::Char('z'), KeyModifiers::ALT);
+    assert!(r.app.layout.zoom && r.app.focus == Focus::Editor);
+    let ed_full = r.screen();
+    assert!(ed_full.contains("Split") && !ed_full.contains("RESULTS"), "{ed_full}");
+
+    // Esc exits Editor fullscreen back to split screen (still focused on Editor!).
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!r.app.layout.zoom && r.app.focus == Focus::Editor);
+
+    // 2. Fullscreen Editor again, then Run -> automatically drops back to split screen!
+    r.click(MouseButton::Left, &Hit::ZoomPane(Focus::Editor));
+    assert!(r.app.layout.zoom && r.app.focus == Focus::Editor);
+    r.dry(10, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    assert!(!r.app.layout.zoom, "running a query automatically returns to split screen");
+    r.answer(20, 20);
+    r.screen();
+
+    // 3. Clicking Results [Full z] while focused on Editor focuses Results AND fullscreens it.
+    r.app.focus = Focus::Editor;
+    r.screen();
+    r.click(MouseButton::Left, &Hit::ZoomPane(Focus::Results));
+    assert!(r.app.layout.zoom && r.app.focus == Focus::Results);
+    let res_full = r.screen();
+    assert!(res_full.contains("Split z") && !res_full.contains("QUERY 1"), "{res_full}");
+
+    // Hitting the same fullscreen shortcut (z or Alt+Z) returns to split screen.
+    r.typed("z");
+    assert!(!r.app.layout.zoom && r.app.focus == Focus::Results);
+
+    // Re-enter fullscreen Results, then Esc exits fullscreen first (staying on Results),
+    // and a second Esc jumps back to Editor.
+    r.key(KeyCode::Char('z'), KeyModifiers::ALT);
+    assert!(r.app.layout.zoom && r.app.focus == Focus::Results);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!r.app.layout.zoom && r.app.focus == Focus::Results);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(r.app.focus, Focus::Editor);
+}
+
+#[test]
 #[ignore]
 fn perf_bench() {
     use crate::grid::{chart, diff, ops};

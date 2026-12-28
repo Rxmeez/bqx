@@ -515,6 +515,10 @@ pub enum Hit {
     /// Focuses the pane and sends a key or opens its context menu.
     PaneKey(Focus, char),
     PaneMenu(Focus),
+    /// Toggles fullscreen on a specific pane (focuses it first if needed).
+    ZoomPane(Focus),
+    /// Pane title bar: single-click focuses, double-click toggles fullscreen.
+    PaneHeader(Focus),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
