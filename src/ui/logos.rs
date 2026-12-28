@@ -68,19 +68,7 @@ fn pixels(p: Option<Provider>, t: &Theme) -> [[Option<Color>; 14]; 14] {
             }
             _ => None,
         }),
-        Some(Provider::Antigravity) => raster(ANTIGRAVITY, |ch, x, y| match ch {
-            '#' => {
-                // Signature Google Gemini / Antigravity blue -> indigo -> cyan gradient.
-                let k = (x as f32 * 0.6 + y as f32 * 0.4) / 13.0;
-                if k < 0.5 {
-                    Some(lerp((66, 133, 244), (155, 114, 203), k * 2.0))
-                } else {
-                    Some(lerp((155, 114, 203), (56, 189, 248), (k - 0.5) * 2.0))
-                }
-            }
-            '*' => Some(Color::Rgb(125, 211, 252)),
-            _ => None,
-        }),
+        Some(Provider::Antigravity) => antigravity_pixels(),
         Some(Provider::Ollama) => raster(OLLAMA, |ch, _, _| match ch {
             '#' => Some(Color::Rgb(241, 245, 249)), // crisp white llama
             's' => Some(Color::Rgb(203, 213, 225)), // soft ear/chin shade
@@ -142,23 +130,34 @@ const OPENAI: [&str; 14] = [
     "....######....",
 ];
 
-/// Antigravity / Gemini concave 4-point sparkle + companion star.
-const ANTIGRAVITY: [&str; 14] = [
-    "......##....*.",
-    "......##...***",
-    ".....####...*.",
-    ".....####.....",
-    "....######....",
-    "..##########..",
-    "##############",
-    "##############",
-    "..##########..",
-    "....######....",
-    ".....####.....",
-    ".....####.....",
-    "......##......",
-    "......##......",
-];
+/// Google Antigravity sweeping A-arch with exact 4-color mesh gradient
+/// (yellow `#FBBC04`, red `#FC413D`, green `#00B95C`, blue `#3186FF`).
+fn antigravity_pixels() -> [[Option<Color>; 14]; 14] {
+    #[rustfmt::skip]
+    const RAW: [[Option<(u8, u8, u8)>; 14]; 14] = [
+        /*  0 ......##...... */ [None, None, None, None, None, None, Some((246,184,38)), Some((250,126,56)), None, None, None, None, None, None],
+        /*  1 .....####..... */ [None, None, None, None, None, Some((218,200,52)), Some((244,174,56)), Some((252,118,64)), Some((250,76,62)), None, None, None, None, None],
+        /*  2 ....######.... */ [None, None, None, None, Some((154,202,76)), Some((186,208,82)), Some((178,158,92)), Some((204,118,88)), Some((248,92,78)), Some((244,68,66)), None, None, None, None],
+        /*  3 ....######.... */ [None, None, None, None, Some((88,196,104)), Some((108,186,124)), Some((118,154,140)), Some((154,126,134)), Some((198,100,114)), Some((230,78,86)), None, None, None, None],
+        /*  4 ...########... */ [None, None, None, Some((48,188,128)), Some((74,192,148)), Some((74,166,174)), Some((84,150,192)), Some((108,134,192)), Some((146,114,174)), Some((194,100,148)), Some((210,84,118)), None, None, None],
+        /*  5 ...########... */ [None, None, None, Some((42,180,152)), Some((58,180,190)), Some((56,154,214)), Some((58,146,232)), Some((72,138,232)), Some((98,126,216)), Some((148,122,204)), Some((174,104,172)), None, None, None],
+        /*  6 ...########... */ [None, None, None, Some((44,168,188)), Some((50,158,220)), Some((50,146,244)), Some((54,144,255)), Some((62,142,255)), Some((76,134,248)), Some((104,130,234)), Some((132,122,212)), None, None, None],
+        /*  7 ...########... */ [None, None, None, Some((46,156,220)), Some((49,148,246)), Some((49,138,252)), Some((50,136,255)), Some((54,136,255)), Some((64,136,255)), Some((80,138,255)), Some((104,136,248)), None, None, None],
+        /*  8 ..###....###.. */ [None, None, Some((45,152,226)), Some((49,154,252)), Some((49,140,254)), None, None, None, None, Some((64,138,255)), Some((84,148,255)), Some((92,138,248)), None, None],
+        /*  9 ..##......##.. */ [None, None, Some((44,146,238)), Some((49,150,255)), None, None, None, None, None, None, Some((68,146,255)), Some((76,138,254)), None, None],
+        /* 10 ..##......##.. */ [None, None, Some((49,152,255)), Some((49,136,254)), None, None, None, None, None, None, Some((58,136,255)), Some((70,152,255)), None, None],
+        /* 11 .##........##. */ [None, Some((46,144,248)), Some((49,144,255)), None, None, None, None, None, None, None, None, Some((58,142,255)), Some((60,140,255)), None],
+        /* 12 ##..........## */ [Some((46,142,250)), Some((49,144,255)), None, None, None, None, None, None, None, None, None, None, Some((56,140,255)), Some((54,138,255))],
+        /* 13 ##..........## */ [Some((49,140,255)), Some((49,138,255)), None, None, None, None, None, None, None, None, None, None, Some((52,138,255)), Some((49,136,255))],
+    ];
+    let mut out = [[None; 14]; 14];
+    for y in 0..14 {
+        for x in 0..14 {
+            out[y][x] = RAW[y][x].map(|(r, g, b)| Color::Rgb(r, g, b));
+        }
+    }
+    out
+}
 
 /// Ollama llama head silhouette (upright ears, rounded cheeks, dark eyes & nose).
 const OLLAMA: [&str; 14] = [

@@ -82,7 +82,7 @@ impl Provider {
             Self::Ollama => "◉",
             Self::ClaudeCli | Self::Anthropic => "✺",
             Self::CodexCli | Self::OpenAi => "❂",
-            Self::Antigravity => "✦",
+            Self::Antigravity => "Λ",
         }
     }
 
