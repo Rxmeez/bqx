@@ -17,7 +17,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     app.pointer.hits.push((body, Hit::EditorPane));
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
-    let run_btn;
+    let mut header_hits = vec![];
     let (copied, flash) = app.q().map(|q| q.ed.version).map_or((vec![], 0.0), |v| app.fx.copied(v));
     let q = app.q()?;
     {
@@ -30,8 +30,26 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let running = matches!(q.state, RunState::Running { .. });
         let (l, c, a) = if running { (" ■ Stop ", t.bad, Action::Cancel) } else { (" ▶ Run ", t.accent, Action::Run) };
         let bx = put_right(b, x, r.right() - 1, r.y, l, t.bold(t.bg).bg(c));
-        put_right(b, x, bx - 1, r.y, &pos, t.s(t.faint));
-        run_btn = (Rect { x: bx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Do(a));
+        header_hits.push((Rect { x: bx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Do(a)));
+        let mut rx = bx.saturating_sub(1);
+        if r.width >= 90 {
+            let pills: &[(&str, Hit)] = &[
+                (" ⋯ ", Hit::PaneMenu(Focus::Editor)),
+                (" ◫ Pin ", Hit::Do(Action::PinToDashboard)),
+                (" Save ", Hit::Do(Action::Save)),
+                (" Format ", Hit::Do(Action::Format)),
+            ];
+            for (lbl, hit) in pills {
+                let pw = width(lbl) as u16;
+                if rx < x + pw + 10 {
+                    break;
+                }
+                let px = put_right(b, x, rx, r.y, lbl, t.s(t.dim).bg(t.raised));
+                header_hits.push((Rect { x: px, y: r.y, width: pw, height: 1 }, hit.clone()));
+                rx = px.saturating_sub(1);
+            }
+        }
+        put_right(b, x, rx, r.y, &pos, t.s(t.faint));
     }
     q.ed.scroll(body.height as usize, body.width as usize);
     let ed = &q.ed;
@@ -159,7 +177,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     if let Some(q) = app.q() {
         q.ed.rows = rows;
     }
-    app.pointer.hits.push(run_btn);
+    app.pointer.hits.extend(header_hits);
     if long {
         app.pointer.hits.push((Rect { x: r.right() - 1, width: 1, ..body }, Hit::Bar(Pane::Editor)));
     }

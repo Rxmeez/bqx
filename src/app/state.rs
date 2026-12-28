@@ -509,6 +509,9 @@ pub enum Hit {
     DashFilter(usize),
     DashAddFilter,
     DashWidget(usize),
+    /// Focuses the pane and sends a key or opens its context menu.
+    PaneKey(Focus, char),
+    PaneMenu(Focus),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

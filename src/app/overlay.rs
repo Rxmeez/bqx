@@ -151,10 +151,6 @@ impl Picker {
             };
             let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k || (k == PickKind::Tables && self.items[i].kind == PickKind::Datasets) || (k == PickKind::Commands && self.items[i].kind == PickKind::Keys))).collect();
             self.view = self.fuzzy.rank(rest, pool.iter().map(|&i| self.items[i].label.as_str())).into_iter().map(|n| pool[n]).collect();
-            if rest.is_empty() {
-                // Without a search, the general commands lead.
-                self.view.sort_by_key(|&i| self.items[i].kind == PickKind::Keys);
-            }
             if rest.len() > 2 {
                 // Commands by another name, as in "download" for export.
                 let words: Vec<String> = rest.to_lowercase().split_whitespace().map(Into::into).collect();
@@ -227,7 +223,7 @@ pub enum Overlay {
     Export { format: usize, all: bool, can_all: bool, path: Input, view_rows: usize, total: u64 },
     Confirm { title: String, body: Vec<String>, yes: Action },
     Cell { title: String, text: String, sql: bool, top: usize },
-    Help { top: usize },
+    Help { top: usize, filter: Input },
     /// A table's columns, shown over the query.
     Peek(TableRef),
     /// Work on every row in BigQuery, or on the loaded ones.

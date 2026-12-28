@@ -463,10 +463,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             put(b, r.x + 2, r.bottom() - 1, r.width - 4, "y: copy   j/k: scroll   Esc: close", t.s(t.dim));
             None
         }
-        Overlay::Help { top } => {
-            help(b, area, &t, top);
-            None
-        }
+        Overlay::Help { top, filter } => help(b, area, app, &t, top, filter),
         Overlay::SaveTable(s) => save_table(b, area, app, &t, s),
         Overlay::ScriptJobs(s) => {
             script_jobs(b, area, app, &t, s);
@@ -556,6 +553,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         let ic = match it.icon {
             "★" => t.warn,
             "✗" => t.bad,
+            "↺" => t.good,
             "›" => t.faint,
             "◆" | "▸" => t.accent,
             _ => t.accent2,
@@ -624,43 +622,110 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     Some(caret)
 }
 
-fn help(b: &mut Buffer, area: Rect, t: &Theme, top: &mut usize) {
+fn help(b: &mut Buffer, area: Rect, app: &App, t: &Theme, top: &mut usize, filter: &Input) -> Option<(u16, u16)> {
     let r = card(b, area, t, 136, area.height.saturating_sub(4));
-    put(b, r.x + 2, r.y + 1, r.width - 4, "Keyboard shortcuts", t.bold(t.text));
-    let mut groups: Vec<(&str, Vec<(&str, &str)>)> = vec![];
-    let all = SPECS.iter().filter(|s| !s.key.is_empty()).map(|s| (s.group, s.key, s.name)).chain(EXTRA_KEYS.iter().copied());
+    let title_s = "Keyboard shortcuts · Start here or type to search";
+    put(b, r.x + 2, r.y + 1, r.width - 4, title_s, t.bold(t.text));
+    put(b, r.x + 2, r.y + 2, 1, "›", t.bold(t.accent));
+    let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, t, filter, true);
+    if filter.text.is_empty() {
+        put(b, r.x + 4, r.y + 2, r.width - 6, "Type to filter shortcuts (e.g. chart, export, dashboard, vim)…", t.s(t.faint));
+    }
+
+    const CORE: &[(&str, &str)] = &[
+        ("Ctrl+Enter / F5", "Run statement or selection"),
+        ("Ctrl+K", "Command palette & find anything (commands, tables, history)"),
+        ("Ctrl+E", "Explore projects, datasets, and tables"),
+        ("Ctrl+R", "Search past queries"),
+        ("Esc", "Switch between SQL editor and Results grid"),
+        ("Right-click / ⋯", "Context menu for whatever is under the cursor"),
+        ("Space", "Guided leader menu (outside text entry)"),
+        ("F1 / ?", "Open or close this searchable cheat sheet"),
+    ];
+    let cur_group = match (app.focus, &app.tabs[app.active].kind) {
+        (Focus::Explorer, _) => "Explorer",
+        (Focus::Editor, _) => "Query",
+        (_, TabKind::Jobs(_)) => "Jobs",
+        (_, TabKind::Dashboard(d)) if d.zoomed.is_none() => "Dashboard",
+        (_, k) if k.grid().is_some_and(|g| g.sheets.last().is_some_and(|s| s.chart.is_some())) => "Chart",
+        _ => "Grid",
+    };
+
+    let q = filter.text.trim().to_lowercase();
+    let matches_q = |g: &str, k: &str, d: &str| {
+        q.is_empty()
+            || q.split_whitespace().all(|w| util::contains_ci(g, w) || util::contains_ci(k, w) || util::contains_ci(d, w))
+    };
+
+    let mut groups: Vec<(String, Vec<(&str, &str)>)> = vec![];
+    if q.is_empty() {
+        groups.push(("Start Here (Core 8)".into(), CORE.to_vec()));
+    }
+    let all = SPECS
+        .iter()
+        .filter(|s| !s.key.is_empty())
+        .map(|s| (s.group, s.key, s.name))
+        .chain(EXTRA_KEYS.iter().copied())
+        .chain([
+            ("Dashboard", "r / R", "Refresh all widgets / refresh selected widget"),
+            ("Dashboard", "+ / e", "Add widget / edit widget in Widget Studio"),
+            ("Dashboard", "f", "Edit shared date range & @param filters"),
+            ("Dashboard", "Enter", "Zoom selected widget into full grid/chart"),
+            ("Dashboard", "v / w", "Cycle widget view / toggle Half or Full width"),
+            ("Dashboard", "{ / } / d", "Reorder widget / remove widget"),
+        ]);
     for (g, k, d) in all {
-        match groups.iter_mut().find(|x| x.0 == g) {
+        if !matches_q(g, k, d) {
+            continue;
+        }
+        let label = if g == cur_group && q.is_empty() { format!("{g} (current pane)") } else { g.to_string() };
+        match groups.iter_mut().find(|x| x.0 == label) {
             Some(x) => x.1.push((k, d)),
-            None => groups.push((g, vec![(k, d)])),
+            None => groups.push((label, vec![(k, d)])),
         }
     }
+    // Keep "Start Here" first, then the current pane's shortcuts, then everything else.
+    if q.is_empty() {
+        let cur_label = format!("{cur_group} (current pane)");
+        if let Some(pos) = groups.iter().position(|x| x.0 == cur_label)
+            && pos > 1
+        {
+            let cur = groups.remove(pos);
+            groups.insert(1, cur);
+        }
+    }
+
     let cols = if r.width > 100 { 2 } else { 1 };
-    let mut out: Vec<Vec<(&str, &str, bool)>> = vec![vec![]; cols];
+    let mut out: Vec<Vec<(String, &str, bool)>> = vec![vec![]; cols];
     for (g, v) in &groups {
         let c = out.iter_mut().min_by_key(|c| c.len()).unwrap();
-        c.push((g, "", true));
-        c.extend(v.iter().map(|(k, d)| (*k, *d, false)));
-        c.push(("", "", false));
+        c.push((g.clone(), "", true));
+        c.extend(v.iter().map(|(k, d)| ((*k).to_string(), *d, false)));
+        c.push((String::new(), "", false));
     }
-    let h = r.height.saturating_sub(4) as usize;
+    let h = r.height.saturating_sub(5) as usize;
     let longest = out.iter().map(Vec::len).max().unwrap_or(0);
     *top = (*top).min(longest.saturating_sub(h));
     let cw = (r.width - 4) / cols as u16;
-    for (c, lines) in out.iter().enumerate() {
-        let x = r.x + 2 + c as u16 * cw;
-        for (i, (k, d, head)) in lines.iter().skip(*top).take(h).enumerate() {
-            let y = r.y + 3 + i as u16;
-            if *head {
-                put(b, x, y, cw, k, t.bold(t.accent2));
-            } else {
-                put(b, x, y, 19, k, t.s(t.accent));
-                put(b, x + 20, y, cw - 21, &util::fit(d, cw as usize - 22), t.s(t.text));
+    if groups.is_empty() {
+        put(b, r.x + 4, r.y + 4, r.width - 6, "No matching shortcuts", t.s(t.dim));
+    } else {
+        for (c, lines) in out.iter().enumerate() {
+            let x = r.x + 2 + c as u16 * cw;
+            for (i, (k, d, head)) in lines.iter().skip(*top).take(h).enumerate() {
+                let y = r.y + 4 + i as u16;
+                if *head {
+                    put(b, x, y, cw, k, t.bold(if k.starts_with("Start Here") { t.good } else { t.accent2 }));
+                } else {
+                    put(b, x, y, 19, k, t.s(t.accent));
+                    put(b, x + 20, y, cw - 21, &util::fit(d, cw as usize - 22), t.s(t.text));
+                }
             }
         }
     }
-    scrollbar(b, Rect { y: r.y + 3, height: h as u16, ..r }, t, *top, longest);
-    put(b, r.x + 2, r.bottom() - 1, r.width - 4, concat!("j/k: scroll   Esc: close   Ctrl+K finds any command by name   bqx ", env!("BQX_VERSION")), t.s(t.dim));
+    scrollbar(b, Rect { y: r.y + 4, height: h as u16, ..r }, t, *top, longest);
+    put(b, r.x + 2, r.bottom() - 1, r.width - 4, concat!("Type to filter   ↑/↓ scroll   Esc clear/close   Ctrl+K finds any command   bqx ", env!("BQX_VERSION")), t.s(t.dim));
+    Some(caret)
 }
 
 /// Dialog for materializing the current query or result slice into a BigQuery table.

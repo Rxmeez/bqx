@@ -180,6 +180,8 @@ pub struct App {
     pub saved_files: Vec<crate::queries::SavedFile>,
     /// Saved mini-dashboards discovered under `cfg.dashboards_dir` (indexed by picker).
     pub dashboards: Vec<crate::dashboard::DashEntry>,
+    /// Most recently run commands (MRU, up to 4) surfaced at the top of `Ctrl+K`.
+    pub recent_actions: Vec<Action>,
     /// Set by `Action::ExternalEditor` so the main event loop suspends the TUI for `$EDITOR`.
     pub edit_external: bool,
     pub frame_no: u64,
@@ -251,6 +253,7 @@ impl App {
             timers: Timers::default(),
             saved_files: vec![],
             dashboards: vec![],
+            recent_actions: vec![],
             edit_external: false,
             frame_no: 0,
             quit: false,

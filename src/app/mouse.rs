@@ -79,7 +79,7 @@ impl App {
                     slide(&mut p.top, &mut p.sel, p.page, n);
                 }
                 Overlay::Settings(s) if s.edit.is_none() => s.sel = s.sel.saturating_add_signed(d.signum()).min(crate::config::SETTINGS.len() - 1),
-                Overlay::Cell { top, .. } | Overlay::Help { top } => *top = top.saturating_add_signed(d),
+                Overlay::Cell { top, .. } | Overlay::Help { top, .. } => *top = top.saturating_add_signed(d),
                 _ => {}
             }
             return;
@@ -192,6 +192,15 @@ impl App {
             Hit::CloseTab => return self.close_tab(),
             Hit::NewTab => return self.act(Action::NewTab),
             Hit::Project => return self.act(Action::Projects),
+            Hit::Do(Action::Menu) => return self.open_menu(Some((m.column, m.row + 1))),
+            Hit::PaneMenu(f) => {
+                self.focus = f;
+                return self.open_menu(Some((m.column, m.row + 1)));
+            }
+            Hit::PaneKey(f, c) => {
+                self.focus = f;
+                return self.pane_key(KeyEvent::from(K::Char(c)));
+            }
             Hit::Do(a) => return self.act(a),
             Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),
@@ -402,13 +411,16 @@ impl App {
             }
             (Focus::Editor, TabKind::Query(_)) => v.extend([
                 ("Run", 'r', Act(Action::Run)),
-                ("Format", 'f', Act(Action::Format)),
+                ("Format SQL", 'f', Act(Action::Format)),
+                ("Save query…", 's', Act(Action::Save)),
+                ("Search history…", 'h', Act(Action::History)),
                 ("Expand *", 'e', Act(Action::ExpandStar)),
                 ("Peek at table", 'k', Act(Action::Peek)),
                 ("Open table", 'd', Act(Action::OpenTableAtCursor)),
                 ("Compare with another query…", 'c', Act(Action::Versus)),
                 ("Pin to dashboard…", 'p', Act(Action::PinToDashboard)),
-                ("Ask the local model", 'a', Act(Action::Ask)),
+                ("Ask AI to write SQL", 'a', Act(Action::Ask)),
+                ("Explain with AI", 'x', Act(Action::Explain)),
                 ("Copy query", 'y', Act(Action::CopySql)),
                 ("Open in web console", 'o', Act(Action::WebConsole)),
             ]),
@@ -460,16 +472,19 @@ impl App {
                         ("Filter column…", 'f', Key('f')),
                         ("Sort ascending", 's', Key('s')),
                         ("Sort descending", 'S', Key('S')),
-                        ("Count values", 'F', Key('F')),
-                        ("Group by this column", 'A', Key('A')),
                         ("Draw a chart", 't', Key('t')),
+                        ("Count values (frequency)", 'F', Key('F')),
+                        ("Group by pinned / column", 'A', Key('A')),
+                        ("Describe all columns", 'D', Act(Action::Describe)),
+                        ("Column profile panel", 'i', Act(Action::Profile)),
+                        ("Compare with last result", 'C', Act(Action::Compare)),
                         ("Pin column", 'P', Key('P')),
                         ("Hide column", 'x', Key('x')),
-                        ("View row", 'v', Key('v')),
+                        ("View row vertically", 'v', Key('v')),
                         ("Copy cell", 'y', Key('y')),
-                        ("Export…", 'e', Key('e')),
+                        ("Export CSV / Parquet / JSON…", 'e', Key('e')),
                         ("Save to BigQuery table…", 'W', Act(Action::SaveTable)),
-                        ("Pin to dashboard…", 'D', Act(Action::PinToDashboard)),
+                        ("Pin to dashboard…", 'p', Act(Action::PinToDashboard)),
                     ]);
                 } else {
                     v.push(("Open in web console", 'o', Act(Action::WebConsole)));

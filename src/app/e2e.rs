@@ -2368,6 +2368,44 @@ fn mini_dashboard_and_studio_are_responsive_at_every_size() {
 }
 
 #[test]
+fn discoverability_action_bars_context_palette_and_searchable_help() {
+    let mut r = Rig::with_rows(20);
+    let s = r.screen();
+    // Top bar pills + editor pills + results action strip with inline 1-key hints.
+    assert!(s.contains("Boards") && s.contains("Ctrl+K"), "{s}");
+    assert!(s.contains("Format") && s.contains("Save") && s.contains("Pin"), "{s}");
+    assert!(s.contains("Filter f") && s.contains("Chart t") && s.contains("Export e") && s.contains("More m"), "{s}");
+
+    // Clicking Results "More" opens context menu anchored to Results even if focus was Editor.
+    r.app.focus = Focus::Editor;
+    r.click(MouseButton::Left, &Hit::PaneMenu(Focus::Results));
+    assert_eq!(r.app.focus, Focus::Results);
+    assert!(matches!(r.app.overlay, Some(Overlay::Menu { .. })));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Running a command records it as recent and surfaces it at the top of Ctrl+K.
+    r.app.act(Action::Format);
+    r.ctrl('k');
+    let pal = r.screen();
+    assert!(pal.contains("Format SQL") && pal.contains("recent"), "{pal}");
+    assert!(pal.contains("Filter column") && pal.contains("Draw a chart"), "{pal}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Searchable, context-aware Help starts with Core 8 + current pane (Grid) and filters live.
+    r.typed("?");
+    let h0 = r.screen();
+    assert!(h0.contains("Start Here (Core 8)") && h0.contains("Grid (current pane)"), "{h0}");
+    r.typed("dashboard");
+    let h1 = r.screen();
+    assert!(h1.contains("Widget Studio") && !h1.contains("Start Here"), "{h1}");
+    // First Esc clears filter; second Esc closes help.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(r.app.overlay, Some(Overlay::Help { ref filter, .. }) if filter.text.is_empty()));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_none());
+}
+
+#[test]
 #[ignore]
 fn perf_bench() {
     use crate::grid::{chart, diff, ops};

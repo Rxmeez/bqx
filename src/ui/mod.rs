@@ -439,6 +439,17 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let bx = x;
     x = put(b, x, r.y, r.width, browse, if on { t.bold(t.bg).bg(t.accent) } else { t.s(t.accent) });
     app.pointer.hits.push((Rect { x: bx, width: x - bx, ..r }, Hit::Do(crate::app::action::Action::FocusExplorer)));
+    if r.width >= 82 {
+        let on_board = matches!(app.tabs[app.active].kind, TabKind::Dashboard(_));
+        let lbl = if r.width >= 122 { " ◫ Boards " } else { " ◫ " };
+        let dx = x;
+        x = put(b, x, r.y, r.width.saturating_sub(x), lbl, if on_board { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim) });
+        app.pointer.hits.push((Rect { x: dx, width: x.saturating_sub(dx), ..r }, Hit::Do(crate::app::action::Action::Dashboards)));
+        let cmd_lbl = if r.width >= 122 { " ⌘ Ctrl+K " } else { " ⌘ " };
+        let cx = x;
+        x = put(b, x, r.y, r.width.saturating_sub(x), cmd_lbl, t.s(t.dim));
+        app.pointer.hits.push((Rect { x: cx, width: x.saturating_sub(cx), ..r }, Hit::Do(crate::app::action::Action::Palette)));
+    }
     x += 1;
     let proj = format!(" ◆ {} ", if app.project.is_empty() { "choose a project" } else { &app.project });
     let pw = width(&proj) as u16;
@@ -583,29 +594,29 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     let again = app.q().is_some_and(|q| !q.past.is_empty());
     let rows = app.grid().is_some_and(|g| matches!(g.top().kind, crate::grid::sheet::Kind::Data));
     match (app.focus, &app.tabs[app.active].kind) {
-        (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "select"), ("p", "preview"), ("t", "insert name"), ("u", "use project"), ("Ctrl+B", "pin"), ("Space", "menu"), ("Esc", "close")],
+        (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "query"), ("p", "preview"), ("Ctrl+K", "commands"), ("Esc", "close")],
         (Focus::Editor, TabKind::Query(q)) if q.ed.block().is_some() => {
-            vec![("I", "insert before"), ("A", "append after"), ("c", "change"), ("d", "delete"), ("r", "replace"), ("$", "to line ends"), ("o", "other corner"), ("Esc", "leave")]
+            vec![("I", "insert before"), ("A", "append after"), ("c", "change"), ("d", "delete"), ("r", "replace"), ("Esc", "leave")]
         }
         (Focus::Editor, TabKind::Query(q)) if q.ed.vim.visual() => {
-            vec![("d", "delete"), ("c", "change"), ("y", "copy"), ("Ctrl+Enter", "run selection"), ("=", "format"), ("> <", "indent"), ("Ctrl+V", "block"), ("Esc", "leave")]
+            vec![("Ctrl+Enter", "run selection"), ("d", "delete"), ("y", "copy"), ("=", "format"), ("Esc", "leave")]
         }
         (Focus::Editor, TabKind::Query(q)) if !q.ed.vim.typing() => {
-            vec![("i", "insert"), ("Space", "menu"), (":", "find anything"), ("Ctrl+Enter", "run"), ("Ctrl+E", "explore"), ("Tab", "next value"), ("Ctrl+R", "history"), ("K", "peek table"), ("gx", "web console"), ("Ctrl+W j", "results")]
+            vec![("i", "insert"), ("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+K", "commands"), ("Space", "menu"), ("?", "help")]
         }
-        (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+E", "explore"), ("Ctrl+O", "tables"), ("Ctrl+P", "project"), ("Ctrl+K", "find anything"), ("Ctrl+L", "ask AI"), ("Esc", "results"), ("F1", "keys")],
-        (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("m", "mine/everyone"), ("f", "status"), ("b", "bqx's own"), ("/", "search"), ("x", "cancel"), ("y", "copy"), ("J/K", "scroll detail"), ("?", "keys")],
-        (_, TabKind::Dashboard(d)) if d.zoomed.is_none() => vec![("r", "refresh all"), ("R", "refresh one"), ("+", "add widget"), ("e", "edit studio"), ("f", "filters"), ("Enter", "zoom"), ("v", "view"), ("w", "width"), ("{/}", "move"), ("d", "remove")],
-        (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "select"), ("/", "filter"), ("y", "copy name"), ("q", "close"), ("?", "keys")],
-        (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("s/S", "sort"), ("f", "filter"), ("/", "search"), ("A", "group"), ("gx", "web console"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
-        _ if chart => vec![("h/l", "point"), ("Enter", "rows behind it"), ("m", "measure"), ("< >", "group time"), ("s", "split"), ("v", "numbers"), ("z", "full screen"), ("e", "export"), ("q", "back")],
-        _ if diff && depth == 1 => vec![("C", "switch sides"), ("n/N", "next change"), ("z", "show the query"), ("v", "row, both sides"), ("Enter", "both values"), ("f", "filter"), ("s/S", "sort"), ("F", "frequency"), ("e", "export"), ("?", "keys")],
-        _ if diff => vec![("C", "switch sides"), ("n/N", "next change"), ("d", "all rows"), ("v", "row, both sides"), ("Enter", "both values"), ("f", "filter"), ("s/S", "sort"), ("e", "export"), ("q", "back"), ("?", "keys")],
-        _ if depth > 1 && rows => vec![("q", "back"), ("s/S", "sort"), ("f", "filter"), ("F", "frequency"), ("A", "group"), ("e", "export"), ("Space", "menu"), ("?", "keys")],
-        _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("s/S", "sort"), ("f", "filter"), ("e", "export"), ("?", "keys")],
-        _ if depth == 1 && again => vec![("C", "compare with last"), ("s/S", "sort"), ("f", "filter"), ("t", "chart"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("e", "export"), ("V", "select"), ("Space", "menu"), ("?", "keys")],
-        _ if depth == 1 => vec![("s/S", "sort"), ("f", "filter"), ("t", "chart"), ("F", "frequency"), ("A", "group"), ("D", "describe"), ("i", "profile"), ("e", "export"), ("V", "select"), ("Space", "menu"), ("?", "keys")],
-        _ => vec![("Esc", "editor"), ("p", "plan"), ("?", "keys")],
+        (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+E", "explore"), ("Ctrl+K", "commands"), ("Esc", "results"), ("F1", "help")],
+        (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("/", "search"), ("f", "status"), ("x", "cancel"), ("Ctrl+K", "commands"), ("?", "help")],
+        (_, TabKind::Dashboard(d)) if d.zoomed.is_none() => vec![("r", "refresh all"), ("+", "add widget"), ("e", "edit studio"), ("f", "filters"), ("Enter", "zoom"), ("?", "help")],
+        (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "query"), ("/", "filter"), ("q", "close"), ("?", "help")],
+        (_, TabKind::Catalog(_)) if depth == 1 => vec![("Enter", "open table"), ("f", "filter"), ("/", "search"), ("e", "export"), ("Ctrl+K", "commands"), ("?", "help")],
+        _ if chart => vec![("h/l", "point"), ("Enter", "rows behind it"), ("m", "measure"), ("s", "split"), ("e", "export"), ("q", "back")],
+        _ if diff && depth == 1 => vec![("C", "switch sides"), ("n/N", "next change"), ("v", "both sides"), ("f", "filter"), ("e", "export"), ("?", "help")],
+        _ if diff => vec![("C", "switch sides"), ("n/N", "next change"), ("d", "all rows"), ("e", "export"), ("q", "back")],
+        _ if depth > 1 && rows => vec![("q", "back"), ("f", "filter"), ("t", "chart"), ("e", "export"), ("Ctrl+K", "commands"), ("?", "help")],
+        _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("f", "filter"), ("e", "export"), ("?", "help")],
+        _ if depth == 1 && again => vec![("C", "compare with last"), ("f", "filter"), ("t", "chart"), ("e", "export"), ("Ctrl+K", "commands"), ("?", "help")],
+        _ if depth == 1 => vec![("f", "filter"), ("t", "chart"), ("e", "export"), ("Ctrl+K", "commands"), ("Space", "menu"), ("?", "help")],
+        _ => vec![("Esc", "editor"), ("p", "plan"), ("Ctrl+K", "commands"), ("?", "help")],
     }
 }
 

@@ -252,18 +252,72 @@ impl App {
             ("", l) => format!("␣{l}"),
             (k, l) => format!("{k}  ␣{l}"),
         };
-        let all = SPECS.iter().enumerate().map(|(id, s)| PickItem { label: s.name.into(), also: s.action.also(), detail: s.group.into(), right: keys(s), icon: "›", id, kind: PickKind::Commands });
-        // Keys of the pane in use are commands too, and win a tie.
         let edits = self.focus == Focus::Editor;
         let pane = match &self.tabs[self.active].kind {
             _ if self.focus == Focus::Explorer => "Explorer",
             TabKind::Jobs(_) => "Jobs",
+            TabKind::Dashboard(_) if matches!(&self.tabs[self.active].kind, TabKind::Dashboard(d) if d.zoomed.is_none()) => "Dashboard",
             TabKind::Table(t) if t.page != TablePage::Preview => "Table",
             TabKind::Query(q) if q.grid.is_none() || q.show_plan => "",
             k if k.grid().is_some_and(|g| g.sheets.last().is_some_and(|s| s.chart.is_some())) => "Chart",
             _ => "Grid",
         };
-        PANE_KEYS.iter().enumerate().filter(|(_, c)| c.0 == pane || (edits && c.0 == "Editor")).map(|(id, c)| PickItem { label: c.2.into(), also: c.3, detail: c.0.into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys }).chain(all).collect()
+        // Context-curated actions that are most likely wanted right now.
+        let top_actions: &[Action] = if edits {
+            &[Action::Run, Action::Format, Action::History, Action::FindTable, Action::Ask, Action::Save, Action::PinToDashboard, Action::Dashboards, Action::Versus]
+        } else if pane == "Grid" {
+            &[Action::Chart, Action::Export, Action::PinToDashboard, Action::SaveTable, Action::Freq, Action::Group, Action::Describe, Action::Compare, Action::Profile]
+        } else if pane == "Chart" {
+            &[Action::Export, Action::PinToDashboard, Action::Compare, Action::Dashboards]
+        } else if pane == "Dashboard" {
+            &[Action::Dashboards, Action::Refresh, Action::Config, Action::Help]
+        } else {
+            &[Action::FindTable, Action::Dashboards, Action::History, Action::Jobs, Action::Projects, Action::Config]
+        };
+
+        let mut out = Vec::with_capacity(SPECS.len() + 24);
+        let mut seen_spec = vec![false; SPECS.len()];
+
+        // 1. Recently used commands first so repeated tasks are Ctrl+K -> Enter.
+        for &a in self.recent_actions.iter().take(3) {
+            if let Some((id, s)) = SPECS.iter().enumerate().find(|(_, s)| s.action == a)
+                && !seen_spec[id]
+            {
+                seen_spec[id] = true;
+                out.push(PickItem { label: s.name.into(), also: s.action.also(), detail: "recent".into(), right: keys(s), icon: "↺", id, kind: PickKind::Commands });
+            }
+        }
+
+        // 2. Top actions for the current pane (mixing key pane actions like Filter/Sort).
+        if !edits && pane == "Grid" {
+            for want in ["Filter column…", "Sort ascending"] {
+                if let Some((id, c)) = PANE_KEYS.iter().enumerate().find(|(_, c)| c.0 == "Grid" && c.2 == want) {
+                    out.push(PickItem { label: c.2.into(), also: c.3, detail: "Grid".into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys });
+                }
+            }
+        }
+        for &a in top_actions {
+            if let Some((id, s)) = SPECS.iter().enumerate().find(|(_, s)| s.action == a)
+                && !seen_spec[id]
+            {
+                seen_spec[id] = true;
+                out.push(PickItem { label: s.name.into(), also: s.action.also(), detail: s.group.into(), right: keys(s), icon: "›", id, kind: PickKind::Commands });
+            }
+        }
+
+        // 3. Remaining keys of the active pane, then every other global command.
+        for (id, c) in PANE_KEYS.iter().enumerate().filter(|(_, c)| c.0 == pane || (edits && c.0 == "Editor")) {
+            if !edits && pane == "Grid" && matches!(c.2, "Filter column…" | "Sort ascending") {
+                continue;
+            }
+            out.push(PickItem { label: c.2.into(), also: c.3, detail: c.0.into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys });
+        }
+        for (id, s) in SPECS.iter().enumerate() {
+            if !seen_spec[id] {
+                out.push(PickItem { label: s.name.into(), also: s.action.also(), detail: s.group.into(), right: keys(s), icon: "›", id, kind: PickKind::Commands });
+            }
+        }
+        out
     }
 
     fn project_items(&self) -> Vec<PickItem> {
@@ -396,6 +450,11 @@ impl App {
 
     pub fn act(&mut self, a: Action) {
         use Action as A;
+        if !matches!(a, A::Palette | A::Help | A::Quit | A::FocusExplorer | A::FocusEditor | A::FocusResults | A::CycleFocus | A::NextTab | A::PrevTab | A::ForceRun | A::ForceDashRefresh | A::ConfirmRemoteAi | A::Menu) {
+            self.recent_actions.retain(|&x| x != a);
+            self.recent_actions.insert(0, a);
+            self.recent_actions.truncate(4);
+        }
         match a {
             A::Run => {
                 if self.q().is_some() {
@@ -441,7 +500,7 @@ impl App {
                 self.prompt(PromptKind::Rename, "Rename tab", "", t);
             }
             A::Jobs => self.open_jobs(),
-            A::Help => self.overlay = Some(Overlay::Help { top: 0 }),
+            A::Help => self.overlay = Some(Overlay::Help { top: 0, filter: Input::default() }),
             A::ToggleExplorer => {
                 self.layout.show_explorer = !self.layout.show_explorer;
                 self.store.set("explorer_pinned", if self.layout.show_explorer { "1" } else { "0" });

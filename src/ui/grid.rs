@@ -341,12 +341,56 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         app.pointer.hits.extend(chips);
         return super::chart::draw(b, body, app, focused);
     }
+    let s_kind = g.top().kind.clone();
+    // Clickable contextual action bar: mouse-friendly entry points that subtly
+    // teach their 1-key shortcut so users graduate to keyboard naturally.
+    if s_kind == SheetKind::Data && body.height >= 8 && body.width >= 56 {
+        let bar = Rect { height: 1, ..body };
+        let show_keys = bar.width >= 104;
+        let query_items: &[(&str, &str, Hit)] = &[
+            ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
+            ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
+            ("Group", "A", Hit::Do(crate::app::Action::Group)),
+            ("Compare", "C", Hit::Do(crate::app::Action::Compare)),
+            ("Export", "e", Hit::Do(crate::app::Action::Export)),
+            ("Save Table", "W", Hit::Do(crate::app::Action::SaveTable)),
+            ("◫ Pin", "", Hit::Do(crate::app::Action::PinToDashboard)),
+            ("⋯ More", "m", Hit::PaneMenu(Focus::Results)),
+        ];
+        let file_items: &[(&str, &str, Hit)] = &[
+            ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
+            ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
+            ("Group", "A", Hit::Do(crate::app::Action::Group)),
+            ("Compare", "C", Hit::Do(crate::app::Action::Compare)),
+            ("Export", "e", Hit::Do(crate::app::Action::Export)),
+            ("⋯ More", "m", Hit::PaneMenu(Focus::Results)),
+        ];
+        let items = if plain { file_items } else { query_items };
+        let mut ax = bar.x + 1;
+        let aright = bar.right().saturating_sub(1);
+        for (label, key, hit) in items {
+            let show_k = show_keys && !key.is_empty();
+            let pw = (width(label) + 2 + if show_k { width(key) + 1 } else { 0 }) as u16;
+            if ax + pw > aright {
+                break;
+            }
+            let bg = t.raised;
+            let mut px = put(b, ax, bar.y, pw, &format!(" {label}"), t.s(t.text).bg(bg));
+            if show_k {
+                px = put(b, px, bar.y, aright.saturating_sub(px), &format!(" {key}"), t.s(t.accent).bg(bg));
+            }
+            put(b, px, bar.y, 1, " ", t.s(t.text).bg(bg));
+            chips.push((Rect { x: ax, y: bar.y, width: pw, height: 1 }, hit.clone()));
+            ax += pw + 1;
+        }
+        body.y += 1;
+        body.height = body.height.saturating_sub(1);
+    }
     let s = g.top();
     // Unasked, the profile only takes space nothing else uses.
     let taken: usize = s.visible().iter().map(|&i| s.cols[i].width as usize + 2).sum();
     let spare = s.diff.is_none() && taken + 52 < r.width as usize && s.frame.len > 1 && s.frame.len <= 50_000 && r.height > 14;
     let show_profile = !plain && r.width > 70 && want.unwrap_or(spare);
-    let s_kind = g.top().kind.clone();
     if show_profile && s_kind == SheetKind::Data {
         let w = 38;
         body.width -= w;

@@ -43,6 +43,14 @@ impl App {
             df.editing = false;
             return self.overlay = Some(o);
         }
+        if let Overlay::Help { filter, top } = &mut o
+            && k.code == K::Esc
+            && !filter.text.is_empty()
+        {
+            *filter = Input::default();
+            *top = 0;
+            return self.overlay = Some(o);
+        }
         if k.code == K::Esc || (k.code == K::Char('c') && ctrl) {
             if let Overlay::Picker(p) = &o
                 && p.kind == PickKind::Themes
@@ -327,13 +335,21 @@ impl App {
                     return self.menu_do(d);
                 }
             }
-            Overlay::Help { top } => match k.code {
-                K::Down | K::Char('j') => *top += 1,
-                K::Up | K::Char('k') => *top = top.saturating_sub(1),
-                K::PageDown | K::Char(' ') => *top += 15,
+            Overlay::Help { top, filter } => match k.code {
+                K::Down => *top += 1,
+                K::Up => *top = top.saturating_sub(1),
+                K::PageDown => *top += 15,
                 K::PageUp => *top = top.saturating_sub(15),
-                K::Char('q' | '?') | K::Enter | K::F(1) => return,
-                _ => {}
+                K::F(1) | K::Enter => return,
+                K::Char('?') if filter.text.is_empty() => return,
+                K::Char('q') if filter.text.is_empty() => return,
+                K::Char('j') if filter.text.is_empty() && ctrl => *top += 1,
+                K::Char('k') if filter.text.is_empty() && ctrl => *top = top.saturating_sub(1),
+                _ => {
+                    if filter.key(k) {
+                        *top = 0;
+                    }
+                }
             },
             Overlay::SaveTable(_) => {
                 self.overlay = Some(o);
