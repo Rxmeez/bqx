@@ -2537,7 +2537,7 @@ fn walkthrough_tutorial_sandbox_try_it_and_persists_off() {
     assert!(r.app.tutorial.is_some());
     let s1 = r.screen();
     assert!(s1.contains("Walkthrough 1/5") && s1.contains("Welcome to bqx") && s1.contains("Next"), "{s1}");
-    assert!(s1.contains("AMER") && s1.contains("4.2 MB"), "sandbox rows and cost chip visible\n{s1}");
+    assert!(s1.contains("thelook_ecommerce.orders") && s1.contains("Complete") && s1.contains("4.2 MB"), "public dataset query, sandbox rows, and cost chip visible\n{s1}");
 
     // Advance to Step 2 and try Alt+Z fullscreen live.
     r.click(MouseButton::Left, &Hit::TutNext);

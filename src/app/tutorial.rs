@@ -72,7 +72,7 @@ impl App {
         self.layout.zoom = false;
         let prev_active = self.active;
         let id = self.id();
-        let sql = "SELECT\n  DATE(created_at) AS day,\n  region,\n  COUNT(*) AS orders,\n  ROUND(SUM(amount_usd), 2) AS revenue_usd\nFROM `demo.shop.orders`\nWHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)\nGROUP BY 1, 2\nORDER BY 1, 2";
+        let sql = "SELECT\n  DATE(created_at) AS day,\n  status,\n  COUNT(*) AS orders,\n  SUM(num_of_item) AS items\nFROM `bigquery-public-data.thelook_ecommerce.orders`\nWHERE created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)\nGROUP BY 1, 2\nORDER BY 1, 2";
         let mut ed = Editor::new(sql);
         ed.cur = sql.len();
         ed.vim.on = self.cfg.vim;
@@ -80,30 +80,30 @@ impl App {
 
         let fields = vec![
             Field::new("day", Ty::Date),
-            Field::new("region", Ty::String),
+            Field::new("status", Ty::String),
             Field::new("orders", Ty::Int),
-            Field::new("revenue_usd", Ty::Float),
+            Field::new("items", Ty::Int),
         ];
         let mut frame = Frame::new(fields.clone());
         let sample = [
-            ("2026-12-22", "AMER", 380, 29_420.50),
-            ("2026-12-22", "EMEA", 275, 21_840.00),
-            ("2026-12-22", "APAC", 190, 14_310.25),
-            ("2026-12-23", "AMER", 412, 32_150.00),
-            ("2026-12-23", "EMEA", 298, 24_010.80),
-            ("2026-12-23", "APAC", 205, 15_890.00),
-            ("2026-12-24", "AMER", 448, 35_600.40),
-            ("2026-12-24", "EMEA", 315, 25_920.10),
-            ("2026-12-24", "APAC", 218, 16_740.00),
-            ("2026-12-25", "AMER", 495, 40_120.90),
-            ("2026-12-25", "EMEA", 342, 28_450.00),
-            ("2026-12-25", "APAC", 236, 18_390.60),
+            ("2026-12-22", "Complete", 142, 218),
+            ("2026-12-22", "Shipped", 118, 176),
+            ("2026-12-22", "Processing", 64, 95),
+            ("2026-12-23", "Complete", 156, 241),
+            ("2026-12-23", "Shipped", 129, 194),
+            ("2026-12-23", "Processing", 71, 108),
+            ("2026-12-24", "Complete", 168, 259),
+            ("2026-12-24", "Shipped", 137, 206),
+            ("2026-12-24", "Processing", 75, 114),
+            ("2026-12-25", "Complete", 184, 282),
+            ("2026-12-25", "Shipped", 149, 224),
+            ("2026-12-25", "Processing", 82, 125),
         ];
-        for (day, reg, ord, rev) in sample {
+        for (day, status, ord, items) in sample {
             frame.cols[0].push_str(day);
-            frame.cols[1].push_str(reg);
+            frame.cols[1].push_str(status);
             frame.cols[2].push_int(ord);
-            frame.cols[3].push_float(rev);
+            frame.cols[3].push_int(items);
             frame.len += 1;
         }
         let len = frame.len as u64;
