@@ -130,7 +130,13 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
                 app.pointer.hits.push((Rect { x: bx, y: mid + 2, width: e.saturating_sub(bx), height: 1 }, Hit::Do(crate::app::Action::ScriptJobs)));
             }
         }
-        RunState::Done => draw(b, r, app, "RESULTS", false),
+        RunState::Done => {
+            let heading = match &q.cte_label {
+                Some(name) => format!("RESULTS · CTE: {name}"),
+                None => "RESULTS".into(),
+            };
+            draw(b, r, app, &heading, false);
+        }
     }
 }
 
@@ -549,9 +555,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         let show_keys = bar.width >= 104;
         let query_items: &[(&str, &str, Hit)] = &[
             ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
+            ("Facets", "I", Hit::Do(crate::app::Action::FacetFilter)),
             ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
             ("Group", "A", Hit::Do(crate::app::Action::Group)),
-            ("Compare", "C", Hit::Do(crate::app::Action::Compare)),
+            ("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs)),
             ("Export", "e", Hit::Do(crate::app::Action::Export)),
             ("Save Table", "W", Hit::Do(crate::app::Action::SaveTable)),
             ("◫ Pin", "", Hit::Do(crate::app::Action::PinToDashboard)),
@@ -559,9 +566,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         ];
         let file_items: &[(&str, &str, Hit)] = &[
             ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
+            ("Facets", "I", Hit::Do(crate::app::Action::FacetFilter)),
             ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
             ("Group", "A", Hit::Do(crate::app::Action::Group)),
-            ("Compare", "C", Hit::Do(crate::app::Action::Compare)),
+            ("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs)),
             ("Export", "e", Hit::Do(crate::app::Action::Export)),
             ("⋯ More", "m", Hit::PaneMenu(Focus::Results)),
         ];

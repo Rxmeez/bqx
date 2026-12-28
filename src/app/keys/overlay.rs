@@ -59,13 +59,32 @@ impl App {
             *top = 0;
             return self.overlay = Some(o);
         }
+        if let Overlay::Cell(cv) = &mut o
+            && k.code == K::Esc
+            && (cv.searching || !cv.filter.text.is_empty())
+        {
+            cv.searching = false;
+            if !cv.filter.text.is_empty() {
+                cv.filter = Input::default();
+                cv.refilter();
+            }
+            return self.overlay = Some(o);
+        }
+        if let Overlay::Facet(st) = &mut o
+            && k.code == K::Esc
+            && !st.filter.text.is_empty()
+        {
+            st.filter = Input::default();
+            st.refilter();
+            return self.overlay = Some(o);
+        }
         if k.code == K::Esc || (k.code == K::Char('c') && ctrl) {
             if let Overlay::Picker(p) = &o
                 && p.kind == PickKind::Themes
             {
                 self.theme = theme::Theme::named(&self.cfg.theme);
             }
-            if matches!(&o, Overlay::Cell { title, .. } if title == "Explain") {
+            if matches!(&o, Overlay::Cell(cv) if cv.title == "Explain") {
                 self.stop_ai();
             }
             if matches!(&o, Overlay::Scope(_)) {
@@ -259,19 +278,132 @@ impl App {
                     _ => {}
                 }
             }
-            Overlay::Cell { text, top, .. } => match k.code {
-                K::Down | K::Char('j') => *top += 1,
-                K::Up | K::Char('k') => *top = top.saturating_sub(1),
-                K::PageDown | K::Char(' ') => *top += 15,
-                K::PageUp => *top = top.saturating_sub(15),
-                K::Char('g') => *top = 0,
-                K::Char('y') => {
-                    util::copy(text);
-                    self.toast(Tone::Good, "Copied");
+            Overlay::Cell(cv) => {
+                if cv.searching {
+                    match k.code {
+                        K::Enter => cv.searching = false,
+                        K::Down => cv.step(1),
+                        K::Up => cv.step(-1),
+                        _ => {
+                            if cv.filter.key(k) {
+                                cv.refilter();
+                            }
+                        }
+                    }
+                } else {
+                    match k.code {
+                        K::Down | K::Char('j') => cv.step(1),
+                        K::Up | K::Char('k') => cv.step(-1),
+                        K::PageDown | K::Char(' ') => cv.step(15),
+                        K::PageUp => cv.step(-15),
+                        K::Char('g') | K::Home => {
+                            cv.sel = 0;
+                            cv.top = 0;
+                        }
+                        K::Char('G') | K::End => {
+                            if cv.has_tree() {
+                                cv.sel = cv.view.len().saturating_sub(1);
+                            }
+                        }
+                        K::Char('/') if cv.has_tree() => cv.searching = true,
+                        K::Char('c') if cv.has_tree() => {
+                            if let Some(e) = cv.selected() {
+                                let expr = e.sql_expr.clone();
+                                util::copy(&expr);
+                                self.toast(Tone::Good, format!("Copied SQL: {}", util::one_line(&expr, 54)));
+                            }
+                        }
+                        K::Char('v') if cv.has_tree() => {
+                            if let Some(e) = cv.selected() {
+                                let val = e.raw_value.clone();
+                                util::copy(&val);
+                                self.toast(Tone::Good, format!("Copied value: {}", util::one_line(&val, 48)));
+                            }
+                        }
+                        K::Char('y') => {
+                            util::copy(&cv.text);
+                            self.toast(Tone::Good, "Copied");
+                        }
+                        K::Char('q') => return,
+                        K::Enter if !cv.has_tree() => return,
+                        K::Enter if cv.has_tree() => {
+                            if let Some(e) = cv.selected() {
+                                let expr = e.sql_expr.clone();
+                                util::copy(&expr);
+                                self.toast(Tone::Good, format!("Copied SQL: {}", util::one_line(&expr, 54)));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                K::Char('q') | K::Enter => return,
-                _ => {}
-            },
+            }
+            Overlay::CopyAs { sel } => {
+                let fmts = super::super::facet::COPY_AS_FORMATS;
+                let pick = match k.code {
+                    K::Down | K::Char('j') | K::Tab => {
+                        *sel = (*sel + 1) % fmts.len();
+                        None
+                    }
+                    K::Up | K::Char('k') | K::BackTab => {
+                        *sel = (*sel + fmts.len() - 1) % fmts.len();
+                        None
+                    }
+                    K::Enter => Some(fmts[*sel].0),
+                    K::Char(c) if ('1'..='6').contains(&c) => Some(fmts[(c as u8 - b'1') as usize].0),
+                    K::Char(c) => fmts.iter().find(|f| f.1 == c.to_ascii_lowercase()).map(|f| f.0),
+                    _ => None,
+                };
+                if let Some(style) = pick {
+                    self.copy_rows(style);
+                    return;
+                }
+            }
+            Overlay::Facet(st) => {
+                let n = st.view.len();
+                match k.code {
+                    K::Down => {
+                        if n > 0 {
+                            st.sel = (st.sel + 1).min(n - 1);
+                        }
+                    }
+                    K::Up => st.sel = st.sel.saturating_sub(1),
+                    K::Char('j') if ctrl => {
+                        if n > 0 {
+                            st.sel = (st.sel + 1).min(n - 1);
+                        }
+                    }
+                    K::Char('k') if ctrl => st.sel = st.sel.saturating_sub(1),
+                    K::PageDown => {
+                        if n > 0 {
+                            st.sel = (st.sel + 12).min(n - 1);
+                        }
+                    }
+                    K::PageUp => st.sel = st.sel.saturating_sub(12),
+                    K::Char(' ') => {
+                        let i = st.sel;
+                        st.toggle(i);
+                    }
+                    K::Char('a') if ctrl => st.select_visible(true),
+                    K::Char('n') if ctrl => st.select_visible(false),
+                    K::Enter => {
+                        let filter = st.build_filter();
+                        match filter {
+                            Some(f) => {
+                                self.slice(super::super::slice::Slice::Filter(vec![f]));
+                                return;
+                            }
+                            None => {
+                                self.toast(Tone::Info, "Check at least one value with Space (or click)");
+                            }
+                        }
+                    }
+                    _ => {
+                        if st.filter.key(k) {
+                            st.refilter();
+                        }
+                    }
+                }
+            }
             Overlay::Scope(s) => {
                 match k.code {
                     K::Up | K::Down | K::Tab | K::Char('j' | 'k') => (s.all, s.go, s.armed) = (!s.all, false, false),

@@ -174,7 +174,8 @@ impl App {
             K::Char('e') => self.act(Action::Export),
             K::Char('W') => self.act(Action::SaveTable),
             K::Char('L') => self.act(Action::LoadAll),
-            K::Char('Y') => self.act(Action::CopyTsv),
+            K::Char('Y') => self.act(Action::CopyAs),
+            K::Char('I') => self.act(Action::FacetFilter),
             K::Enter => self.grid_enter(),
             K::Char('q') | K::Backspace => _ = self.grid_back(),
             K::Esc => {
@@ -251,7 +252,7 @@ impl App {
             let title = s.src().map(|c| s.name(c).to_string()).unwrap_or_default();
             let by = if by.is_empty() { by } else { format!("  ({by})") };
             let text = format!("{old}\n{}\n\n{new}{by}\n{}", pretty(a), pretty(b));
-            self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
+            self.overlay = Some(Overlay::Cell(Box::new(super::super::cell_view::CellView::plain(title, text, false))));
             return;
         }
         // A row of a comparison has the old value first, then the new one.
@@ -259,8 +260,9 @@ impl App {
         let c = if both { Some(1) } else if s.kind == Kind::Record { Some(2) } else { s.src() };
         let Some(c) = c else { return };
         let title = if s.kind == Kind::Record { s.frame.text(0, r) } else { s.frame.fields[c].name.clone() };
-        let text = pretty(if s.frame.cols[c].is_null(r) { "NULL".to_string() } else { s.frame.text(c, r) });
-        self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
+        let is_record = s.kind != Kind::Record && s.frame.fields.get(c).is_some_and(|f| f.ty == crate::bq::types::Ty::Record);
+        let raw = if s.frame.cols[c].is_null(r) { "NULL".to_string() } else { s.frame.text(c, r) };
+        self.overlay = Some(Overlay::Cell(Box::new(super::super::cell_view::CellView::for_cell(title, raw, is_record))));
     }
 }
 

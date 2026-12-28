@@ -168,8 +168,12 @@ impl App {
         }
         let Some(q) = self.q() else { return };
         let (key, project) = (q.dry_key, q.project.clone());
-        let (offset, end) = q.target();
-        let text = q.ed.text()[offset..end].to_string();
+        let (offset, text) = if let Some((_, cte_sql)) = &q.cte_override {
+            (0, cte_sql.clone())
+        } else {
+            let (offset, end) = q.target();
+            (offset, q.ed.text()[offset..end].to_string())
+        };
         let params: Vec<Param> = q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect();
         let (bq, o) = (self.bq.clone(), self.opts(params));
         self.spawn(|tx| async move {
@@ -191,6 +195,29 @@ impl App {
 
     // ---- running -------------------------------------------------------
 
+    /// Previews the CTE under the editor cursor (`WITH ... SELECT * FROM <cte> LIMIT 1000`)
+    /// through the normal cost-guarded dry-run pipeline without mutating the editor buffer.
+    pub fn run_cte(&mut self) {
+        let Some(q) = self.q() else {
+            return self.toast(Tone::Info, "Open a query tab to preview a CTE");
+        };
+        let Some((name, preview_sql)) = q.cte_at_cursor() else {
+            return self.toast(Tone::Info, "Place cursor inside a WITH ... AS (...) CTE to preview it");
+        };
+        if matches!(q.state, RunState::Running { .. }) {
+            return self.toast(Tone::Info, "Already running. Ctrl+X in results cancels it");
+        }
+        q.popup = None;
+        q.ghost = None;
+        q.cte_override = Some((name.clone(), preview_sql));
+        q.dry_key = super::dry_key(q);
+        q.dry = Dry::Pending;
+        q.run_after_dry = true;
+        self.timers.dry_at = None;
+        self.toast(Tone::Info, format!("Dry-running CTE `{name}` (LIMIT 1000)…"));
+        self.start_dry();
+    }
+
     /// Runs the current statement once its dry run has passed: parameters are
     /// filled in and expensive queries are confirmed first.
     pub fn run(&mut self, forced: bool) {
@@ -200,7 +227,7 @@ impl App {
         if matches!(q.state, RunState::Running { .. }) {
             return self.toast(Tone::Info, "Already running. Ctrl+X in results cancels it");
         }
-        if q.statement_text().trim().trim_end_matches(';').is_empty() {
+        if q.exec_sql().trim().trim_end_matches(';').is_empty() {
             return self.toast(Tone::Info, "Nothing to run");
         }
         q.popup = None;
@@ -263,7 +290,11 @@ impl App {
         let Some(q) = self.q() else { return };
         q.retire();
         q.run_id = run;
-        q.sql = q.statement_text().to_string();
+        let cte_name = q.cte_override.as_ref().map(|(n, _)| n.clone());
+        q.sql = q.exec_sql().to_string();
+        q.cte_label = cte_name;
+        q.cte_override = None;
+        q.dry_key = super::dry_key(q);
         let (sql, project) = (q.sql.clone(), q.project.clone());
         let usual = self.usual(&sql, &project);
         let Some(q) = self.q() else { return };
@@ -893,7 +924,7 @@ impl App {
         let tab = self.tab().id;
         let Some(q) = self.q() else { return };
         let user = format!("Explain what this BigQuery query does in at most 6 short, plain lines. Only describe it: no advice, warnings or risks.\n\n{}", q.statement_text());
-        self.overlay = Some(Overlay::Cell { title: "Explain".into(), text: String::new(), sql: false, top: 0 });
+        self.overlay = Some(Overlay::Cell(Box::new(super::cell_view::CellView::plain("Explain", String::new(), false))));
         let id = self.id();
         let (ai, m) = (self.ai.client.clone(), self.cfg.ai.ask_model.clone());
         let stop = self.spawn(|tx| async move {

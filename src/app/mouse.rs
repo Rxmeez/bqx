@@ -79,7 +79,18 @@ impl App {
                     slide(&mut p.top, &mut p.sel, p.page, n);
                 }
                 Overlay::Settings(s) if s.edit.is_none() => s.sel = s.sel.saturating_add_signed(d.signum()).min(crate::config::SETTINGS.len() - 1),
-                Overlay::Cell { top, .. } | Overlay::Help { top, .. } => *top = top.saturating_add_signed(d),
+                Overlay::Help { top, .. } => *top = top.saturating_add_signed(d),
+                Overlay::Cell(cv) => cv.step(d),
+                Overlay::CopyAs { sel } => {
+                    let n = super::facet::COPY_AS_FORMATS.len();
+                    *sel = sel.saturating_add_signed(d.signum()).min(n - 1);
+                }
+                Overlay::Facet(st) => {
+                    let n = st.view.len();
+                    if n > 0 {
+                        st.sel = st.sel.saturating_add_signed(d).min(n - 1);
+                    }
+                }
                 Overlay::DashFilter(df) if !df.editing => match df.mode {
                     super::dashboard::FilterMode::Date => {
                         let n = crate::dashboard::DATE_PRESETS.len() + 1;
@@ -235,6 +246,74 @@ impl App {
                     }
                 }
                 Some((_, Hit::AiSetupTest)) => self.ai_setup_test(),
+                Some((_, Hit::CopyAsItem(idx))) => {
+                    if let Some(fmt) = super::facet::COPY_AS_FORMATS.get(idx) {
+                        self.overlay = None;
+                        self.copy_rows(fmt.0);
+                    }
+                }
+                Some((_, Hit::FacetItem(idx))) => {
+                    if let Some(Overlay::Facet(st)) = &mut self.overlay
+                        && idx < st.view.len()
+                    {
+                        st.sel = idx;
+                        st.toggle(idx);
+                    }
+                }
+                Some((_, Hit::FacetAll)) => {
+                    if let Some(Overlay::Facet(st)) = &mut self.overlay {
+                        st.select_visible(true);
+                    }
+                }
+                Some((_, Hit::FacetNone)) => {
+                    if let Some(Overlay::Facet(st)) = &mut self.overlay {
+                        st.select_visible(false);
+                    }
+                }
+                Some((_, Hit::CellRow(idx))) => {
+                    if let Some(Overlay::Cell(cv)) = &mut self.overlay
+                        && idx < cv.view.len()
+                    {
+                        cv.sel = idx;
+                        if twice && let Some(e) = cv.selected() {
+                            let expr = e.sql_expr.clone();
+                            crate::util::copy(&expr);
+                            self.toast(Tone::Good, format!("Copied SQL: {}", crate::util::one_line(&expr, 54)));
+                        }
+                    }
+                }
+                Some((_, Hit::CellCopySql)) => {
+                    if let Some(Overlay::Cell(cv)) = &self.overlay
+                        && let Some(e) = cv.selected()
+                    {
+                        let expr = e.sql_expr.clone();
+                        crate::util::copy(&expr);
+                        self.toast(Tone::Good, format!("Copied SQL: {}", crate::util::one_line(&expr, 54)));
+                    }
+                }
+                Some((_, Hit::CellCopyVal)) => {
+                    if let Some(Overlay::Cell(cv)) = &self.overlay
+                        && let Some(e) = cv.selected()
+                    {
+                        let val = e.raw_value.clone();
+                        crate::util::copy(&val);
+                        self.toast(Tone::Good, format!("Copied value: {}", crate::util::one_line(&val, 48)));
+                    }
+                }
+                Some((_, Hit::CellCopyAll)) => {
+                    if let Some(Overlay::Cell(cv)) = &self.overlay {
+                        let txt = cv.text.clone();
+                        crate::util::copy(&txt);
+                        self.toast(Tone::Good, "Copied");
+                    }
+                }
+                Some((_, Hit::CellSearch)) => {
+                    if let Some(Overlay::Cell(cv)) = &mut self.overlay
+                        && cv.has_tree()
+                    {
+                        cv.searching = !cv.searching;
+                    }
+                }
                 Some((_, Hit::CopyText(s))) => {
                     crate::util::copy(&s);
                     self.toast(Tone::Good, format!("Copied {}", crate::util::one_line(&s, 48)));
@@ -576,7 +655,16 @@ impl App {
             | Hit::AiSetupTest
             | Hit::DashFilterRow(_)
             | Hit::StudioRow(_)
-            | Hit::AiDashWidget(_) => {}
+            | Hit::AiDashWidget(_)
+            | Hit::CopyAsItem(_)
+            | Hit::FacetItem(_)
+            | Hit::FacetAll
+            | Hit::FacetNone
+            | Hit::CellRow(_)
+            | Hit::CellCopySql
+            | Hit::CellCopyVal
+            | Hit::CellCopyAll
+            | Hit::CellSearch => {}
         }
         if right {
             self.open_menu(Some((m.column, m.row)));
@@ -731,6 +819,7 @@ impl App {
                     v.extend([
                         ("Keep only this value", '=', Key('=')),
                         ("Exclude this value", '-', Key('-')),
+                        ("Filter values (checkboxes)…", 'I', Act(Action::FacetFilter)),
                         ("Filter column…", 'f', Key('f')),
                         ("Sort ascending", 's', Key('s')),
                         ("Sort descending", 'S', Key('S')),
@@ -744,6 +833,7 @@ impl App {
                         ("Hide column", 'x', Key('x')),
                         ("View row vertically", 'v', Key('v')),
                         ("Copy cell", 'y', Key('y')),
+                        ("Copy rows as… (Markdown/IN/CSV/JSON)", 'Y', Act(Action::CopyAs)),
                         ("Export CSV / Parquet / JSON…", 'e', Key('e')),
                         ("Save to BigQuery table…", 'W', Act(Action::SaveTable)),
                         ("Pin to dashboard…", 'p', Act(Action::PinToDashboard)),

@@ -493,42 +493,237 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             runs(b, r.x + 2, r.bottom() - 2, r.right(), &[(" Enter ", t.bold(t.bg).bg(t.warn)), (verb, t.s(t.dim)), (" Esc ", t.s(t.text).bg(t.panel)), (" cancel", t.s(t.dim))]);
             None
         }
-        Overlay::Cell { title, text, sql, top } => {
-            let w = (area.width * 7 / 10).max(50);
-            let wrapped = if *sql { vec![] } else { wrap(text, w as usize - 5) };
-            let n = if *sql { text.lines().count() } else { wrapped.len() };
-            let r = card(b, area, &t, w, (n as u16).saturating_add(4).min(area.height * 8 / 10));
-            app.pointer.hits.push((r, Hit::Card));
-            let inner = Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: r.height.saturating_sub(4) };
-            put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.accent));
-            put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} character{}", util::count(text.chars().count() as u64), if text.chars().count() == 1 { "" } else { "s" }), t.s(t.faint));
-            *top = (*top).min(n.saturating_sub(inner.height as usize));
-            if *sql {
-                sql_block(b, inner, &t, text, *top);
-            } else {
-                let json = text.starts_with(['{', '[']);
-                for (i, l) in wrapped.iter().skip(*top).take(inner.height as usize).enumerate() {
-                    if json { json_line(b, inner.x, inner.y + i as u16, inner.width, &t, l) } else { _ = put(b, inner.x, inner.y + i as u16, inner.width, l, t.s(t.text)) }
+        Overlay::Cell(cv) => {
+            if cv.has_tree() {
+                let w = (area.width * 76 / 100).clamp(64, 118);
+                let h = (cv.view.len() as u16 + 9).clamp(14, area.height.saturating_sub(4).min(32));
+                let r = card(b, area, &t, w, h);
+                app.pointer.hits.push((r, Hit::Card));
+                let kind_badge = if cv.is_record { "STRUCT / ARRAY" } else { "JSON" };
+                let hdr = format!("{}  ·  {}", cv.title, kind_badge);
+                put(b, r.x + 2, r.y + 1, r.width - 4, &hdr, t.bold(t.accent));
+                let cnt_s = format!("{} / {} paths", cv.view.len(), cv.entries.len());
+                put_right(b, r.x + 2, r.right() - 2, r.y + 1, &cnt_s, t.s(t.faint));
+
+                // Search bar row
+                let sr = Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: 1 };
+                let caret = if cv.searching || !cv.filter.text.is_empty() {
+                    put(b, sr.x, sr.y, 1, "/", t.bold(t.accent));
+                    let frect = Rect { x: sr.x + 2, width: sr.width.saturating_sub(2), ..sr };
+                    let c = field(b, frect, &t, &cv.filter, cv.searching);
+                    cv.searching.then_some(c)
+                } else {
+                    put(b, sr.x, sr.y, sr.width, "Press / to filter keys & values · j/k or click path · c copies BigQuery SQL", t.s(t.faint));
+                    app.pointer.hits.push((sr, Hit::CellSearch));
+                    None
+                };
+
+                // Path list
+                let list_h = r.height.saturating_sub(8).max(3);
+                let list = Rect { x: r.x + 1, y: r.y + 4, width: r.width - 2, height: list_h };
+                let vis = list.height as usize;
+                cv.top = cv.top.clamp((cv.sel + 1).saturating_sub(vis), cv.sel);
+                for (row, &ei) in cv.view.iter().skip(cv.top).take(vis).enumerate() {
+                    let e = &cv.entries[ei];
+                    let y = list.y + row as u16;
+                    let on = cv.top + row == cv.sel;
+                    let lr = Rect { x: list.x, y, width: list.width, height: 1 };
+                    if on {
+                        fill(b, lr, t.sel);
+                        put(b, lr.x, y, 1, "▌", t.s(t.accent));
+                    }
+                    app.pointer.hits.push((lr, Hit::CellRow(cv.top + row)));
+                    let ind = (e.indent * 2).min(18) as u16;
+                    let kx = lr.x + 2 + ind;
+                    let right = lr.right().saturating_sub(2);
+                    if kx < right {
+                        let kst = if on { t.bold(t.accent) } else { t.s(t.accent) };
+                        let vst = if e.is_container {
+                            t.s(t.faint)
+                        } else if e.is_string {
+                            t.s(t.string)
+                        } else {
+                            t.s(t.num)
+                        };
+                        let after_k = put(b, kx, y, right.saturating_sub(kx), &e.key, kst);
+                        if after_k + 2 < right {
+                            let after_col = put(b, after_k, y, 2, ": ", t.s(t.dim));
+                            let rem = right.saturating_sub(after_col) as usize;
+                            put(b, after_col, y, rem as u16, &util::fit(&e.val, rem), vst);
+                        }
+                    }
                 }
+                if cv.view.is_empty() {
+                    put(b, list.x + 2, list.y, list.width - 4, "No matching paths", t.s(t.dim));
+                }
+                scrollbar(b, Rect { x: r.x, width: r.width, ..list }, &t, cv.top, cv.view.len());
+
+                // Live BigQuery SQL extraction preview bar
+                let sql_y = r.bottom() - 3;
+                let sql_r = Rect { x: r.x + 2, y: sql_y, width: r.width - 4, height: 1 };
+                fill(b, sql_r, t.panel);
+                if let Some(e) = cv.selected() {
+                    let sx = put(b, sql_r.x + 1, sql_y, 5, "SQL ", t.bold(t.good));
+                    let rem = sql_r.right().saturating_sub(sx + 1) as usize;
+                    put(b, sx, sql_y, rem as u16, &util::fit(&e.sql_expr, rem), t.s(t.text));
+                }
+
+                // Action pills footer
+                let fy = r.bottom() - 1;
+                let mut bx = r.x + 2;
+                let btns: &[(&str, Style, Hit)] = &[
+                    (" c Copy SQL ", t.bold(t.bg).bg(t.good), Hit::CellCopySql),
+                    (" v Copy value ", t.s(t.text).bg(t.panel), Hit::CellCopyVal),
+                    (" y Copy all ", t.s(t.text).bg(t.panel), Hit::CellCopyAll),
+                    (" / Search ", t.s(t.dim).bg(t.panel), Hit::CellSearch),
+                    (" Esc Close ", t.s(t.dim).bg(t.panel), Hit::Press(KeyCode::Esc, KeyModifiers::NONE)),
+                ];
+                for (lbl, st, hit) in btns {
+                    let bw = width(lbl) as u16;
+                    if bx + bw <= r.right().saturating_sub(2) {
+                        put(b, bx, fy, bw, lbl, *st);
+                        app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, hit.clone()));
+                        bx += bw + 1;
+                    }
+                }
+                caret
+            } else {
+                let w = (area.width * 7 / 10).max(50);
+                let wrapped = if cv.sql { vec![] } else { wrap(&cv.text, w as usize - 5) };
+                let n = if cv.sql { cv.text.lines().count() } else { wrapped.len() };
+                let r = card(b, area, &t, w, (n as u16).saturating_add(4).min(area.height * 8 / 10));
+                app.pointer.hits.push((r, Hit::Card));
+                let inner = Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: r.height.saturating_sub(4) };
+                put(b, r.x + 2, r.y + 1, r.width - 4, &cv.title, t.bold(t.accent));
+                let cc = cv.text.chars().count();
+                put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} character{}", util::count(cc as u64), if cc == 1 { "" } else { "s" }), t.s(t.faint));
+                cv.top = cv.top.min(n.saturating_sub(inner.height as usize));
+                if cv.sql {
+                    sql_block(b, inner, &t, &cv.text, cv.top);
+                } else {
+                    for (i, l) in wrapped.iter().skip(cv.top).take(inner.height as usize).enumerate() {
+                        put(b, inner.x, inner.y + i as u16, inner.width, l, t.s(t.text));
+                    }
+                }
+                if cv.text.is_empty() && app.ai.work.is_some() {
+                    put(b, inner.x, inner.y, inner.width, &format!("{} thinking", spin()), t.s(t.dim));
+                }
+                scrollbar(b, Rect { width: r.width, x: r.x, ..inner }, &t, cv.top, n);
+                let fy = r.bottom() - 1;
+                let mut bx = r.x + 2;
+                for (lbl, hit) in [(" y Copy ", Hit::CellCopyAll), (" Esc Close ", Hit::Press(KeyCode::Esc, KeyModifiers::NONE))] {
+                    let bw = width(lbl) as u16;
+                    if bx + bw <= r.right().saturating_sub(2) {
+                        put(b, bx, fy, bw, lbl, t.s(t.text).bg(t.panel));
+                        app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, hit));
+                        bx += bw + 1;
+                    }
+                }
+                if bx + 12 < r.right().saturating_sub(2) {
+                    put(b, bx + 1, fy, r.right().saturating_sub(bx + 3), "j/k or wheel to scroll", t.s(t.dim));
+                }
+                None
             }
-            if text.is_empty() && app.ai.work.is_some() {
-                put(b, inner.x, inner.y, inner.width, &format!("{} thinking", spin()), t.s(t.dim));
+        }
+        Overlay::CopyAs { sel } => {
+            let fmts = crate::app::facet::COPY_AS_FORMATS;
+            let r = card(b, area, &t, 70, (fmts.len() as u16) + 5);
+            app.pointer.hits.push((r, Hit::Card));
+            let rows_n = app.grid().map_or(0, |g| g.top().targets().len());
+            put(b, r.x + 2, r.y + 1, r.width - 4, "Copy results as…", t.bold(t.text));
+            put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} rows", util::count(rows_n as u64)), t.s(t.dim));
+            for (i, &(_, key, name, desc)) in fmts.iter().enumerate() {
+                let y = r.y + 3 + i as u16;
+                let on = i == *sel;
+                let lr = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+                if on {
+                    fill(b, lr, t.sel);
+                    put(b, lr.x, y, 1, "▌", t.s(t.accent));
+                }
+                app.pointer.hits.push((lr, Hit::CopyAsItem(i)));
+                let badge = format!(" {} ", key);
+                put(b, lr.x + 2, y, 3, &badge, if on { t.bold(t.bg).bg(t.accent) } else { t.bold(t.accent).bg(t.panel) });
+                let nx = put(b, lr.x + 7, y, 22, name, if on { t.bold(t.text) } else { t.s(t.text) });
+                let rem = lr.right().saturating_sub(nx + 2) as usize;
+                put(b, nx + 2, y, rem as u16, &util::fit(desc, rem), t.s(if on { t.dim } else { t.faint }));
             }
-            scrollbar(b, Rect { width: r.width, x: r.x, ..inner }, &t, *top, n);
-            let fy = r.bottom() - 1;
-            let mut bx = r.x + 2;
-            for (lbl, key) in [(" y Copy ", KeyCode::Char('y')), (" Esc Close ", KeyCode::Esc)] {
+            put(b, r.x + 2, r.bottom() - 1, r.width - 4, "Press letter (m/i/u/c/j/t) or 1-6 or click · Esc close", t.s(t.dim));
+            None
+        }
+        Overlay::Facet(st) => {
+            let w = area.width.saturating_sub(8).clamp(58, 92);
+            let h = (st.entries.len() as u16 + 8).clamp(14, area.height.saturating_sub(4).min(28));
+            let r = card(b, area, &t, w, h);
+            app.pointer.hits.push((r, Hit::Card));
+            let title_s = format!("Filter values · {}", st.col_name);
+            put(b, r.x + 2, r.y + 1, r.width - 4, &title_s, t.bold(t.text));
+            let checked = st.checked_count();
+            let stats = format!("{checked} selected · {} distinct", util::count(st.total_distinct as u64));
+            put_right(b, r.x + 2, r.right() - 2, r.y + 1, &stats, t.s(if checked > 0 { t.good } else { t.dim }));
+
+            // Fuzzy search bar
+            put(b, r.x + 2, r.y + 2, 1, "›", t.bold(t.accent));
+            let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, &t, &st.filter, true);
+
+            // Checkbox rows
+            let list = Rect { x: r.x + 1, y: r.y + 4, width: r.width - 2, height: r.height.saturating_sub(7).max(2) };
+            let vis = list.height as usize;
+            st.top = st.top.clamp((st.sel + 1).saturating_sub(vis), st.sel);
+            let max_c = st.entries.iter().map(|e| e.count).max().unwrap_or(1).max(1);
+            for (row, &ei) in st.view.iter().skip(st.top).take(vis).enumerate() {
+                let e = &st.entries[ei];
+                let y = list.y + row as u16;
+                let on = st.top + row == st.sel;
+                let lr = Rect { x: list.x, y, width: list.width, height: 1 };
+                if on {
+                    fill(b, lr, t.sel);
+                    put(b, lr.x, y, 1, "▌", t.s(t.accent));
+                }
+                app.pointer.hits.push((lr, Hit::FacetItem(st.top + row)));
+                let chk = if e.checked { "[✓]" } else { "[ ]" };
+                put(b, lr.x + 2, y, 3, chk, t.bold(if e.checked { t.good } else { t.faint }));
+                let pct = if st.total_rows == 0 { 0.0 } else { e.count as f64 / st.total_rows as f64 * 100.0 };
+                let bar_n = ((e.count * 8) / max_c).max(usize::from(e.count > 0));
+                let bar = format!("{}{}", "▪".repeat(bar_n), " ".repeat(8 - bar_n));
+                let right_txt = format!("{} ({pct:>4.1}%)  {bar}", util::count(e.count as u64));
+                let rx = put_right(b, lr.x + 14, lr.right() - 2, y, &right_txt, t.s(t.dim));
+                let val_w = rx.saturating_sub(lr.x + 8) as usize;
+                let (lbl, vst) = match &e.value {
+                    Some(v) => (util::fit(v, val_w), if on { t.bold(t.text) } else { t.s(t.text) }),
+                    None => ("NULL".into(), t.s(t.faint)),
+                };
+                put(b, lr.x + 6, y, val_w as u16, &lbl, vst);
+            }
+            if st.view.is_empty() {
+                put(b, list.x + 3, list.y, list.width - 4, "No values match", t.s(t.dim));
+            }
+            scrollbar(b, Rect { x: r.x, width: r.width, ..list }, &t, st.top, st.view.len());
+
+            // Action footer
+            let fy = r.bottom() - 2;
+            let apply_lbl = if checked > 0 {
+                format!(" Enter · Apply {checked} selected ")
+            } else {
+                " Space · Toggle values ".into()
+            };
+            let aw = width(&apply_lbl) as u16;
+            let ast = if checked > 0 { t.bold(t.bg).bg(t.good) } else { t.s(t.dim).bg(t.panel) };
+            put(b, r.x + 2, fy, aw, &apply_lbl, ast);
+            app.pointer.hits.push((Rect { x: r.x + 2, y: fy, width: aw, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            let mut bx = r.x + 2 + aw + 1;
+            for (lbl, hit) in [
+                (" Ctrl+A All ", Hit::FacetAll),
+                (" Ctrl+N None ", Hit::FacetNone),
+                (" Esc Cancel ", Hit::Press(KeyCode::Esc, KeyModifiers::NONE)),
+            ] {
                 let bw = width(lbl) as u16;
                 if bx + bw <= r.right().saturating_sub(2) {
-                    put(b, bx, fy, bw, lbl, t.s(t.text).bg(t.panel));
-                    app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, Hit::Press(key, KeyModifiers::NONE)));
+                    put(b, bx, fy, bw, lbl, t.s(t.dim).bg(t.panel));
+                    app.pointer.hits.push((Rect { x: bx, y: fy, width: bw, height: 1 }, hit));
                     bx += bw + 1;
                 }
             }
-            if bx + 12 < r.right().saturating_sub(2) {
-                put(b, bx + 1, fy, r.right().saturating_sub(bx + 3), "j/k or wheel to scroll", t.s(t.dim));
-            }
-            None
+            Some(caret)
         }
         Overlay::Help { top, filter } => help(b, area, app, &t, top, filter),
         Overlay::SaveTable(s) => save_table(b, area, app, &t, s),
@@ -545,21 +740,6 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         app.overlay = Some(o);
     }
     caret
-}
-
-fn json_line(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, l: &str) {
-    let body = l.trim_start();
-    let ind = l.len() - body.len();
-    let x = x + ind as u16;
-    let right = x + w.saturating_sub(ind as u16);
-    if body.starts_with('"')
-        && let Some((k, v)) = body.split_once("\": ")
-    {
-        let c = if v.starts_with('"') { t.string } else { t.num };
-        runs(b, x, y, right, &[(k, t.s(t.accent)), ("\": ", t.s(t.dim)), (v, t.s(c))]);
-    } else {
-        put(b, x, y, right - x, body, t.s(if body.starts_with('"') { t.string } else { t.dim }));
-    }
 }
 
 fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) -> Option<(u16, u16)> {

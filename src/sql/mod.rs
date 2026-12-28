@@ -28,6 +28,117 @@ pub fn statement_at(sql: &str, toks: &[Token], pos: usize) -> (usize, usize) {
     (hit.0 + lead, hit.0 + sql[hit.0..hit.1].trim_end().len().max(lead))
 }
 
+/// If `pos` lies inside a top-level CTE (`WITH [RECURSIVE] name AS (...)`) of the
+/// active statement, returns `(cte_name, preview_sql)` where `preview_sql` preserves
+/// all preceding CTEs plus the target CTE and appends `SELECT * FROM <cte> LIMIT <limit>`.
+/// Returns `None` if the cursor is outside any CTE definition (e.g. in the final SELECT).
+pub fn cte_preview_sql(sql: &str, toks: &[Token], pos: usize, limit: usize) -> Option<(String, String)> {
+    let (s0, s1) = statement_at(sql, toks, pos);
+    let code: Vec<Token> = toks.iter().copied().filter(|t| t.kind != Kind::Comment && t.start >= s0 && t.end <= s1).collect();
+    if code.is_empty() {
+        return None;
+    }
+    let is = |i: usize, w: &str| code.get(i).is_some_and(|t| t.text(sql).eq_ignore_ascii_case(w));
+    if !is(0, "WITH") {
+        return None;
+    }
+    let with_start = code[0].start;
+    let mut i = 1;
+    if is(i, "RECURSIVE") {
+        i += 1;
+    }
+    let mut hit: Option<(String, usize)> = None;
+    while i < code.len() {
+        let name_tok = code.get(i)?;
+        if !matches!(name_tok.kind, Kind::Ident | Kind::Quoted | Kind::Type) {
+            break;
+        }
+        let raw_name = name_tok.text(sql);
+        let clean_name = raw_name.trim_matches('`').to_string();
+        if !is(i + 1, "AS") || !is(i + 2, "(") {
+            break;
+        }
+        // Find matching closing ')' for this CTE.
+        let open_idx = i + 2;
+        let mut depth = 0i32;
+        let mut close_idx = None;
+        for (k, tok) in code.iter().enumerate().skip(open_idx) {
+            match tok.text(sql) {
+                "(" | "[" => depth += 1,
+                ")" | "]" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close_i = close_idx?;
+        let close_end = code[close_i].end;
+        if pos >= name_tok.start && pos <= close_end {
+            hit = Some((clean_name, close_end));
+            break;
+        }
+        if is(close_i + 1, ",") {
+            i = close_i + 2;
+        } else {
+            break;
+        }
+    }
+    let (name, prefix_end) = hit?;
+    let prefix = sql[with_start..prefix_end].trim_end();
+    let lower = writes_lower(prefix);
+    let quoted = if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !dict::is_keyword(&name) {
+        name.clone()
+    } else {
+        format!("`{name}`")
+    };
+    let tail = if lower {
+        format!("select * from {quoted}\nlimit {limit}")
+    } else {
+        format!("SELECT * FROM {quoted}\nLIMIT {limit}")
+    };
+    Some((name, format!("{prefix}\n{tail}")))
+}
+
+#[cfg(test)]
+#[test]
+fn cte_preview_extracts_prefix_and_ignores_final_select() {
+    let q = "WITH\n  raw AS (SELECT 1 AS id),\n  cleaned AS (SELECT id FROM raw WHERE id > 0),\n  joined AS (SELECT c.id FROM cleaned c JOIN (SELECT 1 AS id) x USING (id))\nSELECT * FROM joined";
+    let toks = lex(q);
+    // Inside `raw`
+    let p_raw = q.find("SELECT 1").unwrap();
+    let (n1, s1) = cte_preview_sql(q, &toks, p_raw, 1000).unwrap();
+    assert_eq!(n1, "raw");
+    assert!(s1.contains("raw AS (SELECT 1 AS id)\nSELECT * FROM raw\nLIMIT 1000"), "{s1}");
+    assert!(!s1.contains("cleaned"));
+
+    // Inside `cleaned` -> includes `raw` + `cleaned`, excludes `joined`
+    let p_clean = q.find("WHERE id > 0").unwrap();
+    let (n2, s2) = cte_preview_sql(q, &toks, p_clean, 500).unwrap();
+    assert_eq!(n2, "cleaned");
+    assert!(s2.contains("raw AS") && s2.contains("cleaned AS") && !s2.contains("joined"), "{s2}");
+    assert!(s2.ends_with("SELECT * FROM cleaned\nLIMIT 500"), "{s2}");
+
+    // Inside `joined` (contains nested subquery parens)
+    let p_join = q.find("JOIN").unwrap();
+    let (n3, s3) = cte_preview_sql(q, &toks, p_join, 1000).unwrap();
+    assert_eq!(n3, "joined");
+    assert!(s3.contains("SELECT * FROM joined\nLIMIT 1000"), "{s3}");
+
+    // Cursor in final SELECT -> None
+    let p_end = q.rfind("SELECT * FROM joined").unwrap() + 5;
+    assert!(cte_preview_sql(q, &toks, p_end, 1000).is_none());
+
+    // WITH RECURSIVE & lowercase style
+    let rec = "with recursive tree as (select 1 as n) select * from tree";
+    let (nr, sr) = cte_preview_sql(rec, &lex(rec), rec.find("select 1").unwrap(), 100).unwrap();
+    assert_eq!(nr, "tree");
+    assert!(sr.starts_with("with recursive tree as (select 1 as n)") && sr.ends_with("select * from tree\nlimit 100"), "{sr}");
+}
+
 /// Whether someone types keywords in lower case.
 pub fn writes_lower(sql: &str) -> bool {
     lex(sql).iter().find(|t| t.kind == Kind::Keyword).is_some_and(|t| sql.as_bytes()[t.start].is_ascii_lowercase())

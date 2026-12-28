@@ -397,6 +397,10 @@ pub struct QueryTab {
     /// Hash of (project, statement, params) the dry run belongs to.
     pub dry_key: u64,
     pub run_after_dry: bool,
+    /// Temporary CTE preview `(cte_name, synthesized_sql)` — never mutates `ed`.
+    pub cte_override: Option<(String, String)>,
+    /// Label of the CTE currently shown in `grid`, if launched via `RunCte`.
+    pub cte_label: Option<String>,
     pub params: HashMap<String, (Ty, String)>,
     /// Set when the parameter dialog was just submitted.
     pub params_ok: bool,
@@ -650,6 +654,16 @@ pub enum Hit {
     DashCrossFilter(usize, String, String),
     /// Clickable `@param` pill in the query editor parameter bar.
     QueryParam(String),
+    /// Click targets inside Copy-As, Facet Filter, and JSON/STRUCT Cell Inspector overlays.
+    CopyAsItem(usize),
+    FacetItem(usize),
+    FacetAll,
+    FacetNone,
+    CellRow(usize),
+    CellCopySql,
+    CellCopyVal,
+    CellCopyAll,
+    CellSearch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

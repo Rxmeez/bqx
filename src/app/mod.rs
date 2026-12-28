@@ -2,9 +2,11 @@
 //! on tokio and report back through `Msg`; nothing here ever blocks on I/O.
 pub mod action;
 pub mod ai_dash;
+pub mod cell_view;
 pub mod chart;
 pub mod compare;
 pub mod dashboard;
+pub mod facet;
 pub mod keys;
 pub mod materialize;
 pub mod mouse;
@@ -683,10 +685,14 @@ impl App {
         if sandbox {
             return;
         }
+        if edited {
+            q.cte_override = None;
+        }
         let key = dry_key(q);
         let changed = key != q.dry_key;
         if changed {
-            q.dry_key = key;
+            q.cte_override = None;
+            q.dry_key = dry_key(q);
             q.run_after_dry = false;
             let empty = q.statement_text().trim().trim_end_matches(';').is_empty();
             q.dry = if empty { Dry::Idle } else { Dry::Pending };
@@ -1137,7 +1143,7 @@ impl App {
             Msg::SchemaDiffDone(res) => match res {
                 Ok(diff) => {
                     let title = format!("Schema Diff · {} → {}", diff.table_a, diff.table_b);
-                    self.overlay = Some(Overlay::Cell { title, text: diff.format_text(), sql: false, top: 0 });
+                    self.overlay = Some(Overlay::Cell(Box::new(cell_view::CellView::plain(title, diff.format_text(), false))));
                 }
                 Err(e) => self.toast(Tone::Bad, format!("Schema diff failed: {e}")),
             },
@@ -1192,8 +1198,8 @@ impl App {
                 let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) else { return };
                 if w.sql {
                     w.push_text(&text);
-                } else if let Some(Overlay::Cell { text: t, .. }) = &mut self.overlay {
-                    t.push_str(&text);
+                } else if let Some(Overlay::Cell(cv)) = &mut self.overlay {
+                    cv.text.push_str(&text);
                 }
             }
             Msg::AiThink { id, text } => {
@@ -1913,6 +1919,15 @@ impl QueryTab {
         let (a, b) = self.target();
         &self.ed.text()[a..b]
     }
+    /// SQL used for dry-run and execution: the temporary CTE preview if active,
+    /// otherwise the active statement or selection.
+    pub fn exec_sql(&self) -> &str {
+        self.cte_override.as_ref().map(|(_, s)| s.as_str()).unwrap_or_else(|| self.statement_text())
+    }
+    /// Returns `(cte_name, preview_sql)` if the editor cursor currently sits inside a CTE.
+    pub fn cte_at_cursor(&self) -> Option<(String, String)> {
+        sql::cte_preview_sql(self.ed.text(), self.ed.toks(), self.ed.cur, 1000)
+    }
     pub fn param_list(&self) -> Vec<Param> {
         let text = self.statement_text();
         let used: HashSet<String> = sql::lex(text)
@@ -1992,7 +2007,7 @@ fn plausible(ed: &Editor, ghost: &str, project: &str, cat: &Catalog) -> bool {
 
 pub fn dry_key(q: &QueryTab) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&q.project, q.statement_text()).hash(&mut h);
+    (&q.project, q.exec_sql()).hash(&mut h);
     h.finish()
 }
 

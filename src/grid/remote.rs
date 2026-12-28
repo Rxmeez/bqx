@@ -101,6 +101,28 @@ pub fn condition(f: &Field, op: &Op, v: &str) -> String {
         Op::Le => format!("{l} <= {r}"),
         Op::Gt => format!("{l} > {r}"),
         Op::Ge => format!("{l} >= {r}"),
+        Op::OneOf { vals, include_null } => {
+            let mut parts = Vec::new();
+            if !vals.is_empty() {
+                let lits: Vec<Option<String>> = vals.iter().map(|x| literal(f, x)).collect();
+                let all_typed = lits.iter().all(Option::is_some);
+                if all_typed {
+                    let list: Vec<String> = lits.into_iter().flatten().collect();
+                    parts.push(format!("{p} in ({})", list.join(", ")));
+                } else {
+                    let list: Vec<String> = vals.iter().map(|x| quote(x)).collect();
+                    parts.push(format!("{} in ({})", text(f), list.join(", ")));
+                }
+            }
+            if *include_null {
+                parts.push(format!("{p} is null"));
+            }
+            match parts.len() {
+                0 => "false".into(),
+                1 => parts.remove(0),
+                _ => format!("({})", parts.join(" or ")),
+            }
+        }
     }
 }
 

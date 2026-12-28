@@ -57,6 +57,17 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let bx = put_right(b, x, r.right() - 1, r.y, l, t.bold(t.bg).bg(c));
         header_hits.push((Rect { x: bx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Do(a)));
         let mut rx = bx.saturating_sub(1);
+        if !running
+            && let Some((cte_name, _)) = q.cte_at_cursor()
+        {
+            let clbl = format!(" ↳ CTE: {} ", util::fit(&cte_name, 14));
+            let cw = width(&clbl) as u16;
+            if rx >= x + cw + 6 {
+                let cx = put_right(b, x, rx, r.y, &clbl, t.bold(t.bg).bg(t.good));
+                header_hits.push((Rect { x: cx, y: r.y, width: cw, height: 1 }, Hit::Do(Action::RunCte)));
+                rx = cx.saturating_sub(1);
+            }
+        }
         if r.width >= 60 {
             let zlbl = if zoomed { " ⤡ Split " } else { " ⤢ Full " };
             let zw = width(zlbl) as u16;

@@ -20,6 +20,7 @@ pub enum Op {
     NotContains,
     Regex,
     NotRegex,
+    OneOf { vals: Vec<String>, include_null: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +74,17 @@ impl Filter {
             Op::Le => format!("{n} ≤ {}", self.val),
             Op::Gt => format!("{n} > {}", self.val),
             Op::Ge => format!("{n} ≥ {}", self.val),
+            Op::OneOf { ref vals, include_null } => {
+                let mut items: Vec<&str> = vals.iter().map(String::as_str).collect();
+                if include_null {
+                    items.push("NULL");
+                }
+                if items.len() <= 3 {
+                    format!("{n} in ({})", items.join(", "))
+                } else {
+                    format!("{n} in ({} values)", items.len())
+                }
+            }
         }
     }
 
@@ -95,6 +107,10 @@ impl Filter {
         let regex = matches!(self.op, Op::Regex | Op::NotRegex)
             .then(|| super::expr::MiniRegex::compile(&self.val).ok())
             .flatten();
+        let (one_of, include_null) = match &self.op {
+            Op::OneOf { vals, include_null } => (vals.iter().cloned().collect::<HashSet<String>>(), *include_null),
+            _ => (HashSet::new(), false),
+        };
         CompiledFilter {
             col,
             op: self.op.clone(),
@@ -103,6 +119,8 @@ impl Filter {
             num_i64,
             num_f64,
             regex,
+            one_of,
+            include_null,
         }
     }
 }
@@ -115,6 +133,8 @@ struct CompiledFilter<'a> {
     num_i64: Option<i64>,
     num_f64: Option<f64>,
     regex: Option<super::expr::MiniRegex>,
+    one_of: HashSet<String>,
+    include_null: bool,
 }
 
 impl CompiledFilter<'_> {
@@ -178,6 +198,18 @@ impl CompiledFilter<'_> {
             Op::NotRegex => !self.has_re(r, buf),
             Op::Null => self.col.is_null(r),
             Op::NotNull => !self.col.is_null(r),
+            Op::OneOf { .. } => {
+                if self.col.is_null(r) {
+                    return self.include_null;
+                }
+                if let Some(s) = self.col.str(r) {
+                    self.one_of.contains(s)
+                } else {
+                    buf.clear();
+                    self.col.write(r, buf);
+                    self.one_of.contains(buf.as_str())
+                }
+            }
             Op::Eq => self.ord(r, buf).is_some_and(|o| o.is_eq()),
             // Rows with a null are kept: "not this value" should not hide them.
             Op::Ne => !self.ord(r, buf).is_some_and(|o| o.is_eq()),

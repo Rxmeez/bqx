@@ -76,6 +76,7 @@ impl App {
             K::Char('s') if ctrl => Some(Action::Save),
             // Terminals without the kitty protocol send Ctrl+Enter as Ctrl+J.
             K::Char('j') if ctrl => Some(Action::Run),
+            K::Enter if (ctrl || alt) && shift => Some(Action::RunCte),
             K::Enter if ctrl || alt => Some(Action::Run),
             K::F(5) => Some(Action::Run),
             K::F(1) => Some(Action::Help),
@@ -462,10 +463,16 @@ impl App {
         }
         match a {
             A::Run => {
-                if self.q().is_some() {
+                if let Some(q) = self.q() {
+                    if q.cte_override.is_some() {
+                        q.cte_override = None;
+                        q.dry_key = super::super::dry_key(q);
+                        q.dry = Dry::Pending;
+                    }
                     self.run(false);
                 }
             }
+            A::RunCte => self.run_cte(),
             A::ForceRun => self.run(true),
             A::Cancel => {
                 let tab = self.tab().id;
@@ -728,6 +735,8 @@ impl App {
                     self.toast(Tone::Good, "Query copied");
                 }
             }
+            A::CopyAs => self.open_copy_as(),
+            A::FacetFilter => self.open_facet_filter(),
             A::CopyTsv => self.copy_rows("tsv"),
             A::CopyMarkdown => self.copy_rows("markdown"),
             A::CopyJson => self.copy_rows("json"),
@@ -780,7 +789,7 @@ impl App {
                 match found {
                     Some((ms, badge, text)) => {
                         let title = format!("AI Thinking · {badge} ({:.1}s)", ms as f64 / 1000.0);
-                        self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
+                        self.overlay = Some(Overlay::Cell(Box::new(super::super::cell_view::CellView::plain(title, text, false))));
                     }
                     None => self.toast(Tone::Info, "No AI thinking trace recorded for this tab yet"),
                 }
@@ -894,7 +903,7 @@ impl App {
         }
     }
 
-    fn copy_rows(&mut self, style: &'static str) {
+    pub(crate) fn copy_rows(&mut self, style: &'static str) {
         let Some(g) = self.grid() else { return };
         let s = g.top();
         let cols = if style == "in" { s.src().into_iter().collect() } else { s.visible_src() };
@@ -902,7 +911,32 @@ impl App {
         let n = rows.len();
         util::copy(&to_text(&s.frame.take(&cols, &rows), style));
         self.show(What::CopiedRows);
-        self.toast(Tone::Good, format!("Copied {} rows", util::count(n as u64)));
+        let lbl = match style {
+            "markdown" => "as Markdown",
+            "in" => "as SQL IN (…)",
+            "unnest" => "as SQL UNNEST CTE",
+            "csv" => "as CSV",
+            "json" => "as JSON",
+            _ => "as TSV",
+        };
+        self.toast(Tone::Good, format!("Copied {} rows {lbl}", util::count(n as u64)));
+    }
+
+    pub(crate) fn open_copy_as(&mut self) {
+        if self.grid().is_none() {
+            return self.toast(Tone::Info, "Run a query first to copy results");
+        }
+        self.overlay = Some(Overlay::CopyAs { sel: 0 });
+    }
+
+    pub(crate) fn open_facet_filter(&mut self) {
+        let Some(g) = self.grid() else {
+            return self.toast(Tone::Info, "Run a query first to filter column values");
+        };
+        let s = g.top();
+        let Some(col) = s.src() else { return };
+        let st = super::super::facet::FacetState::from_sheet(s, col);
+        self.overlay = Some(Overlay::Facet(Box::new(st)));
     }
 
     fn export_dialog(&mut self) {

@@ -226,7 +226,11 @@ pub enum Overlay {
     Params { items: Vec<(Param, Input)>, sel: usize },
     Export { format: usize, all: bool, can_all: bool, path: Input, view_rows: usize, total: u64 },
     Confirm { title: String, body: Vec<String>, yes: Action },
-    Cell { title: String, text: String, sql: bool, top: usize },
+    Cell(Box<super::cell_view::CellView>),
+    /// Copy results grid as Markdown, SQL IN, UNNEST CTE, CSV, JSON, or TSV.
+    CopyAs { sel: usize },
+    /// Checkbox facet filter on the active column.
+    Facet(Box<super::facet::FacetState>),
     Help { top: usize, filter: Input },
     /// A table's columns, shown over the query.
     Peek(TableRef),

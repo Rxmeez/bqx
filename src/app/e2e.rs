@@ -2137,7 +2137,7 @@ fn v04_features_blueprint_edit_log_chart_cross_filter_plan_diag_regex_compute_th
     }
     assert!(r.screen().contains("Thought 2.3s"));
     r.app.act(Action::ShowThought);
-    assert!(matches!(&r.app.overlay, Some(Overlay::Cell { title, text, .. }) if title.contains("Claude") && text.contains("Full reasoning trace")));
+    assert!(matches!(&r.app.overlay, Some(Overlay::Cell(cv)) if cv.title.contains("Claude") && cv.text.contains("Full reasoning trace")));
     r.key(KeyCode::Esc, KeyModifiers::NONE);
 
     // 5. VerifyRefactor result banner renders cost & latency delta.
@@ -3770,4 +3770,138 @@ fn ai_setup_truthful_auth_login_and_live_verification() {
     });
     assert!(r.app.ai.ask_ready);
     assert!(r.app.toast.as_ref().is_some_and(|t| t.text.contains("verified in 0.6s")));
+}
+
+#[test]
+fn cte_step_copy_as_facets_and_json_cell_extractor() {
+    let dump_dir = std::env::var("BQX_DUMP_P1_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(132, 34).in_colour();
+
+    // 1. CTE Step-Through ("Run Up To Cursor"): editor shows clickable `↳ CTE: cleaned` pill and runs preview without mutating SQL.
+    let sql = "WITH\n  raw AS (SELECT 1 AS id, 'UK' AS country),\n  cleaned AS (SELECT id, country FROM raw WHERE id > 0)\nSELECT * FROM cleaned";
+    r.typed(sql);
+    let before_sql = r.app.q().unwrap().ed.text().to_string();
+    if let Some(q) = r.app.q() {
+        q.ed.cur = before_sql.find("WHERE id > 0").unwrap();
+    }
+    let s_cte = r.screen();
+    assert!(s_cte.contains("CTE: cleaned"), "expected CTE preview pill in editor header:\n{s_cte}");
+    assert!(
+        r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::Do(Action::RunCte)),
+        "expected clickable Hit::Do(Action::RunCte)"
+    );
+    dump_buf(&mut r, "01_cte_pill");
+
+    // Trigger RunCte -> synthesizes preview SQL in `cte_override`, keeps editor text 100% untouched.
+    r.app.act(Action::RunCte);
+    {
+        let q = r.app.q().unwrap();
+        assert_eq!(q.ed.text(), before_sql, "RunCte must never mutate the editor SQL");
+        let (name, preview) = q.cte_override.as_ref().expect("cte_override should be set");
+        assert_eq!(name, "cleaned");
+        assert!(preview.contains("SELECT * FROM cleaned\nLIMIT 1000"), "{preview}");
+        assert!(q.run_after_dry);
+    }
+    // Simulate $0 dry-run answering -> launches CTE preview and sets `cte_label`.
+    r.dry(1024, vec![]);
+    assert_eq!(r.app.q().unwrap().cte_label.as_deref(), Some("cleaned"));
+    assert!(r.app.q().unwrap().cte_override.is_none());
+
+    // Deliver result rows including a JSON payload column and multiple countries for Facets + Copy-As + Cell Inspector.
+    let mut f = Frame::new(vec![
+        Field::new("country", Ty::String),
+        Field::new("orders", Ty::Int),
+        Field::new("payload", Ty::Json),
+    ]);
+    let rows_data = [
+        ("UK", 420, r#"{"user":{"geo":{"country":"UK","city":"London"}},"items":[{"sku":"PRO-1","qty":2}]}"#),
+        ("UK", 180, r#"{"user":{"geo":{"country":"UK","city":"Bristol"}},"items":[{"sku":"PRO-2","qty":1}]}"#),
+        ("DE", 310, r#"{"user":{"geo":{"country":"DE","city":"Berlin"}},"items":[{"sku":"STD-1","qty":3}]}"#),
+        ("FR", 215, r#"{"user":{"geo":{"country":"FR","city":"Paris"}},"items":[{"sku":"PRO-1","qty":1}]}"#),
+        ("US", 950, r#"{"user":{"geo":{"country":"US","city":"NYC"}},"items":[{"sku":"ENT-9","qty":5}]}"#),
+    ];
+    for (country, orders, payload) in rows_data {
+        f.cols[0].push_str(country);
+        f.cols[1].push_int(orders);
+        f.cols[2].push_str(payload);
+        f.len += 1;
+    }
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f, total: 5, affected: None }) });
+    let s_res = r.screen();
+    assert!(s_res.contains("RESULTS · CTE: cleaned"), "expected CTE heading on results:\n{s_res}");
+    assert!(s_res.contains("Facets") && s_res.contains("Copy…"), "expected Facets and Copy… action pills:\n{s_res}");
+
+    // 2. Copy Results As… menu (`Y`): shows Markdown, SQL IN, UNNEST CTE, CSV, JSON, TSV and copies cleanly.
+    r.app.focus = Focus::Results;
+    r.typed("Y");
+    let s_copy = r.screen();
+    assert!(s_copy.contains("Copy results as") && s_copy.contains("Markdown table") && s_copy.contains("SQL UNNEST CTE"), "{s_copy}");
+    dump_buf(&mut r, "02_copy_as");
+    r.typed("u"); // 1-key shortcut for SQL UNNEST CTE
+    assert!(r.app.overlay.is_none());
+    assert!(r.app.toast.as_ref().is_some_and(|t| t.text.contains("as SQL UNNEST CTE")));
+
+    // 3. Checkbox Facet Filter (`I`): shows distinct counts, toggles UK & DE, applies undoable `Op::OneOf` filter!
+    r.typed("I");
+    let s_facet = r.screen();
+    assert!(s_facet.contains("Filter values · country") && s_facet.contains("UK") && s_facet.contains("DE"), "{s_facet}");
+    // Check top 2 items (UK has 2 rows so it's first, then US/FR/DE) — filter for "UK" and toggle, then clear and check "DE".
+    r.click(MouseButton::Left, &Hit::FacetItem(0)); // UK
+    r.click(MouseButton::Left, &Hit::FacetItem(1)); // DE (sorted by count desc then alpha: UK(2), DE(1), FR(1), US(1))
+    let s_facet2 = r.screen();
+    assert!(s_facet2.contains("2 selected") && s_facet2.contains("Apply 2 selected"), "{s_facet2}");
+    dump_buf(&mut r, "03_facet_filter");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_none());
+    let g = r.app.grid().unwrap().top();
+    assert_eq!(g.rows.len(), 3, "expected 2 UK rows + 1 DE row");
+    assert!(g.filters[0].label(&g.frame).contains("country in (UK, DE)"));
+    // Undoable with `u`!
+    r.typed("u");
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 5);
+
+    // 4. Interactive JSON / STRUCT Path Extractor in Cell Inspector (`Enter` on `payload` column):
+    r.typed("ll"); // move cursor to `payload` column
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    let s_cell = r.screen();
+    assert!(s_cell.contains("payload  ·  JSON") && s_cell.contains("Copy SQL") && s_cell.contains("JSON_"), "{s_cell}");
+    // Jump to `country` path (`$.user.geo.country`, last entry alphabetically)
+    r.typed("G");
+    let s_cell2 = r.screen();
+    assert!(s_cell2.contains("JSON_VALUE(payload, '$.user.geo.country')"), "expected live SQL path bar:\n{s_cell2}");
+    dump_buf(&mut r, "04_json_cell_extractor");
+    r.typed("c");
+    assert!(r.app.toast.as_ref().is_some_and(|t| t.text.contains("JSON_VALUE(payload, '$.user.geo.country')")));
+    // Live `/` search inside the cell filters paths cleanly
+    r.typed("/sku");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    if let Some(Overlay::Cell(cv)) = &r.app.overlay {
+        assert_eq!(cv.view.len(), 1);
+        assert_eq!(cv.selected().unwrap().raw_value, "PRO-1");
+    } else {
+        panic!("expected Cell overlay to remain open");
+    }
 }

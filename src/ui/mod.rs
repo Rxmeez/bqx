@@ -351,7 +351,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 | crate::app::overlay::Overlay::AiSetup(_)
                 | crate::app::overlay::Overlay::ScriptJobs(_)
                 | crate::app::overlay::Overlay::Settings(_)
-                | crate::app::overlay::Overlay::Cell { .. }
+                | crate::app::overlay::Overlay::Cell(_)
+                | crate::app::overlay::Overlay::Facet(_)
         )
     );
     if !modal_full && (app.tutorial.is_none() || app.overlay.is_some()) {

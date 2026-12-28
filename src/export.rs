@@ -700,6 +700,63 @@ pub fn to_text(f: &Frame, style: &str) -> String {
     let nc = names.len();
     match style {
         "json" => format!("[\n  {}\n]", (0..f.len).map(|r| json_row(f, r)).collect::<Vec<_>>().join(",\n  ")),
+        "csv" => {
+            let mut w = csv::WriterBuilder::new().from_writer(vec![]);
+            let _ = w.write_record(&names);
+            for r in 0..f.len {
+                let row: Vec<String> = (0..nc).map(|c| cell(c, r)).collect();
+                let _ = w.write_record(&row);
+            }
+            String::from_utf8(w.into_inner().unwrap_or_default()).unwrap_or_default()
+        }
+        "unnest" => {
+            let bq_lit = |c: usize, r: usize| -> String {
+                if f.cols[c].is_null(r) {
+                    return format!("CAST(NULL AS {})", f.fields[c].ty.sql());
+                }
+                let raw = f.text(c, r);
+                match f.fields[c].ty {
+                    Ty::Int | Ty::Float | Ty::Bool => raw,
+                    Ty::Numeric => format!("NUMERIC '{raw}'"),
+                    Ty::BigNumeric => format!("BIGNUMERIC '{raw}'"),
+                    Ty::Date => format!("DATE '{raw}'"),
+                    Ty::Datetime => format!("DATETIME '{raw}'"),
+                    Ty::Timestamp => format!("TIMESTAMP '{raw}'"),
+                    Ty::Time => format!("TIME '{raw}'"),
+                    _ => {
+                        let mut q = String::with_capacity(raw.len() + 2);
+                        q.push('\'');
+                        for ch in raw.chars() {
+                            match ch {
+                                '\\' => q.push_str("\\\\"),
+                                '\'' => q.push_str("\\'"),
+                                '\n' => q.push_str("\\n"),
+                                _ => q.push(ch),
+                            }
+                        }
+                        q.push('\'');
+                        q
+                    }
+                }
+            };
+            let cap = f.len.min(200);
+            let mut structs = Vec::with_capacity(cap);
+            for r in 0..cap {
+                let cols: Vec<String> = (0..nc)
+                    .map(|c| {
+                        let lit = bq_lit(c, r);
+                        if r == 0 {
+                            let n = &f.fields[c].name;
+                            format!("{lit} AS `{n}`")
+                        } else {
+                            lit
+                        }
+                    })
+                    .collect();
+                structs.push(format!("    STRUCT({})", cols.join(", ")));
+            }
+            format!("WITH slice AS (\n  SELECT * FROM UNNEST([\n{}\n  ])\n)\nSELECT * FROM slice\n", structs.join(",\n"))
+        }
         "markdown" => {
             let esc = |s: String| s.replace('|', "\\|").replace('\n', " ");
             let mut s = format!("| {} |\n|{}\n", names.join(" | "), " --- |".repeat(nc));
@@ -807,6 +864,10 @@ mod tests {
         ["a", "o'k", "a"].iter().for_each(|v| s.cols[0].push_str(v));
         s.len = 3;
         assert_eq!(to_text(&s, "in"), r"('a', 'o\'k')");
+        let csv = to_text(&s, "csv");
+        assert!(csv.starts_with("n\na\no'k\na\n"), "{csv}");
+        let unnest = to_text(&s, "unnest");
+        assert!(unnest.contains("WITH slice AS (") && unnest.contains("STRUCT('a' AS `n`)") && unnest.contains("STRUCT('o\\'k')"), "{unnest}");
         assert_eq!(decimal9("1.5"), Some(1_500_000_000));
         assert_eq!(decimal9("-0.000000001"), Some(-1));
     }

@@ -2,6 +2,12 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.8.0 — Analyst Power Tools: CTE Step-Through, Copy As, Facet Filters & JSON/STRUCT Path Extractor
+- **CTE Step-Through ("Run Up To Cursor")**: Press `Ctrl+Shift+Enter`, `Space q C`, or click the green **`↳ CTE: <name>`** editor pill while your cursor sits inside any `WITH` CTE to synthesize and cost-guardedly preview `SELECT * FROM <cte> LIMIT 1000` without touching your SQL buffer.
+- **Copy Results "As…" Menu (`Y` / `Space y a` / `Copy…` pill)**: Instant 1-key menu (`m`/`i`/`u`/`c`/`j`/`t` or click) for **Markdown table**, **SQL `IN (...)` list**, **pasteable BigQuery `UNNEST([STRUCT(...)])` CTE**, **RFC-4180 CSV**, **JSON array**, and **TSV**.
+- **Checkbox Facet Filter (`I` / `Space d F` / `Facets` pill)**: Excel/Sheets-style multi-select value picker with live fuzzy search, instant value counts & proportion bars, `Ctrl+A`/`Ctrl+N` select all/none, and undoable `Op::OneOf` filters (compiling to BigQuery `IN (...)` / `IS NULL` for remote slices too).
+- **Interactive JSON & BigQuery STRUCT Path Inspector (`Enter` on any cell)**: Parses nested JSON and native `RECORD`/`STRUCT`/`ARRAY` cells into navigable, `/`-searchable paths with live SQL preview and 1-key **`c`** copy of ready-to-paste `JSON_VALUE` / `JSON_QUERY` / dotted `STRUCT` / `UNNEST` BigQuery SQL expressions (`v` copies the leaf value, `y` copies the full cell).
+
 ## v0.7.0 — Documentation & Agent Skill Freshness Enforcement
 - **Version-Stamped `SKILL.md` & Multi-Agent Install Targets**: `bqx skill install` now stamps `version: <semver>` into `SKILL.md`, adds `--target=antigravity` (`~/.gemini/config/skills/bqx`), `--target=workspace` (`./.agents/skills/bqx`), and `--target=all` (Claude + Codex + Antigravity + `~/.agents`), and includes a complete `$0` vs. billable Decision Matrix, exit-code contract, `bqx check` TOML schema, and dashboard alert examples.
 - **Automatic Skill Freshness Check in `bqx doctor`**: Detects outdated installed `SKILL.md` files across Claude, Codex, Antigravity, and `~/.agents` and suggests `bqx skill install --target=all`.
