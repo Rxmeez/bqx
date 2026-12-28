@@ -17,8 +17,13 @@ pub fn shade(b: &mut Buffer, t: &Theme) {
 }
 
 fn card(b: &mut Buffer, area: Rect, t: &Theme, w: u16, h: u16) -> Rect {
+    card_at(b, area, t, w, h, None)
+}
+
+fn card_at(b: &mut Buffer, area: Rect, t: &Theme, w: u16, h: u16, y: Option<u16>) -> Rect {
     let (w, h) = (w.min(area.width.saturating_sub(4)), h.min(area.height.saturating_sub(2)));
-    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 4 + 1, width: w, height: h };
+    let y = y.unwrap_or_else(|| area.y + (area.height - h) / 4 + 1).min(area.bottom().saturating_sub(h));
+    let r = Rect { x: area.x + (area.width - w) / 2, y, width: w, height: h };
     fill(b, r, t.raised);
     for x in r.x..r.right() {
         put(b, x, r.y, 1, "▔", t.s(t.accent).bg(t.raised));
@@ -298,15 +303,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         Overlay::Picker(p) => picker(b, area, app, &t, p),
         Overlay::Prompt { title, hint, input, .. } => {
             let w = if small { 64 } else { 86 };
-            let mut r = card(b, area, &t, w, 5);
-            if small {
-                // Stay clear of the text being searched.
-                r.y = area.bottom().saturating_sub(7);
-                fill(b, r, t.raised);
-                for x in r.x..r.right() {
-                    put(b, x, r.y, 1, "▔", t.s(t.accent).bg(t.raised));
-                }
-            }
+            let r = card_at(b, area, &t, w, 5, small.then(|| area.bottom().saturating_sub(7)));
+            app.pointer.hits.push((r, Hit::Card));
             put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.text));
             let c = field(b, Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: 1 }, &t, input, true);
             put(b, r.x + 2, r.y + 3, r.width - 4, hint, t.s(t.dim));

@@ -793,8 +793,10 @@ impl App {
     pub(super) fn studio_key(&mut self, k: KeyEvent) {
         let Some(Overlay::WidgetStudio(mut s)) = self.overlay.take() else { return };
         let ctrl = k.modifiers.contains(M::CONTROL);
+        let alt = k.modifiers.contains(M::ALT);
+        let shift = k.modifiers.contains(M::SHIFT);
         // Global Studio shortcuts: Ctrl+S saves, F5/Ctrl+Enter runs preview!
-        if (ctrl && k.code == K::Char('s')) || (ctrl && k.code == K::Char('w')) {
+        if (ctrl && k.code == K::Char('s')) || (ctrl && k.code == K::Char('w') && s.focus != StudioFocus::Sql) {
             return self.studio_save(*s);
         }
         if k.code == K::F(5) || (k.code == K::Enter && ctrl) || (k.code == K::Char('j') && ctrl) {
@@ -808,16 +810,29 @@ impl App {
         }
         if s.focus == StudioFocus::Sql {
             match k.code {
+                K::Char('a') if ctrl => s.ed.select_all(),
+                K::Char('z') if ctrl => s.ed.undo(),
+                K::Char('y') if ctrl => s.ed.redo(),
+                K::Char('u') if ctrl => s.ed.delete_to_start(),
+                K::Char('w') if ctrl => s.ed.delete_word_back(),
                 K::Enter => s.ed.newline(),
+                K::Backspace if ctrl || alt => s.ed.delete_word_back(),
                 K::Backspace => s.ed.backspace(),
                 K::Delete => s.ed.delete(),
-                K::Left => s.ed.left(false),
-                K::Right => s.ed.right(false),
-                K::Up => s.ed.vertical_row(-1, false),
-                K::Down => s.ed.vertical_row(1, false),
-                K::Home => s.ed.home(false),
-                K::End => s.ed.end(false),
-                K::Char(c) if !ctrl => s.ed.type_char(c),
+                K::Left if ctrl || alt => s.ed.go(s.ed.word_left(s.ed.cur), shift),
+                K::Right if ctrl || alt => s.ed.go(s.ed.word_right(s.ed.cur), shift),
+                K::Left => s.ed.left(shift),
+                K::Right => s.ed.right(shift),
+                K::Up => s.ed.vertical_row(-1, shift),
+                K::Down => s.ed.vertical_row(1, shift),
+                K::PageUp => s.ed.vertical(-8, shift),
+                K::PageDown => s.ed.vertical(8, shift),
+                K::Home if ctrl => s.ed.go(0, shift),
+                K::End if ctrl => s.ed.go(usize::MAX, shift),
+                K::Home => s.ed.home(shift),
+                K::End => s.ed.end(shift),
+                K::Char(c) if !ctrl && !alt => s.ed.type_char(c),
+                K::Char(c) if alt && !c.is_ascii_alphanumeric() => s.ed.type_char(c),
                 _ => {}
             }
             self.overlay = Some(Overlay::WidgetStudio(s));

@@ -423,10 +423,56 @@ pub fn draw_studio(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut
     let sql_y = left.y + ctrl_h + 1;
     if sql_y + 2 <= left.bottom() {
         let sql_on = s.focus == StudioFocus::Sql;
-        put(b, left.x, sql_y, left.width, if sql_on { "▌ SQL (Tab: back to controls · F5: run)" } else { "  SQL (Tab or e to edit · F5: run)" }, t.s(if sql_on { t.accent } else { t.dim }));
+        let hdr = if sql_on { "▌ SQL (Tab: controls · F5: run)" } else { "  SQL (Tab or e to edit · F5: run)" };
+        put(b, left.x, sql_y, left.width, hdr, t.s(if sql_on { t.accent } else { t.dim }));
+        if sql_on {
+            let pos = format!("{}:{}", s.ed.line_of(s.ed.cur) + 1, s.ed.col_of(s.ed.cur) + 1);
+            put_right(b, left.x + 12, left.right(), sql_y, &pos, t.s(t.faint));
+        }
         let sr = Rect { x: left.x, y: sql_y + 1, width: left.width, height: left.bottom().saturating_sub(sql_y + 1) };
         fill(b, sr, t.panel);
-        sql_block(b, sr, t, s.ed.text(), 0);
+        if !sql_on {
+            app.pointer.hits.push((sr, Hit::Press(KeyCode::Tab, KeyModifiers::NONE)));
+        }
+        let gw = (s.ed.line_count().to_string().len().max(2) as u16 + 2).min(sr.width.saturating_sub(4));
+        let body = Rect { x: sr.x + gw, y: sr.y, width: sr.width.saturating_sub(gw + 1).max(1), height: sr.height };
+        s.ed.scroll(body.height as usize, body.width as usize);
+        let cur_line = s.ed.line_of(s.ed.cur);
+        let sel = s.ed.selection();
+        let mut y = body.y;
+        let mut n = s.ed.top;
+        while y < body.bottom() && n < s.ed.line_count() {
+            let segs = s.ed.segments(n);
+            let first = if n == s.ed.top { s.ed.skip } else { 0 };
+            for (i, l) in segs.iter().enumerate().skip(first) {
+                if y >= body.bottom() {
+                    break;
+                }
+                let last = i + 1 == segs.len();
+                let lit = n == cur_line;
+                let on = lit && l.start <= s.ed.cur && (s.ed.cur < l.end || last);
+                if lit && sql_on {
+                    tint(b, Rect { x: sr.x, y, width: sr.width, height: 1 }, t.line);
+                }
+                if i == 0 && gw >= 3 {
+                    put_right(b, sr.x, sr.x + gw - 1, y, &(n + 1).to_string(), t.s(if lit && sql_on { t.text } else { t.faint }));
+                }
+                sql_line(b, body.x, y, body.width, t, s.ed.text(), s.ed.toks(), l.start, l.end, 0);
+                let xs = |p: usize| (body.x as usize + width(&s.ed.text()[l.start..p.max(l.start)])).min(body.right() as usize) as u16;
+                if let Some(sel_r) = &sel
+                    && sel_r.start <= l.end
+                    && sel_r.end >= l.start
+                {
+                    let (x0, x1) = (xs(sel_r.start.max(l.start)), xs(sel_r.end.min(l.end)));
+                    b.set_style(Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }, Style::new().bg(t.sel));
+                }
+                if on && sql_on {
+                    caret = Some((xs(s.ed.cur).min(body.right().saturating_sub(1)), y));
+                }
+                y += 1;
+            }
+            n += 1;
+        }
     }
 
     // Right / Bottom pane: LIVE PREVIEW!

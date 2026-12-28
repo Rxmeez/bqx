@@ -2669,3 +2669,47 @@ fn perf_bench() {
     s.add_filter(crate::grid::sheet::Filter::parse(1, "em").unwrap());
     eprintln!("BENCH filter_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
 }
+
+#[test]
+fn widget_studio_sql_editor_shows_and_moves_cursor() {
+    let mut r = Rig::new(140, 40);
+    r.app.q().unwrap().ed.set("SELECT 1 AS a\nFROM t");
+    r.app.act(Action::PinToDashboard);
+    assert!(matches!(r.app.overlay, Some(Overlay::WidgetStudio(_))));
+
+    // Controls focus: no SQL cursor yet.
+    let _ = r.screen();
+
+    // Switch to SQL editor via Tab -> cursor must be positioned on the SQL box and move as we edit.
+    r.key(KeyCode::Tab, KeyModifiers::NONE);
+    let scr = r.screen();
+    assert!(scr.contains("1:1") || scr.contains("2:7"), "expected line:col in SQL header:\n{scr}");
+    let p0 = r.term.get_cursor_position().unwrap();
+    assert!(p0.x > 0 && p0.y > 10, "cursor should be placed inside the SQL box, got {p0:?}");
+
+    r.typed(" WHERE x = 1");
+    let _ = r.screen();
+    let p1 = r.term.get_cursor_position().unwrap();
+    assert!(p1.x > p0.x, "cursor x should advance when typing: p0={p0:?} p1={p1:?}");
+
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    let _ = r.screen();
+    let p2 = r.term.get_cursor_position().unwrap();
+    assert_eq!(p2.y, p1.y + 1, "cursor y should move down on Enter: p1={p1:?} p2={p2:?}");
+    assert!(p2.x < p1.x, "cursor x should return to start of new line: p1={p1:?} p2={p2:?}");
+}
+
+#[test]
+fn table_filter_prompt_draws_only_one_card_no_ghost_box() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.dry(1024, vec![]);
+    r.app.act(Action::Run);
+    r.answer(10, 10);
+    r.app.focus = Focus::Results;
+    r.typed("f");
+    let scr = r.screen();
+    let bar_rows: Vec<usize> = scr.lines().enumerate().filter(|(_, l)| l.contains("▔▔▔▔▔▔▔▔")).map(|(i, _)| i).collect();
+    assert_eq!(bar_rows.len(), 1, "expected exactly 1 filter prompt box, found bars on rows {bar_rows:?}:\n{scr}");
+    assert!(bar_rows[0] > 30, "filter prompt should sit near the bottom, got row {}", bar_rows[0]);
+}
