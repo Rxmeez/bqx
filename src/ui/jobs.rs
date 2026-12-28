@@ -13,24 +13,51 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     let x = title(b, r, &t, "JOBS", focused);
     let chip = |on: bool| if on { t.bold(t.bg).bg(t.accent) } else { t.s(t.dim).bg(t.raised) };
     let only = match j.only {
-        JobFilter::All => " all ",
-        JobFilter::Failed => " failed ",
-        JobFilter::Running => " running ",
+        JobFilter::All => " all ▾ ",
+        JobFilter::Failed => " failed ▾ ",
+        JobFilter::Running => " running ▾ ",
     };
-    let mut x = runs(b, x, r.y, r.right(), &[(" mine ", chip(!j.everyone)), (" everyone ", chip(j.everyone)), ("  ", Style::new()), (only, chip(j.only != JobFilter::All)), ("  ", Style::new())]);
-    if j.filtering || !j.filter.is_empty() {
-        x = runs(b, x, r.y, r.right(), &[("/ ", t.s(t.accent)), (&j.filter, t.s(t.text)), (if j.filtering { "▏" } else { "" }, t.s(t.accent)), ("  ", Style::new())]);
+    let mut cx = x;
+    let mx = cx;
+    cx = put(b, cx, r.y, r.right().saturating_sub(cx), " mine ", chip(!j.everyone));
+    if j.everyone {
+        hits.push((Rect { x: mx, y: r.y, width: cx.saturating_sub(mx), height: 1 }, Hit::PaneKey(Focus::Results, 'm')));
     }
+    let ex = cx;
+    cx = put(b, cx, r.y, r.right().saturating_sub(cx), " everyone ", chip(j.everyone));
+    if !j.everyone {
+        hits.push((Rect { x: ex, y: r.y, width: cx.saturating_sub(ex), height: 1 }, Hit::PaneKey(Focus::Results, 'm')));
+    }
+    cx += 1;
+    let fx = cx;
+    cx = put(b, cx, r.y, r.right().saturating_sub(cx), only, chip(j.only != JobFilter::All));
+    hits.push((Rect { x: fx, y: r.y, width: cx.saturating_sub(fx), height: 1 }, Hit::PaneKey(Focus::Results, 'f')));
+    cx += 1;
+    if j.filtering || !j.filter.is_empty() {
+        let sx = cx;
+        cx = runs(b, cx, r.y, r.right(), &[(" / ", t.s(t.accent).bg(t.raised)), (&j.filter, t.s(t.text).bg(t.raised)), (if j.filtering { "▏ " } else { " " }, t.s(t.accent).bg(t.raised))]);
+        hits.push((Rect { x: sx, y: r.y, width: cx.saturating_sub(sx), height: 1 }, Hit::PaneKey(Focus::Results, '/')));
+        cx += 1;
+    } else if r.width >= 90 {
+        let sx = cx;
+        cx = put(b, cx, r.y, r.right().saturating_sub(cx), " / Search ", t.s(t.faint).bg(t.raised));
+        hits.push((Rect { x: sx, y: r.y, width: cx.saturating_sub(sx), height: 1 }, Hit::PaneKey(Focus::Results, '/')));
+        cx += 1;
+    }
+    let mut x = cx;
     if j.loading {
         put(b, x, r.y, 1, spin(), t.s(t.accent));
+        x += 2;
     }
     // Totals over what is listed.
     let billed: i64 = j.view.iter().map(|&i| j.jobs[i].billed).sum();
     let failed = j.view.iter().filter(|&&i| j.jobs[i].error.is_some()).count();
     let more = if j.next.is_some() { "+" } else { "" };
     let own = j.hidden();
-    if own > 0 && r.width > 110 {
+    if own > 0 && r.width > 115 {
+        let bx = x;
         x = runs(b, x, r.y, r.right(), &[(&format!("{own} by bqx hidden "), t.s(t.faint)), ("b", t.s(t.accent)), (" ", Style::new())]);
+        hits.push((Rect { x: bx, y: r.y, width: x.saturating_sub(bx), height: 1 }, Hit::PaneKey(Focus::Results, 'b')));
     }
     let sum = format!("{}{more} jobs · {failed} failed · {} · {}", j.view.len(), util::bytes(billed as u64), util::usd(util::cost(billed as u64, usd)));
     put_right(b, x + 2, r.right() - 1, r.y, &sum, t.s(t.dim));

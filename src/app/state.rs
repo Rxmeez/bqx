@@ -484,7 +484,10 @@ pub enum Hit {
     PickItem(usize),
     Splitter,
     ExplorerEdge,
-    CloseTab,
+    CloseTab(usize),
+    Toast,
+    TableCol(usize, String),
+    CopyText(String),
     Bar(Pane),
     /// A query on the start screen, by history position.
     Recent(usize),

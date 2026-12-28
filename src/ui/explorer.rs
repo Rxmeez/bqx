@@ -146,14 +146,19 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
     }
     let mut y = r.y + 1;
     let e = &app.explorer;
-    if e.filtering || !e.filter.is_empty() {
-        let bar = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+    if r.height >= 8 && r.width >= 16 {
+        let bar = Rect { x: r.x + 1, y, width: r.width.saturating_sub(2), height: 1 };
         fill(b, bar, t.raised);
-        let cur = if e.filtering { "▏" } else { "" };
-        let end = runs(b, bar.x, y, bar.right(), &[(" / ", t.s(t.accent)), (&e.filter, t.s(t.text)), (cur, t.s(t.accent))]);
-        if !e.filtering || end + 6 < bar.right() {
-            put_right(b, end, bar.right() - 1, y, &e.nodes.len().to_string(), t.s(t.faint));
+        if e.filtering || !e.filter.is_empty() {
+            let cur = if e.filtering { "▏" } else { "" };
+            let end = runs(b, bar.x, y, bar.right(), &[(" / ", t.s(t.accent)), (&e.filter, t.s(t.text)), (cur, t.s(t.accent))]);
+            if !e.filtering || end + 6 < bar.right() {
+                put_right(b, end, bar.right() - 1, y, &e.nodes.len().to_string(), t.s(t.faint));
+            }
+        } else {
+            runs(b, bar.x, y, bar.right(), &[(" / ", t.s(t.accent)), ("Filter tables…", t.s(t.faint))]);
         }
+        app.pointer.hits.push((bar, Hit::PaneKey(Focus::Explorer, '/')));
         y += 1;
     }
     let info = match e.nodes.get(e.sel) {

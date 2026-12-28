@@ -519,7 +519,7 @@ fn mouse_reaches_everything() {
     r.screen();
     let d = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
     assert!((29..=31).contains(&d.y), "{}", d.y);
-    r.click(MouseButton::Left, &Hit::CloseTab);
+    r.click(MouseButton::Left, &Hit::CloseTab(0));
     assert_eq!(r.text(), "");
 }
 
@@ -2403,6 +2403,77 @@ fn discoverability_action_bars_context_palette_and_searchable_help() {
     assert!(matches!(r.app.overlay, Some(Overlay::Help { ref filter, .. }) if filter.text.is_empty()));
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     assert!(r.app.overlay.is_none());
+}
+
+#[test]
+fn polish_hover_coach_toast_dismiss_tab_menu_interactive_views_and_grouped_settings() {
+    // 1. Hover shortcut coach + clickable start screen + actionable auth card + click-to-dismiss toast.
+    let mut r = Rig::new(140, 40);
+    let s = r.screen();
+    assert!(s.contains("open or create a mini-dashboard"), "{s}");
+    // Hover Format pill -> status bar teaches its shortcut.
+    let fmt_r = r.app.pointer.hits.iter().find(|(_, h)| *h == Hit::Do(Action::Format)).unwrap().0;
+    r.mouse(MouseEventKind::Moved, fmt_r.x + 1, fmt_r.y);
+    let coached = r.screen();
+    assert!(coached.contains("Format SQL") && coached.contains("Alt+F"), "{coached}");
+    r.mouse(MouseEventKind::Moved, 0, 0);
+
+    // Auth error shows actionable inline Connect Google Cloud card, and clicking toast dismisses it.
+    r.app.toast(Tone::Bad, "No Google credentials found. Run: gcloud auth application-default login");
+    let auth_s = r.screen();
+    assert!(auth_s.contains("Connect Google Cloud") && auth_s.contains("Copy command"), "{auth_s}");
+    // Full modal hides toast so it never overlaps modal footer.
+    r.app.act(Action::Help);
+    let modal_s = r.screen();
+    assert!(!modal_s.contains("No Google credentials"), "{modal_s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.screen();
+    r.click(MouseButton::Left, &Hit::Toast);
+    assert!(r.app.toast.is_none());
+
+    // 2. Tab right-click context menu & Duplicate tab.
+    r.typed("select 42");
+    r.screen();
+    r.click(MouseButton::Right, &Hit::Tab(0));
+    let tm = r.screen();
+    assert!(tm.contains("Duplicate tab") && tm.contains("Rename tab"), "{tm}");
+    r.typed("d");
+    assert_eq!(r.app.tabs.len(), 2);
+    // Hovering inactive tab 0 reveals its close hit target.
+    let t0 = r.app.pointer.hits.iter().find(|(_, h)| *h == Hit::Tab(0)).unwrap().0;
+    r.mouse(MouseEventKind::Moved, t0.x + 1, t0.y);
+    r.screen();
+    assert!(r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::CloseTab(0)));
+    r.mouse(MouseEventKind::Moved, 0, 0);
+
+    // 3. Always-visible Explorer search box activates on click.
+    r.ctrl('e');
+    let exp = r.screen();
+    assert!(exp.contains("Filter tables"), "{exp}");
+    r.click(MouseButton::Left, &Hit::PaneKey(Focus::Explorer, '/'));
+    assert!(r.app.explorer.filtering);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 4. Table view quick actions + clickable schema column rows.
+    r.app.open_table(TableRef::new("p", "shop", "orders"), TablePage::Schema);
+    let tbl = r.screen();
+    assert!(tbl.contains("Query") && tbl.contains("Copy name") && tbl.contains("Filter"), "{tbl}");
+    assert!(r.app.pointer.hits.iter().any(|(_, h)| matches!(h, Hit::TableCol(0, c) if c == "id")));
+
+    // 5. Jobs filter chips are clickable.
+    r.app.act(Action::Jobs);
+    let jobs_s = r.screen();
+    assert!(jobs_s.contains("mine") && jobs_s.contains("everyone") && jobs_s.contains("Search"), "{jobs_s}");
+    assert!(r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::PaneKey(Focus::Results, 'm')));
+    assert!(r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::PaneKey(Focus::Results, 'f')));
+    assert!(r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::PaneKey(Focus::Results, '/')));
+
+    // 6. Grouped Settings dialog shows section headings & toggle pills.
+    r.app.act(Action::Config);
+    let set_s = r.screen();
+    assert!(set_s.contains("Appearance & Editor") && set_s.contains("BigQuery & Cost Guard") && set_s.contains("Folders & Files") && set_s.contains("AI Assistant"), "{set_s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
 }
 
 #[test]

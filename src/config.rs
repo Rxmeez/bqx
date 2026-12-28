@@ -133,40 +133,41 @@ pub struct Setting {
     /// Place in the file; `ai.url` is `url` below `[ai]`.
     pub key: &'static str,
     pub name: &'static str,
+    pub section: &'static str,
     pub help: &'static str,
     pub kind: Kind,
 }
 
-const fn s(key: &'static str, name: &'static str, kind: Kind, help: &'static str) -> Setting {
-    Setting { key, name, help, kind }
+const fn s(key: &'static str, name: &'static str, section: &'static str, kind: Kind, help: &'static str) -> Setting {
+    Setting { key, name, section, help, kind }
 }
 
 /// Everything the settings dialog offers. `project` is left out: it only
 /// matters on the very first start.
 pub const SETTINGS: &[Setting] = &[
-    s("theme", "Theme", Kind::Choice(crate::ui::theme::NAMES), "Colours of the whole app"),
-    s("vim", "Vim keys", Kind::Bool, "Modal editing. New tabs start in insert mode either way"),
-    s("mouse", "Mouse", Kind::Bool, "Off leaves the pointer to the terminal, for selecting text"),
-    s("animations", "Animations", Kind::Bool, "Short fades that point at what changed. Off suits slow connections"),
-    s("confirm_above_usd", "Ask before runs above", Kind::Number("$", ""), "Queries estimated to cost more than this need a confirmation"),
-    s("max_gb_billed", "Hard limit per query", Kind::Number("", " GB"), "BigQuery refuses anything that would bill more. 0 means no limit"),
-    s("usd_per_tib", "Price per TiB", Kind::Number("$", ""), "Used for every estimate. On-demand price of your region"),
-    s("location", "Job location", Kind::Text, "Such as EU. Empty lets BigQuery take it from the tables"),
-    s("extra_projects", "Extra projects", Kind::List, "Projects to browse that your account does not list, separated by commas"),
-    s("autoload_rows", "Rows loaded at once", Kind::Count, "Scrolling or L loads more"),
-    s("export_dir", "Export folder", Kind::Text, "Where exports are written"),
-    s("queries_dir", "Saved SQL folder", Kind::Text, "Folder of .sql files searchable in Ctrl+K (great for a git repo)"),
-    s("dashboards_dir", "Dashboards folder", Kind::Text, "Folder of mini-dashboard .toml files"),
-    s("storage_read_api", "Storage Read API", Kind::Bool, "Stream large exports as Arrow batches via BigQuery Storage Read API"),
-    s("notify_after_s", "Notify after seconds", Kind::Count, "Tells you when a query that took this long ends while you are elsewhere. 0 turns it off"),
-    s("ai.enabled", "AI enabled", Kind::Bool, "Off: nothing talks to a model"),
-    s("ai.ghost", "AI ghost text", Kind::Bool, "Suggestions from the model while you type"),
-    s("ai.provider", "AI provider", Kind::Choice(&["ollama", "openai"]), "ollama (local default) or openai for OpenAI-compatible servers"),
-    s("ai.url", "AI server address", Kind::Url, "Queries and schemas are sent here and nowhere else"),
-    s("ai.api_key_env", "AI API key env var", Kind::Text, "Name of the env var holding the Bearer token (e.g. OPENAI_API_KEY)"),
-    s("ai.complete_model", "Model for ghost text", Kind::Model, "Small and fast is better here"),
-    s("ai.ask_model", "Model for drafts", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
-    s("ai.debounce_ms", "Pause before ghost text", Kind::Count, "Milliseconds without typing before the model is asked"),
+    s("theme", "Theme", "Appearance & Editor", Kind::Choice(crate::ui::theme::NAMES), "Colours of the whole app"),
+    s("vim", "Vim keys", "Appearance & Editor", Kind::Bool, "Modal editing. New tabs start in insert mode either way"),
+    s("mouse", "Mouse", "Appearance & Editor", Kind::Bool, "Off leaves the pointer to the terminal, for selecting text"),
+    s("animations", "Animations", "Appearance & Editor", Kind::Bool, "Short fades that point at what changed. Off suits slow connections"),
+    s("confirm_above_usd", "Ask before runs above", "BigQuery & Cost Guard", Kind::Number("$", ""), "Queries estimated to cost more than this need a confirmation"),
+    s("max_gb_billed", "Hard limit per query", "BigQuery & Cost Guard", Kind::Number("", " GB"), "BigQuery refuses anything that would bill more. 0 means no limit"),
+    s("usd_per_tib", "Price per TiB", "BigQuery & Cost Guard", Kind::Number("$", ""), "Used for every estimate. On-demand price of your region"),
+    s("location", "Job location", "BigQuery & Cost Guard", Kind::Text, "Such as EU. Empty lets BigQuery take it from the tables"),
+    s("extra_projects", "Extra projects", "BigQuery & Cost Guard", Kind::List, "Projects to browse that your account does not list, separated by commas"),
+    s("autoload_rows", "Rows loaded at once", "BigQuery & Cost Guard", Kind::Count, "Scrolling or L loads more"),
+    s("storage_read_api", "Storage Read API", "BigQuery & Cost Guard", Kind::Bool, "Stream large exports as Arrow batches via BigQuery Storage Read API"),
+    s("notify_after_s", "Notify after seconds", "BigQuery & Cost Guard", Kind::Count, "Tells you when a query that took this long ends while you are elsewhere. 0 turns it off"),
+    s("export_dir", "Export folder", "Folders & Files", Kind::Text, "Where exports are written"),
+    s("queries_dir", "Saved SQL folder", "Folders & Files", Kind::Text, "Folder of .sql files searchable in Ctrl+K (great for a git repo)"),
+    s("dashboards_dir", "Dashboards folder", "Folders & Files", Kind::Text, "Folder of mini-dashboard .toml files"),
+    s("ai.enabled", "AI enabled", "AI Assistant", Kind::Bool, "Off: nothing talks to a model"),
+    s("ai.ghost", "AI ghost text", "AI Assistant", Kind::Bool, "Suggestions from the model while you type"),
+    s("ai.provider", "AI provider", "AI Assistant", Kind::Choice(&["ollama", "openai"]), "ollama (local default) or openai for OpenAI-compatible servers"),
+    s("ai.url", "AI server address", "AI Assistant", Kind::Url, "Queries and schemas are sent here and nowhere else"),
+    s("ai.api_key_env", "AI API key env var", "AI Assistant", Kind::Text, "Name of the env var holding the Bearer token (e.g. OPENAI_API_KEY)"),
+    s("ai.complete_model", "Model for ghost text", "AI Assistant", Kind::Model, "Small and fast is better here"),
+    s("ai.ask_model", "Model for drafts", "AI Assistant", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
+    s("ai.debounce_ms", "Pause before ghost text", "AI Assistant", Kind::Count, "Milliseconds without typing before the model is asked"),
 ];
 
 impl Setting {

@@ -239,7 +239,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.overlay.is_some() {
         caret = overlay::draw(b, area, app);
     }
-    toast(b, area, app);
+    let modal_full = matches!(
+        app.overlay,
+        Some(
+            crate::app::overlay::Overlay::Help { .. }
+                | crate::app::overlay::Overlay::WidgetStudio(_)
+                | crate::app::overlay::Overlay::ScriptJobs(_)
+                | crate::app::overlay::Overlay::Settings(_)
+                | crate::app::overlay::Overlay::Cell { .. }
+        )
+    );
+    if !modal_full {
+        toast(b, area, app);
+    }
     hover(b, app);
     if let Some(p) = caret.filter(|_| app.prefix.is_none()) {
         f.set_cursor_position(p);
@@ -484,17 +496,20 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     if first > 0 {
         x = put(b, x, r.y, 2, "‹ ", t.s(t.dim));
     }
+    let hover = app.pointer.hover;
     for (i, l) in labels.iter().enumerate().skip(first) {
         let w = width(l) as u16;
         if x + w > right {
             put(b, x.min(right), r.y, 1, "›", t.s(t.dim));
             break;
         }
-        let st = if i == app.active { t.bold(t.text).bg(t.panel) } else { t.s(t.dim) };
+        let hovered = hover.is_some_and(|(hx, hy)| hy == r.y && hx >= x && hx < x + w + 2);
+        let st = if i == app.active { t.bold(t.text).bg(t.panel) } else if hovered { t.s(t.text).bg(t.line) } else { t.s(t.dim) };
         put(b, x, r.y, w, l, st);
-        let shut = i == app.active && x + w + 2 <= right;
+        let shut = (i == app.active || hovered) && x + w + 2 <= right;
         if shut {
-            put(b, x + w, r.y, 2, "× ", t.s(t.faint).bg(t.panel));
+            let xbg = if i == app.active { t.panel } else { t.line };
+            put(b, x + w, r.y, 2, "× ", t.s(t.faint).bg(xbg));
         }
         if let (TabKind::Query(q), true) = (&app.tabs[i].kind, i == app.active) {
             let c = match q.state {
@@ -509,7 +524,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         }
         app.pointer.hits.push((Rect { x, width: w, ..r }, Hit::Tab(i)));
         if shut {
-            app.pointer.hits.push((Rect { x: x + w, width: 2, ..r }, Hit::CloseTab));
+            app.pointer.hits.push((Rect { x: x + w, width: 2, ..r }, Hit::CloseTab(i)));
             x += 2;
         }
         x += w + 1;
@@ -544,6 +559,14 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     }
     if let Some((a, z)) = app.exporting {
         right = put_right(b, x, right, r.y, &format!("{} exporting {}/{}", spin(), util::short_count(a), util::short_count(z)), t.s(t.warn)).saturating_sub(2);
+    }
+    if let Some((tip, key)) = hover_tip(app) {
+        let mut cx = put(b, x, r.y, right.saturating_sub(x), &tip, t.s(t.text));
+        if !key.is_empty() && cx + 3 < right {
+            cx = put(b, cx, r.y, right.saturating_sub(cx), "  ", t.s(t.dim));
+            put(b, cx, r.y, right.saturating_sub(cx), &key, t.bold(t.accent));
+        }
+        return;
     }
     for (k, v) in hints(app) {
         let w = (width(k) + width(v) + 3) as u16;
@@ -620,18 +643,57 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     }
 }
 
-fn toast(b: &mut Buffer, area: Rect, app: &App) {
+/// Subtle 1-line shortcut coach shown in the status bar while hovering any interactive element.
+fn hover_tip(app: &App) -> Option<(String, String)> {
+    if app.overlay.is_some() {
+        return None;
+    }
+    let (hx, hy) = app.pointer.hover?;
+    // Ignore hover on the status bar itself so footer hints don't flicker when clicked.
+    if hy + 1 >= app.layout.area.bottom() {
+        return None;
+    }
+    let (_, hit) = app.pointer.hits.iter().rev().find(|(r, _)| r.contains((hx, hy).into()))?;
+    match hit {
+        Hit::Do(a) => {
+            let sp = crate::app::action::SPECS.iter().find(|s| s.action == *a)?;
+            let k = match (sp.key, sp.leader) {
+                (k, "") => k.to_string(),
+                ("", l) => format!("Space {l}"),
+                (k, l) => format!("{k}  ·  Space {l}"),
+            };
+            Some((sp.name.into(), k))
+        }
+        Hit::PaneKey(Focus::Results, 'f') => Some(("Filter current column".into(), "f".into())),
+        Hit::PaneKey(Focus::Explorer, '/') => Some(("Filter projects, datasets, and tables".into(), "/".into())),
+        Hit::PaneMenu(_) => Some(("Open context menu for this pane".into(), "Right-click  ·  Space m".into())),
+        Hit::GridHead(_) => Some(("Click to sort · Right-click for column menu · Drag edge to resize".into(), "s / S".into())),
+        Hit::Project => Some(("Switch Google Cloud billing project".into(), "Ctrl+P".into())),
+        Hit::Tab(_) => Some(("Click to switch · Middle-click to close · Right-click for tab menu".into(), "Ctrl+G".into())),
+        Hit::CloseTab(_) => Some(("Close tab".into(), ":q / F10".into())),
+        Hit::NewTab => Some(("Open a new query tab".into(), "Ctrl+T".into())),
+        Hit::Filter(_) => Some(("Click to remove this filter".into(), "u".into())),
+        Hit::DashRefresh => Some(("Refresh all dashboard widgets now".into(), "r".into())),
+        Hit::DashDate => Some(("Change shared date range filter".into(), "f".into())),
+        Hit::DashFilter(_) => Some(("Edit shared @param filter".into(), "f".into())),
+        Hit::DashAddFilter => Some(("Add a new shared @param filter".into(), "f".into())),
+        Hit::Toast => Some(("Click to dismiss message".into(), String::new())),
+        _ => None,
+    }
+}
+
+fn toast(b: &mut Buffer, area: Rect, app: &mut App) {
     let Some(m) = &app.toast else { return };
-    let t = &app.theme;
+    let t = app.theme;
     let (icon, c) = match m.tone {
         Tone::Info => ("●", t.accent),
         Tone::Good => ("✓", t.good),
         Tone::Warn => ("!", t.warn),
         Tone::Bad => ("✗", t.bad),
     };
-    let max = (area.width as usize).saturating_sub(8).min(90);
+    let max = (area.width as usize).saturating_sub(10).min(88);
     let lines = wrap(&m.text, max);
-    let w = lines.iter().map(|l| width(l)).max().unwrap_or(0) as u16 + 6;
+    let w = lines.iter().map(|l| width(l)).max().unwrap_or(0) as u16 + 8;
     let h = lines.len().min(5) as u16;
     let r = Rect { x: area.right().saturating_sub(w + 2), y: area.bottom().saturating_sub(h + 2), width: w, height: h };
     fill(b, r, t.raised);
@@ -640,8 +702,10 @@ fn toast(b: &mut Buffer, area: Rect, app: &App) {
         if i == 0 {
             put(b, r.x + 2, r.y, 1, icon, t.s(c));
         }
-        put(b, r.x + 4, r.y + i as u16, w - 5, l, t.s(t.text));
+        put(b, r.x + 4, r.y + i as u16, w.saturating_sub(7), l, t.s(t.text));
     }
+    put(b, r.right().saturating_sub(2), r.y, 1, "×", t.s(t.faint));
+    app.pointer.hits.push((r, Hit::Toast));
 }
 
 /// Word wrap that also breaks words longer than a line.

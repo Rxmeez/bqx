@@ -24,6 +24,28 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
         app.pointer.hits.push((Rect { x, y: r.y + 1, width: width(&l) as u16, height: 1 }, Hit::TablePage(p)));
         x = put(b, x, r.y + 1, 20, &l, st) + 1;
     }
+    // Clickable quick actions right-aligned on the tab bar.
+    let mut rx = r.right().saturating_sub(1);
+    let pills: &[(&str, &str, char)] = if page == TablePage::Schema {
+        &[("Filter", "/", '/'), ("Copy name", "y", 'y'), ("▶ Query", "s", 's')]
+    } else {
+        &[("Copy name", "y", 'y'), ("▶ Query", "s", 's')]
+    };
+    for &(lbl, k, ch) in pills {
+        let pw = (width(lbl) + width(k) + 3) as u16;
+        if rx < x + pw + 2 {
+            break;
+        }
+        let px = rx - pw;
+        let bg = if ch == 's' { t.accent } else { t.raised };
+        let fg = if ch == 's' { t.bold(t.bg).bg(bg) } else { t.s(t.text).bg(bg) };
+        let kf = if ch == 's' { t.s(t.bg).bg(bg) } else { t.s(t.accent).bg(bg) };
+        let e = put(b, px, r.y + 1, pw, &format!(" {lbl} "), fg);
+        let e = put(b, e, r.y + 1, rx.saturating_sub(e), k, kf);
+        put(b, e, r.y + 1, 1, " ", fg);
+        app.pointer.hits.push((Rect { x: px, y: r.y + 1, width: pw, height: 1 }, Hit::PaneKey(Focus::Results, ch)));
+        rx = px.saturating_sub(1);
+    }
     let body = Rect { y: r.y + 3, height: r.height.saturating_sub(3), ..r };
     let TabKind::Table(tab) = &app.tab().kind else { return };
     let err = tab.error.clone();
@@ -82,12 +104,14 @@ fn schema(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, i: &TableInfo) {
         put(b, x, r.y, 20, s, t.bold(t.dim));
     }
     put_right(b, r.x, r.right() - 1, r.y, &format!("{} columns", rows.len()), t.s(t.faint));
+    let mut col_hits = vec![];
     for (n, (d, path, f)) in rows.iter().enumerate().skip(tab.top).take(h) {
         let y = r.y + 1 + (n - tab.top) as u16;
         if n == tab.sel {
             fill(b, Rect { y, height: 1, ..r }, t.line);
             put(b, r.x, y, 1, "▌", t.s(t.accent));
         }
+        col_hits.push((Rect { x: r.x, y, width: r.width.saturating_sub(1), height: 1 }, Hit::TableCol(n, path.clone())));
         let pad = "  ".repeat(*d);
         put(b, x0, y, nw - 1, &format!("{pad}{}", util::fit(&f.name, (nw as usize - 2).saturating_sub(pad.len()))), t.s(if *d > 0 { t.dim } else { t.text }));
         put(b, x0 + nw, y, tw - 1, &f.type_label().to_lowercase(), t.s(t.ty));
@@ -112,6 +136,7 @@ fn schema(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, i: &TableInfo) {
         tag(b, &util::one_line(&f.description, 200), t.dim);
     }
     scrollbar(b, Rect { y: r.y + 1, height: h as u16, ..r }, t, tab.top, rows.len());
+    app.pointer.hits.extend(col_hits);
 }
 
 fn details(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, i: &TableInfo) {

@@ -97,10 +97,28 @@ fn cheaper(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, sel: &mut usize
     app.pointer.hits.extend(hits);
 }
 
-/// Every setting with its value, and what the chosen one does.
+/// Every setting grouped by section, with its value and what the chosen one does.
 fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate::app::settings::Dialog) -> Option<(u16, u16)> {
     use crate::config::{Kind, SETTINGS};
-    let r = card(b, area, t, 92, SETTINGS.len() as u16 + 8);
+    enum Row {
+        Head(&'static str),
+        Item(usize),
+    }
+    let mut rows = Vec::with_capacity(SETTINGS.len() + 6);
+    let mut last_sec = "";
+    let mut sel_row = 0usize;
+    for (i, s) in SETTINGS.iter().enumerate() {
+        if s.section != last_sec {
+            rows.push(Row::Head(s.section));
+            last_sec = s.section;
+        }
+        if i == d.sel {
+            sel_row = rows.len();
+        }
+        rows.push(Row::Item(i));
+    }
+
+    let r = card(b, area, t, 94, (rows.len() as u16 + 8).min(area.height.saturating_sub(2)));
     let (x, right) = (r.x + 2, r.right() - 2);
     let mut hits = vec![(r, Hit::Card)];
     let e = put(b, x, r.y + 1, r.width - 4, "Settings", t.bold(t.text));
@@ -108,41 +126,63 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
     let path = path.strip_prefix(dirs::home_dir().unwrap_or_default()).map_or_else(|_| path.display().to_string(), |p| format!("~/{}", p.display()));
     put_right(b, e + 2, right, r.y + 1, &util::fit_mid(&path, right.saturating_sub(e + 2) as usize), t.s(t.faint));
     let page = (r.height.saturating_sub(8) as usize).max(1);
-    d.top = d.top.clamp((d.sel + 1).saturating_sub(page), d.sel);
+    // Keep the selected row (and its section heading if directly above) in view.
+    let anchor = if sel_row > 0 && matches!(rows[sel_row - 1], Row::Head(_)) { sel_row - 1 } else { sel_row };
+    d.top = d.top.clamp((sel_row + 1).saturating_sub(page), anchor);
     let defaults = crate::config::Config::default();
     let mut caret = None;
-    for (n, s) in SETTINGS.iter().enumerate().skip(d.top).take(page) {
-        let y = r.y + 3 + (n - d.top) as u16;
-        let line = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
-        let on = n == d.sel;
-        if on {
-            fill(b, line, t.sel);
+    for (row_off, row) in rows.iter().skip(d.top).take(page).enumerate() {
+        let y = r.y + 3 + row_off as u16;
+        match *row {
+            Row::Head(sec) => {
+                let end = put(b, x, y, right.saturating_sub(x), sec, t.bold(t.accent2));
+                if end + 2 < right {
+                    let rule_w = right.saturating_sub(end + 2) as usize;
+                    put(b, end + 2, y, rule_w as u16, &"─".repeat(rule_w), t.s(t.border));
+                }
+            }
+            Row::Item(n) => {
+                let s = &SETTINGS[n];
+                let line = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
+                let on = n == d.sel;
+                if on {
+                    fill(b, line, t.sel);
+                    put(b, line.x, y, 1, "▌", t.s(t.accent));
+                }
+                hits.push((line, Hit::PickItem(n)));
+                put(b, x + 1, y, 25, s.name, t.s(t.text));
+                let vx = x + 27;
+                let room = right.saturating_sub(vx);
+                if let Some(i) = d.edit.as_ref().filter(|_| on) {
+                    caret = Some(field(b, Rect { x: vx, y, width: room, height: 1 }, t, i, true));
+                    continue;
+                }
+                let v = app.cfg.get(s.key);
+                let own = v != defaults.get(s.key);
+                if matches!(s.kind, Kind::Bool) {
+                    let is_on = v == "true";
+                    let pill = if is_on { " ● on " } else { " ○ off " };
+                    let pst = if is_on { t.bold(t.good).bg(if on { t.sel } else { t.panel }) } else { t.s(t.faint).bg(if on { t.sel } else { t.panel }) };
+                    put(b, vx, y, room, pill, pst);
+                    continue;
+                }
+                let (text, note) = match s.kind {
+                    Kind::Number(..) if s.key == "max_gb_billed" && v == "0" => ("no limit".into(), ""),
+                    // Money has cents, unless it is finer than that.
+                    Kind::Number("$", _) => (v.parse::<f64>().ok().filter(|_| v.split_once('.').is_none_or(|x| x.1.len() < 2)).map_or(format!("${v}"), |n| format!("${n:.2}")), ""),
+                    Kind::Number(a, z) => (format!("{a}{v}{z}"), ""),
+                    Kind::Count => (util::count(v.parse().unwrap_or(0)), ""),
+                    Kind::Model if !app.ai.models.is_empty() && !app.ai.models.contains(&v) && !app.ai.models.iter().any(|m| m.split(':').next() == Some(v.as_str())) => (v, "not installed"),
+                    _ if v.is_empty() => ("automatic".into(), ""),
+                    _ => (v, ""),
+                };
+                let st = if own { t.bold(t.accent) } else { t.s(t.text) };
+                let e = put(b, vx, y, room, &util::fit(&text, room as usize), st);
+                put(b, e + 2, y, right.saturating_sub(e + 2), note, t.s(t.warn));
+            }
         }
-        hits.push((line, Hit::PickItem(n)));
-        put(b, x, y, 25, s.name, t.s(t.text));
-        let vx = x + 26;
-        let room = right.saturating_sub(vx);
-        if let Some(i) = d.edit.as_ref().filter(|_| on) {
-            caret = Some(field(b, Rect { x: vx, y, width: room, height: 1 }, t, i, true));
-            continue;
-        }
-        let v = app.cfg.get(s.key);
-        let own = v != defaults.get(s.key);
-        let (text, note) = match s.kind {
-            Kind::Bool => (if v == "true" { "● on".into() } else { "○ off".into() }, ""),
-            Kind::Number(..) if s.key == "max_gb_billed" && v == "0" => ("no limit".into(), ""),
-            // Money has cents, unless it is finer than that.
-            Kind::Number("$", _) => (v.parse::<f64>().ok().filter(|_| v.split_once('.').is_none_or(|x| x.1.len() < 2)).map_or(format!("${v}"), |n| format!("${n:.2}")), ""),
-            Kind::Number(a, z) => (format!("{a}{v}{z}"), ""),
-            Kind::Count => (util::count(v.parse().unwrap_or(0)), ""),
-            Kind::Model if !app.ai.models.is_empty() && !app.ai.models.contains(&v) && !app.ai.models.iter().any(|m| m.split(':').next() == Some(v.as_str())) => (v, "not installed"),
-            _ if v.is_empty() => ("automatic".into(), ""),
-            _ => (v, ""),
-        };
-        let st = if own { t.bold(t.accent) } else { t.s(t.text) };
-        let e = put(b, vx, y, room, &util::fit(&text, room as usize), st);
-        put(b, e + 2, y, right.saturating_sub(e + 2), note, t.s(t.warn));
     }
+    scrollbar(b, Rect { x: r.x, y: r.y + 3, width: r.width, height: page as u16 }, t, d.top, rows.len());
     let s = &SETTINGS[d.sel];
     let y = r.bottom() - 4;
     let (l, st) = match &d.error {

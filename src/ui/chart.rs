@@ -159,14 +159,31 @@ fn controls(b: &mut Buffer, r: Rect, t: &Theme, c: &Chart, focused: bool, hits: 
         v.push(('t', if c.bars { "as a line" } else { "as bars" }.into()));
     }
     v.push(('v', "numbers".into()));
+    // Right-aligned quick action pills: Back to Grid, Pin to Dashboard, Export.
+    let mut right = r.right().saturating_sub(1);
+    let pills: &[(&str, Hit)] = &[
+        (" ← Grid q ", Hit::PaneKey(Focus::Results, 'q')),
+        (" Export e ", Hit::Do(crate::app::Action::Export)),
+        (" ◫ Pin ", Hit::Do(crate::app::Action::PinToDashboard)),
+    ];
+    for (lbl, hit) in pills {
+        let pw = width(lbl) as u16;
+        if right < r.x + pw + 24 {
+            break;
+        }
+        let px = right - pw;
+        put(b, px, r.y, pw, lbl, t.s(t.dim).bg(t.raised));
+        hits.push((Rect { x: px, y: r.y, width: pw, height: 1 }, hit.clone()));
+        right = px.saturating_sub(1);
+    }
     let mut x = r.x + 2;
     for (k, l) in v {
         let l = util::fit(&l, 26);
         let w = width(&l) as u16 + 2;
-        if x + w >= r.right() {
+        if x + w >= right {
             break;
         }
-        runs(b, x, r.y, r.right() - 1, &[(&k.to_string(), key), (" ", Style::new()), (&l, t.s(t.dim))]);
+        runs(b, x, r.y, right, &[(&k.to_string(), key), (" ", Style::new()), (&l, t.s(t.dim))]);
         hits.push((Rect { x, y: r.y, width: w, height: 1 }, Hit::Press(KeyCode::Char(k), KeyModifiers::NONE)));
         x += w + 2;
     }

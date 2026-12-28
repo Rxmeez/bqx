@@ -124,12 +124,39 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let recent = app.recent();
     if recent.is_empty() {
         title(b, r, &t, "RESULTS", focused);
-        let rows = [("Ctrl+Enter", "run the statement under the cursor"), ("Ctrl+O", "jump to any table"), ("Ctrl+K", "find anything")];
-        for (i, (k, v)) in rows.iter().enumerate() {
-            let (x, y) = (r.x + r.width.saturating_sub(48) / 2, r.y + r.height / 2 + i as u16);
+        let auth_issue = app.toast.as_ref().is_some_and(|m| m.text.contains("credentials") || m.text.contains("Google login expired"))
+            || app.q().is_some_and(|q| matches!(&q.dry, Dry::Err(m, _) if m.contains("credentials") || m.contains("Google login expired")));
+        if auth_issue && r.height >= 10 && r.width >= 56 {
+            let cw = 64u16.min(r.width.saturating_sub(4));
+            let cx = r.x + (r.width.saturating_sub(cw)) / 2;
+            let cy = r.y + (r.height.saturating_sub(6)) / 2;
+            let box_r = Rect { x: cx, y: cy, width: cw, height: 6 };
+            fill(b, box_r, t.raised);
+            for xx in box_r.x..box_r.right() {
+                put(b, xx, box_r.y, 1, "▔", t.s(t.warn).bg(t.raised));
+            }
+            put(b, cx + 2, cy + 1, cw - 4, "Connect Google Cloud to run BigQuery queries", t.bold(t.text));
+            let cmd = "gcloud auth application-default login";
+            let btn = " Copy command ";
+            let bx = put_right(b, cx + 2, box_r.right() - 2, cy + 3, btn, t.bold(t.bg).bg(t.accent));
+            put(b, cx + 2, cy + 3, bx.saturating_sub(cx + 3), cmd, t.s(t.accent2));
+            app.pointer.hits.push((Rect { x: bx, y: cy + 3, width: width(btn) as u16, height: 1 }, Hit::CopyText(cmd.into())));
+            put(b, cx + 2, cy + 4, cw - 4, "Or open local files offline:  bqx data.parquet", t.s(t.dim));
+            return;
+        }
+        let rows = [
+            ("Ctrl+Enter", "run the statement under the cursor", crate::app::Action::Run),
+            ("Ctrl+O", "jump to any table", crate::app::Action::FindTable),
+            ("Ctrl+K", "find anything or run any command", crate::app::Action::Palette),
+            ("Space D", "open or create a mini-dashboard", crate::app::Action::Dashboards),
+        ];
+        let start_y = r.y + r.height.saturating_sub(rows.len() as u16) / 2;
+        for (i, (k, v, act)) in rows.iter().enumerate() {
+            let (x, y) = (r.x + r.width.saturating_sub(52) / 2, start_y + i as u16);
             if y < r.bottom() {
                 put_right(b, x, x + 11, y, k, t.s(t.accent));
-                put(b, x + 13, y, 40, v, t.s(t.dim));
+                let end = put(b, x + 13, y, 42, v, t.s(t.dim));
+                app.pointer.hits.push((Rect { x, y, width: end.saturating_sub(x), height: 1 }, Hit::Do(*act)));
             }
         }
         return;

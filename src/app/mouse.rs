@@ -188,8 +188,55 @@ impl App {
         }
         let right = b == MouseButton::Right;
         match h {
-            Hit::Tab(i) => self.switch(i),
-            Hit::CloseTab => return self.close_tab(),
+            Hit::Tab(i) => {
+                self.switch(i);
+                if right {
+                    return self.open_tab_menu(i, (m.column, m.row + 1));
+                }
+                return;
+            }
+            Hit::CloseTab(i) => {
+                if i < self.tabs.len() {
+                    let prev = self.active;
+                    self.active = i;
+                    self.close_tab();
+                    if prev != i && prev < self.tabs.len() {
+                        let next = if prev > i { prev - 1 } else { prev };
+                        self.switch(next);
+                    }
+                }
+                return;
+            }
+            Hit::Toast => {
+                self.toast = None;
+                return;
+            }
+            Hit::CopyText(s) => {
+                crate::util::copy(&s);
+                self.toast(Tone::Good, format!("Copied {}", crate::util::one_line(&s, 48)));
+                return;
+            }
+            Hit::TableCol(idx, name) => {
+                self.focus = Focus::Results;
+                if let TabKind::Table(t) = &mut self.tab().kind {
+                    t.sel = idx;
+                }
+                if right {
+                    let items = vec![
+                        MenuItem { label: format!("Copy column `{name}`"), key: 'y', what: MenuDo::CopyStr(name.clone()) },
+                        MenuItem { label: "Query this table".into(), key: 's', what: MenuDo::Key('s') },
+                        MenuItem { label: "Filter columns…".into(), key: '/', what: MenuDo::Key('/') },
+                        MenuItem { label: "Copy table name".into(), key: 't', what: MenuDo::Key('y') },
+                    ];
+                    self.overlay = Some(Overlay::Menu { x: m.column, y: m.row + 1, items, sel: 0 });
+                    return;
+                }
+                if twice {
+                    crate::util::copy(&name);
+                    self.toast(Tone::Good, format!("Copied column {name}"));
+                }
+                return;
+            }
             Hit::NewTab => return self.act(Action::NewTab),
             Hit::Project => return self.act(Action::Projects),
             Hit::Do(Action::Menu) => return self.open_menu(Some((m.column, m.row + 1))),
@@ -511,12 +558,54 @@ impl App {
         self.overlay = Some(Overlay::Menu { x, y, items, sel: 0 });
     }
 
+    /// Context menu for a tab in the top tab bar.
+    fn open_tab_menu(&mut self, i: usize, at: (u16, u16)) {
+        let mut items = vec![
+            MenuItem { label: "Rename tab…".into(), key: 'r', what: MenuDo::Act(Action::RenameTab) },
+        ];
+        if matches!(self.tabs.get(i).map(|t| &t.kind), Some(TabKind::Query(_))) {
+            items.push(MenuItem { label: "Duplicate tab".into(), key: 'd', what: MenuDo::DuplicateTab(i) });
+        }
+        items.push(MenuItem { label: "Close tab".into(), key: 'c', what: MenuDo::CloseTab(i) });
+        if self.tabs.len() > 1 {
+            items.push(MenuItem { label: "Close other tabs".into(), key: 'o', what: MenuDo::CloseOtherTabs(i) });
+        }
+        self.overlay = Some(Overlay::Menu { x: at.0, y: at.1, items, sel: 0 });
+    }
+
     pub(super) fn menu_do(&mut self, d: MenuDo) {
         match d {
             MenuDo::Act(a) => self.act(a),
             MenuDo::Drop(i) => self.drop_filter(i),
             MenuDo::Key('\n') => self.pane_key(KeyEvent::from(K::Enter)),
             MenuDo::Key(c) => self.pane_key(KeyEvent::from(K::Char(c))),
+            MenuDo::CopyStr(s) => {
+                crate::util::copy(&s);
+                self.toast(Tone::Good, format!("Copied {}", crate::util::one_line(&s, 48)));
+            }
+            MenuDo::DuplicateTab(i) => {
+                if let Some(t) = self.tabs.get(i)
+                    && let TabKind::Query(q) = &t.kind
+                {
+                    let sql = q.ed.text().to_string();
+                    let title = format!("{} copy", t.title);
+                    self.new_query(&sql, Some(title));
+                }
+            }
+            MenuDo::CloseTab(i) => {
+                if i < self.tabs.len() {
+                    self.switch(i);
+                    self.close_tab();
+                }
+            }
+            MenuDo::CloseOtherTabs(keep) => {
+                if keep < self.tabs.len() {
+                    let keep_id = self.tabs[keep].id;
+                    self.tabs.retain(|t| t.id == keep_id);
+                    self.active = 0;
+                    self.queue_save();
+                }
+            }
         }
     }
 }

@@ -259,6 +259,12 @@ pub enum MenuDo {
     Key(char),
     /// Removes a filter of the grid.
     Drop(usize),
+    /// Tab context menu actions.
+    DuplicateTab(usize),
+    CloseTab(usize),
+    CloseOtherTabs(usize),
+    /// Copies arbitrary text to the clipboard.
+    CopyStr(String),
 }
 
 pub const PARAM_TYPES: &[Ty] = &[Ty::String, Ty::Int, Ty::Float, Ty::Bool, Ty::Date, Ty::Datetime, Ty::Timestamp, Ty::Time, Ty::Numeric, Ty::Bytes];
