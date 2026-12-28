@@ -425,6 +425,7 @@ impl App {
             PickKind::Tabs => self.switch(i.id),
             PickKind::Compare => self.compare_with(i.id as u64),
             PickKind::Versus => self.versus_with(i.id),
+            PickKind::VerifyRefactor => self.verify_refactor_with(i.id),
             PickKind::Themes => {
                 self.theme = theme::Theme::named(&i.label);
                 self.change("theme", &i.label, &format!("Theme {}", i.label));
@@ -530,7 +531,21 @@ impl App {
                     && let Some(c) = g.top().src()
                     && let Some(f) = Filter::parse(c, text)
                 {
+                    if matches!(f.op, crate::grid::sheet::Op::Regex | crate::grid::sheet::Op::NotRegex)
+                        && let Err(e) = crate::grid::expr::MiniRegex::compile(&f.val)
+                    {
+                        self.toast(Tone::Bad, format!("Invalid regex: {e}"));
+                        return;
+                    }
                     self.slice(Slice::Filter(vec![f]));
+                }
+            }
+            PromptKind::ComputeCol => {
+                if let Some(g) = self.grid() {
+                    match g.top().add_computed_column(text) {
+                        Ok(name) => self.toast(Tone::Good, format!("Added computed column '{name}'")),
+                        Err(e) => self.toast(Tone::Bad, e.to_string()),
+                    }
                 }
             }
             PromptKind::SearchGrid => {}
@@ -591,6 +606,31 @@ impl App {
                 }
             }
             PromptKind::NewDashboard if !text.trim().is_empty() => self.create_dashboard(text),
+            PromptKind::SchemaDiff if !text.trim().is_empty() => {
+                let parts: Vec<&str> = text.split_whitespace().filter(|s| *s != "vs" && *s != "->").collect();
+                if parts.len() < 2 {
+                    self.toast(Tone::Info, "Enter two table names separated by a space: tableA tableB");
+                    return;
+                }
+                let proj = self.project.clone();
+                let (Ok(ta), Ok(tb)) = (
+                    crate::cli::parse_table_ref(parts[0], Some(&proj)),
+                    crate::cli::parse_table_ref(parts[1], Some(&proj)),
+                ) else {
+                    self.toast(Tone::Bad, "Could not parse table references. Use project.dataset.table");
+                    return;
+                };
+                let bq = self.bq.clone();
+                self.toast(Tone::Info, format!("Comparing schemas of {} and {}…", ta.table, tb.table));
+                self.spawn(|tx| async move {
+                    let res = async {
+                        let (ia, ib) = tokio::try_join!(bq.table(&ta), bq.table(&tb))?;
+                        anyhow::Ok(crate::bq::schema_diff::diff_tables(&ia, &ib))
+                    }
+                    .await;
+                    _ = tx.send(super::super::Msg::SchemaDiffDone(res));
+                });
+            }
             PromptKind::Ask if !text.trim().is_empty() => self.ask(text),
             _ => {}
         }

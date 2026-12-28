@@ -293,7 +293,7 @@ fn versus(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &mut crate::a
 pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme;
     let mut o = app.overlay.take()?;
-    let small = matches!(&o, Overlay::Prompt { kind: PromptKind::Find | PromptKind::Replace | PromptKind::SearchGrid | PromptKind::Filter, .. });
+    let small = matches!(&o, Overlay::Prompt { kind: PromptKind::Find | PromptKind::Replace | PromptKind::SearchGrid | PromptKind::Filter | PromptKind::ComputeCol, .. });
     // Live search and theme preview need the page behind them in full colour.
     let live = small || matches!(&o, Overlay::Settings(d) if d.sel == 0) || matches!(&o, Overlay::Menu { .. }) || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
     if !live {
@@ -571,6 +571,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
         PickKind::Tabs => ("Switch tab", "Press a number to jump"),
         PickKind::Versus => ("Compare this query with", "Matched by dimensions, in BigQuery. Any number of rows"),
+        PickKind::VerifyRefactor => ("Verify refactor against", "Runs both queries in parallel and compares cost, latency & rows"),
         PickKind::Compare => ("Compare with", "Earlier results of this tab, and other tabs"),
         PickKind::Columns | PickKind::Fields | PickKind::Datasets => ("Go to column", ""),
         PickKind::Files => ("Saved SQL files", "Enter: open   Alt+Enter: new tab   Space q S saves the active query"),
@@ -580,7 +581,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     let hist = p.kind == PickKind::History;
     let (w, h) = match p.kind {
         PickKind::History => (area.width.saturating_sub(8).min(170), area.height.saturating_sub(4)),
-        PickKind::Tables | PickKind::Versus => (100, 24),
+        PickKind::Tables | PickKind::Versus | PickKind::VerifyRefactor => (100, 24),
         PickKind::Themes => (34, 11),
         PickKind::Anything => (100, area.height * 7 / 10),
         _ => (76, 22),

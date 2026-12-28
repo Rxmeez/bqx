@@ -86,9 +86,12 @@ pub fn condition(f: &Field, op: &Op, v: &str) -> String {
         None => (text(f), quote(v)),
     };
     let has = || format!("contains_substr({}, {})", text(f), quote(v));
+    let re = || format!("regexp_contains({}, {})", text(f), quote(v));
     match op {
         Op::Contains => has(),
         Op::NotContains => format!("not ifnull({}, false)", has()),
+        Op::Regex => re(),
+        Op::NotRegex => format!("not ifnull({}, false)", re()),
         Op::Null => format!("{p} is null"),
         Op::NotNull => format!("{p} is not null"),
         Op::Eq => format!("{l} = {r}"),

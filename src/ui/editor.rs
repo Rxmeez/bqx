@@ -235,6 +235,17 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let ai_busy = work.is_some();
     let mut right = r.right() - 1;
     let mut lint = lint;
+    let last_thought_ms = (!ai_busy).then(|| app.q().and_then(|q| q.last_thought.as_ref().map(|t| t.0))).flatten();
+    if let Some(ms) = last_thought_ms {
+        let lbl = format!(" ◈ Thought {:.1}s ", ms as f64 / 1000.0);
+        let lw = width(&lbl) as u16;
+        if right > r.x + lw + 36 {
+            let tx = right - lw;
+            put(b, tx, r.y, lw, &lbl, t.s(t.accent2).bg(t.raised));
+            app.pointer.hits.push((Rect { x: tx, y: r.y, width: lw, height: 1 }, Hit::Do(Action::ShowThought)));
+            right = tx.saturating_sub(1);
+        }
+    }
     let scanned = match app.q().map(|q| q.dry.clone()) {
         Some(Dry::Ok(d)) => Some(d.bytes),
         _ => None,

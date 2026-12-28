@@ -251,6 +251,39 @@ impl App {
         }
     }
 
+    /// 1-click cross-filtering: sets or toggles a shared `@filter` when clicking a
+    /// matching category bar or table cell inside a dashboard widget.
+    pub(crate) fn dash_cross_filter(&mut self, wi: usize, filter_name: &str, value: &str) {
+        let tab = self.tab().id;
+        let cleared;
+        let fname;
+        {
+            let Some(d) = self.active_dash() else { return };
+            d.sel = wi.min(d.def.widgets.len().saturating_sub(1));
+            let Some(f) = d.def.filters.iter_mut().find(|f| f.name.eq_ignore_ascii_case(filter_name)) else {
+                return;
+            };
+            fname = f.name.clone();
+            if f.value == value {
+                f.value.clear();
+                cleared = true;
+            } else {
+                f.value = value.to_string();
+                cleared = false;
+            }
+            for w in &mut d.widgets {
+                w.stale = true;
+            }
+        }
+        self.save_active_dash();
+        self.dash_dry_all(tab);
+        if cleared {
+            self.toast(Tone::Info, format!("Cleared @{fname} filter · press r or click Refresh"));
+        } else {
+            self.toast(Tone::Good, format!("Cross-filtered @{fname} = {value} · press r or click Refresh"));
+        }
+    }
+
     /// Runs free parallel dry runs for every widget on dashboard `tab` so the
     /// header always displays the exact combined cost before Refresh.
     pub(crate) fn dash_dry_all(&mut self, tab: u64) {

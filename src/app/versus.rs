@@ -183,4 +183,129 @@ impl App {
             self.focus = Focus::Results;
         }
     }
+
+    // ---- Verify Refactor (`Space v`): parallel Before vs After run + cost/time/row diff ----
+
+    /// Lists other open query tabs, prior runs on this tab, and history to verify a refactor against.
+    pub(super) fn verify_refactor(&mut self) {
+        self.versus();
+        if let Some(Overlay::Picker(p)) = &mut self.overlay
+            && p.kind == PickKind::Versus
+        {
+            p.kind = PickKind::VerifyRefactor;
+            for item in &mut p.items {
+                item.kind = PickKind::VerifyRefactor;
+            }
+        }
+    }
+
+    /// Runs a free parallel dry-run on Before and After, asks for confirmation if combined cost
+    /// exceeds `confirm_above_usd`, and otherwise launches the parallel execution immediately.
+    pub(super) fn verify_refactor_with(&mut self, i: usize) {
+        let list = std::mem::take(&mut self.versus_with);
+        let Some(a) = list.into_iter().nth(i) else { return };
+        let title = self.tab().title.clone();
+        let Some(q) = self.q() else { return };
+        let name = if a.name == "Before" { "After".into() } else { title };
+        let b = Operand { name, sql: clean(q.statement_text()).into() };
+        self.pending_refactor = Some((a, b));
+        let usd = self.cfg.usd_per_tib;
+        let limit = self.cfg.confirm_above_usd;
+        // If current dry-run already exceeds limit, ask confirmation upfront; otherwise run!
+        let cur_bytes = self.q().and_then(|q| match &q.dry {
+            Dry::Ok(d) => Some(d.bytes),
+            _ => None,
+        });
+        if let Some(nb) = cur_bytes
+            && util::cost(nb * 2, usd) > limit
+        {
+            self.overlay = Some(Overlay::Confirm {
+                title: "Verify refactor in parallel?".into(),
+                body: vec![
+                    "Runs both queries in parallel with BigQuery query cache disabled to measure exact cost, latency, and row-level equivalence.".into(),
+                    format!("Estimated new query scan: {} (~{}).", util::bytes(nb), util::usd(util::cost(nb, usd))),
+                ],
+                yes: super::Action::ForceVerifyRefactor,
+            });
+            return;
+        }
+        self.launch_verify_refactor();
+    }
+
+    pub(super) fn launch_verify_refactor(&mut self) {
+        let Some((a, b)) = self.pending_refactor.take() else { return };
+        let tab = self.tab().id;
+        let project = self.bill_to();
+        let bq = self.bq.clone();
+        let mut opts = self.opts(vec![]);
+        opts.no_cache = true;
+        self.toast(Tone::Info, format!("Running '{}' and '{}' in parallel to verify refactor…", a.name, b.name));
+        self.spawn(|tx| async move {
+            let run_one = |sql: String| {
+                let (bq, project, opts) = (bq.clone(), project.clone(), opts.clone());
+                async move {
+                    let t0 = std::time::Instant::now();
+                    let s = bq.start(&project, &sql, &opts, 5_000).await?;
+                    let first = match s.first {
+                        Some(p) => p,
+                        None => bq.wait(&s.job, 5_000).await?,
+                    };
+                    let ms = t0.elapsed().as_millis() as i64;
+                    let billed = bq
+                        .job(&s.job)
+                        .await
+                        .ok()
+                        .map(|j| j.billed.max(0) as u64)
+                        .unwrap_or(0);
+                    anyhow::Ok((first.frame, first.total, billed, ms))
+                }
+            };
+            let res = async {
+                let (ra, rb) = tokio::try_join!(run_one(a.sql.clone()), run_one(b.sql.clone()))?;
+                let old_side = crate::grid::diff::Side { name: a.name.clone(), frame: std::sync::Arc::new(ra.0), total: ra.1 };
+                let new_side = crate::grid::diff::Side { name: b.name.clone(), frame: std::sync::Arc::new(rb.0), total: rb.1 };
+                let mut sheet = crate::grid::diff::compare(&old_side, &new_side, &[])
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                if let Some(d) = &mut sheet.diff {
+                    d.refactor = Some(crate::grid::diff::RefactorDelta {
+                        old_bytes: ra.2,
+                        new_bytes: rb.2,
+                        old_ms: ra.3,
+                        new_ms: rb.3,
+                    });
+                }
+                anyhow::Ok(Box::new(sheet))
+            }
+            .await;
+            _ = tx.send(Msg::VerifyRefactorDone { tab, res });
+        });
+    }
+
+    pub(super) fn on_verify_refactor_done(&mut self, tab: u64, res: Result<Box<crate::grid::sheet::Sheet>>) {
+        match res {
+            Ok(sheet) => {
+                let summary = sheet.diff.as_ref().map(|d| {
+                    let delta = d.refactor.map(|r| r.summary(self.cfg.usd_per_tib)).unwrap_or_default();
+                    let diffs = d.added + d.removed + d.changed;
+                    if diffs == 0 {
+                        format!("✓ Refactor verified identical! {delta}")
+                    } else {
+                        format!("Refactor diff: +{} −{} ~{} · {delta}", d.added, d.removed, d.changed)
+                    }
+                });
+                let gen_id = self.id();
+                if let Some(q) = self.q_by(tab) {
+                    let total = sheet.frame.len as u64;
+                    q.state = RunState::Done;
+                    q.grid = Some(Grid::new(*sheet, None, total, gen_id));
+                }
+                self.focus = Focus::Results;
+                if let Some(msg) = summary {
+                    let tone = if msg.starts_with('✓') { Tone::Good } else { Tone::Warn };
+                    self.toast(tone, msg);
+                }
+            }
+            Err(e) => self.toast(Tone::Bad, format!("Verify refactor failed: {e}")),
+        }
+    }
 }

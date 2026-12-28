@@ -130,6 +130,10 @@ pub enum Msg {
     AiDashText { id: u64, idx: usize, text: String },
     /// Final generated AI Mini-Dashboard definition + dry-run estimates.
     AiDashDone { id: u64, res: Result<(crate::dashboard::DashboardDef, Vec<Option<DryRun>>)> },
+    /// Completed parallel VerifyRefactor run (Before vs After cost, latency & row diff).
+    VerifyRefactorDone { tab: u64, res: Result<Box<crate::grid::sheet::Sheet>> },
+    /// Completed $0 table schema diff between two BigQuery tables.
+    SchemaDiffDone(Result<crate::bq::schema_diff::SchemaDiff>),
     /// Upstream/downstream table lineage loaded for a `TabKind::Table` tab.
     TableLineage(TableRef, Result<crate::bq::client::TableLineage>),
 }
@@ -189,6 +193,8 @@ pub struct App {
     pub hist_all: bool,
     /// Queries offered to compare with, by position in the open picker.
     pub versus_with: Vec<versus::Operand>,
+    /// Pending `(before, after)` pair awaiting cost confirmation for `VerifyRefactor`.
+    pub pending_refactor: Option<(versus::Operand, versus::Operand)>,
     requested: HashSet<TableRef>,
     /// Text version and cursor of a completion that lacked data.
     waiting: Option<(u64, usize)>,
@@ -268,6 +274,7 @@ impl App {
             spend_today: 0,
             hist_all: false,
             versus_with: vec![],
+            pending_refactor: None,
             requested: HashSet::new(),
             waiting: None,
             learned: HashSet::new(),
@@ -1119,6 +1126,14 @@ impl App {
             Msg::AiDashThink { id, text } => self.on_ai_dash_think(id, text),
             Msg::AiDashText { id, idx, text } => self.on_ai_dash_text(id, idx, text),
             Msg::AiDashDone { id, res } => self.on_ai_dash_done(id, res),
+            Msg::VerifyRefactorDone { tab, res } => self.on_verify_refactor_done(tab, res),
+            Msg::SchemaDiffDone(res) => match res {
+                Ok(diff) => {
+                    let title = format!("Schema Diff · {} → {}", diff.table_a, diff.table_b);
+                    self.overlay = Some(Overlay::Cell { title, text: diff.format_text(), sql: false, top: 0 });
+                }
+                Err(e) => self.toast(Tone::Bad, format!("Schema diff failed: {e}")),
+            },
             Msg::TableLineage(r, res) => {
                 let res = res.map_err(|e| e.to_string());
                 for tab in &mut self.tabs {
@@ -1185,6 +1200,10 @@ impl App {
             Msg::AiDone { id, res, sql, bad, note } => {
                 let Some(w) = self.ai.work.take_if(|w| w.id == id) else { return };
                 let tab = w.tab;
+                let thought_rec = (!w.full_thinking.trim().is_empty()).then(|| {
+                    let ms = w.thought_ms.unwrap_or_else(|| w.think_since.map_or(0, |t0| t0.elapsed().as_millis() as u64));
+                    (ms, self.ai.client.provider().badge().to_string(), w.full_thinking)
+                });
                 match res {
                     Ok(s) if sql => {
                         if let Some(q) = self.q_by(tab) {
@@ -1193,6 +1212,9 @@ impl App {
                             q.ed.replace(r.0..r.1, &s);
                             q.popup = None;
                             q.ghost = None;
+                            if thought_rec.is_some() {
+                                q.last_thought = thought_rec;
+                            }
                         }
                         self.after_input();
                         if bad {

@@ -532,6 +532,13 @@ impl App {
                 self.open_params_overlay(Some(&name));
                 return;
             }
+            Hit::DashCrossFilter(wi, col, val) => {
+                self.focus = Focus::Results;
+                if !right {
+                    self.dash_cross_filter(wi, &col, &val);
+                }
+                return;
+            }
             Hit::DashWidget(i) => {
                 self.focus = Focus::Results;
                 if let Some(d) = self.active_dash() {

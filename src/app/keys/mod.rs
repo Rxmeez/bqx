@@ -68,6 +68,13 @@ impl App {
                     st.prompt.paste(s);
                 }
                 super::ai_dash::AiDashPhase::Revising => st.revise.paste(s),
+                super::ai_dash::AiDashPhase::EditingWidget => {
+                    if st.edit_field == 0 {
+                        st.edit_title.paste(s);
+                    } else {
+                        st.edit_goal.paste(s);
+                    }
+                }
                 _ => {}
             },
             Some(Overlay::AiSetup(st)) => {

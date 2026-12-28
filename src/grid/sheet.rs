@@ -18,6 +18,8 @@ pub enum Op {
     Null,
     NotNull,
     NotContains,
+    Regex,
+    NotRegex,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,18 +30,31 @@ pub struct Filter {
 }
 
 impl Filter {
-    /// Parses `>10`, `!=x`, `=x`, `!text`, `null`, `!null` or plain text.
+    /// Parses `>10`, `!=x`, `=x`, `~regex`, `!~regex`, `!text`, `null`, `!null` or plain text.
     pub fn parse(col: usize, s: &str) -> Option<Self> {
         let s = s.trim();
         let (op, val) = match s {
             "" => return None,
             "null" => (Op::Null, ""),
             "!null" => (Op::NotNull, ""),
-            _ => [("!=", Op::Ne), (">=", Op::Ge), ("<=", Op::Le), (">", Op::Gt), ("<", Op::Lt), ("=", Op::Eq), ("!", Op::NotContains)]
+            _ => [
+                ("!~", Op::NotRegex),
+                ("~", Op::Regex),
+                ("!=", Op::Ne),
+                (">=", Op::Ge),
+                ("<=", Op::Le),
+                (">", Op::Gt),
+                ("<", Op::Lt),
+                ("=", Op::Eq),
+                ("!", Op::NotContains),
+            ]
                 .into_iter()
                 .find_map(|(p, op)| s.strip_prefix(p).map(|r| (op, r.trim())))
                 .unwrap_or((Op::Contains, s)),
         };
+        if matches!(op, Op::Regex | Op::NotRegex) && val.is_empty() {
+            return None;
+        }
         Some(Self { col, op, val: val.into() })
     }
 
@@ -48,6 +63,8 @@ impl Filter {
         match self.op {
             Op::Contains => format!("{n} ~ {}", self.val),
             Op::NotContains => format!("{n} !~ {}", self.val),
+            Op::Regex => format!("{n} =~ /{}/", self.val),
+            Op::NotRegex => format!("{n} !~= /{}/", self.val),
             Op::Null => format!("{n} is null"),
             Op::NotNull => format!("{n} not null"),
             Op::Eq => format!("{n} = {}", self.val),
@@ -75,6 +92,9 @@ impl Filter {
         let clean_num = numeric.then(|| self.val.replace(',', ""));
         let num_i64 = clean_num.as_deref().and_then(|s| s.parse::<i64>().ok());
         let num_f64 = clean_num.as_deref().and_then(|s| s.parse::<f64>().ok());
+        let regex = matches!(self.op, Op::Regex | Op::NotRegex)
+            .then(|| super::expr::MiniRegex::compile(&self.val).ok())
+            .flatten();
         CompiledFilter {
             col,
             op: self.op.clone(),
@@ -82,6 +102,7 @@ impl Filter {
             lower: self.val.to_lowercase(),
             num_i64,
             num_f64,
+            regex,
         }
     }
 }
@@ -93,6 +114,7 @@ struct CompiledFilter<'a> {
     lower: String,
     num_i64: Option<i64>,
     num_f64: Option<f64>,
+    regex: Option<super::expr::MiniRegex>,
 }
 
 impl CompiledFilter<'_> {
@@ -132,10 +154,28 @@ impl CompiledFilter<'_> {
     }
 
     #[inline]
+    fn has_re(&self, r: usize, buf: &mut String) -> bool {
+        let Some(re) = &self.regex else { return false };
+        match self.col.str(r) {
+            Some(s) => re.is_match(s),
+            None => {
+                if self.col.is_null(r) {
+                    return false;
+                }
+                buf.clear();
+                self.col.write(r, buf);
+                re.is_match(buf)
+            }
+        }
+    }
+
+    #[inline]
     fn matches(&self, r: usize, buf: &mut String) -> bool {
         match self.op {
             Op::Contains => self.has(r, buf),
             Op::NotContains => !self.has(r, buf),
+            Op::Regex => self.has_re(r, buf),
+            Op::NotRegex => !self.has_re(r, buf),
             Op::Null => self.col.is_null(r),
             Op::NotNull => !self.col.is_null(r),
             Op::Eq => self.ord(r, buf).is_some_and(|o| o.is_eq()),
@@ -707,6 +747,25 @@ impl Sheet {
 
     pub fn visible_src(&self) -> Vec<usize> {
         self.visible().iter().map(|&i| self.cols[i].src).collect()
+    }
+
+    /// Evaluates a computed formula (`margin = rev - cost`) directly on the
+    /// sheet's frame and appends it as a new column right after the cursor.
+    pub fn add_computed_column(&mut self, spec: &str) -> anyhow::Result<String> {
+        let (field, col) = super::expr::eval_column(&self.frame, spec)?;
+        let name = field.name.clone();
+        let frame = Arc::make_mut(&mut self.frame);
+        let src = frame.cols.len();
+        frame.fields.push(field);
+        frame.cols.push(col);
+        let w = self.natural(src, 200).min(MAX_W);
+        let vis = self.visible();
+        let insert_at = vis.get(self.col).map_or(self.cols.len(), |&i| i + 1);
+        let pinned = vis.get(self.col).is_some_and(|&i| self.cols[i].pinned);
+        self.cols.insert(insert_at, ColView { src, width: w, hidden: false, pinned, base: w });
+        self.goto_src(src);
+        self.version += 1;
+        Ok(name)
     }
 
     /// Replaces a STRUCT column with one column per field.

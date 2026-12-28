@@ -63,6 +63,48 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     app.pointer.hits.extend(hits);
 }
 
+/// Signed log10 mapping: handles 0 and negative values cleanly while
+/// compressing heavy-tailed orders-of-magnitude metrics.
+#[inline]
+fn log_map(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v.signum() * (1.0 + v.abs()).log10() }
+}
+
+/// Decade ticks (`0, 10, 100, 1k, ...`) spanning `lo..hi` for log-scale axes.
+fn log_ticks(lo: f64, hi: f64, max_n: usize) -> Vec<f64> {
+    let mut out = vec![];
+    if lo < 0.0 {
+        let max_neg = (-lo).log10().ceil() as i32;
+        for p in (0..=max_neg).rev() {
+            out.push(-10f64.powi(p));
+        }
+    }
+    if lo <= 0.0 {
+        out.push(0.0);
+    }
+    if hi > 0.0 {
+        let start = if lo > 1.0 { lo.log10().floor() as i32 } else { 0 };
+        let end = hi.log10().ceil() as i32;
+        for p in start..=end {
+            let v = 10f64.powi(p);
+            if v >= lo * 0.999 || out.is_empty() {
+                out.push(v);
+            }
+        }
+    }
+    if out.len() < 2 {
+        out = vec![lo, hi.max(lo + 1.0)];
+    }
+    while out.len() > max_n.max(2) + 1 {
+        let last = *out.last().unwrap();
+        out = out.into_iter().step_by(2).collect();
+        if out.last().copied() != Some(last) {
+            out.push(last);
+        }
+    }
+    out
+}
+
 /// Renders a chart sheet into `r`. When `compact` is true (dashboard cards and
 /// Widget Studio preview), the bottom shortcut footer is omitted to give the
 /// plot maximum space, and very tiny cards fall back to a one-line reading.
@@ -89,7 +131,7 @@ pub fn draw_sheet(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, hover: Opti
     let pad = if compact { 1 } else { 2 };
     let body = Rect { x: r.x + pad, y: r.y + 1, width: r.width.saturating_sub(pad + 1), height: r.height - 1 - foot };
     let at = if c.times.is_empty() {
-        across(b, body, t, s, n, &color, hover, hits)
+        across(b, body, t, s, c.log_scale, n, &color, hover, hits)
     } else {
         over_time(b, body, t, s, &mut c, n, &color, hover, hits)
     };
@@ -122,6 +164,9 @@ fn reading(b: &mut Buffer, r: Rect, t: &Theme, s: &Sheet, c: &Chart, n: usize, c
         None => util::one_line(&s.frame.text(0, s.rows.get(at).map_or(0, |r| *r as usize)), 40),
     };
     let mut x = put(b, r.x + 2, r.y, right - r.x - 2, &name, t.bold(t.text)) + 2;
+    if c.log_scale && x + 6 < right {
+        x = put(b, x, r.y, right.saturating_sub(x), " log ", t.bold(t.bg).bg(t.accent2)) + 2;
+    }
     if n == 1 {
         let v = value(s, 0, at);
         x = put(b, x, r.y, right.saturating_sub(x), &v.map_or("nothing".into(), |v| write(s, v)), t.bold(t.accent)) + 2;
@@ -169,6 +214,7 @@ fn controls(b: &mut Buffer, r: Rect, t: &Theme, c: &Chart, focused: bool, hits: 
         v.push(('>', format!("coarser than {}s", c.grain.name())));
         v.push(('t', if c.bars { "as a line" } else { "as bars" }.into()));
     }
+    v.push(('L', if c.log_scale { "linear".into() } else { "log".into() }));
     v.push(('v', "numbers".into()));
     // Right-aligned quick action pills: Back to Grid, Pin to Dashboard, Export.
     let mut right = r.right().saturating_sub(1);
@@ -263,13 +309,20 @@ fn over_time(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &mut Chart, n
     let (lo, hi) = if zero { (lo.min(0.0), hi.max(0.0)) } else { (lo, hi) };
     let hi = if hi > lo { hi } else { lo + 1.0 };
     let h = r.height - 1;
-    let marks = ticks(lo, hi, (h / 3).clamp(1, 6) as usize);
+    let marks = if c.log_scale {
+        log_ticks(lo, hi, (h / 3).clamp(2, 6) as usize)
+    } else {
+        ticks(lo, hi, (h / 3).clamp(1, 6) as usize)
+    };
     let (lo, hi) = (marks[0], marks[marks.len() - 1]);
+    let map_y = |v: f64| if c.log_scale { log_map(v) } else { v };
+    let (mlo, mhi) = (map_y(lo), map_y(hi));
+    let mspan = (mhi - mlo).max(1e-9);
     let names: Vec<String> = marks.iter().map(|m| s.frame.fields[1].unit.write(*m).unwrap_or_else(|| short(*m))).collect();
     let gutter = names.iter().map(|n| width(n)).max().unwrap_or(0) as u16 + 1;
     let plot = Rect { x: r.x + gutter, y: r.y, width: r.width - gutter, height: h };
     let (w, dots) = (plot.width as usize, h as usize * 4);
-    let level = |v: f64| ((1.0 - (v - lo) / (hi - lo)) * (dots - 1) as f64).round() as usize;
+    let level = |v: f64| (((1.0 - (map_y(v) - mlo) / mspan) * (dots - 1) as f64).round() as usize).min(dots - 1);
     for (m, name) in marks.iter().zip(&names) {
         let y = plot.y + (level(*m) / 4) as u16;
         put_right(b, r.x, plot.x - 1, y, name, t.s(t.dim));
@@ -298,7 +351,7 @@ fn over_time(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &mut Chart, n
 
     if c.bars {
         let unit = h as f64 * 8.0;
-        let y8 = |v: f64| ((v - lo) / (hi - lo) * unit).round() as i64;
+        let y8 = |v: f64| ((map_y(v) - mlo) / mspan * unit).round() as i64;
         for p in 0..len {
             let mut from = 0.0;
             let parts: Vec<(i64, i64, Color)> = (0..n).filter_map(|i| {
@@ -408,7 +461,7 @@ fn line(a: (i64, i64), z: (i64, i64), mut f: impl FnMut(i64, i64)) {
 
 /// Categories, one below the other.
 #[allow(clippy::too_many_arguments)]
-fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, n: usize, color: &dyn Fn(usize) -> Color, hover: Option<(u16, u16)>, hits: &mut Vec<(Rect, Hit)>) -> usize {
+fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, log_scale: bool, n: usize, color: &dyn Fn(usize) -> Color, hover: Option<(u16, u16)>, hits: &mut Vec<(Rect, Hit)>) -> usize {
     let len = s.rows.len();
     let step = if len * 2 <= r.height as usize { 2 } else { 1 };
     // Air below the reading, when there is enough of it.
@@ -427,7 +480,9 @@ fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, n: usize, color: &d
     let vw = values.iter().map(|v| width(v)).max().unwrap_or(0) as u16;
     let room = r.width.saturating_sub(nw + vw + 3).max(1);
     let left = r.x + nw + 1;
-    let x8 = |v: f64| if hi > lo { ((v - lo) / (hi - lo) * f64::from(room) * 8.0).round() as i64 } else { 0 };
+    let map_x = |v: f64| if log_scale { log_map(v) } else { v };
+    let (mlo, mhi) = (map_x(lo), map_x(hi));
+    let x8 = |v: f64| if mhi > mlo { ((map_x(v) - mlo) / (mhi - mlo) * f64::from(room) * 8.0).round() as i64 } else { 0 };
     let at = hover.filter(|&(x, y)| r.contains((x, y).into())).map(|(_, y)| s.top + (y - r.y) as usize / step).filter(|p| *p < shown.end).unwrap_or(s.row);
     for (k, p) in shown.enumerate() {
         let y = r.y + (k * step) as u16;

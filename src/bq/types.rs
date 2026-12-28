@@ -277,9 +277,20 @@ pub struct Stage {
     pub read: i64,
     pub written: i64,
     pub spilled: i64,
+    pub shuffle_bytes: i64,
+    pub compute_ms_avg: i64,
+    pub compute_ms_max: i64,
     pub done: i64,
     pub total: i64,
     pub steps: Vec<String>,
+}
+
+/// Automated performance bottleneck diagnosed from a BigQuery query plan stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanIssue {
+    pub stage: String,
+    pub severity: &'static str,
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -354,11 +365,74 @@ impl Job {
     pub fn running(&self) -> bool {
         self.state != "DONE"
     }
+
+    /// Diagnoses common BigQuery execution bottlenecks (skew, shuffle spill,
+    /// row explosion, heavy shuffle) from the job's `queryPlan` stages.
+    pub fn diagnose(&self) -> Vec<PlanIssue> {
+        let mut issues = vec![];
+        for s in &self.stages {
+            if s.spilled > 0 {
+                issues.push(PlanIssue {
+                    stage: s.name.clone(),
+                    severity: "spill",
+                    summary: format!(
+                        "{}: spilled {} to disk — filter earlier or project fewer columns before JOIN/GROUP BY",
+                        s.name,
+                        crate::util::bytes(s.spilled as u64)
+                    ),
+                });
+            }
+            if s.compute_ms_max >= 1_000 && s.compute_ms_avg > 0 && s.compute_ms_max >= s.compute_ms_avg * 5 {
+                let ratio = s.compute_ms_max as f64 / s.compute_ms_avg as f64;
+                issues.push(PlanIssue {
+                    stage: s.name.clone(),
+                    severity: "skew",
+                    summary: format!(
+                        "{}: compute skew ({ratio:.1}x max/avg: {} vs {}) — likely hot JOIN or GROUP BY key",
+                        s.name,
+                        crate::util::duration(s.compute_ms_max),
+                        crate::util::duration(s.compute_ms_avg)
+                    ),
+                });
+            }
+            if s.read > 0 && s.written > s.read.saturating_mul(10) && s.written > 100_000 {
+                issues.push(PlanIssue {
+                    stage: s.name.clone(),
+                    severity: "explosion",
+                    summary: format!(
+                        "{}: row explosion ({} → {} rows) — check for CROSS JOIN or many-to-many JOIN",
+                        s.name,
+                        crate::util::short_count(s.read as u64),
+                        crate::util::short_count(s.written as u64)
+                    ),
+                });
+            }
+            if s.shuffle_bytes >= (512 << 20) && s.spilled == 0 {
+                issues.push(PlanIssue {
+                    stage: s.name.clone(),
+                    severity: "shuffle",
+                    summary: format!(
+                        "{}: shuffled {} across slots — prune unused columns before joining",
+                        s.name,
+                        crate::util::bytes(s.shuffle_bytes as u64)
+                    ),
+                });
+            }
+        }
+        issues
+    }
 }
 
 impl Stage {
     pub fn complete(&self) -> bool {
         self.status == "COMPLETE"
+    }
+
+    pub fn has_issue(&self) -> bool {
+        self.spilled > 0
+            || (self.compute_ms_max >= 1_000 && self.compute_ms_avg > 0 && self.compute_ms_max >= self.compute_ms_avg * 5)
+            || (self.read > 0 && self.written > self.read.saturating_mul(10) && self.written > 100_000)
+            || self.shuffle_bytes >= (512 << 20)
     }
 
     fn from_api(v: &Value) -> Self {
@@ -379,6 +453,9 @@ impl Stage {
             read: num(&v["recordsRead"]),
             written: num(&v["recordsWritten"]),
             spilled: num(&v["shuffleOutputBytesSpilled"]),
+            shuffle_bytes: num(&v["shuffleOutputBytes"]),
+            compute_ms_avg: num(&v["computeMsAvg"]),
+            compute_ms_max: num(&v["computeMsMax"]),
             done: num(&v["completedParallelInputs"]),
             total: num(&v["parallelInputs"]),
             steps,

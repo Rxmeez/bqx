@@ -107,6 +107,16 @@ pub enum Action {
     ToggleMouse,
     /// Copy the active dashboard's KPIs, charts, and tables as Markdown.
     DashCopyMarkdown,
+    /// Ask AI to optimize slow/skewed/spilled stages from the query execution plan.
+    OptimizePlan,
+    /// Open the full AI thinking/reasoning trace in a scrollable drawer.
+    ShowThought,
+    /// Run current query alongside another tab/query in parallel and diff rows, cost & latency.
+    VerifyRefactor,
+    /// Confirmed launch of VerifyRefactor when combined cost exceeds threshold.
+    ForceVerifyRefactor,
+    /// Diff two BigQuery table schemas & nested STRUCT fields ($0 metadata).
+    SchemaDiff,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -141,6 +151,7 @@ pub const SPECS: &[Spec] = &[
     s(A::Ask, "Ask local AI to write a query", "Ctrl+L", "aa", "Query"),
     s(A::Fix, "Fix query error with local AI", "", "af", "Query"),
     s(A::Explain, "Explain query with local AI", "", "ae", "Query"),
+    s(A::ShowThought, "Inspect AI thinking trace", "", "at", "Query"),
     s(A::AiDashboard, "AI: Create mini-dashboard (blueprint preview)", "", "ad", "Navigate"),
     s(A::AiProvider, "AI: Switch provider (Claude, Codex, Ollama…)", "", "ap", "App"),
     s(A::Format, "Format SQL", "Alt+F / F8", "qf", "Query"),
@@ -192,9 +203,12 @@ pub const SPECS: &[Spec] = &[
     s(A::Compare, "Compare with the last result; again to switch sides", "C", "dv", "Results"),
     s(A::CompareWith, "Compare with another result…", "", "dV", "Results"),
     s(A::Versus, "Compare with another query in BigQuery, by dimensions", "", "dj", "Results"),
+    s(A::VerifyRefactor, "Verify refactor: run two queries & diff cost/time/rows", "", "v", "Query"),
+    s(A::SchemaDiff, "Schema diff: compare two tables & nested STRUCTs ($0)", "", "td", "Navigate"),
     s(A::Profile, "Column profile panel", "i", "dp", "Results"),
     s(A::GotoColumn, "Go to column", "c", "dc", "Results"),
     s(A::Plan, "Query plan and job details", "p", "di", "Results"),
+    s(A::OptimizePlan, "Optimize slow query plan stage with AI", "O", "ao", "Query"),
     s(A::CopyTsv, "Copy rows as TSV (for Sheets)", "Y", "yt", "Results"),
     s(A::CopyMarkdown, "Copy rows as Markdown", "", "ym", "Results"),
     s(A::CopyJson, "Copy rows as JSON", "", "yj", "Results"),
@@ -232,6 +246,8 @@ impl Action {
             A::Chart => "graph plot line bar trend visualise visualize histogram timeline",
             A::Cheaper => "cost price save money bytes scan reduce lower optimise optimize partition",
             A::Versus => "diff difference join changes added removed fingerprint key two queries a b versus",
+            A::VerifyRefactor => "verify refactor benchmark compare two queries tabs cost latency speed diff equivalence",
+            A::SchemaDiff => "schema diff ddl compare two tables columns struct partition cluster staging prod",
             A::CompareWith => "diff difference changes before after previous run tab",
             A::Profile => "histogram distribution stats",
             A::CopyTsv => "excel spreadsheet clipboard",
@@ -246,6 +262,8 @@ impl Action {
             A::Zoom => "fullscreen maximise maximize",
             A::Filters => "clear remove last filter where drop",
             A::Plan => "execution stages slots explain",
+            A::OptimizePlan => "optimize slow stage skew spill shuffle plan ai performance speed",
+            A::ShowThought => "ai thinking reasoning thought trace inspect drawer expand",
             A::Config => "config configuration options preferences toml limit model price url location",
             A::Theme => "colour color dark light",
             A::Refresh => "reload",
@@ -281,6 +299,7 @@ pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Grid", "y", "Copy cell", "yank clipboard"),
     ("Grid", "W", "Save results to a BigQuery table", "materialize destination write"),
     ("Grid", "J", "Browse child statements of a script", "script child jobs"),
+    ("Grid", "+", "Add computed column (formula)", "compute formula derive calc expr"),
     ("Chart", "m", "Next measure in the chart", "column number"),
     ("Chart", "a", "Sum, average, lowest or highest", "aggregate mean min max"),
     ("Chart", "x", "Next column along the axis", "dimension category date"),
@@ -291,6 +310,7 @@ pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Chart", "v", "Show the numbers of the chart", "table data"),
     ("Chart", "y", "Copy the value of this point", "yank clipboard"),
     ("Chart", "Enter", "Show the rows behind this point", "drill"),
+    ("Chart", "L", "Toggle log scale on value axis", "logarithmic log10 scale"),
     ("Explorer", "/", "Filter projects, datasets and tables", "search find explorer"),
     ("Explorer", "s", "Query this table", "select"),
     ("Explorer", "p", "Preview rows for free", "sample head"),

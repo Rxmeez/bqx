@@ -134,6 +134,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
     let sel = d.sel;
 
     let total_w = d.def.widgets.len();
+    let filter_names: Vec<String> = d.def.filters.iter().map(|f| f.name.clone()).collect();
     for (wi, vr) in items {
         let top = vr.y as usize;
         let bot = top + vr.height as usize;
@@ -151,7 +152,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
         let focused = wi == sel;
         let hovered_card = hover.is_some_and(|(hx, hy)| cr.contains((hx, hy).into()));
         hits.push((cr, Hit::DashWidget(wi)));
-        draw_card(b, cr, &t, wi, total_w, &d.def.widgets[wi], &mut d.widgets[wi], focused, hovered_card, hover, &mut hits);
+        draw_card(b, cr, &t, wi, total_w, &filter_names, &d.def.widgets[wi], &mut d.widgets[wi], focused, hovered_card, hover, &mut hits);
     }
     scrollbar(b, body, &t, d.scroll, d.content_h);
     app.pointer.hits.extend(hits);
@@ -287,6 +288,7 @@ fn draw_card(
     t: &Theme,
     wi: usize,
     total_w: usize,
+    filter_names: &[String],
     def: &WidgetDef,
     run: &mut WidgetRun,
     focused: bool,
@@ -371,12 +373,28 @@ fn draw_card(
         WidgetKind::Tile => draw_tile_body(b, body, t, frame),
         WidgetKind::Chart => {
             if let Some(cs) = &mut run.chart_sheet {
+                let before = hits.len();
                 chart::draw_sheet(b, body, t, cs, hover, focused, true, hits);
+                // Rebind clicked category bars whose X column matches a dashboard `@filter`
+                // into 1-click cross-filter hit targets.
+                if let Some(ch) = &cs.chart
+                    && ch.times.is_empty()
+                    && let Some(fname) = filter_names.iter().find(|n| n.eq_ignore_ascii_case(&ch.names.0))
+                {
+                    for (_, hit) in &mut hits[before..] {
+                        if let Hit::Point(p) = *hit
+                            && let Some(&row_idx) = cs.rows.get(p)
+                            && !cs.frame.cols[0].is_null(row_idx as usize)
+                        {
+                            *hit = Hit::DashCrossFilter(wi, fname.clone(), cs.frame.text(0, row_idx as usize));
+                        }
+                    }
+                }
             } else {
-                draw_table_body(b, body, t, frame);
+                draw_table_body_interactive(b, body, t, frame, Some((wi, filter_names, hover, hits)));
             }
         }
-        WidgetKind::Table => draw_table_body(b, body, t, frame),
+        WidgetKind::Table => draw_table_body_interactive(b, body, t, frame, Some((wi, filter_names, hover, hits))),
     }
 }
 
@@ -415,6 +433,12 @@ pub fn draw_tile_body(b: &mut Buffer, r: Rect, t: &Theme, frame: &crate::grid::f
 }
 
 pub fn draw_table_body(b: &mut Buffer, r: Rect, t: &Theme, frame: &crate::grid::frame::Frame) {
+    draw_table_body_interactive(b, r, t, frame, None);
+}
+
+type CrossCtx<'a> = (usize, &'a [String], Option<(u16, u16)>, &'a mut Vec<(Rect, Hit)>);
+
+fn draw_table_body_interactive(b: &mut Buffer, r: Rect, t: &Theme, frame: &crate::grid::frame::Frame, mut cross: Option<CrossCtx<'_>>) {
     if frame.cols.is_empty() || r.height < 2 {
         return;
     }
@@ -431,13 +455,22 @@ pub fn draw_table_body(b: &mut Buffer, r: Rect, t: &Theme, frame: &crate::grid::
         for c in 0..max_cols {
             let cx = r.x + 1 + c as u16 * cw;
             let null = frame.cols[c].is_null(row);
-            let st = if null { t.s(t.faint) } else if frame.fields[c].ty.numeric() { t.s(t.num) } else { t.s(t.text) };
+            let mut st = if null { t.s(t.faint) } else if frame.fields[c].ty.numeric() { t.s(t.num) } else { t.s(t.text) };
             let max_w = cw.saturating_sub(1);
             if null {
                 put(b, cx, y, max_w, "null", st);
             } else {
                 buf.clear();
                 frame.cols[c].write(row, &mut buf);
+                if let Some((wi, fnames, hover, hits)) = cross.as_mut()
+                    && let Some(fname) = fnames.iter().find(|n| n.eq_ignore_ascii_case(&frame.fields[c].name))
+                {
+                    let cell_r = Rect { x: cx, y, width: max_w, height: 1 };
+                    if hover.is_some_and(|(hx, hy)| cell_r.contains((hx, hy).into())) {
+                        st = t.bold(t.accent2).add_modifier(Modifier::UNDERLINED);
+                    }
+                    hits.push((cell_r, Hit::DashCrossFilter(*wi, fname.clone(), buf.clone())));
+                }
                 util::fit_in_place(&mut buf, max_w as usize);
                 put(b, cx, y, max_w, &buf, st);
             }
@@ -843,7 +876,7 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
     let h = match st.phase {
         AiDashPhase::Prompt => 13,
         AiDashPhase::Planning => 17,
-        AiDashPhase::Blueprint | AiDashPhase::Revising => 26,
+        AiDashPhase::Blueprint | AiDashPhase::Revising | AiDashPhase::EditingWidget => 26,
         AiDashPhase::Generating => (11 + st.progress.len() as u16 * 2).clamp(16, 24),
     }
     .min(area.height.saturating_sub(2));
@@ -944,7 +977,7 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
             app.pointer.hits.push((Rect { x: cx, y: r.bottom() - 2, width: cw, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
             put(b, x, r.bottom() - 2, cx.saturating_sub(x + 2), "Building editable Blueprint Preview (no SQL run yet)", t.s(t.faint));
         }
-        AiDashPhase::Blueprint | AiDashPhase::Revising => {
+        AiDashPhase::Blueprint | AiDashPhase::Revising | AiDashPhase::EditingWidget => {
             if let Some(bp) = &st.blueprint {
                 let mut y = r.y + 3;
                 // Board summary line
@@ -965,7 +998,11 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                 y += 1;
 
                 // Widget cards list
-                let bottom_reserve = if st.phase == AiDashPhase::Revising { 6 } else { 4 };
+                let bottom_reserve = match st.phase {
+                    AiDashPhase::EditingWidget => 7,
+                    AiDashPhase::Revising => 6,
+                    _ => 4,
+                };
                 let max_y = r.bottom().saturating_sub(bottom_reserve);
                 for (i, wdef) in bp.widgets.iter().enumerate() {
                     if y + 1 >= max_y {
@@ -993,7 +1030,23 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                     y += 3;
                 }
             }
-            if st.phase == AiDashPhase::Revising {
+            if st.phase == AiDashPhase::EditingWidget {
+                let ey = r.bottom() - 6;
+                put(b, x, ey, inner_w, "Edit selected widget (Tab switch field · Enter save · Esc cancel):", t.s(t.accent));
+                let lw = 7u16;
+                let fw = inner_w.saturating_sub(lw + 1);
+                for (fi, (lbl, inp)) in [("Title:", &st.edit_title), ("Goal:", &st.edit_goal)].iter().enumerate() {
+                    let row_y = ey + 1 + fi as u16;
+                    let active = st.edit_field == fi;
+                    put(b, x, row_y, lw, lbl, if active { t.bold(t.accent) } else { t.s(t.dim) });
+                    let fr = Rect { x: x + lw + 1, y: row_y, width: fw, height: 1 };
+                    fill(b, fr, if active { t.panel } else { t.raised });
+                    put(b, fr.x, fr.y, fr.width, &util::fit(&inp.text, fr.width as usize), t.s(t.text));
+                    if active {
+                        caret = Some((fr.x + (width(&inp.text[..inp.cur]) as u16).min(fr.width.saturating_sub(1)), fr.y));
+                    }
+                }
+            } else if st.phase == AiDashPhase::Revising {
                 let ry = r.bottom() - 5;
                 put(b, x, ry, inner_w, "Tweak blueprint (Enter to revise · Esc to cancel):", t.s(t.accent));
                 let fr = Rect { x, y: ry + 1, width: inner_w, height: 1 };
@@ -1009,6 +1062,7 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
             app.pointer.hits.push((Rect { x, y: r.bottom() - 2, width: gx.saturating_sub(x), height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             let mut bx = right;
             for (lbl, key) in [
+                (" e Edit ", KeyCode::Char('e')),
                 (" r Revise ", KeyCode::Char('r')),
                 (" d Dates ", KeyCode::Char('d')),
                 (" w Width ", KeyCode::Char('w')),

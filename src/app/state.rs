@@ -232,6 +232,8 @@ pub struct AiWork {
     pub steps: Vec<(String, bool)>,
     /// Live streamed thinking/reasoning text (rolling tail, capped at ~2.4 KB).
     pub thinking: String,
+    /// Full thinking trace preserved for the expandable Thinking Drawer (capped at 64 KB).
+    pub full_thinking: String,
     pub think_since: Option<std::time::Instant>,
     /// Total time spent thinking once answer tokens start arriving.
     pub thought_ms: Option<u64>,
@@ -264,6 +266,7 @@ impl AiWork {
             steps: vec![(step.clone(), false)],
             step,
             thinking: String::new(),
+            full_thinking: String::new(),
             think_since: None,
             thought_ms: None,
             chars: 0,
@@ -286,6 +289,7 @@ impl AiWork {
             self.attempt = self.attempt.saturating_add(1);
             // Reset thinking state for the new repair pass.
             self.thinking.clear();
+            self.full_thinking.push_str("\n\n--- Retry ---\n");
             self.think_since = None;
             self.thought_ms = None;
             self.chars = 0;
@@ -305,6 +309,9 @@ impl AiWork {
         }
         self.thought_ms = None;
         self.thinking.push_str(delta);
+        if self.full_thinking.len() < 65_536 {
+            self.full_thinking.push_str(delta);
+        }
         if self.thinking.len() > 2400 {
             let cut = self.thinking.len() - 1800;
             let at = self.thinking.ceil_char_boundary(cut);
@@ -417,6 +424,8 @@ pub struct QueryTab {
     pub popup: Option<Popup>,
     /// Text, and whether it came from history rather than the model.
     pub ghost: Option<(String, bool)>,
+    /// Last AI thinking trace on this tab: `(elapsed_ms, provider_badge, full_thinking)`.
+    pub last_thought: Option<(u64, String, String)>,
     pub seen: (u64, usize),
 }
 
@@ -635,6 +644,8 @@ pub enum Hit {
     AiDashWidget(usize),
     /// Quick-action button inside a dashboard widget card header.
     DashCardAct(usize, DashCardAct),
+    /// Clickable bar/table cell on a dashboard widget that cross-filters a shared `@filter`.
+    DashCrossFilter(usize, String, String),
     /// Clickable `@param` pill in the query editor parameter bar.
     QueryParam(String),
 }

@@ -87,6 +87,8 @@ pub enum PickKind {
     Compare,
     /// A query to compare with in BigQuery, by position in `App::versus_with`.
     Versus,
+    /// A query to run alongside the current one for VerifyRefactor (cost + time + row diff).
+    VerifyRefactor,
     Columns,
     Datasets,
     /// Columns of any table with a known schema.
@@ -206,6 +208,7 @@ impl Picker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     Filter,
+    ComputeCol,
     SearchGrid,
     Find,
     Replace,
@@ -213,6 +216,7 @@ pub enum PromptKind {
     SaveAs,
     SaveFile,
     NewDashboard,
+    SchemaDiff,
     Ask,
 }
 

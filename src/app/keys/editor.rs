@@ -638,6 +638,7 @@ impl App {
         match k.code {
             K::Down | K::Char('j') => q.plan_top += 1,
             K::Up | K::Char('k') => q.plan_top = q.plan_top.saturating_sub(1),
+            K::Char('O') => self.act(Action::OptimizePlan),
             K::Char('p' | 'q') | K::Esc => q.show_plan = false,
             _ => {}
         }

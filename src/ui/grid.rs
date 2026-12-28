@@ -17,10 +17,22 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
     let moving = app.cfg.animations;
+    let ai_enabled = app.cfg.ai.enabled;
     let Some(q) = app.q() else { return };
     if q.show_plan {
-        title(b, r, &t, "QUERY PLAN", focused);
+        let has_job = q.job.is_some();
+        let x0 = title(b, r, &t, "QUERY PLAN", focused);
+        let mut plan_hits = vec![];
+        if ai_enabled && has_job && r.width >= 52 {
+            let opt_lbl = " O  Optimize slow stage with AI ";
+            let ow = width(opt_lbl) as u16;
+            if r.right().saturating_sub(1) > x0 + ow + 2 {
+                let ox = put_right(b, x0 + 2, r.right() - 1, r.y, opt_lbl, t.bold(t.bg).bg(t.accent2));
+                plan_hits.push((Rect { x: ox, y: r.y, width: ow, height: 1 }, Hit::Do(crate::app::Action::OptimizePlan)));
+            }
+        }
         let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(3), height: r.height.saturating_sub(1) };
+        let Some(q) = app.q() else { return };
         match &q.job {
             Some(j) => {
                 let n = plan(b, inner, &t, j, usd, q.plan_top);
@@ -28,6 +40,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             }
             None => _ = put(b, inner.x, inner.y + 1, inner.width, "The plan appears once a query has run", t.s(t.dim)),
         }
+        app.pointer.hits.extend(plan_hits);
         return;
     }
     let mid = r.y + r.height / 2;
@@ -134,13 +147,14 @@ fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
 
     // Header row: DRAFT + provider/model/effort pill + grounded tag + elapsed + Cancel button.
     let x0 = title(b, r, &t, "DRAFT", false);
+    let mut hits = vec![];
     let mut right = r.right().saturating_sub(1);
     let cancel_lbl = " Esc Cancel ";
     let cw = width(cancel_lbl) as u16;
     if right > x0 + cw + 12 {
         let cx = right - cw;
         put(b, cx, r.y, cw, cancel_lbl, t.s(t.text).bg(t.raised));
-        app.pointer.hits.push((Rect { x: cx, y: r.y, width: cw, height: 1 }, Hit::Do(crate::app::Action::Cancel)));
+        hits.push((Rect { x: cx, y: r.y, width: cw, height: 1 }, Hit::Do(crate::app::Action::Cancel)));
         right = cx.saturating_sub(2);
     }
     let elapsed = format!("{:.1}s", w.since.elapsed().as_secs_f64());
@@ -213,8 +227,17 @@ fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
     // Live rolling thinking viewport (folds to `✓ Thought for X.Xs` once SQL starts streaming).
     if y < r.bottom().saturating_sub(1) {
         let max_think = if r.height >= 16 { 3 } else { 2 };
+        let th_y = y;
         let next_y = draw_thinking_box(b, x, y, room, max_think, &t, &w.thinking, w.thought_ms, w.think_since, has_sql);
         if next_y > y {
+            if has_sql && w.thought_ms.is_some() {
+                let hint = "  click / Space a t to expand";
+                let hx = x + 22;
+                if hx + width(hint) as u16 <= x + room {
+                    put(b, hx, th_y, (x + room).saturating_sub(hx), hint, t.s(t.faint));
+                }
+                hits.push((Rect { x, y: th_y, width: room, height: 1 }, Hit::Do(crate::app::Action::ShowThought)));
+            }
             y = next_y;
         }
     }
@@ -234,6 +257,7 @@ fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
                 pulse_bar(b, x, y + 1, room.min(44), &t, brand, moving);
             }
         }
+        app.pointer.hits.extend(hits);
         return;
     }
 
@@ -243,6 +267,7 @@ fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
     }
     let h = r.bottom().saturating_sub(y);
     if h == 0 {
+        app.pointer.hits.extend(hits);
         return;
     }
     let total_lines = sql.lines().count();
@@ -259,6 +284,7 @@ fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
             put(b, cx, cy, 1, "▍", t.bold(brand));
         }
     }
+    app.pointer.hits.extend(hits);
 }
 
 /// Before anything has run: past queries one key away.
@@ -449,7 +475,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     // bill, then time, then how much is loaded.
     let crumbs = if path.is_empty() { 0 } else { width(&path.join(" › ")) + 4 };
     let labels = |cap: usize| (0..s.filters.len()).map(|i| format!(" {} × ", s.filter_label(i, cap))).collect::<Vec<_>>();
-    let mut sides = s.diff.as_ref().map(|d| sides(&t, d, &s.filters)).unwrap_or_default();
+    let mut sides = s.diff.as_ref().map(|d| sides(&t, d, &s.filters, usd)).unwrap_or_default();
     let sides_w = |v: &[Part]| v.iter().map(|p| width(&p.0) + usize::from(p.3)).sum::<usize>();
     let need = |v: &[String]| crumbs + v.iter().map(|l| width(l) + 1).sum::<usize>() + if partial { 14 } else { 0 };
     let room = (r.right() - 1).saturating_sub(x) as usize;
@@ -591,7 +617,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
 type Part = (String, Style, Option<Hit>, bool);
 
 /// The heading of a comparison: which side is on screen, and what differs.
-fn sides(t: &Theme, d: &crate::grid::diff::Diff, filters: &[crate::grid::sheet::Filter]) -> Vec<Part> {
+fn sides(t: &Theme, d: &crate::grid::diff::Diff, filters: &[crate::grid::sheet::Filter], usd: f64) -> Vec<Part> {
     use crate::grid::{diff::By, sheet::Op};
     let flip = || Some(Hit::Do(crate::app::Action::Compare));
     let tab = |on: bool, c| if on { t.bold(t.bg).bg(c) } else { t.s(t.dim).bg(t.raised) };
@@ -603,6 +629,10 @@ fn sides(t: &Theme, d: &crate::grid::diff::Diff, filters: &[crate::grid::sheet::
         let on = filters.iter().any(|f| f.col == 0 && f.op == Op::Eq && f.val == word);
         let st = if n == 0 { t.s(t.faint) } else { t.bold(c) };
         v.push((format!("{sign}{}", util::count(n as u64)), if on { st.add_modifier(Modifier::UNDERLINED) } else { st }, Some(Hit::Changes(word)), true));
+    }
+    if let Some(rd) = &d.refactor {
+        let col = if d.added == 0 && d.removed == 0 && d.changed == 0 && rd.improved() { t.good } else if rd.improved() { t.accent2 } else { t.warn };
+        v.push((format!(" {} ", rd.summary(usd)), t.bold(col).bg(t.raised), None, true));
     }
     if d.part.iter().any(|p| p.is_some()) {
         v.push((" part ".into(), t.s(t.bg).bg(t.warn), (!d.sql).then_some(Hit::Do(crate::app::Action::LoadAll)), true));
@@ -915,6 +945,15 @@ pub fn plan(b: &mut Buffer, r: Rect, t: &Theme, j: &Job, usd: f64, top: usize) -
         let v: Vec<_> = j.tables.iter().take(6).map(|t| format!("{}.{}", t.dataset, t.table)).collect();
         line(b, &[("tables    ", d), (&v.join("  "), t.s(t.accent2))]);
     }
+    let issues = j.diagnose();
+    if !issues.is_empty() {
+        line(b, &[]);
+        for iss in issues.iter().take(4) {
+            let col = if iss.severity == "spill" || iss.severity == "explosion" { t.bad } else { t.warn };
+            let tag = format!("! {}  ", iss.severity.to_uppercase());
+            line(b, &[(&tag, t.bold(col)), (&util::fit(&iss.summary, r.width.saturating_sub(14) as usize), t.s(t.text))]);
+        }
+    }
     line(b, &[]);
     let (lo, hi) = (j.stages.iter().map(|s| s.start).filter(|s| *s > 0).min().unwrap_or(0), j.stages.iter().map(|s| s.end).max().unwrap_or(0));
     let span = (hi - lo).max(1) as f64;
@@ -925,15 +964,20 @@ pub fn plan(b: &mut Buffer, r: Rect, t: &Theme, j: &Job, usd: f64, top: usize) -
         let len = (((s.end - s.start).max(0) as f64 / span * bw as f64).ceil() as usize).clamp(1, bw - a.min(bw - 1));
         let a = a.min(bw - 1);
         let bar = "━".repeat(len);
-        // The stage that used the most slot time is where tuning pays off.
-        let c = if s.slot_ms == most && most > 0 { t.warn } else { t.accent };
+        // Flagged bottlenecks show in red; highest slot-time stage shows in warn.
+        let c = if s.has_issue() { t.bad } else if s.slot_ms == most && most > 0 { t.warn } else { t.accent };
         let spill = if s.spilled > 0 { format!("  spilled {}", util::bytes(s.spilled as u64)) } else { String::new() };
+        let skew = if s.compute_ms_max >= 1_000 && s.compute_ms_avg > 0 && s.compute_ms_max >= s.compute_ms_avg * 5 {
+            format!("  skew {:.1}x", s.compute_ms_max as f64 / s.compute_ms_avg as f64)
+        } else {
+            String::new()
+        };
         let pad = " ".repeat(a);
         let rest = " ".repeat(bw - (a + len).min(bw));
         line(b, &[
             (&util::pad(&s.name, 18), x), (&pad, x), (&bar, t.s(c)), (&rest, x),
             (&format!(" {:>8}", util::duration(s.slot_ms)), x),
-            (&format!("  {} → {} rows", util::short_count(s.read as u64), util::short_count(s.written as u64)), d), (&spill, t.s(t.bad)),
+            (&format!("  {} → {} rows", util::short_count(s.read as u64), util::short_count(s.written as u64)), d), (&spill, t.s(t.bad)), (&skew, t.s(t.warn)),
         ]);
         for st in &s.steps {
             line(b, &[("    ", d), (&util::one_line(st, r.width as usize), t.s(t.faint))]);

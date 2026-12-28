@@ -535,6 +535,20 @@ impl App {
             A::Compare => self.compare(),
             A::CompareWith => self.compare_menu(),
             A::Versus => self.versus(),
+            A::VerifyRefactor => self.verify_refactor(),
+            A::ForceVerifyRefactor => self.launch_verify_refactor(),
+            A::SchemaDiff => {
+                let seed = match &self.tab().kind {
+                    TabKind::Table(t) => format!("{} ", t.r.full()),
+                    _ => self.table_at_cursor().map_or_else(String::new, |r| format!("{} ", r.full())),
+                };
+                self.prompt(
+                    PromptKind::SchemaDiff,
+                    "Schema diff ($0 metadata)",
+                    "project.dataset.tableA  project.dataset.tableB",
+                    seed,
+                );
+            }
             A::Cheaper => self.cheaper(),
             A::Config => self.settings(),
             A::FocusEditor => self.focus_main(),
@@ -747,6 +761,28 @@ impl App {
                     q.show_plan = !q.show_plan;
                     q.plan_top = 0;
                     self.focus = Focus::Results;
+                }
+            }
+            A::OptimizePlan => self.optimize_plan(),
+            A::ShowThought => {
+                let tab = self.tab().id;
+                let prov = self.ai.client.provider().badge().to_string();
+                let found = self
+                    .ai
+                    .work
+                    .as_ref()
+                    .filter(|w| w.tab == tab && !w.full_thinking.trim().is_empty())
+                    .map(|w| {
+                        let ms = w.thought_ms.unwrap_or_else(|| w.think_since.map_or(0, |t0| t0.elapsed().as_millis() as u64));
+                        (ms, prov, w.full_thinking.clone())
+                    })
+                    .or_else(|| self.q().and_then(|q| q.last_thought.clone()));
+                match found {
+                    Some((ms, badge, text)) => {
+                        let title = format!("AI Thinking · {badge} ({:.1}s)", ms as f64 / 1000.0);
+                        self.overlay = Some(Overlay::Cell { title, text, sql: false, top: 0 });
+                    }
+                    None => self.toast(Tone::Info, "No AI thinking trace recorded for this tab yet"),
                 }
             }
         }

@@ -140,6 +140,8 @@ pub struct Chart {
     pub single: bool,
     /// Rows without a value on the x axis.
     pub skipped: usize,
+    /// Render the Y/value axis on a signed logarithmic scale (`L` toggles).
+    pub log_scale: bool,
 }
 
 /// `2026-01-31`, `2026-01`, `20260131`, each with a time after it if any.
@@ -514,7 +516,7 @@ pub fn build(s: &Sheet, spec: &Spec) -> Option<Sheet> {
     // The last period that is over says more than one that just began.
     sheet.row = if time { (buckets - 1).saturating_sub(usize::from(partial.1)) } else { 0 };
     times.sort_unstable();
-    sheet.chart = Some(Box::new(Chart { names: (f.fields[spec.x].name.clone(), name, keep.map(|c| f.fields[c].name.clone())), data: None, bars: false, fits: true, other: rest > 0, spec: spec.clone(), times, grain, partial, single, skipped }));
+    sheet.chart = Some(Box::new(Chart { names: (f.fields[spec.x].name.clone(), name, keep.map(|c| f.fields[c].name.clone())), data: None, bars: false, fits: true, other: rest > 0, spec: spec.clone(), times, grain, partial, single, skipped, log_scale: false }));
     Some(sheet)
 }
 
@@ -706,6 +708,7 @@ pub fn build_multi(s: &Sheet, x: usize, ys: &[usize], split: Option<usize>, agg:
         partial: (false, false),
         single,
         skipped,
+        log_scale: false,
     }));
     Some(sheet)
 }

@@ -2030,6 +2030,166 @@ fn ai_thinking_viewport_folds_on_sql_and_dash_shows_live_progress() {
     assert!(s.contains("2/4 verified") && s.contains("7.0 MB") && s.contains("SELECT DATE(created_at)"), "{s}");
 }
 
+#[test]
+fn v04_features_blueprint_edit_log_chart_cross_filter_plan_diag_regex_compute_thought_refactor() {
+    let mut r = Rig::new(140, 38);
+
+    // 1. Blueprint inline widget edit (`e`) updates title & goal without AI round-trip.
+    let mut st = crate::app::ai_dash::AiDashState::new(false);
+    st.phase = crate::app::ai_dash::AiDashPhase::Blueprint;
+    st.blueprint = Some(crate::ai::Blueprint {
+        name: "Ops".into(),
+        date_range: "7d".into(),
+        filters: vec![],
+        widgets: vec![crate::ai::BlueprintWidget {
+            title: "Old Title".into(),
+            kind: "tile".into(),
+            width: "half".into(),
+            goal: "Old Goal".into(),
+            enabled: true,
+        }],
+    });
+    r.app.overlay = Some(Overlay::AiDash(Box::new(st)));
+    r.key(KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(matches!(&r.app.overlay, Some(Overlay::AiDash(s)) if s.phase == crate::app::ai_dash::AiDashPhase::EditingWidget));
+    r.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    r.typed("Revenue KPI");
+    r.key(KeyCode::Tab, KeyModifiers::NONE);
+    r.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    r.typed("Total net revenue");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    if let Some(Overlay::AiDash(s)) = &r.app.overlay {
+        assert_eq!(s.phase, crate::app::ai_dash::AiDashPhase::Blueprint);
+        assert_eq!(s.blueprint.as_ref().unwrap().widgets[0].title, "Revenue KPI");
+        assert_eq!(s.blueprint.as_ref().unwrap().widgets[0].goal, "Total net revenue");
+    } else {
+        panic!("expected AiDash overlay");
+    }
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 2. Regex filter (`~regex`) + computed column (`+`) + chart log-scale (`L`).
+    let mut f = Frame::new(vec![Field::new("city", Ty::String), Field::new("rev", Ty::Float), Field::new("cost", Ty::Float)]);
+    for (c, rev, cost) in [("Oslo_01", 10.0, 4.0), ("Rome_99", 10_000.0, 2_000.0), ("Berlin_02", 500.0, 100.0)] {
+        f.cols[0].push_str(c);
+        f.cols[1].push_float(rev);
+        f.cols[2].push_float(cost);
+        f.len += 1;
+    }
+    let sheet = crate::grid::sheet::Sheet::new("r", crate::grid::sheet::Kind::Data, Arc::new(f));
+    let gid = r.app.id();
+    if let Some(q) = r.app.q() {
+        q.state = RunState::Done;
+        q.grid = Some(Grid::new(sheet, None, 3, gid));
+    }
+    r.app.focus = Focus::Results;
+    r.key(KeyCode::Char('f'), KeyModifiers::NONE);
+    r.typed("~^(oslo|rome)_[0-9]+$");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 2);
+
+    r.key(KeyCode::Char('+'), KeyModifiers::NONE);
+    r.typed("margin = rev - cost");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    let g = r.app.grid().unwrap();
+    assert!(g.top().frame.fields.iter().any(|fl| fl.name == "margin"));
+
+    // Toggle chart (`t`) and log-scale (`L`)
+    r.key(KeyCode::Char('t'), KeyModifiers::NONE);
+    r.key(KeyCode::Char('L'), KeyModifiers::NONE);
+    assert!(r.app.grid().unwrap().top().chart.as_ref().unwrap().log_scale);
+    assert!(r.screen().contains(" log "));
+    r.key(KeyCode::Char('q'), KeyModifiers::NONE);
+
+    // 3. Query plan bottleneck diagnosis & Optimize with AI pill.
+    let job = Job {
+        id: JobId { project: "p".into(), id: "j1".into(), location: "US".into() },
+        stages: vec![crate::bq::types::Stage {
+            name: "S02: Join+".into(),
+            status: "COMPLETE".into(),
+            start: 0,
+            end: 5000,
+            slot_ms: 42_000,
+            read: 1_000,
+            written: 500_000,
+            spilled: 128 << 20,
+            shuffle_bytes: 1 << 30,
+            compute_ms_avg: 120,
+            compute_ms_max: 2_400,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let issues = job.diagnose();
+    assert!(issues.iter().any(|i| i.severity == "spill"));
+    assert!(issues.iter().any(|i| i.severity == "skew"));
+    assert!(issues.iter().any(|i| i.severity == "explosion"));
+    if let Some(q) = r.app.q() {
+        q.job = Some(job);
+        q.show_plan = true;
+    }
+    let ps = r.screen();
+    assert!(ps.contains("SPILL") && ps.contains("SKEW") && ps.contains("Optimize slow stage with AI"), "{ps}");
+
+    // 4. Expandable AI thinking drawer (`Action::ShowThought`) preserves full reasoning after AiDone.
+    if let Some(q) = r.app.q() {
+        q.show_plan = false;
+        q.last_thought = Some((2_300, "Claude".into(), "Full reasoning trace: filtered partition column first.".into()));
+    }
+    assert!(r.screen().contains("Thought 2.3s"));
+    r.app.act(Action::ShowThought);
+    assert!(matches!(&r.app.overlay, Some(Overlay::Cell { title, text, .. }) if title.contains("Claude") && text.contains("Full reasoning trace")));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 5. VerifyRefactor result banner renders cost & latency delta.
+    let mut old_f = Frame::new(vec![Field::new("k", Ty::String), Field::new("v", Ty::Int)]);
+    old_f.cols[0].push_str("a");
+    old_f.cols[1].push_int(1);
+    old_f.len = 1;
+    let old_s = crate::grid::diff::Side { name: "Before".into(), frame: Arc::new(old_f.clone()), total: 1 };
+    let new_s = crate::grid::diff::Side { name: "After".into(), frame: Arc::new(old_f), total: 1 };
+    let mut cmp = crate::grid::diff::compare(&old_s, &new_s, &[]).unwrap();
+    cmp.diff.as_mut().unwrap().refactor = Some(crate::grid::diff::RefactorDelta {
+        old_bytes: 100 << 30,
+        new_bytes: 10 << 30,
+        old_ms: 4_000,
+        new_ms: 1_200,
+    });
+    let tid = r.app.tab().id;
+    r.app.update(Msg::VerifyRefactorDone { tab: tid, res: Ok(Box::new(cmp)) });
+    let rs = r.screen();
+    assert!(rs.contains("Cost ") && rs.contains("-90%"), "{rs}");
+
+    // 6. Dashboard 1-click cross-filtering sets & toggles `@filter`.
+    let dir = tempfile::tempdir().unwrap();
+    let dpath = dir.path().join("ops.toml");
+    let def = crate::dashboard::DashboardDef {
+        name: "Cross".into(),
+        project: "p".into(),
+        date_range: "7d".into(),
+        filters: vec![crate::dashboard::DashFilter {
+            name: "status".into(),
+            ty: "STRING".into(),
+            value: String::new(),
+            options: vec!["Complete".into(), "Cancelled".into()],
+            options_sql: String::new(),
+        }],
+        widgets: vec![crate::dashboard::WidgetDef {
+            id: "w1".into(),
+            title: "By Status".into(),
+            kind: crate::dashboard::WidgetKind::Table,
+            width: crate::dashboard::CardWidth::Full,
+            sql: "SELECT status, COUNT(*) n FROM t GROUP BY 1".into(),
+            ..Default::default()
+        }],
+    };
+    crate::dashboard::save_at(&dpath, &def).unwrap();
+    r.app.open_dashboard_path(dpath);
+    r.app.dash_cross_filter(0, "status", "Complete");
+    assert_eq!(r.app.active_dash().unwrap().def.filters[0].value, "Complete");
+    r.app.dash_cross_filter(0, "status", "Complete");
+    assert_eq!(r.app.active_dash().unwrap().def.filters[0].value, "");
+}
+
 impl Rig {
     /// The background or text colour of a cell, by what is written there.
     fn colour(&mut self, text: &str, bg: bool) -> ratatui::style::Color {

@@ -844,6 +844,41 @@ impl App {
         })
     }
 
+    /// Sends the current query + BigQuery execution plan bottlenecks (skew, spill,
+    /// row explosion, heaviest stage) to the active AI provider for an optimized rewrite.
+    pub fn optimize_plan(&mut self) {
+        let Some(job) = self.q().and_then(|q| q.job.clone()) else {
+            return self.toast(Tone::Info, "Run the query first so BigQuery produces an execution plan");
+        };
+        let issues = job.diagnose();
+        let mut details = String::new();
+        if !issues.is_empty() {
+            details.push_str("Diagnosed bottlenecks:\n");
+            for iss in &issues {
+                details.push_str(&format!("- {}\n", iss.summary));
+            }
+        }
+        if let Some(slowest) = job.stages.iter().max_by_key(|s| s.slot_ms) {
+            details.push_str(&format!(
+                "Heaviest stage: {} ({} slot time, {} → {} rows, spilled {}). Steps: {}\n",
+                slowest.name,
+                util::duration(slowest.slot_ms),
+                util::short_count(slowest.read as u64),
+                util::short_count(slowest.written as u64),
+                util::bytes(slowest.spilled as u64),
+                slowest.steps.iter().take(4).cloned().collect::<Vec<_>>().join(" | ")
+            ));
+        }
+        if let Some(q) = self.q() {
+            q.show_plan = false;
+        }
+        self.focus = Focus::Editor;
+        let prompt = format!(
+            "Optimize this BigQuery SQL to eliminate the execution bottlenecks below while keeping the exact same output columns and semantics. Filter early, avoid unnecessary shuffles/skew, and prune unused columns.\n{details}"
+        );
+        self.ask(&prompt);
+    }
+
     pub fn explain(&mut self) {
         if !self.need_ai(Action::Explain) {
             return;

@@ -83,6 +83,8 @@ pub enum AiDashPhase {
     Blueprint,
     /// Step 2b: User is typing a quick tweak to the blueprint.
     Revising,
+    /// Step 2c: User is inline-editing a single blueprint widget's title & goal.
+    EditingWidget,
     /// Step 3: Per-widget SQL generation + free BigQuery dry-run repair.
     Generating,
 }
@@ -113,6 +115,9 @@ pub struct AiDashState {
     pub phase: AiDashPhase,
     pub prompt: Input,
     pub revise: Input,
+    pub edit_title: Input,
+    pub edit_goal: Input,
+    pub edit_field: usize,
     pub blueprint: Option<Blueprint>,
     pub sel: usize,
     pub tables_notes: String,
@@ -140,6 +145,9 @@ impl AiDashState {
             phase: AiDashPhase::Prompt,
             prompt: Input::default(),
             revise: Input::default(),
+            edit_title: Input::default(),
+            edit_goal: Input::default(),
+            edit_field: 0,
             blueprint: None,
             sel: 0,
             tables_notes: String::new(),
@@ -429,6 +437,30 @@ impl App {
                 }
                 _ => _ = st.revise.key(k),
             },
+            AiDashPhase::EditingWidget => match k.code {
+                K::Esc => st.phase = AiDashPhase::Blueprint,
+                K::Tab | K::BackTab | K::Up | K::Down => st.edit_field = 1 - st.edit_field,
+                K::Enter => {
+                    if let Some(w) = st.blueprint.as_mut().and_then(|b| b.widgets.get_mut(st.sel)) {
+                        let t = st.edit_title.text.trim();
+                        if !t.is_empty() {
+                            w.title = t.to_string();
+                        }
+                        let g = st.edit_goal.text.trim();
+                        if !g.is_empty() {
+                            w.goal = g.to_string();
+                        }
+                    }
+                    st.phase = AiDashPhase::Blueprint;
+                }
+                _ => {
+                    if st.edit_field == 0 {
+                        st.edit_title.key(k);
+                    } else {
+                        st.edit_goal.key(k);
+                    }
+                }
+            },
             AiDashPhase::Blueprint => {
                 let n = st.blueprint.as_ref().map_or(0, |b| b.widgets.len());
                 match k.code {
@@ -454,6 +486,14 @@ impl App {
                         if let Some(bp) = &mut st.blueprint {
                             let cur = DATE_PRESETS.iter().position(|(k, _)| *k == bp.date_range).unwrap_or(1);
                             bp.date_range = DATE_PRESETS[(cur + 1) % DATE_PRESETS.len()].0.into();
+                        }
+                    }
+                    K::Char('e') => {
+                        if let Some(w) = st.blueprint.as_ref().and_then(|b| b.widgets.get(st.sel)) {
+                            st.edit_title = Input::new(&w.title);
+                            st.edit_goal = Input::new(&w.goal);
+                            st.edit_field = 0;
+                            st.phase = AiDashPhase::EditingWidget;
                         }
                     }
                     K::Char('r') => {
@@ -702,65 +742,87 @@ impl App {
         let lower = self.history.first().is_some_and(|h| crate::sql::writes_lower(&h.sql));
 
         let stop = self.spawn(move |tx| async move {
+            let tables_notes = Arc::new(tables_notes);
+            let value_notes = Arc::new(value_notes);
+            let values = Arc::new(values);
+            let filters_arc = Arc::new(filters);
+            let range = bp.date_range.clone();
+            type GenWidget = (WidgetDef, Option<DryRun>);
+            let mut results: Vec<(usize, Option<GenWidget>)> = futures::stream::iter(enabled.into_iter().enumerate().map(|(idx, w)| {
+                let (tx, ai_client, bq, model, project, base_opts) = (tx.clone(), ai_client.clone(), bq.clone(), model.clone(), project.clone(), base_opts.clone());
+                let (tables_notes, value_notes, values, filters_arc) = (tables_notes.clone(), value_notes.clone(), values.clone(), filters_arc.clone());
+                let range_c = range.clone();
+                async move {
+                    let prompt = ai::widget_sql_prompt(&tables_notes, &value_notes, &range_c, &filters_arc, &w);
+                    let last_dry: Arc<std::sync::Mutex<Option<DryRun>>> = Arc::new(std::sync::Mutex::new(None));
+                    let last_dry_c = last_dry.clone();
+                    let filters_c = filters_arc.clone();
+                    let range_d = range_c.clone();
+                    let (bq_c, proj_c, opts_c) = (bq.clone(), project.clone(), base_opts.clone());
+                    let check = move |s: String| {
+                        let (bq, project, mut opts, last_dry_c) = (bq_c.clone(), proj_c.clone(), opts_c.clone(), last_dry_c.clone());
+                        opts.params = dashboard::bind_params(&s, &range_d, &filters_c, today);
+                        async move {
+                            let d = bq.dry_run(&project, &s, &opts).await?;
+                            *last_dry_c.lock().unwrap() = Some(d);
+                            Ok(())
+                        }
+                        .boxed()
+                    };
+                    let tx_step = tx.clone();
+                    let step_cb = move |s: &str, why: Option<String>| {
+                        let _ = tx_step.send(Msg::AiDashStep { id: gen_id, idx, step: s.into(), bytes: None, err: why });
+                    };
+                    let tx_text = tx.clone();
+                    let write_cb = move |s: &str| {
+                        let _ = tx_text.send(Msg::AiDashText { id: gen_id, idx, text: s.into() });
+                    };
+                    let tx_think = tx.clone();
+                    let think_cb = move |th: &str| {
+                        let _ = tx_think.send(Msg::AiDashThink { id: gen_id, text: th.into() });
+                    };
+                    match ai::draft(&ai_client, &model, &prompt, &w.goal, &values, check, step_cb, write_cb, think_cb).await {
+                        Ok((sql, wrong)) => {
+                            let sql = sql.trim().trim_end_matches(';').trim_end();
+                            let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
+                            let sql = crate::sql::format::format(&sql).trim_end().to_string();
+                            let dry = last_dry.lock().unwrap().take();
+                            let (kind, chart_cfg) = if let Some(d) = &dry {
+                                ai::bind_widget_from_fields(&d.fields, w.kind_enum())
+                            } else {
+                                let (k, bars) = w.kind_enum();
+                                (k, (k == crate::dashboard::WidgetKind::Chart).then(|| crate::dashboard::ChartCfg { bars, ..Default::default() }))
+                            };
+                            let wid = format!("w_{}_{}", idx + 1, dashboard::slug(&w.title));
+                            let bytes = dry.as_ref().map(|d| d.bytes);
+                            let err = wrong.as_ref().map(|e| e.to_string());
+                            let _ = tx.send(Msg::AiDashStep {
+                                id: gen_id,
+                                idx,
+                                step: if wrong.is_some() { "needs SQL tweak".into() } else { "ready".into() },
+                                bytes,
+                                err,
+                            });
+                            let wdef = WidgetDef { id: wid, title: w.title.clone(), kind, width: w.width_enum(), sql, chart: chart_cfg, ..Default::default() };
+                            (idx, Some((wdef, dry)))
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Msg::AiDashStep { id: gen_id, idx, step: "failed".into(), bytes: None, err: Some(e.to_string()) });
+                            (idx, None)
+                        }
+                    }
+                }
+            }))
+            .buffer_unordered(3)
+            .collect()
+            .await;
+            results.sort_by_key(|(idx, _)| *idx);
             let mut widgets = vec![];
             let mut drys = vec![];
-            for (idx, w) in enabled.iter().enumerate() {
-                let prompt = ai::widget_sql_prompt(&tables_notes, &value_notes, &bp.date_range, &filters, w);
-                let last_dry: Arc<std::sync::Mutex<Option<DryRun>>> = Arc::new(std::sync::Mutex::new(None));
-                let last_dry_c = last_dry.clone();
-                let filters_c = filters.clone();
-                let range_c = bp.date_range.clone();
-                let (bq_c, proj_c, opts_c) = (bq.clone(), project.clone(), base_opts.clone());
-                let check = move |s: String| {
-                    let (bq, project, mut opts, last_dry_c) = (bq_c.clone(), proj_c.clone(), opts_c.clone(), last_dry_c.clone());
-                    opts.params = dashboard::bind_params(&s, &range_c, &filters_c, today);
-                    async move {
-                        let d = bq.dry_run(&project, &s, &opts).await?;
-                        *last_dry_c.lock().unwrap() = Some(d);
-                        Ok(())
-                    }
-                    .boxed()
-                };
-                let tx_step = tx.clone();
-                let step_cb = move |s: &str, why: Option<String>| {
-                    let _ = tx_step.send(Msg::AiDashStep { id: gen_id, idx, step: s.into(), bytes: None, err: why });
-                };
-                let tx_text = tx.clone();
-                let write_cb = move |s: &str| {
-                    let _ = tx_text.send(Msg::AiDashText { id: gen_id, idx, text: s.into() });
-                };
-                let tx_think = tx.clone();
-                let think_cb = move |th: &str| {
-                    let _ = tx_think.send(Msg::AiDashThink { id: gen_id, text: th.into() });
-                };
-                match ai::draft(&ai_client, &model, &prompt, &w.goal, &values, check, step_cb, write_cb, think_cb).await {
-                    Ok((sql, wrong)) => {
-                        let sql = sql.trim().trim_end_matches(';').trim_end();
-                        let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
-                        let sql = crate::sql::format::format(&sql).trim_end().to_string();
-                        let dry = last_dry.lock().unwrap().take();
-                        let (kind, chart_cfg) = if let Some(d) = &dry {
-                            ai::bind_widget_from_fields(&d.fields, w.kind_enum())
-                        } else {
-                            let (k, bars) = w.kind_enum();
-                            (k, (k == crate::dashboard::WidgetKind::Chart).then(|| crate::dashboard::ChartCfg { bars, ..Default::default() }))
-                        };
-                        let wid = format!("w_{}_{}", idx + 1, dashboard::slug(&w.title));
-                        let bytes = dry.as_ref().map(|d| d.bytes);
-                        let err = wrong.as_ref().map(|e| e.to_string());
-                        let _ = tx.send(Msg::AiDashStep {
-                            id: gen_id,
-                            idx,
-                            step: if wrong.is_some() { "needs SQL tweak".into() } else { "ready".into() },
-                            bytes,
-                            err,
-                        });
-                        widgets.push(WidgetDef { id: wid, title: w.title.clone(), kind, width: w.width_enum(), sql, chart: chart_cfg, ..Default::default() });
-                        drys.push(dry);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Msg::AiDashStep { id: gen_id, idx, step: "failed".into(), bytes: None, err: Some(e.to_string()) });
-                    }
+            for (_, item) in results {
+                if let Some((w, d)) = item {
+                    widgets.push(w);
+                    drys.push(d);
                 }
             }
             if widgets.is_empty() {
@@ -771,7 +833,7 @@ impl App {
                 name: bp.name.clone(),
                 project,
                 date_range: bp.date_range.clone(),
-                filters,
+                filters: (*filters_arc).clone(),
                 widgets,
             };
             let _ = tx.send(Msg::AiDashDone { id: gen_id, res: Ok((def, drys)) });

@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub(super) fn swap(top: &mut Sheet, mut new: Sheet) {
     if let (Some(a), Some(z)) = (&mut top.chart, &mut new.chart) {
         z.data = a.data.take();
+        z.log_scale = a.log_scale;
         // At the end, the new chart knows better which point is the last whole one.
         if let Some(t) = a.times.get(top.row).filter(|_| top.row + 1 < a.times.len()) {
             new.row = z.times.partition_point(|x| x <= t).saturating_sub(1);
@@ -135,6 +136,7 @@ impl App {
             K::Char('t') if c.times.is_empty() => self.toast(Tone::Info, "Lines need a date along the axis. x picks another column"),
             K::Char('t') if !c.bars && !c.fits => self.toast(Tone::Info, "Bars do not work here: too many points, or values that do not add up. > groups time"),
             K::Char('t') => c.spec.bars = !c.bars,
+            K::Char('L') => c.log_scale = !c.log_scale,
             K::Char('a') if spec.y.is_none() || c.single => self.toast(Tone::Info, "Every point is one number already"),
             K::Char('a') => {
                 let agg = match spec.agg {

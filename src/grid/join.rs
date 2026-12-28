@@ -220,7 +220,7 @@ pub fn adopt(s: &mut Sheet, sql: &str) -> bool {
         }
     }
     let by = if keys.is_empty() { By::Position } else { By::Columns(keys.iter().map(|&k| f.fields[k].name.clone()).collect()) };
-    let mut d = Diff { old: false, names: [a, b], by, added: 0, removed: 0, changed: 0, same: 0, lost: 0, gained: 0, part: [None, None], sql: true, cols };
+    let mut d = Diff { old: false, names: [a, b], by, added: 0, removed: 0, changed: 0, same: 0, lost: 0, gained: 0, part: [None, None], sql: true, refactor: None, cols };
     if f.len > 0
         && let Ok(t) = serde_json::from_str::<serde_json::Value>(&f.text(n - 1, 0))
     {

@@ -281,11 +281,23 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
                     diff_rows.push(v);
                 }
             }
+            let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
+            let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
+            let cost_delta_pct = if dry_a.bytes > 0 {
+                Some(((dry_b.bytes as f64 - dry_a.bytes as f64) / dry_a.bytes as f64 * 1000.0).round() / 10.0)
+            } else {
+                None
+            };
             let payload = json!({
                 "ok": true,
                 "equal": equal,
                 "a": name_a,
                 "b": name_b,
+                "a_bytes": dry_a.bytes,
+                "b_bytes": dry_b.bytes,
+                "a_estimated_usd": (a_usd * 1_000_000.0).round() / 1_000_000.0,
+                "b_estimated_usd": (b_usd * 1_000_000.0).round() / 1_000_000.0,
+                "cost_delta_pct": cost_delta_pct,
                 "keys": keys,
                 "added": added,
                 "removed": removed,
@@ -298,7 +310,21 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
             });
             println!("{}", serde_json::to_string_pretty(&payload)?);
         } else {
+            let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
+            let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
+            let pct_s = if dry_a.bytes > 0 {
+                format!(" ({:+.1}%)", (dry_b.bytes as f64 - dry_a.bytes as f64) / dry_a.bytes as f64 * 100.0)
+            } else {
+                String::new()
+            };
             println!("Diff: {name_a}  →  {name_b}");
+            println!(
+                "Cost: {} ({})  →  {} ({}){pct_s}",
+                util::usd(a_usd),
+                util::bytes(dry_a.bytes),
+                util::usd(b_usd),
+                util::bytes(dry_b.bytes)
+            );
             println!("Keys: {}", if keys.is_empty() { "(totals only)".into() } else { keys.join(", ") });
             println!(
                 "Summary: +{added} added  -{removed} removed  ~{changed} changed  ={same} same  ({} · ~{})",
@@ -1084,13 +1110,53 @@ pub fn run_dashboard_snapshot(
     Ok(())
 }
 
+// ---- `bqx schema-diff` ($0 Recursive Schema & DDL Diff) ----------------
+
+pub fn run_schema_diff(
+    cfg: &Config,
+    a: &str,
+    b: &str,
+    project: Option<String>,
+    fail_on_diff: bool,
+    as_json: bool,
+) -> Result<()> {
+    let fallback = resolve_project(project, cfg).ok();
+    let ta = parse_table_ref(a, fallback.as_deref())?;
+    let tb = parse_table_ref(b, fallback.as_deref())?;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    rt.block_on(async move {
+        let bq = Client::new()?;
+        let (ia, ib) = tokio::try_join!(bq.table(&ta), bq.table(&tb))?;
+        let diff = crate::bq::schema_diff::diff_tables(&ia, &ib);
+        let equal = diff.is_schema_equal();
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "equal": equal,
+                    "diff": diff,
+                }))?
+            );
+        } else {
+            print!("{}", diff.format_text());
+        }
+        if fail_on_diff && !equal {
+            bail!("Schema differences detected ({} field change(s))", diff.field_changes.len());
+        }
+        Ok(())
+    })
+}
+
 // ---- Per-Subcommand Help & Shell Completions ---------------------------
 
 pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "query" => "Usage: bqx query -e \"SELECT ...\" [file.sql] [options]\n\n  --dest=<table>       materialize output into a BigQuery table\n  --replace/--append   destination write mode (default: create new)\n  --no-cache           disable BigQuery's 24h query result cache\n  --max-usd=<n>        hard cost guard in USD\n  --limit=<n>          cap returned rows\n  --profile            include column statistics (nulls, distinct, min/max, top values)\n  --format=<fmt>       csv | tsv | jsonl | json | parquet\n  -o, --output=<path>  write output to a file\n  --param=<k[:T]=v>    named query parameter (repeatable)\n  --json               structured JSON envelope",
         "dry-run" => "Usage: bqx dry-run -e \"SELECT ...\" [file.sql] [options]\n\n  --audit              flag unfiltered partitions, SELECT *, unbounded scans, and cost risks\n  --max-usd=<n>        cost limit to check against\n  --param=<k[:T]=v>    named query parameter (repeatable)\n  --json               structured JSON output",
-        "diff" => "Usage: bqx diff <a.sql|tableA> <b.sql|tableB> [options]\n\n  --by=col1,col2       dimension key columns to match rows by\n  --max-usd=<n>        hard cost guard in USD\n  -n, --limit=<n>      max diff rows to return (default: 100)\n  --sql-only           print generated BigQuery comparison SQL and exit\n  --fail-on-diff       exit non-zero if any rows differ (CI regression mode)\n  -y, --yes            allow diff query above confirm_above_usd\n  --json               structured JSON diff summary & rows",
+        "diff" => "Usage: bqx diff <a.sql|tableA> <b.sql|tableB> [options]\n\n  --by=col1,col2       dimension key columns to match rows by\n  --max-usd=<n>        hard cost guard in USD\n  -n, --limit=<n>      max diff rows to return (default: 100)\n  --sql-only           print generated BigQuery comparison SQL and exit\n  --fail-on-diff       exit non-zero if any rows differ (CI regression mode)\n  -y, --yes            allow diff query above confirm_above_usd\n  --json               structured JSON diff summary, cost delta & rows",
+        "schema-diff" => "Usage: bqx schema-diff <tableA> <tableB> [options]\n\n  --fail-on-diff       exit non-zero if schemas, partitions, or clustering differ\n  -p, --project=<id>   fallback GCP project for dataset.table shorthand\n  --json               structured JSON diff including nested STRUCT fields\n\nUses only free BigQuery metadata APIs ($0 scan).",
+        "check" => "Usage: bqx check <checks.toml | init [path]> [options]\n\n  init [path]          scaffold a starter checks.toml data quality suite\n  --dry-run            estimate total scan bytes & cost without running assertions\n  --max-usd=<n>        cost guard limit in USD\n  -y, --yes            allow checks above confirm_above_usd\n  --json               structured JSON assertion report (exits non-zero on failure)",
         "ls" => "Usage: bqx ls [project | project.dataset] [options]\n\n  -j, --jobs           list recent BigQuery jobs instead of datasets/tables\n  -a, --all            include all users' jobs\n  --status=<st>        filter jobs: running | failed | done\n  -n, --limit=<n>      max items (default: 100)\n  --json               structured JSON output",
         "head" => "Usage: bqx head <table> [options]\n\n  -n, --limit=<n>      number of free preview rows (default: 20)\n  --start-row=<n>      0-based starting row offset\n  --format=<fmt>       csv | tsv | jsonl | json\n  --json               structured JSON output",
         "show" => "Usage: bqx show <table | dataset | --job <job_id>> [options]\n\n  --job=<id>           inspect job SQL, stages, slot_ms, child jobs, and destination\n  --ddl / --view-sql   print only the view SQL definition\n  --location=<loc>     job location (default: US or config.location)\n  --json               structured JSON output",
@@ -1111,7 +1177,7 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
 }
 
 pub fn run_completions(shell: &str) -> Result<()> {
-    let subs = "query dry-run diff ls head show schema search profile lineage spend load cancel wait dashboard context skill completions update";
+    let subs = "query dry-run diff schema-diff check ls head show schema search profile lineage spend load cancel wait dashboard context skill completions update";
     match shell.trim().to_ascii_lowercase().as_str() {
         "zsh" => print!(
             r#"#compdef bqx
@@ -1121,6 +1187,8 @@ _bqx() {{
     'query:Run cost-guarded SQL query'
     'dry-run:Free dry-run cost estimate and audit'
     'diff:Server-side SQL or table regression diff'
+    'schema-diff:Zero-cost recursive table & STRUCT schema diff'
+    'check:Run data quality & freshness assertions from checks.toml'
     'ls:List projects, datasets, tables, or jobs'
     'head:Free table preview rows'
     'show:Inspect table, dataset, view DDL, or job'

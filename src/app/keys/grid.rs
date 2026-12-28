@@ -155,7 +155,10 @@ impl App {
             }
             K::Char('f') => {
                 let name = s.src().map(|c| s.frame.fields[c].name.clone()).unwrap_or_default();
-                self.prompt(PromptKind::Filter, &format!("Filter {name}"), "text   =exact   !not   >10   <=5   null   !null", "");
+                self.prompt(PromptKind::Filter, &format!("Filter {name}"), "text  =exact  !not  ~regex  !~regex  >10  null  !null", "");
+            }
+            K::Char('+') => {
+                self.prompt(PromptKind::ComputeCol, "Add computed column", "margin = rev - cost   share = pct(orders)   len(city)", "");
             }
             K::Char('/') => {
                 let t = s.search.clone();

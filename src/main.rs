@@ -3,6 +3,7 @@ mod ai;
 mod app;
 mod bq;
 mod catalog;
+mod check;
 mod cli;
 mod cli_ops;
 mod config;
@@ -36,6 +37,8 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
        bqx query       -e \"SELECT ...\" [--dest=p.d.t --replace|--append] [--no-cache] [--max-usd=0.25] [--json]
        bqx dry-run     -e \"SELECT ...\" [--audit] [--max-usd=0.25] [--json]
        bqx diff        <a.sql|tableA> <b.sql|tableB> [--by=col1,col2] [--max-usd=0.50] [--fail-on-diff] [--json]
+       bqx schema-diff <tableA> <tableB> [--fail-on-diff] [--json]
+       bqx check       <checks.toml | init [path]> [--dry-run] [--max-usd=0.25] [--yes] [--json]
        bqx ls          [project | project.dataset] [--jobs [--all] [--status=running|failed]] [--json]
        bqx head        <table> [-n 20] [--start-row=0] [--format=csv|tsv|jsonl|json] [--json]
        bqx show        <table | dataset | --job <id>> [--ddl] [--json]
@@ -61,6 +64,8 @@ enum SubCmd {
     Query,
     DryRun,
     Diff { a: String, b: String },
+    SchemaDiff { a: String, b: String },
+    Check { path: Option<std::path::PathBuf>, init: bool },
     Ls(Option<String>),
     Head(String),
     Show(String),
@@ -292,6 +297,20 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
                 let right = pit.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx diff <a.sql|tableA> <b.sql|tableB> [options]"))?;
                 a.cmd = SubCmd::Diff { a: left, b: right };
             }
+            "schema-diff" => {
+                let left = pit.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx schema-diff <tableA> <tableB> [--fail-on-diff] [--json]"))?;
+                let right = pit.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx schema-diff <tableA> <tableB> [--fail-on-diff] [--json]"))?;
+                a.cmd = SubCmd::SchemaDiff { a: left, b: right };
+            }
+            "check" => {
+                let first_arg = pit.next();
+                if first_arg.as_deref() == Some("init") {
+                    a.cmd = SubCmd::Check { path: pit.next().map(Into::into), init: true };
+                } else {
+                    let p = first_arg.ok_or_else(|| anyhow::anyhow!("Usage: bqx check <checks.toml | init [path]> [--dry-run] [--json]"))?;
+                    a.cmd = SubCmd::Check { path: Some(p.into()), init: false };
+                }
+            }
             "ls" => a.cmd = SubCmd::Ls(pit.next()),
             "head" => {
                 let tbl = pit.next().ok_or_else(|| anyhow::anyhow!("bqx head needs <table> (e.g. project.dataset.table)"))?;
@@ -397,6 +416,16 @@ fn main() -> Result<()> {
                     json: args.json,
                 },
             );
+        }
+        SubCmd::SchemaDiff { a, b } => {
+            return cli_ops::run_schema_diff(&cfg, &a, &b, args.project, args.fail_on_diff, args.json);
+        }
+        SubCmd::Check { path, init } => {
+            if init {
+                return check::run_check_init(path.as_deref());
+            }
+            let p = path.ok_or_else(|| anyhow::anyhow!("Usage: bqx check <checks.toml>"))?;
+            return check::run_check(&cfg, &p, args.project, args.location, args.max_usd, args.dry_run, args.yes, args.json);
         }
         SubCmd::Ls(target) => {
             return cli_ops::run_ls(

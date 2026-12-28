@@ -27,6 +27,39 @@ pub enum By {
     Whole,
 }
 
+/// Cost & latency delta between Before and After runs in `VerifyRefactor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefactorDelta {
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub old_ms: i64,
+    pub new_ms: i64,
+}
+
+impl RefactorDelta {
+    pub fn summary(&self, usd_per_tib: f64) -> String {
+        let a_cost = crate::util::cost(self.old_bytes, usd_per_tib);
+        let b_cost = crate::util::cost(self.new_bytes, usd_per_tib);
+        let pct = if self.old_bytes > 0 {
+            let d = (self.new_bytes as f64 - self.old_bytes as f64) / self.old_bytes as f64 * 100.0;
+            format!(" ({:+.0}%)", d)
+        } else {
+            String::new()
+        };
+        format!(
+            "Cost {} → {}{pct} · Time {} → {}",
+            crate::util::usd(a_cost),
+            crate::util::usd(b_cost),
+            crate::util::duration(self.old_ms),
+            crate::util::duration(self.new_ms)
+        )
+    }
+
+    pub fn improved(&self) -> bool {
+        self.new_bytes <= self.old_bytes
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Diff {
     /// The side on screen.
@@ -44,6 +77,8 @@ pub struct Diff {
     pub part: [Option<(u64, u64)>; 2],
     /// BigQuery did the comparison, and kept the equal rows to itself.
     pub sql: bool,
+    /// Optional refactor verification cost & latency delta.
+    pub refactor: Option<RefactorDelta>,
     /// For each column of the frame: its side, and the same column of the other.
     pub(super) cols: Vec<Place>,
 }
@@ -359,7 +394,7 @@ pub fn compare(old: &Side, new: &Side, pins: &[String]) -> Result<Sheet, String>
     rows.extend(gone.map(|(_, i)| (Some(i), None)));
 
     let part = |s: &Side| (s.total > s.frame.len as u64).then_some((s.frame.len as u64, s.total));
-    let mut d = Diff { old: false, names: [old.name.clone(), new.name.clone()], by, added: 0, removed: 0, changed: 0, same: 0, lost: a.fields.len() - m.both.len(), gained: b.fields.len() - m.both.len(), part: [part(old), part(new)], sql: false, cols: vec![] };
+    let mut d = Diff { old: false, names: [old.name.clone(), new.name.clone()], by, added: 0, removed: 0, changed: 0, same: 0, lost: a.fields.len() - m.both.len(), gained: b.fields.len() - m.both.len(), part: [part(old), part(new)], sql: false, refactor: None, cols: vec![] };
 
     let mut what = Field::new("change", Ty::String);
     what.unit = Unit::Change;
