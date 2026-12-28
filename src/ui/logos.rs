@@ -1,20 +1,21 @@
-//! High-resolution 14×14 half-block (`▀`/`█`) truecolor brand logos rendered
-//! directly into `ratatui::buffer::Buffer` (14 columns × 7 rows, 1:1 square
-//! pixels in standard monospace terminals, zero external image dependencies).
+//! Sharp 16×16 half-block (`▀`/`▄`/`█`) truecolor brand logos rendered directly
+//! into `ratatui::buffer::Buffer` (16 columns × 8 rows, 1:1 square pixels).
+//! Rasterized from the official SVGs with BOX area sampling and steep S-curve
+//! edge sharpening so strokes stay crisp with zero blurry halo.
 use crate::ai::Provider;
 use crate::ui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
-pub const LOGO_W: u16 = 14;
-pub const LOGO_H: u16 = 7;
+pub const LOGO_W: u16 = 16;
+pub const LOGO_H: u16 = 8;
 
-/// Draws a 14×14 pixel brand logo into `r` (at least 14×7 cells) over `bg`.
+/// Draws a 16×16 pixel brand logo into `r` (up to 16×8 cells) over `bg`.
 pub fn draw(b: &mut Buffer, r: Rect, p: Option<Provider>, bg: Color, t: &Theme) {
     let grid = pixels(p, bg, t);
-    let rows = (r.height as usize).min(7);
-    let cols = (r.width as usize).min(14);
+    let rows = (r.height as usize).min(8);
+    let cols = (r.width as usize).min(16);
     for cy in 0..rows {
         let top_y = cy * 2;
         let bot_y = top_y + 1;
@@ -41,14 +42,14 @@ pub fn draw(b: &mut Buffer, r: Rect, p: Option<Provider>, bg: Color, t: &Theme) 
 pub fn brand_color(p: Option<Provider>, t: &Theme) -> Color {
     match p {
         None => t.dim,
-        Some(Provider::Ollama) => Color::Rgb(226, 232, 240),
+        Some(Provider::Ollama) => Color::Rgb(236, 240, 246),
         Some(Provider::ClaudeCli | Provider::Anthropic) => Color::Rgb(217, 119, 87),
         Some(Provider::CodexCli | Provider::OpenAi) => Color::Rgb(16, 163, 127),
-        Some(Provider::Antigravity) => Color::Rgb(96, 165, 250),
+        Some(Provider::Antigravity) => Color::Rgb(66, 153, 255),
     }
 }
 
-fn pixels(p: Option<Provider>, bg: Color, t: &Theme) -> [[Option<Color>; 14]; 14] {
+fn pixels(p: Option<Provider>, bg: Color, t: &Theme) -> [[Option<Color>; 16]; 16] {
     match p {
         None => raster(NO_AI, |ch, _, _| match ch {
             '#' => Some(t.dim),
@@ -57,11 +58,11 @@ fn pixels(p: Option<Provider>, bg: Color, t: &Theme) -> [[Option<Color>; 14]; 14
         }),
         Some(Provider::ClaudeCli | Provider::Anthropic) => alpha_raster(&CLAUDE_ALPHA, bg, |_, _| (217, 119, 87)),
         Some(Provider::CodexCli | Provider::OpenAi) => alpha_raster(&OPENAI_ALPHA, bg, |x, y| {
-            let k = (x + y) as f32 / 26.0;
+            let k = (x + y) as f32 / 30.0;
             lerp_rgb((52, 211, 153), (16, 163, 127), k)
         }),
         Some(Provider::Antigravity) => antigravity_pixels(),
-        Some(Provider::Ollama) => alpha_raster(&OLLAMA_ALPHA, bg, |_, _| (241, 245, 249)),
+        Some(Provider::Ollama) => alpha_raster(&OLLAMA_ALPHA, bg, |_, _| (244, 247, 252)),
     }
 }
 
@@ -71,18 +72,20 @@ fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-fn alpha_raster(alpha: &[[u8; 14]; 14], bg: Color, fg: impl Fn(usize, usize) -> (u8, u8, u8)) -> [[Option<Color>; 14]; 14] {
+fn alpha_raster(alpha: &[[u8; 16]; 16], bg: Color, fg: impl Fn(usize, usize) -> (u8, u8, u8)) -> [[Option<Color>; 16]; 16] {
     let bg_rgb = match bg {
         Color::Rgb(r, g, b) => (r, g, b),
         _ => (20, 22, 32),
     };
-    let mut out = [[None; 14]; 14];
-    for y in 0..14 {
-        for x in 0..14 {
+    let mut out = [[None; 16]; 16];
+    for y in 0..16 {
+        for x in 0..16 {
             let a = alpha[y][x];
-            if a >= 22 {
-                // Slight gamma lift keeps thin vector strokes crisp on dark backgrounds.
-                let t = (a as f32 / 255.0).powf(0.8);
+            if a >= 250 {
+                let (r, g, b) = fg(x, y);
+                out[y][x] = Some(Color::Rgb(r, g, b));
+            } else if a > 0 {
+                let t = a as f32 / 255.0;
                 let (r, g, b) = lerp_rgb(bg_rgb, fg(x, y), t);
                 out[y][x] = Some(Color::Rgb(r, g, b));
             }
@@ -91,116 +94,125 @@ fn alpha_raster(alpha: &[[u8; 14]; 14], bg: Color, fg: impl Fn(usize, usize) -> 
     out
 }
 
-fn raster(rows: [&str; 14], color: impl Fn(char, usize, usize) -> Option<Color>) -> [[Option<Color>; 14]; 14] {
-    let mut out = [[None; 14]; 14];
+fn raster(rows: [&str; 16], color: impl Fn(char, usize, usize) -> Option<Color>) -> [[Option<Color>; 16]; 16] {
+    let mut out = [[None; 16]; 16];
     for (y, row) in rows.iter().enumerate() {
-        for (x, ch) in row.chars().take(14).enumerate() {
+        for (x, ch) in row.chars().take(16).enumerate() {
             out[y][x] = color(ch, x, y);
         }
     }
     out
 }
 
-/// Official Claude SVG rasterized to 14×14 anti-aliased alpha coverage.
+/// Official Claude `#D97757` sunburst SVG (16×16 sharpened BOX raster).
 #[rustfmt::skip]
-const CLAUDE_ALPHA: [[u8; 14]; 14] = [
-    [  0,   6,   2, 170, 212,   2,   1,  70, 141,   1,   0,   0,   0,   0],
-    [  0,   0,   0, 146, 255,  67,   1, 153, 208,   0,  24,  90,   4,   0],
-    [  0,  77,  29,   3, 243, 196,   0, 176, 146,   0, 204, 255,  21,   0],
-    [  0, 209, 248,  52,  81, 255,  43, 180,  89, 144, 255, 121,   3,   7],
-    [  5,  24, 177, 255, 122, 212, 194, 178, 173, 255, 173,   0,   0,   0],
-    [  0,   0,   0,  77, 228, 242, 253, 243, 255, 225,  34,  59, 111, 121],
-    [129, 129, 113,  83, 104, 220, 253, 255, 254, 234, 204, 207, 181, 124],
-    [ 92, 121, 134, 132, 119, 211, 255, 251, 253, 218, 175, 122,  75,  24],
-    [  0,   0,   0,  23, 165, 198, 245, 255, 255, 184,  97, 178, 237, 213],
-    [  5,  19, 147, 243, 120, 171, 181, 199, 244, 217, 137,   0,   0,  13],
-    [  0,  99, 205,  28, 108, 177,  92, 132, 137, 205, 141, 183,  18,   0],
-    [  0,   5,   0,  73, 248,  11, 145, 131,   3, 246, 114,  95,  91,   1],
-    [  0,   0,   3, 173,  58,   0, 211, 108,   0,  78, 187,   0,   0,   0],
-    [  0,   0,   1,   0,   0,   1, 196,  69,   1,   0,   0,   3,   1,   0],
+const CLAUDE_ALPHA: [[u8; 16]; 16] = [
+    [  0,   0,   0,   0, 255, 180,   0,   0,   0, 252,   0,   0,   0,   0,   0,   0],
+    [  0,   0,   0,   0, 255, 255,   0,   0, 183, 255,   0,   0,   0,   0,   0,   0],
+    [  0,   0,   0,   0, 255, 255, 156,   0, 220, 255,   0,   0, 255, 255,   0,   0],
+    [  0, 255, 255,   0,   0, 255, 255,   0, 255, 250,   0, 255, 255, 197,   0,   0],
+    [  0, 139, 255, 255, 137, 194, 255, 156, 255, 177, 255, 255, 255,   0,   0,   0],
+    [  0,   0,   0, 255, 255, 252, 255, 255, 255, 255, 255, 255,   0,   0,   0,   0],
+    [  0,   0,   0,   0, 190, 255, 255, 255, 255, 255, 255, 129,   0, 176, 243, 235],
+    [221, 216, 188, 159, 130, 152, 255, 255, 255, 255, 255, 255, 255, 255, 255, 133],
+    [119, 181, 202, 219, 231, 242, 255, 255, 255, 255, 255, 255, 162, 125,   0,   0],
+    [  0,   0,   0,   0,   0, 255, 255, 255, 255, 255, 255, 203, 255, 255, 255, 255],
+    [  0,   0,   0, 241, 255, 235, 255, 255, 255, 255, 255, 255,   0,   0,   0,   0],
+    [  0,   0, 255, 255,   0, 173, 255, 140, 255, 255, 255, 253, 255,   0,   0,   0],
+    [  0,   0, 158,   0,   0, 255,   0, 202, 230,   0, 255, 221, 179, 255,   0,   0],
+    [  0,   0,   0,   0, 255, 158,   0, 255, 192,   0, 172, 255,   0,   0,   0,   0],
+    [  0,   0,   0, 125, 181,   0,   0, 255, 155,   0,   0, 242,   0,   0,   0,   0],
+    [  0,   0,   0,   0,   0,   0,   0, 255,   0,   0,   0,   0,   0,   0,   0,   0],
 ];
 
-/// Official OpenAI blossom SVG rasterized to 14×14 anti-aliased alpha coverage.
+/// Official OpenAI 6-petal blossom SVG (16×16 sharpened BOX raster).
 #[rustfmt::skip]
-const OPENAI_ALPHA: [[u8; 14]; 14] = [
-    [  0,   2,   1,  21, 176, 206, 197, 167,  56,  44,  17,   0,   1,   0],
-    [  2,   0,   0, 193, 114,   0,  15, 201, 221, 175, 194, 127,   0,   2],
-    [  0,   2, 140, 158,   0,  94, 205, 115,   4,   0,   7, 185, 126,   0],
-    [ 25, 179, 228,  67,  85, 202,  22,  18, 167, 193,  58,   0, 194,  21],
-    [183,  92, 119,  86, 103, 126, 115, 255, 106,  52, 195, 155, 186,  38],
-    [211,   0, 140,  77,  85, 236, 120, 112, 184,  84,   0, 107, 239,  49],
-    [208,   0, 150, 116,  95, 127,   0,   0, 118, 232, 179,  21,  72, 195],
-    [195,  73,  21, 179, 232, 118,   0,   0, 127,  95, 116, 150,   0, 208],
-    [ 49, 239, 107,   0,  84, 184, 112, 120, 236,  85,  77, 140,   0, 211],
-    [ 38, 186, 155, 196,  52, 106, 255, 116, 126, 103,  86, 119,  92, 183],
-    [ 21, 194,   0,  58, 193, 167,  18,  22, 202,  86,  68, 228, 179,  25],
-    [  0, 126, 185,   7,   0,   4, 115, 205,  94,   0, 158, 140,   2,   0],
-    [  2,   0, 126, 194, 175, 222, 202,  15,   0, 114, 193,   0,   0,   2],
-    [  0,   1,   0,  17,  44,  56, 166, 197, 206, 176,  21,   1,   2,   0],
+const OPENAI_ALPHA: [[u8; 16]; 16] = [
+    [  0,   0,   0,   0,   0, 255, 255, 255, 255,   0,   0,   0,   0,   0,   0,   0],
+    [  0,   0,   0,   0, 255, 119,   0,   0, 239, 255, 255, 255, 255,   0,   0,   0],
+    [  0,   0,   0, 255,   0,   0,   0, 255, 255, 132,   0,   0, 197, 255,   0,   0],
+    [  0,   0, 255, 255,   0, 183, 255, 181,   0,   0, 168,   0,   0, 198, 252,   0],
+    [  0, 255, 165, 255,   0, 255,   0,   0, 210, 255, 255, 255, 144,   0, 255,   0],
+    [255, 118,   0, 255,   0, 255, 210, 255, 255, 165,   0,   0, 255, 255, 255,   0],
+    [255,   0,   0, 255,   0, 255, 255,   0,   0, 255, 255,   0,   0, 148, 255,   0],
+    [255,   0,   0, 255,   0, 255,   0,   0,   0,   0, 255, 255, 252,   0, 161, 255],
+    [255, 152,   0, 246, 255, 255,   0,   0,   0,   0, 255,   0, 255,   0,   0, 255],
+    [  0, 255, 150,   0,   0, 255, 255,   0,   0, 255, 255,   0, 255,   0,   0, 255],
+    [  0, 255, 255, 255,   0,   0, 181, 255, 255, 199, 255,   0, 255,   0, 143, 255],
+    [  0, 255,   0, 134, 255, 255, 255, 191,   0,   0, 255,   0, 255, 155, 255,   0],
+    [  0, 255, 197,   0,   0, 163,   0,   0, 202, 255, 163,   0, 255, 255,   0,   0],
+    [  0,   0, 255, 198,   0,   0, 144, 255, 255,   0,   0, 115, 255,   0,   0,   0],
+    [  0,   0,   0, 252, 255, 255, 255, 241,   0,   0, 143, 255,   0,   0,   0,   0],
+    [  0,   0,   0,   0,   0,   0,   0, 255, 255, 255, 255,   0,   0,   0,   0,   0],
 ];
 
-/// Google Antigravity sweeping A-arch with exact 4-color mesh gradient
-/// (yellow `#FBBC04`, red `#FC413D`, green `#00B95C`, blue `#3186FF`).
-fn antigravity_pixels() -> [[Option<Color>; 14]; 14] {
+/// Official Ollama line-art llama SVG (16×16 sharpened BOX raster).
+#[rustfmt::skip]
+const OLLAMA_ALPHA: [[u8; 16]; 16] = [
+    [  0,   0,   0,   0, 255, 243,   0,   0,   0,   0, 255, 255,   0,   0,   0,   0],
+    [  0,   0,   0, 255, 168, 255,   0,   0,   0,   0, 255, 173, 255,   0,   0,   0],
+    [  0,   0,   0, 255,   0, 255, 255, 255, 255, 255, 255,   0, 255,   0,   0,   0],
+    [  0,   0,   0, 255, 216, 255, 228,   0,   0, 237, 255, 216, 255,   0,   0,   0],
+    [  0,   0,   0, 255, 255, 199,   0,   0,   0,   0, 199, 255, 255,   0,   0,   0],
+    [  0,   0, 255, 147,   0,   0,   0,   0,   0,   0,   0,   0, 165, 255,   0,   0],
+    [  0,   0, 255,   0,   0,   0,   0, 119, 116,   0,   0,   0,   0, 255,   0,   0],
+    [  0,   0, 255,   0, 255, 224, 255, 173, 176, 255, 237, 255,   0, 255,   0,   0],
+    [  0,   0, 255, 158,   0, 203,   0, 161, 141,   0, 195,   0, 173, 255,   0,   0],
+    [  0,   0, 255, 111,   0, 121, 243,   0,   0, 255, 116,   0, 130, 255,   0,   0],
+    [  0,   0, 255,   0,   0,   0, 118, 238, 237, 112,   0,   0,   0, 255,   0,   0],
+    [  0,   0, 255,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 255,   0,   0],
+    [  0,   0, 255, 148,   0,   0,   0,   0,   0,   0,   0,   0, 165, 255,   0,   0],
+    [  0,   0, 250, 190,   0,   0,   0,   0,   0,   0,   0,   0, 203, 241,   0,   0],
+    [  0,   0, 255,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 255,   0,   0],
+    [  0,   0, 255,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 255,   0,   0],
+];
+
+/// Official Google Antigravity sweeping A-arch SVG (16×16 crisp BOX raster).
+fn antigravity_pixels() -> [[Option<Color>; 16]; 16] {
     #[rustfmt::skip]
-    const RAW: [[Option<(u8, u8, u8)>; 14]; 14] = [
-        /*  0 ......##...... */ [None, None, None, None, None, None, Some((246,184,38)), Some((250,126,56)), None, None, None, None, None, None],
-        /*  1 .....####..... */ [None, None, None, None, None, Some((218,200,52)), Some((244,174,56)), Some((252,118,64)), Some((250,76,62)), None, None, None, None, None],
-        /*  2 ....######.... */ [None, None, None, None, Some((154,202,76)), Some((186,208,82)), Some((178,158,92)), Some((204,118,88)), Some((248,92,78)), Some((244,68,66)), None, None, None, None],
-        /*  3 ....######.... */ [None, None, None, None, Some((88,196,104)), Some((108,186,124)), Some((118,154,140)), Some((154,126,134)), Some((198,100,114)), Some((230,78,86)), None, None, None, None],
-        /*  4 ...########... */ [None, None, None, Some((48,188,128)), Some((74,192,148)), Some((74,166,174)), Some((84,150,192)), Some((108,134,192)), Some((146,114,174)), Some((194,100,148)), Some((210,84,118)), None, None, None],
-        /*  5 ...########... */ [None, None, None, Some((42,180,152)), Some((58,180,190)), Some((56,154,214)), Some((58,146,232)), Some((72,138,232)), Some((98,126,216)), Some((148,122,204)), Some((174,104,172)), None, None, None],
-        /*  6 ...########... */ [None, None, None, Some((44,168,188)), Some((50,158,220)), Some((50,146,244)), Some((54,144,255)), Some((62,142,255)), Some((76,134,248)), Some((104,130,234)), Some((132,122,212)), None, None, None],
-        /*  7 ...########... */ [None, None, None, Some((46,156,220)), Some((49,148,246)), Some((49,138,252)), Some((50,136,255)), Some((54,136,255)), Some((64,136,255)), Some((80,138,255)), Some((104,136,248)), None, None, None],
-        /*  8 ..###....###.. */ [None, None, Some((45,152,226)), Some((49,154,252)), Some((49,140,254)), None, None, None, None, Some((64,138,255)), Some((84,148,255)), Some((92,138,248)), None, None],
-        /*  9 ..##......##.. */ [None, None, Some((44,146,238)), Some((49,150,255)), None, None, None, None, None, None, Some((68,146,255)), Some((76,138,254)), None, None],
-        /* 10 ..##......##.. */ [None, None, Some((49,152,255)), Some((49,136,254)), None, None, None, None, None, None, Some((58,136,255)), Some((70,152,255)), None, None],
-        /* 11 .##........##. */ [None, Some((46,144,248)), Some((49,144,255)), None, None, None, None, None, None, None, None, Some((58,142,255)), Some((60,140,255)), None],
-        /* 12 ##..........## */ [Some((46,142,250)), Some((49,144,255)), None, None, None, None, None, None, None, None, None, None, Some((56,140,255)), Some((54,138,255))],
-        /* 13 ##..........## */ [Some((49,140,255)), Some((49,138,255)), None, None, None, None, None, None, None, None, None, None, Some((52,138,255)), Some((49,136,255))],
+    const RAW: [[Option<(u8, u8, u8)>; 16]; 16] = [
+        [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
+        [None, None, None, None, None, None, Some((228,186,44)), Some((244,158,48)), Some((252,118,58)), Some((252,82,62)), None, None, None, None, None, None],
+        [None, None, None, None, None, Some((172,204,70)), Some((192,188,68)), Some((208,158,76)), Some((228,124,78)), Some((246,94,72)), Some((248,74,68)), None, None, None, None, None],
+        [None, None, None, None, None, Some((124,200,96)), Some((132,182,110)), Some((154,156,118)), Some((182,128,112)), Some((214,104,98)), Some((238,82,84)), None, None, None, None, None],
+        [None, None, None, None, Some((88,198,116)), Some((96,188,128)), Some((98,172,146)), Some((112,152,158)), Some((138,132,156)), Some((172,112,142)), Some((206,96,120)), Some((222,84,106)), None, None, None, None],
+        [None, None, None, None, Some((66,190,140)), Some((72,178,162)), Some((70,162,186)), Some((78,148,198)), Some((98,134,198)), Some((128,120,186)), Some((164,108,164)), Some((194,96,142)), None, None, None, None],
+        [None, None, None, None, Some((52,178,168)), Some((56,164,196)), Some((56,152,216)), Some((60,142,230)), Some((74,136,232)), Some((96,128,224)), Some((126,120,206)), Some((158,112,184)), None, None, None, None],
+        [None, None, None, Some((46,172,184)), Some((52,164,202)), Some((52,152,224)), Some((50,144,240)), Some((52,138,250)), Some((60,136,252)), Some((74,134,248)), Some((96,130,236)), Some((122,126,220)), Some((140,122,210)), None, None, None],
+        [None, None, None, Some((46,158,208)), Some((49,152,226)), Some((49,144,244)), Some((49,138,254)), Some((52,136,255)), Some((56,134,255)), Some((64,134,255)), Some((76,134,252)), Some((94,134,244)), Some((112,132,236)), None, None, None],
+        [None, None, None, Some((44,152,224)), Some((48,144,242)), Some((49,139,252)), None, None, None, None, Some((64,136,255)), Some((76,138,255)), Some((92,136,250)), None, None, None],
+        [None, None, Some((42,148,232)), Some((46,144,242)), Some((48,138,252)), None, None, None, None, None, None, Some((64,136,255)), Some((74,138,255)), Some((82,138,254)), None, None],
+        [None, None, Some((42,144,242)), Some((46,138,252)), Some((48,136,255)), None, None, None, None, None, None, Some((58,136,255)), Some((64,138,255)), Some((70,138,255)), None, None],
+        [None, None, Some((44,140,250)), Some((47,136,255)), None, None, None, None, None, None, None, None, Some((58,136,255)), Some((62,138,255)), None, None],
+        [None, Some((44,140,250)), Some((46,136,255)), None, None, None, None, None, None, None, None, None, None, Some((56,136,255)), Some((58,136,255)), None],
+        [Some((44,138,252)), Some((46,136,255)), None, None, None, None, None, None, None, None, None, None, None, None, Some((54,135,255)), Some((55,135,255))],
+        [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None],
     ];
-    let mut out = [[None; 14]; 14];
-    for y in 0..14 {
-        for x in 0..14 {
+    let mut out = [[None; 16]; 16];
+    for y in 0..16 {
+        for x in 0..16 {
             out[y][x] = RAW[y][x].map(|(r, g, b)| Color::Rgb(r, g, b));
         }
     }
     out
 }
 
-/// Official Ollama line-art llama SVG rasterized to 14×14 anti-aliased alpha coverage.
-#[rustfmt::skip]
-const OLLAMA_ALPHA: [[u8; 14]; 14] = [
-    [  0,   2,   1, 166, 220,  16,   0,   0,  16, 220, 166,   1,   2,   0],
-    [  2,   0,  44, 167, 137, 110,  60,  60, 111, 137, 167,  44,   0,   2],
-    [  2,   1,  65, 141,  68, 245, 163, 163, 245,  68, 141,  65,   1,   2],
-    [  3,   0,  54, 236, 200,  92,   0,   0,  92, 200, 236,  54,   0,   3],
-    [  2,   9, 192,  90,  13,   0,   0,   0,   0,  13,  89, 192,   9,   2],
-    [  0,  77, 164,   0,  10,   0,  47,  47,   0,  10,   0, 164,  77,   0],
-    [  0,  94, 134,  38, 173, 118, 128, 128, 118, 172,  37, 134,  93,   0],
-    [  0,  21, 207,  17,  77, 107,  39,  34, 108,  77,  17, 207,  21,   0],
-    [  0,  37, 188,   5,  15, 141, 108, 107, 141,  15,   5, 188,  37,   0],
-    [  0,  80, 152,   0,   1,  15,  72,  72,  15,   1,   0, 152,  80,   0],
-    [  0,  51, 180,   4,   3,   0,   0,   0,   0,   3,   4, 180,  51,   0],
-    [  1,   1, 202,  39,   0,   2,   3,   3,   2,   0,  39, 202,   1,   1],
-    [  0,  35, 181,   3,   1,   0,   0,   0,   0,   1,   3, 181,  35,   0],
-    [  0,  48, 176,   0,   2,   0,   0,   0,   0,   2,   0, 175,  48,   0],
-];
-
-/// No AI prohibition emblem.
-const NO_AI: [&str; 14] = [
-    "....######....",
-    "..##########..",
-    ".###......###.",
-    ".##./......##.",
-    ".##../.....##.",
-    "##..../.....##",
-    "##...../....##",
-    "##....../...##",
-    "##......./..##",
-    ".##......./##.",
-    ".##........##.",
-    ".###......###.",
-    "..##########..",
-    "....######....",
+/// Crisp 16×16 No AI prohibition emblem.
+const NO_AI: [&str; 16] = [
+    ".....######.....",
+    "...##########...",
+    "..###......###..",
+    ".###........###.",
+    ".##./........##.",
+    "##.../........##",
+    "##..../.......##",
+    "##...../......##",
+    "##....../.....##",
+    "##......./....##",
+    "##......../...##",
+    ".##......../.##.",
+    ".###........###.",
+    "..###......###..",
+    "...##########...",
+    ".....######.....",
 ];

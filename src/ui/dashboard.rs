@@ -861,8 +861,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider};
     use crate::app::ai_dash::AiSetupFocus;
 
-    let w = area.width.saturating_sub(6).clamp(72, 118);
-    let h = 25u16.min(area.height.saturating_sub(2));
+    let w = area.width.saturating_sub(6).clamp(74, 120);
+    let h = 26u16.min(area.height.saturating_sub(2));
     if w < 56 || h < 16 {
         return None;
     }
