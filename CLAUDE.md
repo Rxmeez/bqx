@@ -17,7 +17,7 @@ and leave the code simpler than you found it. Keep this file true.
   answered, and unknown cost must never be shown as `$0`.
 - The UI thread never blocks. Network, disk exports and models run on tokio and
   answer with a `Msg`.
-- SQL, schemas and results go only to BigQuery and the configured Ollama URL. No telemetry.
+- SQL, schemas, and sampled values go only to BigQuery and the user's configured AI provider (local Ollama by default; hosted/CLI providers require explicit session confirmation and never receive query result rows). No telemetry.
 - Personal data (project ids, emails, query text) stays out of code, tests and docs.
 
 ## Layout
@@ -96,8 +96,9 @@ and leave the code simpler than you found it. Keep this file true.
 - To watch a long query for free: `cross join` two `unnest(generate_array(..))` of 100,000 rows. Give every test run a fresh `BQX_HOME`, or its tab comes back in normal mode.
 - Notifications go through `App::tell`, never to someone who is looking. Not every terminal reports the focus (`App::focused` is `None`); then ten seconds without input count as away. Text in an escape sequence goes through `notify::clean`.
 - Choose models with `model_check` (questions in `src/model_check.txt`), not by reputation: a newer model can be worse at GoogleSQL. Change instructions by the mistakes in these sets, then judge by a new set nobody tuned to: tuning took set 0 from 9 to 15 of 16, but new questions only from 52 to 55 of 60. The mistakes of all three sets have been read. Scores vary by one or two between runs. Advice about one kind of request goes in `ai::RECIPES`, which are added only when a request is about it, not in `SYSTEM`. Chat requests send `think: false`, or newer models think before every draft.
-- Everything must work without Ollama. A command that needs it goes through `App::need_ai` before the user types anything; that asks the server again, so installing it needs no restart.
-- AI work is one `App::ai.work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model. Non-local `ai.url` endpoints require explicit session confirmation (`App::ai.confirmed_url`) before sending SQL/schemas or running ghost text.
+- Everything must work without AI (`No AI` mode) or without Ollama. Commands needing AI go through `App::need_ai`, which checks truthful CLI auth status (`Ready` / `NeedsLogin` / `Unavailable`) and opens the AI Connection Studio if sign-in is required.
+- AI work is one `App::ai.work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model. Non-local providers require explicit session confirmation (`App::ai.confirmed_remote`) before sending schemas or prompts.
+- **Docs & Skill Freshness Guard**: `cli::tests::docs_and_skill_stay_in_sync_with_cli` verifies that every CLI subcommand appears in `README.md`, `cli_ops::subcommand_help`, and `SKILL.md`, and that `CHANGELOG.md` has an entry for the current `Cargo.toml` version. Keep docs, `SKILL.md`, and `CHANGELOG.md` updated whenever adding commands or bumping versions.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` on every push to `main`** so `bqx --version`, BigQuery job discovery labels (`app=bqx`, `app_version`), and release artifacts stay cleanly versioned.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.

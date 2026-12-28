@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
+
+## v0.7.0 — Documentation & Agent Skill Freshness Enforcement
+- **Version-Stamped `SKILL.md` & Multi-Agent Install Targets**: `bqx skill install` now stamps `version: <semver>` into `SKILL.md`, adds `--target=antigravity` (`~/.gemini/config/skills/bqx`), `--target=workspace` (`./.agents/skills/bqx`), and `--target=all` (Claude + Codex + Antigravity + `~/.agents`), and includes a complete `$0` vs. billable Decision Matrix, exit-code contract, `bqx check` TOML schema, and dashboard alert examples.
+- **Automatic Skill Freshness Check in `bqx doctor`**: Detects outdated installed `SKILL.md` files across Claude, Codex, Antigravity, and `~/.agents` and suggests `bqx skill install --target=all`.
+- **CI-Enforced Docs & Skill Freshness Test**: Automated unit test (`docs_and_skill_stay_in_sync_with_cli`) verifies every CLI subcommand appears in `README.md`, `subcommand_help`, and `SKILL.md`, and that `CHANGELOG.md` tracks the current package version.
+- **Updated `CLAUDE.md` & `README.md`**: Removed stale Ollama-only references and synced every module and workflow doc.
+
+## v0.6.0 — Diagnostics, Auto Storage Read Parquet & Modularity
+- **`bqx doctor [--live] [--json]`**: One-shot environment, SQLite store, GCP ADC, `$0` BigQuery reachability, Storage Read API, and multi-provider AI health check.
+- **Auto Arrow Storage Read API for CLI Parquet Exports**: Multi-page `bqx query --format=parquet` exports automatically stream Arrow `RecordBatch`es with transparent REST fallback.
+- **Module Split & Non-TUI Tests**: Split `src/ui/ai_studio.rs` out of `src/ui/dashboard.rs`; added pure CLI auth parser unit tests, mock-HTTP `datasets`/`dry_run`/`schema_diff` tests, and two-pass CLI parser tests.
+- **Versioned Semver Releases**: Tagged `v0.6.0` alongside rolling `latest` releases.
+
+## v0.5.0 — Truthful AI Auth, In-Terminal Sign-In & Live Verification
+- **Truthful 3-State CLI Auth Probes (`Ready` / `NeedsLogin` / `Unavailable`)**: Concurrent checks via `agy login --status`, `claude auth status`, and `codex login status` so unauthenticated CLIs never display a false green checkmark.
+- **In-Terminal Interactive CLI Sign-In (`s` / `Enter`)**: Cleanly suspends Ratatui so OAuth browser flows and token paste work natively inside your terminal, then restores `bqx` and re-verifies automatically.
+- **End-to-End Live Connection Verification (`t` & Apply)**: Clickable `Test connection` button and automatic background verification after applying a provider/model.
+
+## v0.4.0 — Power Analytics, Verification & Data Quality
+- **Parallel AI Dashboard Generation (`3×`) & Inline Blueprint Edit (`e`)**: Faster multi-widget SQL generation + free dry-run repair, plus inline widget title/goal editing.
+- **Log-Scale Charts (`L`) & 1-Click Dashboard Cross-Filtering**: Logarithmic Y-axis toggle and clicking chart/table slices to filter sibling dashboard cards.
+- **Query Plan Bottleneck Diagnosis & `O` Optimize with AI**: Automatic skew, spill, and row-explosion warnings with 1-key AI rewrite.
+- **Zero-Dependency Thompson NFA Regex (`~`/`!~`) & Computed Columns (`+`)**: Local regex filtering and arithmetic expressions without leaving the grid.
+- **Expandable AI Thinking Drawer (`Space a t`) & `Space v` Verify Refactor**: Full reasoning log viewer and parallel old-vs-new SQL verification with cost delta.
+- **`bqx check` & `bqx schema-diff` (+ TUI `Space t d`)**: Declarative `checks.toml` data quality/freshness CI suite and zero-cost recursive `STRUCT` schema diffing.
+
+## v0.3.0 — Performance Engineering & Redesigned AI Thinking UX
+- **Local Engine Speedups**: Parallel hash/sort (`freq_1m` 6.17× faster, `group_1m` 4.63× faster), streaming `DeserializeSeed` REST JSON row decoder, parallel `table_lineage` & `bqx search`, Arrow Storage Read API fast path for `L`, zero-alloc render loop, and `lto = "fat"` (-1.16 MB binary).
+- **Redesigned AI Thinking & Working UX**: Provider-branded live step checklists, rolling italic thinking viewports that fold to `✓ Thought for X.Xs` once SQL streams, and streaming SQL previews.
+
+## v0.2.0 — Agent-First CLI, Resumable Loads & Team Grounding
+- **Two-Pass Agent-First CLI**: Added `diff`, `dry-run --audit`, `spend`, `load` (multipart <=4 MB + resumable >4 MB), `ls`, `head`, `show`, `lineage`, `cancel`, `wait`, `query --dest/--no-cache`, `completions`, and `.bqx/context.md` semantic grounding.
+- **BigQuery Job Discovery Labels**: Every job attaches `labels: { client: "bqx", app: "bqx", app_version: "<semver>" }`.
+- **TUI Enhancements**: Upload local files via `W`, Table Inspector `4 Lineage`, dashboard KPI alert thresholds (`warn_below`/`warn_above`), card quick-actions, and `M` Markdown snapshot export.
+
+## v0.1.0 — Core BigQuery TUI, Mini-Dashboards & Multi-Provider AI
+- Cost-guarded BigQuery TUI with live dry-run pricing, vim/standard editor, local & server-side slicing/charts/diffs, Arrow Parquet I/O, SQLite WAL migrations, disposable TOML mini-dashboards with Widget Studio & AI Blueprint Builder, 20×20 crisp provider brand logos, fullscreen toggle, onboarding walkthrough, and `bqx update` pre-built releases.

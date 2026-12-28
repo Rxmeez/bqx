@@ -52,7 +52,7 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
        bqx cancel      <job_id> | wait <job_id>
        bqx dashboard   validate|snapshot|list|open [board.toml] [--check] [--json]
        bqx context     [init] [--json]
-       bqx skill       [install [--target=claude|codex|agents|--dir=<path>]]
+       bqx skill       [install [--target=claude|codex|antigravity|agents|workspace|all|--dir=<path>]]
        bqx doctor      [--live] [--project=<id>] [--json]
        bqx completions <zsh|bash|fish>
        bqx update      [--check|--source]

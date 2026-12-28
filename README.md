@@ -78,14 +78,15 @@ bqx spend --days 7 --by shape --json                # spend grouped by query sha
 bqx load data.parquet proj.ds.staging --replace     # multipart (<=4 MB) or streaming resumable (>4 MB)
 bqx cancel <job_id> | bqx wait <job_id>
 
-# 4. Mini-dashboards & AI Agent Skill
+# 4. Mini-dashboards & AI Agent Skill (version-stamped SKILL.md)
 bqx dashboard validate board.toml --max-usd 0.50 --json
 bqx dashboard snapshot board.toml --check           # run widgets, output Markdown, exit non-zero on alerts
 bqx dashboard open board.toml                       # open straight in the TUI
-bqx skill install --target claude                   # install SKILL.md for Claude / Codex / Agents
+bqx skill install --target=all                      # install SKILL.md for Claude, Codex, Antigravity & ~/.agents
+bqx skill install --target=workspace                # or install into ./.agents/skills/bqx/SKILL.md for your repo
 ```
 
-Run `bqx <subcommand> --help` for detailed flags on any command.
+`bqx doctor` also checks whether your installed `SKILL.md` files match the running `bqx` binary version and flags stale skills automatically. Run `bqx <subcommand> --help` for detailed flags on any command.
 
 ---
 
@@ -136,4 +137,4 @@ Non-local providers always require explicit session confirmation and **only rece
 
 ## Configuration
 
-`Space ,` opens live settings written to `~/.config/bqx/config.toml` (preserving comments and hot-reloading edits). Run `bqx --config` to write a documented default config file. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module map.
+`Space ,` opens live settings written to `~/.config/bqx/config.toml` (preserving comments and hot-reloading edits). Run `bqx --config` to write a documented default config file. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module map and [CHANGELOG.md](CHANGELOG.md) for release history.

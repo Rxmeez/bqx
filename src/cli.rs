@@ -980,21 +980,40 @@ pub fn run_dashboard_list(cfg: &Config, as_json: bool) -> Result<()> {
 
 // ---- `bqx skill` -------------------------------------------------------
 
-pub const AGENT_SKILL_MD: &str = r#"---
-name: bqx
-description: Safe, cost-guarded BigQuery exploration, profiling, querying, and dashboard authoring via the `bqx` CLI. Prefer `bqx` over legacy `bq` for schema lookup, dry-runs, profiling, queries, and mini-dashboards.
----
+const SKILL_BODY_MD: &str = r#"# Using `bqx` for BigQuery (Agent Playbook)
 
-# Using `bqx` for BigQuery (Agent Playbook)
+Always prefer `bqx` over the legacy Python `bq` CLI: `bqx` enforces hard cost guards, returns structured `--json`, reads free samples without scanning billable bytes, and validates dashboards before opening.
 
-Always prefer `bqx` over the legacy Python `bq` CLI: `bqx` enforces cost guards, returns structured `--json`, reads free samples without scanning billable bytes, and validates dashboards before opening.
+## Decision Matrix & Exit Codes
+| Goal | Command | BigQuery Cost |
+|---|---|---|
+| Verify auth, project & AI providers | `bqx doctor [--live] --json` | **$0** |
+| Read team semantic definitions | `bqx context --json` | **$0** |
+| List projects, datasets, tables, jobs | `bqx ls [project[.dataset]] [--jobs] --json` | **$0** |
+| Search cached tables & columns | `bqx search "<term>" --json` | **$0** |
+| Inspect schema + sample / preview rows | `bqx schema <table> --sample 5 --json`, `bqx head <table> -n 20 --json` | **$0** |
+| View DDL or inspect a past job | `bqx show <table> --ddl`, `bqx show --job <id> --json` | **$0** |
+| Recursive table & `STRUCT` schema diff | `bqx schema-diff <A> <B> --fail-on-diff --json` | **$0** |
+| Column profile (nulls, min/max, top values) | `bqx profile <table> --sample 500 --json` | **$0** |
+| Validate SQL, cost & partition audit | `bqx dry-run -e "..." --audit --max-usd 0.25 --json` | **$0** |
+| Validate dashboard SQL & chart bindings | `bqx dashboard validate <board.toml> --json` | **$0** |
+| Table lineage & FinOps spend | `bqx lineage <table> --days 14 --json`, `bqx spend --days 7 --by shape --json` | Metadata scan |
+| Execute query / export Parquet / materialize | `bqx query -e "..." --max-usd 0.25 [--format=parquet -o f.parquet] [--dest p.d.t] --json` | Cost-guarded |
+| Dimension-matched SQL/table diff | `bqx diff <a.sql\|A> <b.sql\|B> --by k1,k2 --max-usd 0.50 --fail-on-diff --json` | Cost-guarded |
+| Data quality & freshness assertions | `bqx check <checks.toml> --max-usd 0.25 --json` | Batched / $0 metadata |
+| Load local Parquet/CSV/TSV/JSONL | `bqx load <file> <table> [--replace\|--append] --json` | **$0** load job |
+| Job lifecycle control | `bqx wait <job_id> --json`, `bqx cancel <job_id> --json` | **$0** |
 
-# 0. Verify GCP auth, BigQuery reachability & AI providers ($0)
+- **Exit codes**: `0` = success (`"ok": true`); non-zero = blocked by cost guard, SQL/API error, `--fail-on-diff` mismatch, failed `bqx check` assertion, or breached `--check` dashboard alert.
+- Both `project.dataset.table` and legacy `project:dataset.table` syntax are accepted everywhere; flags may appear before or after the subcommand.
+
+## 0. Verify GCP auth, BigQuery reachability & AI providers ($0)
 ```bash
-bqx doctor [--live] --json
+bqx doctor --json
+bqx doctor --live --json   # also runs an end-to-end ping on the active AI provider
 ```
 
-## 1. Discover tables, context & columns ($0)
+## 1. Discover tables, context & schemas ($0)
 ```bash
 # Read team/repo semantic definitions (.bqx/context.md) first if present
 bqx context --json
@@ -1016,9 +1035,9 @@ bqx head project.dataset.table -n 20 --json # zero-cost preview rows
 # Zero-cost recursive schema & STRUCT diff between staging and prod ($0 scan):
 bqx schema-diff prod.shop.orders stg.shop.orders --fail-on-diff --json
 
-# Inspect upstream tables, downstream views, and frequent queries ($0 scan):
+# Inspect upstream tables, downstream views, and frequent queries:
 bqx lineage project.dataset.table --days 14 --json
-# Profile column nulls, distinct counts, min/max, and top enum values ($0 scan)
+# Profile column nulls, distinct counts, min/max, and top enum values ($0 scan):
 bqx profile project.dataset.table --sample 500 --json
 ```
 
@@ -1032,26 +1051,50 @@ bqx dry-run -e "SELECT status, COUNT(*) AS n FROM \`project.dataset.table\` WHER
 ## 3. Execute cost-guarded queries, diffs, quality checks, spend & loads
 ```bash
 bqx query -e "SELECT ..." --max-usd 0.25 --limit 100 --json
-# Fast zero-copy Arrow Parquet export (auto-uses Storage Read API when available):
+# Fast zero-copy Arrow Parquet export (auto-uses Storage Read API for multi-page exports):
 bqx query -e "SELECT ..." --format=parquet -o out.parquet --max-usd 0.50
 # Benchmark without BigQuery cache or materialize to a table:
 bqx query -e "SELECT ..." --no-cache --dest project.dataset.out --replace --max-usd 0.50 --json
-# Dimension-matched SQL / table regression diffing (great for verifying refactors!):
+# Dimension-matched SQL / table regression diffing (verifies refactors!):
 bqx diff old.sql new.sql --by day,status --max-usd 0.50 --fail-on-diff --json
-# Data quality & freshness assertions (`checks.toml`, exits non-zero on failure):
-bqx check init checks.toml
-bqx check checks.toml --dry-run --json
-bqx check checks.toml --max-usd 0.25 --json
 # FinOps spend grouped by normalized query shape, user, or table:
 bqx spend --days 7 --by shape --json
 # Load local Parquet/CSV/TSV/JSONL into BigQuery (multipart <=4MB, resumable >4MB):
 bqx load data.parquet project.dataset.staging --replace --json
+# Wait on or cancel a running BigQuery job:
+bqx wait <job_id> --json
+bqx cancel <job_id> --json
 ```
 - Always set `--max-usd` (e.g. `0.25`) so an accidental full-table scan is blocked before execution.
 - Use `--param name=value` or `--param day:DATE=2026-01-01` for parameterized SQL.
-- Both `project.dataset.table` and legacy `project:dataset.table` syntax are accepted everywhere.
 
-## 4. Author & validate mini-dashboards
+## 4. Data Quality & Freshness Checks (`bqx check`)
+Scaffold or author a `checks.toml` file (pure metadata checks cost **$0**; column rules batch into one scan per table):
+```toml
+project = "my-gcp-project"
+
+[[table]]
+ref = "my-gcp-project.analytics.orders"
+where = "DATE(created_at) >= CURRENT_DATE() - 7"
+min_rows = 100
+max_age_minutes = 120
+freshness_column = "created_at"
+not_null = ["order_id", "status"]
+unique = ["order_id"]
+max_null_pct = { coupon_code = 80.0 }
+
+[[table.rule]]
+name = "cancel_rate_pct"
+expr = "100.0 * COUNTIF(status = 'Cancelled') / COUNT(*)"
+max = 15.0
+```
+```bash
+bqx check init checks.toml
+bqx check checks.toml --dry-run --json
+bqx check checks.toml --max-usd 0.25 --json
+```
+
+## 5. Author, validate & snapshot mini-dashboards
 Dashboards live in `~/.config/bqx/dashboards/*.toml`:
 ```toml
 name = "Orders Monitor"
@@ -1069,6 +1112,7 @@ id = "w_total"
 title = "Total Orders"
 kind = "tile"      # tile | chart | table
 width = "half"     # half | full
+warn_below = 100.0 # optional KPI alert threshold (also warn_above)
 sql = """
 SELECT COUNT(*) AS orders
 FROM `project.dataset.orders`
@@ -1094,33 +1138,103 @@ split = "status"
 agg = "sum"
 bars = false
 ```
-Validate every widget's SQL & chart column bindings for $0 before handing it to the user:
+Validate for $0, snapshot to Markdown/JSON (with alert exit codes), list, or open in the TUI:
 ```bash
+bqx dashboard list --json
 bqx dashboard validate ~/.config/bqx/dashboards/orders-monitor.toml --json
+bqx dashboard snapshot ~/.config/bqx/dashboards/orders-monitor.toml --check --json
 bqx dashboard open ~/.config/bqx/dashboards/orders-monitor.toml
 ```
 "#;
 
+/// Generates the version-stamped `SKILL.md` matching the running `bqx` binary.
+pub fn skill_markdown() -> String {
+    format!(
+        "---\nname: bqx\nversion: {}\ndescription: Safe, cost-guarded BigQuery exploration, profiling, querying, schema-diff, quality checks, and dashboard authoring via the `bqx` CLI. Prefer `bqx` over legacy `bq`.\n---\n\n<!-- bqx-skill-version: {} -->\n\n{}",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION"),
+        SKILL_BODY_MD
+    )
+}
+
+/// Extracts the stamped version from an installed `SKILL.md`, if present.
+pub fn parse_skill_version(md: &str) -> Option<String> {
+    for line in md.lines().take(12) {
+        if let Some(rest) = line.strip_prefix("version:") {
+            let v = rest.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+        if let Some(rest) = line.strip_prefix("<!-- bqx-skill-version:")
+            && let Some(v) = rest.strip_suffix("-->")
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Known global agent skill install locations `(label, path)`.
+pub fn skill_target_paths() -> Vec<(&'static str, PathBuf)> {
+    let Some(home) = dirs::home_dir() else { return vec![] };
+    vec![
+        ("claude", home.join(".claude").join("skills").join("bqx").join("SKILL.md")),
+        ("codex", home.join(".codex").join("skills").join("bqx").join("SKILL.md")),
+        ("antigravity", home.join(".gemini").join("config").join("skills").join("bqx").join("SKILL.md")),
+        ("agents", home.join(".agents").join("skills").join("bqx").join("SKILL.md")),
+    ]
+}
+
+/// Reports installed global `SKILL.md` files and whether each matches the current binary version.
+/// Returns `(label, path, installed_version_or_none, up_to_date)`.
+pub fn installed_skill_states() -> Vec<(&'static str, PathBuf, Option<String>, bool)> {
+    let want = env!("CARGO_PKG_VERSION");
+    skill_target_paths()
+        .into_iter()
+        .filter(|(_, p)| p.is_file())
+        .map(|(label, path)| {
+            let ver = std::fs::read_to_string(&path).ok().and_then(|s| parse_skill_version(&s));
+            let fresh = ver.as_deref() == Some(want);
+            (label, path, ver, fresh)
+        })
+        .collect()
+}
+
 pub fn run_skill(install: bool, target: Option<&str>, dir: Option<&Path>) -> Result<()> {
+    let content = skill_markdown();
     if !install {
-        print!("{AGENT_SKILL_MD}");
+        print!("{content}");
         return Ok(());
     }
-    let dest_dir = if let Some(d) = dir {
-        d.to_path_buf()
+    let dest_dirs: Vec<PathBuf> = if let Some(d) = dir {
+        vec![d.to_path_buf()]
     } else {
         let home = dirs::home_dir().context("Could not determine home directory")?;
         match target.unwrap_or("claude").to_ascii_lowercase().as_str() {
-            "claude" => home.join(".claude").join("skills").join("bqx"),
-            "codex" => home.join(".codex").join("skills").join("bqx"),
-            "agents" => home.join(".agents").join("skills").join("bqx"),
-            other => bail!("Unknown skill target '{other}'. Use claude, codex, agents, or --dir <PATH>"),
+            "claude" => vec![home.join(".claude").join("skills").join("bqx")],
+            "codex" => vec![home.join(".codex").join("skills").join("bqx")],
+            "antigravity" | "agy" => vec![home.join(".gemini").join("config").join("skills").join("bqx")],
+            "agents" => vec![home.join(".agents").join("skills").join("bqx")],
+            "workspace" | "project" => vec![std::env::current_dir()?.join(".agents").join("skills").join("bqx")],
+            "all" => vec![
+                home.join(".claude").join("skills").join("bqx"),
+                home.join(".codex").join("skills").join("bqx"),
+                home.join(".gemini").join("config").join("skills").join("bqx"),
+                home.join(".agents").join("skills").join("bqx"),
+            ],
+            other => bail!("Unknown skill target '{other}'. Use claude, codex, antigravity, agents, workspace, all, or --dir <PATH>"),
         }
     };
-    std::fs::create_dir_all(&dest_dir)?;
-    let path = dest_dir.join("SKILL.md");
-    std::fs::write(&path, AGENT_SKILL_MD)?;
-    println!("Installed bqx agent skill to {}", path.display());
+    for dest_dir in dest_dirs {
+        std::fs::create_dir_all(&dest_dir)?;
+        let path = dest_dir.join("SKILL.md");
+        std::fs::write(&path, &content)?;
+        println!("Installed bqx v{} agent skill to {}", env!("CARGO_PKG_VERSION"), path.display());
+    }
     Ok(())
 }
 
@@ -1246,10 +1360,95 @@ mod tests {
     }
 
     #[test]
-    fn skill_installs_to_custom_dir() {
+    fn skill_installs_with_version_stamp_and_parses_back() {
         let dir = tempfile::tempdir().unwrap();
         run_skill(true, None, Some(dir.path())).unwrap();
         let md = std::fs::read_to_string(dir.path().join("SKILL.md")).unwrap();
-        assert!(md.contains("bqx dry-run") && md.contains("bqx dashboard validate"));
+        assert_eq!(parse_skill_version(&md).as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert!(md.contains("bqx dry-run") && md.contains("bqx dashboard validate") && md.contains("bqx doctor") && md.contains("bqx check") && md.contains("bqx schema-diff"));
+    }
+
+    /// CI freshness guard: fails immediately if a CLI subcommand, version entry,
+    /// or architecture rule drifts out of README.md, CHANGELOG.md, CLAUDE.md, or SKILL.md.
+    #[test]
+    fn docs_and_skill_stay_in_sync_with_cli() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        let claude = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+        let arch = std::fs::read_to_string(root.join("ARCHITECTURE.md")).unwrap();
+        let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+        let skill = skill_markdown();
+
+        let all_cmds = [
+            "query",
+            "dry-run",
+            "diff",
+            "schema-diff",
+            "check",
+            "doctor",
+            "ls",
+            "head",
+            "show",
+            "schema",
+            "search",
+            "profile",
+            "lineage",
+            "spend",
+            "load",
+            "cancel",
+            "wait",
+            "dashboard",
+            "context",
+            "skill",
+            "completions",
+        ];
+        for cmd in all_cmds {
+            assert!(
+                crate::cli_ops::subcommand_help(cmd).is_some(),
+                "subcommand `{cmd}` missing from cli_ops::subcommand_help"
+            );
+            assert!(
+                readme.contains(&format!("bqx {cmd}")),
+                "subcommand `{cmd}` missing from README.md"
+            );
+        }
+
+        let agent_cmds = [
+            "doctor",
+            "context",
+            "ls",
+            "search",
+            "schema",
+            "show",
+            "head",
+            "schema-diff",
+            "lineage",
+            "profile",
+            "dry-run",
+            "query",
+            "diff",
+            "check",
+            "spend",
+            "load",
+            "wait",
+            "cancel",
+            "dashboard",
+        ];
+        for cmd in agent_cmds {
+            assert!(
+                skill.contains(&format!("bqx {cmd}")),
+                "agent subcommand `{cmd}` missing from SKILL.md"
+            );
+        }
+
+        // Current package version must appear in CHANGELOG.md and SKILL.md.
+        let ver = env!("CARGO_PKG_VERSION");
+        assert!(changelog.contains(&format!("v{ver}")), "CHANGELOG.md missing entry for v{ver}");
+        assert_eq!(parse_skill_version(&skill).as_deref(), Some(ver));
+
+        // Guard against known stale references returning to docs.
+        assert!(!claude.contains("confirmed_url"), "CLAUDE.md has stale confirmed_url reference");
+        assert!(!claude.contains("`src/ai.rs`"), "CLAUDE.md has stale single-file src/ai.rs reference");
+        assert!(arch.contains("ai_studio.rs") && arch.contains("cli_doctor.rs"));
     }
 }

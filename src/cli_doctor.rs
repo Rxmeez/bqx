@@ -183,6 +183,42 @@ async fn collect_report(cfg: &Config, explicit_project: Option<String>, live_ai:
         fix: ctx_paths.is_empty().then(|| "Optional: run `bqx context init` to share team SQL context".into()),
     });
 
+    // 4b. Installed agent SKILL.md freshness check
+    let skills = crate::cli::installed_skill_states();
+    if skills.is_empty() {
+        checks.push(DoctorCheck {
+            name: "agent_skill".into(),
+            status: CheckStatus::Ok,
+            detail: "not installed (optional)".into(),
+            latency_ms: None,
+            fix: Some("Optional: run `bqx skill install --target=all` to install SKILL.md for Claude, Codex & Antigravity".into()),
+        });
+    } else {
+        let stale: Vec<String> = skills
+            .iter()
+            .filter(|(_, _, _, fresh)| !fresh)
+            .map(|(lbl, _, ver, _)| format!("{lbl} ({})", ver.as_deref().unwrap_or("unversioned")))
+            .collect();
+        let fresh_labels: Vec<&str> = skills.iter().filter(|(_, _, _, f)| *f).map(|(l, ..)| *l).collect();
+        if stale.is_empty() {
+            checks.push(DoctorCheck {
+                name: "agent_skill".into(),
+                status: CheckStatus::Ok,
+                detail: format!("v{} up to date ({})", env!("CARGO_PKG_VERSION"), fresh_labels.join(", ")),
+                latency_ms: None,
+                fix: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "agent_skill".into(),
+                status: CheckStatus::Warn,
+                detail: format!("stale SKILL.md detected: {} (binary is v{})", stale.join(", "), env!("CARGO_PKG_VERSION")),
+                latency_ms: None,
+                fix: Some("Run `bqx skill install --target=all` to refresh installed SKILL.md files".into()),
+            });
+        }
+    }
+
     // 5. GCP ADC + BigQuery reachability ($0 metadata check) + AI provider probes in parallel
     let ai_url = cfg.ai.url.clone();
     let ai_key_env = cfg.ai.api_key_env.clone();
