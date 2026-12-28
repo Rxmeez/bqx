@@ -2,6 +2,10 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.10.0 — Collapsed SQL/Text Paste Pills (`[[ query1 ]]`) with Hover SQL Preview
+- **Compact Paste Placeholders in AI Prompts**: Pasting a multi-line or long SQL query into `Ask AI` (`Ctrl+L`) or the `AI Mini-Dashboard Builder` (`Space a d` prompt & revise boxes) collapses into a crisp **`[[ query1 ]]`** pill (or **`[[ paste1 ]]`** for large non-SQL text) so prompts stay clean and readable, while transparently expanding to the full content on submit.
+- **Formatted SQL Hover Preview**: Hovering the mouse over any **`[[ query1 ]]`** pill immediately pops up a floating preview card showing the formatted, syntax-highlighted SQL (click the chip to copy the formatted text; `Backspace`/`Delete` removes the whole chip atomically).
+
 ## v0.9.0 — Auto-Expanding Multi-Line AI Prompt Boxes & Named Workspaces (`Space W`)
 - **Auto-Expanding Multi-Line AI Prompts**: Both `Ask AI` (`Ctrl+L`) and the `AI Mini-Dashboard Builder` (`Space a d` prompt + blueprint revise input) now word-wrap and expand vertically (up to 8 lines with vertical scrolling) as you type or paste longer instructions, supporting `Shift+Enter` / `Alt+Enter` / `Ctrl+J` for newlines and `↑`/`↓` cursor navigation while keeping plain `Enter` as submit.
 - **Named Workspaces / Tab Groups (`Space W`)**: Persist separate tab strips (query tabs + open mini-dashboards), active tab, and billing project per workspace in SQLite (`PRAGMA user_version = 2` migration preserving existing tabs into `default`). Instant switching, create-by-typing, `Ctrl+R` rename, `Ctrl+D` delete, and a zero-clutter top-bar pill (`◈ <workspace> ▾`) that stays hidden while only `default` exists.

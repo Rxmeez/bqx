@@ -219,7 +219,8 @@ impl App {
                     }
                 }
                 if k.code == K::Enter {
-                    let (kind, text) = (*kind, input.text.clone());
+                    let text = if *kind == PromptKind::Ask { input.expanded() } else { input.text.clone() };
+                    let kind = *kind;
                     return self.submit(kind, &text, k.modifiers.contains(M::SHIFT));
                 }
                 let changed = input.key(k);

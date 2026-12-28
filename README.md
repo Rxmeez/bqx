@@ -102,7 +102,7 @@ Press `Space a p` (or click the AI badge in the bottom-right status bar) to open
 - **Google Antigravity (`agy` CLI)** — verifies `agy login --status`, with in-terminal `agy login` (Neon, Helium, Carbon).
 - **Anthropic API / OpenAI-Compatible API** — direct HTTPS (Anthropic, OpenAI, LM Studio, llama.cpp, vLLM).
 
-Non-local providers always require explicit session confirmation and **only receive schemas/prompt — never query result rows**. Watch live AI reasoning inline or expand the full **AI Thinking Drawer** (`Space a t`). Drop a `.bqx/context.md` in your repo (`bqx context init`) or `~/.config/bqx/context.md` to share canonical table names, metric definitions, and SQL gotchas across both TUI AI and CLI agents.
+Non-local providers always require explicit session confirmation and **only receive schemas/prompt — never query result rows**. Both `Ask AI` (`Ctrl+L`) and the AI Mini-Dashboard Builder (`Space a d`) feature auto-expanding multi-line prompts (`Shift+Enter` for newlines) and collapse large pasted SQL/text blocks into compact **`[[ query1 ]]`** / **`[[ paste1 ]]`** pills (hover any pill to inspect the formatted, syntax-highlighted SQL; click to copy; Backspace removes atomically). Watch live AI reasoning inline or expand the full **AI Thinking Drawer** (`Space a t`). Drop a `.bqx/context.md` in your repo (`bqx context init`) or `~/.config/bqx/context.md` to share canonical table names, metric definitions, and SQL gotchas across both TUI AI and CLI agents.
 
 ---
 

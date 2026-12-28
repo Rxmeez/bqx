@@ -664,6 +664,8 @@ pub enum Hit {
     CellCopyVal,
     CellCopyAll,
     CellSearch,
+    /// Pasted SQL/text placeholder pill (e.g. `[[ query1 ]]`) inside an AI prompt box.
+    PasteChip(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

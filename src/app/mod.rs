@@ -605,6 +605,19 @@ impl App {
         self.toast = Some(Toast { text, tone, until: Instant::now() + Duration::from_secs(secs) });
     }
 
+    /// Returns the `PasteAttachment` corresponding to `Hit::PasteChip(idx)` in the active AI prompt overlay.
+    pub fn active_paste_attachment(&self, idx: usize) -> Option<&overlay::PasteAttachment> {
+        match &self.overlay {
+            Some(Overlay::Prompt { input, .. }) => input.pastes.get(idx),
+            Some(Overlay::AiDash(st)) => match st.phase {
+                ai_dash::AiDashPhase::Prompt => st.prompt.pastes.get(idx),
+                ai_dash::AiDashPhase::Revising => st.revise.pastes.get(idx),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     // ---- history -------------------------------------------------------
 
     pub fn reload_history(&mut self) {

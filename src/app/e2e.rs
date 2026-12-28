@@ -4014,3 +4014,85 @@ fn multiline_ai_prompts_expand_and_named_workspaces_swap_tabs_and_dashboards() {
     r.app.delete_workspace("checkout-fix");
     assert_eq!(r.app.workspace_count, 1);
 }
+
+#[test]
+fn large_sql_paste_collapses_to_chip_and_hover_shows_formatted_sql() {
+    let dump_dir = std::env::var("BQX_DUMP_CHIP_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(132, 34).in_colour();
+    r.app.ai.ask_ready = true;
+    r.app.act(Action::Ask);
+    r.typed("Optimize ");
+
+    let big_sql = "select date(created_at) as day, status, count(*) as orders, sum(net_amount_usd) as revenue from `acme.analytics.orders` where created_at >= timestamp_sub(current_timestamp(), interval 30 day) and status != 'Cancelled' group by 1, 2 order by 1 desc";
+    r.app.input(Event::Paste(big_sql.into()));
+    r.typed(" and add a 7-day rolling revenue column");
+
+    // 1. Prompt displays compact `[[ query1 ]]` chip instead of dumping the full SQL.
+    let s1 = r.screen();
+    assert!(s1.contains("Optimize [[ query1 ]] and add a 7-day rolling revenue column"), "{s1}");
+    assert!(s1.contains("hover [[ … ]] to preview"), "{s1}");
+    assert!(!s1.contains("acme.analytics.orders"), "raw SQL must stay collapsed in the prompt:\n{s1}");
+    dump_buf(&mut r, "01_sql_chip_compact");
+
+    // Verify `expanded()` restores the full SQL for the AI provider.
+    if let Some(Overlay::Prompt { input, .. }) = &r.app.overlay {
+        let exp = input.expanded();
+        assert!(exp.contains("```sql\nselect date(created_at)"), "{exp}");
+        assert!(exp.contains("and add a 7-day rolling revenue column"), "{exp}");
+    } else {
+        panic!("expected Ask prompt overlay");
+    }
+
+    // 2. Hovering over the `[[ query1 ]]` chip pops up the formatted SQL preview card!
+    let chip_rect = r
+        .app
+        .pointer
+        .hits
+        .iter()
+        .find_map(|(rect, h)| (*h == Hit::PasteChip(0)).then_some(*rect))
+        .expect("expected Hit::PasteChip(0)");
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: chip_rect.x + 2,
+        row: chip_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let s2 = r.screen();
+    assert!(s2.contains("[[ query1 ]]  ·  Formatted SQL"), "expected formatted SQL hover card:\n{s2}");
+    assert!(s2.contains("acme.analytics.orders") && s2.contains("GROUP BY") || s2.contains("group by"), "{s2}");
+    dump_buf(&mut r, "02_sql_chip_hover_preview");
+
+    // 3. Atomic Backspace removes `[[ query1 ]]` in a single keypress, and non-SQL large paste becomes `[[ paste1 ]]`.
+    let mut inp = overlay::Input::default();
+    inp.paste_multiline(big_sql);
+    assert_eq!(inp.text, "[[ query1 ]]");
+    inp.key(KeyEvent::from(KeyCode::Backspace));
+    assert!(inp.text.is_empty(), "expected atomic backspace, got {:?}", inp.text);
+
+    let big_notes = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7";
+    inp.paste_multiline(big_notes);
+    assert_eq!(inp.text, "[[ paste1 ]]");
+    assert_eq!(inp.expanded(), big_notes);
+}

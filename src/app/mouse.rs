@@ -314,6 +314,17 @@ impl App {
                         cv.searching = !cv.searching;
                     }
                 }
+                Some((_, Hit::PasteChip(idx))) => {
+                    if let Some(att) = self.active_paste_attachment(idx).cloned() {
+                        let text = if att.is_sql {
+                            crate::sql::format::format(&att.content)
+                        } else {
+                            att.content.clone()
+                        };
+                        crate::util::copy(&text);
+                        self.toast(Tone::Good, format!("Copied {} ({} lines)", att.token, att.lines));
+                    }
+                }
                 Some((_, Hit::CopyText(s))) => {
                     crate::util::copy(&s);
                     self.toast(Tone::Good, format!("Copied {}", crate::util::one_line(&s, 48)));
@@ -664,7 +675,8 @@ impl App {
             | Hit::CellCopySql
             | Hit::CellCopyVal
             | Hit::CellCopyAll
-            | Hit::CellSearch => {}
+            | Hit::CellSearch
+            | Hit::PasteChip(_) => {}
         }
         if right {
             self.open_menu(Some((m.column, m.row)));

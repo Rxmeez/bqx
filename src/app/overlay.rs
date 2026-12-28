@@ -5,17 +5,43 @@ use crate::export::Format;
 use crate::util::Fuzzy;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// Single-line text field.
+/// A collapsed large paste (e.g. `[[ query1 ]]` or `[[ paste1 ]]`) attached to an `Input`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteAttachment {
+    pub token: String,
+    pub content: String,
+    pub is_sql: bool,
+    pub lines: usize,
+}
+
+/// Text field (single-line by default, with word-wrapped multi-line & collapsed
+/// paste-attachment support for AI prompts).
 #[derive(Clone, Default)]
 pub struct Input {
     pub text: String,
     pub cur: usize,
+    pub pastes: Vec<PasteAttachment>,
+}
+
+/// Heuristic: true when pasted text looks like a SQL query or statement.
+pub fn looks_like_sql(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if crate::sql::runnable(trimmed) {
+        return true;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    let has_select = up.contains("SELECT ") || up.contains("SELECT\n") || up.contains("SELECT\t");
+    let has_from = up.contains(" FROM ") || up.contains("\nFROM ") || up.contains("\nFROM\n");
+    has_select && has_from
 }
 
 impl Input {
     pub fn new(s: impl Into<String>) -> Self {
         let text = s.into();
-        Self { cur: text.len(), text }
+        Self { cur: text.len(), text, pastes: vec![] }
     }
 
     /// Returns whether the text changed. Unknown keys are ignored.
@@ -44,11 +70,34 @@ impl Input {
                 self.cur += c.len_utf8();
             }
             KeyCode::Backspace if self.cur > 0 => {
-                let a = if word { word_start(&self.text, self.cur) } else { prev(&self.text, self.cur) };
-                self.text.drain(a..self.cur);
-                self.cur = a;
+                // Atomically remove a collapsed `[[ query1 ]]` / `[[ paste1 ]]` pill on Backspace.
+                if let Some(tok_len) = self
+                    .pastes
+                    .iter()
+                    .find(|p| self.text[..self.cur].ends_with(&p.token))
+                    .map(|p| p.token.len())
+                {
+                    let a = self.cur - tok_len;
+                    self.text.drain(a..self.cur);
+                    self.cur = a;
+                } else {
+                    let a = if word { word_start(&self.text, self.cur) } else { prev(&self.text, self.cur) };
+                    self.text.drain(a..self.cur);
+                    self.cur = a;
+                }
             }
-            KeyCode::Delete if self.cur < self.text.len() => _ = self.text.remove(self.cur),
+            KeyCode::Delete if self.cur < self.text.len() => {
+                if let Some(tok_len) = self
+                    .pastes
+                    .iter()
+                    .find(|p| self.text[self.cur..].starts_with(&p.token))
+                    .map(|p| p.token.len())
+                {
+                    self.text.drain(self.cur..self.cur + tok_len);
+                } else {
+                    self.text.remove(self.cur);
+                }
+            }
             KeyCode::Left => return self.jump(prev(&self.text, self.cur)),
             KeyCode::Right => return self.jump(self.cur + self.text[self.cur..].chars().next().map_or(0, char::len_utf8)),
             KeyCode::Home => return self.jump(0),
@@ -71,8 +120,66 @@ impl Input {
 
     pub fn paste_multiline(&mut self, s: &str) {
         let clean = s.replace("\r\n", "\n").replace('\r', "\n");
+        let trimmed = clean.trim();
+        let line_count = clean.lines().count().max(1);
+        let char_count = clean.chars().count();
+        let is_sql = looks_like_sql(trimmed);
+        let should_collapse = (is_sql && (line_count >= 3 || char_count >= 120))
+            || line_count >= 6
+            || char_count >= 360;
+        if should_collapse && !trimmed.is_empty() {
+            let prefix = if is_sql { "query" } else { "paste" };
+            let n = self.pastes.iter().filter(|p| p.is_sql == is_sql).count() + 1;
+            let token = format!("[[ {prefix}{n} ]]");
+            self.pastes.push(PasteAttachment {
+                token: token.clone(),
+                content: trimmed.to_string(),
+                is_sql,
+                lines: trimmed.lines().count().max(1),
+            });
+            // Add clean surrounding spacing if adjacent to non-whitespace text.
+            let need_lead = self.cur > 0 && !self.text[..self.cur].ends_with(char::is_whitespace);
+            let need_trail = self.cur < self.text.len() && !self.text[self.cur..].starts_with(char::is_whitespace);
+            let mut ins = String::with_capacity(token.len() + 2);
+            if need_lead {
+                ins.push(' ');
+            }
+            ins.push_str(&token);
+            if need_trail {
+                ins.push(' ');
+            }
+            self.text.insert_str(self.cur, &ins);
+            self.cur += ins.len();
+            return;
+        }
         self.text.insert_str(self.cur, &clean);
         self.cur += clean.len();
+    }
+
+    /// Expands any collapsed `[[ queryN ]]` / `[[ pasteN ]]` tokens back to their
+    /// full pasted contents for sending to the AI provider.
+    pub fn expanded(&self) -> String {
+        if self.pastes.is_empty() {
+            return self.text.clone();
+        }
+        let mut out = self.text.clone();
+        let only_pill = self.pastes.len() == 1 && self.text.trim() == self.pastes[0].token;
+        for p in &self.pastes {
+            if !out.contains(&p.token) {
+                continue;
+            }
+            let repl = if p.is_sql && !only_pill {
+                format!("\n```sql\n{}\n```\n", p.content)
+            } else {
+                p.content.clone()
+            };
+            out = out.replace(&p.token, &repl);
+        }
+        out
+    }
+
+    pub fn has_active_pastes(&self) -> bool {
+        self.pastes.iter().any(|p| self.text.contains(&p.token))
     }
 
     pub fn insert_newline(&mut self) {
@@ -81,17 +188,31 @@ impl Input {
     }
 
     /// Word-wraps `self.text` into display lines of at most `max_w` terminal columns,
-    /// returning `(lines_as_byte_ranges, (caret_row, caret_col_cells))`.
+    /// keeping collapsed `[[ queryN ]]` / `[[ pasteN ]]` tokens intact on a single line.
+    /// Returns `(lines_as_byte_ranges, (caret_row, caret_col_cells))`.
     pub fn wrap_lines(&self, max_w: usize) -> (Vec<(usize, usize)>, (usize, usize)) {
         use unicode_width::UnicodeWidthChar;
         let max_w = max_w.max(4);
         let mut lines: Vec<(usize, usize)> = Vec::new();
         let mut line_start = 0usize;
         let mut col = 0usize;
-        let mut last_space: Option<(usize, usize)> = None; // (space_byte_idx, byte_after_space)
+        let mut last_space: Option<(usize, usize)> = None;
         let bytes = self.text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
+            // Keep collapsed paste pills (`[[ query1 ]]`) indivisible across line wraps.
+            if let Some(pill) = self.pastes.iter().find(|p| self.text[i..].starts_with(&p.token)) {
+                let pw = crate::util::width(&pill.token);
+                if col + pw > max_w && col > 0 {
+                    lines.push((line_start, i));
+                    line_start = i;
+                    col = 0;
+                    last_space = None;
+                }
+                col += pw;
+                i += pill.token.len();
+                continue;
+            }
             let ch = self.text[i..].chars().next().unwrap();
             let clen = ch.len_utf8();
             if ch == '\n' {
@@ -109,7 +230,6 @@ impl Input {
                 {
                     lines.push((line_start, sp_at));
                     line_start = after_sp;
-                    // Recompute col from line_start..i
                     col = crate::util::width(&self.text[line_start..i]);
                     last_space = None;
                     if col + cw > max_w && col > 0 {

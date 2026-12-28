@@ -312,14 +312,16 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 let r = card(b, area, &t, w, card_h);
                 app.pointer.hits.push((r, Hit::Card));
                 put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.text));
-                let meta = if lines.len() > 1 {
+                let meta = if input.has_active_pastes() {
+                    "hover [[ … ]] to preview".into()
+                } else if lines.len() > 1 {
                     format!("{} lines · {} chars", lines.len(), input.text.chars().count())
                 } else {
                     format!("{} · Shift+Enter newline", app.ai.client.provider().badge())
                 };
-                put_right(b, r.x + 16, r.right() - 2, r.y + 1, &meta, t.s(t.faint));
+                put_right(b, r.x + 16, r.right() - 2, r.y + 1, &meta, t.s(if input.has_active_pastes() { t.accent2 } else { t.faint }));
                 let fr = Rect { x: r.x + 2, y: r.y + 3, width: r.width - 4, height: box_h };
-                let c = multiline_field(b, fr, &t, input, hint, true);
+                let c = multiline_field(b, fr, &t, input, hint, true, &mut app.pointer.hits);
                 let fy = r.bottom() - 2;
                 let go = " Enter · Ask AI ";
                 let gx = put(b, r.x + 2, fy, r.width - 4, go, t.bold(t.bg).bg(t.accent));

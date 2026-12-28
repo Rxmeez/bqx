@@ -51,13 +51,15 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
     match st.phase {
         AiDashPhase::Prompt => {
             put(b, x, r.y + 3, inner_w, "Describe what you want to monitor (tables & schemas are grounded automatically):", t.s(t.dim));
-            if prompt_lines > 1 {
+            if st.prompt.has_active_pastes() {
+                put_right(b, x + 40, right, r.y + 3, "hover [[ … ]] to preview", t.s(t.accent2));
+            } else if prompt_lines > 1 {
                 let meta = format!("{prompt_lines} lines · {} chars", st.prompt.text.chars().count());
                 put_right(b, x + 40, right, r.y + 3, &meta, t.s(t.faint));
             }
             let fr = Rect { x, y: r.y + 5, width: inner_w, height: prompt_box_h };
             let placeholder = "e.g. Track daily orders & revenue by status, conversion rate, and top recent days";
-            caret = Some(multiline_field(b, fr, t, &st.prompt, placeholder, true));
+            caret = Some(multiline_field(b, fr, t, &st.prompt, placeholder, true, &mut app.pointer.hits));
             let after_box = fr.bottom() + 1;
             if after_box < r.bottom().saturating_sub(2) {
                 put(b, x, after_box, inner_w, "Step 1: Blueprint Preview (edit cards before writing SQL)   Step 2: Free BigQuery dry-run check", t.s(t.faint));
@@ -192,7 +194,7 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                 let ry = r.bottom().saturating_sub(4 + revise_box_h);
                 put(b, x, ry, inner_w, "Tweak blueprint (Enter revise · Shift+Enter newline · Esc cancel):", t.s(t.accent));
                 let fr = Rect { x, y: ry + 1, width: inner_w, height: revise_box_h };
-                caret = Some(multiline_field(b, fr, t, &st.revise, "e.g. Add a conversion KPI tile and split revenue by country", true));
+                caret = Some(multiline_field(b, fr, t, &st.revise, "e.g. Add a conversion KPI tile and split revenue by country", true, &mut app.pointer.hits));
             }
             if let Some(e) = &st.error {
                 put(b, x, r.bottom() - 3, inner_w, &util::fit(e, inner_w as usize), t.s(t.bad));

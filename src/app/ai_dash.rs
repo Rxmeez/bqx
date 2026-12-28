@@ -540,7 +540,7 @@ impl App {
                     K::Up => st.prompt.move_vert(-1, 96),
                     K::Down => st.prompt.move_vert(1, 96),
                     K::Enter => {
-                        let req = st.prompt.text.trim().to_string();
+                        let req = st.prompt.expanded().trim().to_string();
                         if req.is_empty() {
                             st.error = Some("Describe what you want to monitor (e.g. \"daily orders and revenue by status\")".into());
                             self.overlay = Some(Overlay::AiDash(st));
@@ -593,7 +593,7 @@ impl App {
                     K::Up => st.revise.move_vert(-1, 96),
                     K::Down => st.revise.move_vert(1, 96),
                     K::Enter => {
-                        let tweak = st.revise.text.trim().to_string();
+                        let tweak = st.revise.expanded().trim().to_string();
                         st.revise = Input::default();
                         if tweak.is_empty() {
                             st.phase = AiDashPhase::Blueprint;

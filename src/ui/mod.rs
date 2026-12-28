@@ -133,7 +133,7 @@ pub fn draw_thinking_box(
 }
 
 /// Word-wrapped, vertically scrollable multi-line text field for AI prompt boxes.
-/// Automatically keeps the cursor row visible and renders a placeholder when empty.
+/// Renders collapsed `[[ query1 ]]` / `[[ paste1 ]]` attachments as styled hoverable pills.
 pub fn multiline_field(
     b: &mut Buffer,
     r: Rect,
@@ -141,6 +141,7 @@ pub fn multiline_field(
     input: &crate::app::overlay::Input,
     placeholder: &str,
     active: bool,
+    hits: &mut Vec<(Rect, Hit)>,
 ) -> (u16, u16) {
     fill(b, r, if active { t.panel } else { t.raised });
     if r.width < 4 || r.height == 0 {
@@ -156,8 +157,46 @@ pub fn multiline_field(
     let (lines, (crow, ccol)) = input.wrap_lines(inner_w);
     let vis = r.height as usize;
     let skip = (crow + 1).saturating_sub(vis);
+    let right = r.x + 1 + inner_w as u16;
     for (row, &(a, z)) in lines.iter().skip(skip).take(vis).enumerate() {
-        put(b, r.x + 1, r.y + row as u16, inner_w as u16, &input.text[a..z], t.s(t.text));
+        let y = r.y + row as u16;
+        let seg = &input.text[a..z];
+        if input.pastes.is_empty() {
+            put(b, r.x + 1, y, inner_w as u16, seg, t.s(t.text));
+        } else {
+            let mut cur_x = r.x + 1;
+            let mut off = 0usize;
+            while off < seg.len() && cur_x < right {
+                // Find the earliest paste token occurring in `seg[off..]`.
+                let next_pill = input
+                    .pastes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, p)| seg[off..].find(&p.token).map(|pos| (pos, idx, p)))
+                    .min_by_key(|x| x.0);
+                match next_pill {
+                    Some((0, idx, p)) => {
+                        let pw = width(&p.token) as u16;
+                        let draw_w = pw.min(right.saturating_sub(cur_x));
+                        let pill_st = if p.is_sql { t.bold(t.accent2).bg(t.raised) } else { t.bold(t.accent).bg(t.raised) };
+                        put(b, cur_x, y, draw_w, &p.token, pill_st);
+                        hits.push((Rect { x: cur_x, y, width: draw_w, height: 1 }, Hit::PasteChip(idx)));
+                        cur_x += draw_w;
+                        off += p.token.len();
+                    }
+                    Some((pos, _, _)) => {
+                        let chunk = &seg[off..off + pos];
+                        cur_x = put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text));
+                        off += pos;
+                    }
+                    None => {
+                        let chunk = &seg[off..];
+                        put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text));
+                        break;
+                    }
+                }
+            }
+        }
     }
     if lines.len() > vis {
         scrollbar(b, r, t, skip, lines.len());
@@ -416,6 +455,19 @@ fn hover(b: &mut Buffer, app: &App) {
                 }
             }
         }
+        Hit::PasteChip(idx) => {
+            // Highlight the hovered `[[ query1 ]]` pill.
+            for y in r.top()..r.bottom() {
+                for x in r.left()..r.right() {
+                    let c = &mut b[(x, y)];
+                    c.set_fg(t.bg).set_bg(t.accent2);
+                    c.modifier.insert(Modifier::BOLD);
+                }
+            }
+            if let Some(att) = app.active_paste_attachment(*idx) {
+                draw_paste_preview(b, *r, t, att);
+            }
+        }
         _ => {
             for y in r.top()..r.bottom() {
                 for x in r.left()..r.right() {
@@ -428,6 +480,68 @@ fn hover(b: &mut Buffer, app: &App) {
                 }
             }
         }
+    }
+}
+
+/// Renders a floating formatted SQL / text preview popover anchored beside a
+/// hovered `[[ query1 ]]` / `[[ paste1 ]]` placeholder pill.
+fn draw_paste_preview(b: &mut Buffer, chip: Rect, t: &Theme, att: &crate::app::overlay::PasteAttachment) {
+    let area = b.area;
+    let w = area.width.saturating_sub(6).clamp(50, 92);
+    let inner_w = w.saturating_sub(4) as usize;
+    let formatted = if att.is_sql {
+        crate::sql::readable(&att.content, inner_w).into_owned()
+    } else {
+        att.content.clone()
+    };
+    let all_lines: Vec<String> = if att.is_sql {
+        formatted.lines().map(String::from).collect()
+    } else {
+        formatted.lines().flat_map(|l| wrap(l, inner_w)).collect()
+    };
+    let max_body = (area.height / 2).clamp(5, 13) as usize;
+    let body_h = all_lines.len().clamp(1, max_body) as u16;
+    let hidden = all_lines.len().saturating_sub(max_body);
+    let card_h = body_h + 6 + u16::from(hidden > 0);
+    // Prefer placing right below the pill; flip above if not enough room below.
+    let space_below = area.bottom().saturating_sub(chip.bottom() + 2);
+    let py = if space_below >= card_h {
+        chip.bottom() + 1
+    } else if chip.y > card_h {
+        chip.y - card_h - 1
+    } else {
+        area.bottom().saturating_sub(card_h + 1).max(area.y + 1)
+    };
+    let px = chip.x.min(area.right().saturating_sub(w + 1)).max(area.x + 1);
+    let pr = Rect { x: px, y: py, width: w.min(area.right().saturating_sub(px)), height: card_h.min(area.bottom().saturating_sub(py)) };
+    if pr.width < 20 || pr.height < 6 {
+        return;
+    }
+    fill(b, pr, t.raised);
+    for x in pr.x..pr.right() {
+        put(b, x, pr.y, 1, "▔", t.s(t.accent2).bg(t.raised));
+    }
+    let kind_lbl = if att.is_sql { "Formatted SQL" } else { "Pasted text" };
+    let hdr = format!("{}  ·  {}", att.token, kind_lbl);
+    put(b, pr.x + 2, pr.y + 1, pr.width.saturating_sub(4), &hdr, t.bold(t.accent2));
+    let n_lines = all_lines.len();
+    let meta = format!("{n_lines} line{} · {}", if n_lines == 1 { "" } else { "s" }, util::bytes(att.content.len() as u64));
+    put_right(b, pr.x + 24, pr.right().saturating_sub(2), pr.y + 1, &meta, t.s(t.dim));
+
+    let body_r = Rect { x: pr.x + 2, y: pr.y + 3, width: pr.width.saturating_sub(4), height: body_h.min(pr.height.saturating_sub(5)) };
+    if att.is_sql {
+        sql_block(b, body_r, t, &formatted, 0);
+    } else {
+        for (i, line) in all_lines.iter().take(body_r.height as usize).enumerate() {
+            put(b, body_r.x, body_r.y + i as u16, body_r.width, line, t.s(t.text));
+        }
+    }
+    if hidden > 0 && body_r.bottom() + 1 < pr.bottom() {
+        put(b, pr.x + 2, body_r.bottom(), pr.width.saturating_sub(4), &format!("… +{hidden} more line{}", if hidden == 1 { "" } else { "s" }), t.s(t.faint));
+    }
+    let fy = pr.bottom().saturating_sub(2);
+    if fy > body_r.y {
+        put(b, pr.x + 2, fy, pr.width.saturating_sub(4), "Click chip to copy formatted text · Backspace removes chip", t.s(t.dim));
     }
 }
 
