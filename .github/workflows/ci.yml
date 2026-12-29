@@ -29,14 +29,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Enable fast linker (lld) if available
+      - name: Enable fast linker (mold)
         run: |
-          if command -v clang >/dev/null && command -v ld.lld >/dev/null; then
-            echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-            echo "Using clang + lld"
-          else
-            echo "Using default linker"
-          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq mold
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          mold --version
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
