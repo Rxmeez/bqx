@@ -459,6 +459,12 @@ fn hover(b: &mut Buffer, app: &App) {
                     b[(x, y)].set_symbol(if *h == Hit::Splitter { "━" } else { "┃" }).set_fg(t.accent);
                 }
             }
+            if *h == Hit::Splitter && r.width >= 20 {
+                let lbl = " ⋯ drag ⋯ ";
+                let lw = width(lbl) as u16;
+                let lx = r.x + (r.width.saturating_sub(lw)) / 2;
+                put(b, lx, r.y, lw, lbl, t.bold(t.bg).bg(t.accent));
+            }
         }
         Hit::PasteChip(idx) => {
             // Highlight the hovered `[[ query1 ]]` pill.
@@ -477,8 +483,8 @@ fn hover(b: &mut Buffer, app: &App) {
             for y in r.top()..r.bottom() {
                 for x in r.left()..r.right() {
                     let c = &mut b[(x, y)];
-                    if c.bg == t.panel || c.bg == t.raised || c.bg == t.bg {
-                        c.set_bg(t.line);
+                    if c.bg == t.panel || c.bg == t.raised || c.bg == t.bg || c.bg == t.line {
+                        c.set_bg(t.sel);
                     } else {
                         c.modifier.insert(Modifier::UNDERLINED);
                     }
@@ -942,6 +948,61 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         }
         x += 1;
     } else {
+        // Consistent flush-left context badge + position telemetry in every non-editor pane.
+        let (badge, bcol, meta, ty_tag): (&str, Color, String, Option<String>) = match (app.focus, &app.tabs[app.active].kind) {
+            (Focus::Explorer, _) => (" EXPLORER ", t.accent, format!(" {} items ", app.explorer.nodes.len()), None),
+            (_, TabKind::Dashboard(d)) => {
+                let n = d.def.widgets.len();
+                (" BOARD ", t.accent2, format!(" {n}w · {} ", d.def.date_range), None)
+            }
+            (_, TabKind::Jobs(j)) => (" JOBS ", t.accent, format!(" {} jobs ", j.jobs.len()), None),
+            (_, TabKind::Table(tb)) if tb.page != TablePage::Preview || tb.grid.is_none() => {
+                let pg = match tb.page {
+                    TablePage::Schema => "Schema",
+                    TablePage::Preview => "Preview",
+                    TablePage::Details => "Details",
+                    TablePage::Lineage => "Lineage",
+                };
+                (" TABLE ", t.accent2, format!(" {pg} "), None)
+            }
+            _ => {
+                if let Some(g) = app.grid() {
+                    let s = g.top();
+                    let vis_cols = s.visible();
+                    let rows_n = s.rows.len();
+                    let cur_r = if rows_n == 0 { 0 } else { (s.row + 1).min(rows_n) };
+                    let cur_c = if vis_cols.is_empty() { 0 } else { (s.col + 1).min(vis_cols.len()) };
+                    let ty = s.src().and_then(|src| s.frame.fields.get(src)).map(|f| f.type_label());
+                    let m = if s.chart.is_some() {
+                        format!(" {} pts ", util::count(s.frame.len as u64))
+                    } else {
+                        format!(" {}/{} · c{}/{} ", util::count(cur_r as u64), util::count(rows_n as u64), cur_c, vis_cols.len())
+                    };
+                    (" RESULTS ", t.accent, m, ty)
+                } else {
+                    (" RESULTS ", t.accent, String::new(), None)
+                }
+            }
+        };
+        let bw = width(badge) as u16;
+        if x + bw < r.right() {
+            x = put(b, x, r.y, bw, badge, t.bold(t.bg).bg(bcol));
+        }
+        if !meta.is_empty() {
+            let mw = width(&meta) as u16;
+            if x + mw < r.right() {
+                x = put(b, x, r.y, mw, &meta, t.s(t.text).bg(t.raised));
+            }
+        }
+        if let Some(ty) = ty_tag
+            && r.width >= 108
+        {
+            let tl = format!("{} ", ty.to_lowercase());
+            let tw = width(&tl) as u16;
+            if x + tw + 24 < r.right() {
+                x = put(b, x, r.y, tw, &tl, t.s(t.ty).bg(t.raised));
+            }
+        }
         x += 1;
     }
     if let Some((c, _)) = &app.macros.recording {
@@ -1169,6 +1230,7 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         }
         Hit::QueryParam(p) => Some((format!("Set value for @{p} parameter"), "Space q P".into())),
         Hit::CopyText(_) => Some(("Click to copy to clipboard".into(), "y".into())),
+        Hit::JumpToOffset(_) => Some(("Click to jump cursor to error location".into(), String::new())),
         Hit::Toast => Some(("Click to dismiss message".into(), String::new())),
         _ => None,
     }
@@ -1287,7 +1349,15 @@ fn toast(b: &mut Buffer, area: Rect, app: &mut App) {
     let lines = wrap(&m.text, max);
     let w = lines.iter().map(|l| width(l)).max().unwrap_or(0) as u16 + 8;
     let h = lines.len().min(5) as u16;
-    let r = Rect { x: area.right().saturating_sub(w + 2), y: area.bottom().saturating_sub(h + 2), width: w, height: h };
+    // On Query/Table/Grid tabs anchor top-right below the header row so bottom data rows stay clear;
+    // on Dashboards anchor bottom-right so the top filter & Refresh bar stays clear.
+    let on_dash = matches!(app.tabs[app.active].kind, TabKind::Dashboard(_));
+    let y = if on_dash {
+        area.bottom().saturating_sub(h + 2)
+    } else {
+        (area.y + 2).min(area.bottom().saturating_sub(h + 1))
+    };
+    let r = Rect { x: area.right().saturating_sub(w + 2), y, width: w, height: h };
     fill(b, r, t.raised);
     for (i, l) in lines.iter().take(5).enumerate() {
         put(b, r.x, r.y + i as u16, 1, "▌", t.s(c));

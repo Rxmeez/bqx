@@ -336,9 +336,37 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
         }
         Dry::Pending => _ = runs(b, x, r.y, right, &[(spin(), t.s(t.accent)), (" checking cost", t.s(t.dim))]),
         Dry::Err(m, at) => {
-            let m = util::one_line(m, 400);
-            let m = if at.is_some() { m } else { m.rsplit_once(" at [").map_or(m.clone(), |x| x.0.into()) };
-            runs(b, x, r.y, right, &[("✗ ", t.s(t.bad)), (&util::fit(&m, (right - x - 2) as usize), t.s(t.bad))]);
+            let full_err = m.clone();
+            let err_at = *at;
+            let ai_on = app.cfg.ai.enabled;
+            let mut eright = right;
+            let mut err_hits = vec![];
+            let copy_lbl = " y Copy ";
+            let cw = width(copy_lbl) as u16;
+            if eright > x + cw + 18 {
+                let cx = put_right(b, x + 16, eright, r.y, copy_lbl, t.s(t.dim).bg(t.raised));
+                err_hits.push((Rect { x: cx, y: r.y, width: cw, height: 1 }, Hit::CopyText(full_err.clone())));
+                eright = cx.saturating_sub(1);
+            }
+            if ai_on {
+                let fix_lbl = " F Fix ";
+                let fw = width(fix_lbl) as u16;
+                if eright > x + fw + 18 {
+                    let fx = put_right(b, x + 16, eright, r.y, fix_lbl, t.bold(t.bg).bg(t.accent));
+                    err_hits.push((Rect { x: fx, y: r.y, width: fw, height: 1 }, Hit::Do(Action::Fix)));
+                    eright = fx.saturating_sub(1);
+                }
+            }
+            let one = util::one_line(&full_err, 400);
+            let shown = if err_at.is_some() { one } else { one.rsplit_once(" at [").map_or(one.clone(), |p| p.0.into()) };
+            let end = runs(b, x, r.y, eright, &[("✗ ", t.s(t.bad)), (&util::fit(&shown, eright.saturating_sub(x + 2) as usize), t.s(t.bad))]);
+            let click_hit = match err_at {
+                Some(off) => Hit::JumpToOffset(off),
+                None => Hit::CopyText(full_err),
+            };
+            app.pointer.hits.push((Rect { x, y: r.y, width: end.saturating_sub(x), height: 1 }, click_hit));
+            app.pointer.hits.extend(err_hits);
+            return;
         }
         Dry::Ok(d) => {
             let c = util::cost(d.bytes, usd);

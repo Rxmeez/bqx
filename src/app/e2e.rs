@@ -4276,3 +4276,100 @@ fn vim_modes_render_distinct_colors_for_normal_insert_visual() {
     assert_eq!(header_bar_fg(&mut r), th.vim_mode(Mode::VisualLine));
     dump_buf(&mut r, "03_vim_visual");
 }
+
+#[test]
+fn ui_polish_context_badges_formula_bar_overflow_dry_err_jump_and_splitter_hover() {
+    let dump_dir = std::env::var("BQX_DUMP_POLISH_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    // 1. Wide table with a nested JSON cell triggers RESULTS status badge, formula bar, and `+N ›` overflow!
+    let mut f = Frame::new(vec![
+        Field::new("id", Ty::Int),
+        Field::new("payload", Ty::Json),
+        Field::new("country", Ty::String),
+        Field::new("region", Ty::String),
+        Field::new("channel", Ty::String),
+        Field::new("device", Ty::String),
+        Field::new("revenue_usd", Ty::Float),
+        Field::new("margin_pct", Ty::Float),
+        Field::new("created_at", Ty::Timestamp),
+    ]);
+    for i in 1..=6 {
+        f.cols[0].push_int(i);
+        f.cols[1].push_str(r#"{"user":{"id":42,"geo":{"country":"UK","city":"London"}},"items":[{"sku":"PRO-1","qty":2}]}"#);
+        f.cols[2].push_str(if i % 2 == 0 { "UK" } else { "DE" });
+        f.cols[3].push_str("EMEA");
+        f.cols[4].push_str("organic_search");
+        f.cols[5].push_str("macos_desktop");
+        f.cols[6].push_float(120.5 * i as f64);
+        f.cols[7].push_float(0.42);
+        f.cols[8].push_str("2026-12-28 14:22:00 UTC");
+        f.len += 1;
+    }
+    let mut r = Rig::new(124, 30).in_colour();
+    r.app.project = "analytics-prod".into();
+    r.app.ai.ask_ready = true;
+    r.app.layout.show_profile = Some(false);
+    if let Some(q) = r.app.q() {
+        q.project = "analytics-prod".into();
+        q.ed.replace(0..0, "SELECT * FROM `analytics-prod.core.events` WHERE day >= '2026-12-20'");
+        q.state = RunState::Done;
+        q.grid = Some(Grid::new(Sheet::new("events", crate::grid::sheet::Kind::Data, Arc::new(f)), None, 6, 1));
+    }
+    r.app.focus = Focus::Results;
+    r.typed("l"); // move to `payload` (JSON) column
+    let s1 = r.screen();
+    assert!(s1.contains(" RESULTS ") && s1.contains(" 1/6 · c2/9 ") && s1.contains("json"), "expected Results context badge:\n{s1}");
+    assert!(s1.contains("payload (json)") && s1.contains("Enter inspect") && s1.contains("y copy"), "expected formula bar:\n{s1}");
+    assert!(s1.contains("›"), "expected horizontal column overflow indicator:\n{s1}");
+    dump_buf(&mut r, "01_results_polish");
+
+    // 2. Hovering the splitter lights up `⋯ drag ⋯`.
+    let split = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Splitter).unwrap().0;
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: split.x + 10,
+        row: split.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let s2 = r.screen();
+    assert!(s2.contains("⋯ drag ⋯"), "expected splitter drag affordance on hover:\n{s2}");
+    r.app.pointer.hover = None;
+
+    // 3. Dry::Err in editor footer shows `F Fix` & `y Copy` and clicking jumps cursor to failing offset!
+    if let Some(q) = r.app.q() {
+        q.dry = Dry::Err("Unrecognized name: bad_col at [1:16]".into(), Some(14));
+        q.ed.cur = 0;
+    }
+    let s3 = r.screen();
+    assert!(s3.contains("F Fix") && s3.contains("y Copy"), "expected dry-run error quick buttons:\n{s3}");
+    r.click(MouseButton::Left, &Hit::JumpToOffset(14));
+    assert_eq!(r.app.focus, Focus::Editor);
+    assert_eq!(r.app.q().unwrap().ed.cur, 14);
+
+    // 4. Toast anchors top-right (`y == 2`), never covering bottom data rows!
+    r.app.toast(Tone::Good, "Saved workspace");
+    let _ = r.screen();
+    let toast_r = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Toast).unwrap().0;
+    assert_eq!(toast_r.y, 2, "expected non-blocking top-right toast at y=2, got {:?}", toast_r);
+}

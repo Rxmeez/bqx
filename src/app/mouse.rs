@@ -439,6 +439,18 @@ impl App {
                 self.toast(Tone::Good, format!("Copied {}", crate::util::one_line(&s, 48)));
                 return;
             }
+            Hit::JumpToOffset(off) => {
+                self.focus = Focus::Editor;
+                if let Some(q) = self.q() {
+                    let mut p = off.min(q.ed.text().len());
+                    while p > 0 && !q.ed.text().is_char_boundary(p) {
+                        p -= 1;
+                    }
+                    q.ed.cur = p;
+                    q.popup = None;
+                }
+                return;
+            }
             Hit::TableCol(idx, name) => {
                 self.focus = Focus::Results;
                 if let TabKind::Table(t) = &mut self.tab().kind {

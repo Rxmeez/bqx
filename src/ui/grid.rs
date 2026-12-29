@@ -324,14 +324,20 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             ("Ctrl+O", "jump to any table", crate::app::Action::FindTable),
             ("Ctrl+K", "find anything or run any command", crate::app::Action::Palette),
             ("Space D", "open or create a mini-dashboard", crate::app::Action::Dashboards),
+            ("Space f q", "open saved .sql library", crate::app::Action::SavedFiles),
+            ("Space a p", "configure AI provider & model", crate::app::Action::AiProvider),
         ];
-        let start_y = r.y + r.height.saturating_sub(rows.len() as u16) / 2;
-        for (i, (k, v, act)) in rows.iter().enumerate() {
-            let (x, y) = (r.x + r.width.saturating_sub(52) / 2, start_y + i as u16);
+        let take = rows.len().min(r.height.saturating_sub(2) as usize);
+        let card_w = 56u16.min(r.width.saturating_sub(4));
+        let start_y = r.y + r.height.saturating_sub(take as u16) / 2;
+        let card_x = r.x + r.width.saturating_sub(card_w) / 2;
+        for (i, (k, v, act)) in rows.iter().take(take).enumerate() {
+            let y = start_y + i as u16;
             if y < r.bottom() {
-                put_right(b, x, x + 11, y, k, t.s(t.accent));
-                let end = put(b, x + 13, y, 42, v, t.s(t.dim));
-                app.pointer.hits.push((Rect { x, y, width: end.saturating_sub(x), height: 1 }, Hit::Do(*act)));
+                let kw = 11u16.min(card_w / 3);
+                put_right(b, card_x, card_x + kw, y, k, t.s(t.accent));
+                let end = put(b, card_x + kw + 2, y, card_w.saturating_sub(kw + 2), v, t.s(t.dim));
+                app.pointer.hits.push((Rect { x: card_x, y, width: end.saturating_sub(card_x), height: 1 }, Hit::Do(*act)));
             }
         }
         return;
@@ -581,29 +587,52 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             let zw = width(zlbl) as u16;
             if aright > ax + zw + 8 {
                 let zx = aright - zw;
-                let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+                let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.panel) };
                 put(b, zx, bar.y, zw, zlbl, zst);
                 chips.push((Rect { x: zx, y: bar.y, width: zw, height: 1 }, Hit::ZoomPane(Focus::Results)));
                 aright = zx.saturating_sub(1);
             }
         }
+        // Lightweight inline buttons on `t.panel` so the toolbar separates cleanly from
+        // the elevated `t.raised` column header row below; buttons light up on hover.
         for (label, key, hit) in items {
             let show_k = show_keys && !key.is_empty();
             let pw = (width(label) + 2 + if show_k { width(key) + 1 } else { 0 }) as u16;
             if ax + pw > aright {
                 break;
             }
-            let bg = t.raised;
-            let mut px = put(b, ax, bar.y, pw, &format!(" {label}"), t.s(t.text).bg(bg));
+            let mut px = put(b, ax, bar.y, pw, &format!(" {label}"), t.s(t.dim).bg(t.panel));
             if show_k {
-                px = put(b, px, bar.y, aright.saturating_sub(px), &format!(" {key}"), t.s(t.accent).bg(bg));
+                px = put(b, px, bar.y, aright.saturating_sub(px), &format!(" {key}"), t.s(t.accent).bg(t.panel));
             }
-            put(b, px, bar.y, 1, " ", t.s(t.text).bg(bg));
+            put(b, px, bar.y, 1, " ", t.s(t.dim).bg(t.panel));
             chips.push((Rect { x: ax, y: bar.y, width: pw, height: 1 }, hit.clone()));
             ax += pw + 1;
         }
         body.y += 1;
         body.height = body.height.saturating_sub(1);
+    }
+    // Optional 1-line inline cell preview ("formula bar") when the active cell is
+    // truncated, multi-line, or nested JSON/STRUCT/ARRAY.
+    let mut formula_bar: Option<(String, String, String)> = None;
+    if s_kind == SheetKind::Data && body.height >= 7 && body.width >= 48 {
+        let s = g.top();
+        if let Some(&row_idx) = s.rows.get(s.row)
+            && let Some(src) = s.src()
+            && let Some(f) = s.frame.fields.get(src)
+        {
+            let col = &s.frame.cols[src];
+            if !col.is_null(row_idx as usize) {
+                let mut raw = String::new();
+                col.write(row_idx as usize, &mut raw);
+                let col_w = s.visible().get(s.col).map_or(24usize, |&ci| s.cols[ci].width as usize);
+                let nested = matches!(f.ty, Ty::Json | Ty::Record) || f.repeated;
+                if nested || raw.contains('\n') || width(&raw) > col_w {
+                    formula_bar = Some((f.name.clone(), f.type_label(), raw));
+                    body.height -= 1;
+                }
+            }
+        }
     }
     let s = g.top();
     // Unasked, the profile only takes space nothing else uses.
@@ -619,6 +648,33 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     app.layout.profiling = on;
     app.pointer.hits.extend(chips);
     table(b, body, app, focused);
+    if let Some((col_name, ty_lbl, raw)) = formula_bar {
+        let fy = body.bottom();
+        let fr = Rect { x: r.x, y: fy, width: r.width, height: 1 };
+        fill(b, fr, t.raised);
+        let mut fright = fr.right().saturating_sub(1);
+        let copy_btn = " y copy ";
+        let cw = width(copy_btn) as u16;
+        if fright > fr.x + cw + 28 {
+            let cx = put_right(b, fr.x + 20, fright, fy, copy_btn, t.s(t.dim).bg(t.raised));
+            app.pointer.hits.push((Rect { x: cx, y: fy, width: cw, height: 1 }, Hit::CopyText(raw.clone())));
+            fright = cx.saturating_sub(1);
+        }
+        let insp_btn = " Enter inspect ";
+        let iw = width(insp_btn) as u16;
+        if fright > fr.x + iw + 24 {
+            let ix = put_right(b, fr.x + 16, fright, fy, insp_btn, t.s(t.accent).bg(t.raised));
+            app.pointer.hits.push((Rect { x: ix, y: fy, width: iw, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+            fright = ix.saturating_sub(1);
+        }
+        let tag = format!(" {} ({}) ", util::fit(&col_name, 16), ty_lbl.to_lowercase());
+        let fx = put(b, fr.x, fy, fright.saturating_sub(fr.x), &tag, t.bold(t.accent2).bg(t.raised));
+        let preview_w = fright.saturating_sub(fx + 1) as usize;
+        if preview_w >= 6 {
+            let single = util::one_line(&raw, preview_w);
+            put(b, fx + 1, fy, preview_w as u16, &single, t.s(t.text).bg(t.raised));
+        }
+    }
 }
 
 /// A piece of the heading: text, style, what a click does, and a gap after it.
@@ -688,9 +744,20 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let mut x = r.x + gutter;
     let right = r.right() - 1;
     let mut buf = String::new();
+    let zebra = if t.blends() { super::fx::mix(t.panel, t.raised, 0.22) } else { t.panel };
+    let hidden_left = s.left.saturating_sub(pinned);
+    if hidden_left > 0 && gutter >= 4 {
+        let lbl = format!("‹{hidden_left}");
+        put(b, r.x + 1, r.y, gutter - 1, &lbl, t.bold(t.accent2).bg(t.raised));
+    }
+    let mut drawn_scroll = 0usize;
+    let scroll_total = vis.len().saturating_sub(s.left.max(pinned));
     for ci in (0..pinned).chain(s.left.max(pinned)..vis.len()) {
         if x >= right {
             break;
+        }
+        if ci >= pinned {
+            drawn_scroll += 1;
         }
         let cv = &s.cols[vis[ci]];
         let f = &s.frame.fields[cv.src];
@@ -751,6 +818,8 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
                 t.sel
             } else if on_row || (on_col && focused) {
                 t.line
+            } else if i % 2 == 1 {
+                zebra
             } else {
                 t.panel
             };
@@ -839,21 +908,38 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         }
         x += w + 2;
         if ci + 1 == pinned && x < right {
-            for yy in r.y..r.bottom() {
-                put(b, x - 1, yy, 1, "┊", t.s(t.faint));
+            put(b, x - 1, r.y, 1, "│", t.s(t.accent).bg(t.raised));
+            for yy in (r.y + 1)..r.bottom() {
+                put(b, x - 1, yy, 1, "│", t.s(t.border));
             }
             x += 1;
         }
     }
+    let hidden_right = scroll_total.saturating_sub(drawn_scroll);
+    if hidden_right > 0 && right > r.x + gutter + 6 {
+        let lbl = format!(" +{hidden_right} ›");
+        put_right(b, r.x + gutter, right + 1, r.y, &lbl, t.bold(t.accent2).bg(t.raised));
+    }
     // Row numbers (reuse scratch buffer so zero per-row String allocations occur)
     for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
         let i = s.top + row;
-        let st = if i == s.row { t.bold(t.text).bg(t.line) } else { t.s(t.faint) };
+        let y = r.y + 1 + row as u16;
+        let row_bg = if i == s.row { t.line } else if i % 2 == 1 { zebra } else { t.panel };
+        if row_bg != t.panel {
+            tint(b, Rect { x: r.x, y, width: gutter.saturating_sub(1), height: 1 }, row_bg);
+        }
+        let st = if i == s.row {
+            t.bold(if focused { t.accent } else { t.text }).bg(row_bg)
+        } else {
+            t.s(t.faint).bg(row_bg)
+        };
         buf.clear();
         let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{}", i + 1));
-        put_right(b, r.x, r.x + gutter - 2, r.y + 1 + row as u16, &buf, st);
+        put_right(b, r.x + 1, r.x + gutter - 2, y, &buf, st);
         if s.selected.contains(&s.rows[i]) {
-            put(b, r.x, r.y + 1 + row as u16, 1, "▌", t.s(t.good));
+            put(b, r.x, y, 1, "▌", t.s(t.good).bg(row_bg));
+        } else if i == s.row {
+            put(b, r.x, y, 1, "▎", t.s(if focused { t.accent } else { t.border }).bg(row_bg));
         }
     }
     if s.rows.is_empty() {

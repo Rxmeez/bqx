@@ -600,6 +600,8 @@ pub enum Hit {
     Toast,
     TableCol(usize, String),
     CopyText(String),
+    /// Jumps the editor cursor to a byte offset (e.g. clicking a dry-run error).
+    JumpToOffset(usize),
     Bar(Pane),
     /// A query on the start screen, by history position.
     Recent(usize),

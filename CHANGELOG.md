@@ -2,6 +2,12 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.14.0 — Results Polish, Universal Status Context Badges, Formula Bar & Dry-Run Error Actions
+- **Universal Bottom-Bar Context Badges**: Flush-left pane badges and live telemetry now anchor every view — `RESULTS` (`row/total · col/total · type`), `BOARD` (`widgets · range`), `EXPLORER` (`items`), `JOBS`, and `TABLE`, matching the `NORMAL`/`INSERT`/`VISUAL` Editor bar.
+- **Decluttered Results Action Strip & Tactile Hover**: Converted the 9 Results action pills to lightweight inline text-buttons on `t.panel` (creating clear visual separation above the `t.raised` column header), upgraded pill hover contrast (`t.sel`), and added a `⋯ drag ⋯` affordance when hovering the Editor↔Results splitter.
+- **Results Table Scannability & 1-Line Formula Bar**: Added horizontal column overflow indicators (`‹N` / `+N ›`), continuous pinned-column seams, active-row gutter markers (`▎`), subtle zebra striping, and an automatic 1-line inline cell preview bar (`col (type) · preview · Enter inspect · y copy`) for truncated, multi-line, or `JSON`/`STRUCT` cells.
+- **Dry-Run Error Actions & Non-Blocking Toasts**: Editor dry-run errors now include clickable `F Fix` and `y Copy` pills plus click-to-jump straight to the failing SQL offset; toasts anchor top-right on query/grid tabs and bottom-right on dashboards; empty start screens add quick links to Saved `.sql` (`Space f q`) and AI Studio (`Space a p`).
+
 ## v0.13.0 — Redesigned Top Tab Bar & Anchored Status Bar + Fresh README Screenshots
 - **Clean Single-Row Top Bar**: Compact `☰` (Explore) and `◫` (Dashboards) icon toggles reclaim ~21 columns for tabs; connected folder-style active tab with mode-colored leading accent bar (`▎`), status dots (`●`), hairline inactive tab separators (`│`), and a quiet elevated project pill (`◆ project ▾`) so `▶ Run` stands out cleanly as the primary top-right CTA.
 - **Anchored Segmented Bottom Status Bar**: Full-width surface with flush color-coded Vim mode pill + cursor/selection counter (`3:14` / `62 sel`), contextual key hints / hover coach, progressive-disclosure `Mouse: Select (Alt+M)` alert pill (hidden in default app mode), and clickable AI & cost-colored daily spend segments.
