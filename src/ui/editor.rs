@@ -46,6 +46,58 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
     }
     let (copied, flash) = app.q().map(|q| q.ed.version).map_or((vec![], 0.0), |v| app.fx.copied(v));
+    // Inline SQL "Cost X-Ray" ($0 cached table sizes + partition-filter awareness per line).
+    let xray: std::collections::HashMap<usize, (String, u8)> = {
+        let mut map = std::collections::HashMap::new();
+        let tables = app.scope_tables();
+        if !tables.is_empty() && body.width >= 54 {
+            let full_lower = app.q().map(|q| q.ed.text().to_ascii_lowercase()).unwrap_or_default();
+            let q_lines: Vec<String> = app
+                .q()
+                .map(|q| {
+                    let start = q.ed.top;
+                    let end = (start + body.height as usize + 2).min(q.ed.line_count());
+                    (start..end).map(|i| q.ed.text()[q.ed.line(i)].to_ascii_lowercase()).collect()
+                })
+                .unwrap_or_default();
+            let base_line = app.q().map_or(0, |q| q.ed.top);
+            for tr in &tables {
+                let Some(info) = app.cat.infos.get(&app.cat.concrete(tr)) else { continue };
+                if info.bytes == 0 && info.partition.is_none() {
+                    continue;
+                }
+                let needle = tr.table.to_ascii_lowercase();
+                if needle.is_empty() {
+                    continue;
+                }
+                if let Some((off, _)) = q_lines.iter().enumerate().find(|(_, l)| l.contains(&needle) && (l.contains("from") || l.contains("join") || l.contains('`') || l.contains('.'))) {
+                    let line_no = base_line + off;
+                    if map.contains_key(&line_no) {
+                        continue;
+                    }
+                    let sz = if info.bytes > 0 { util::bytes(info.bytes) } else { "view".into() };
+                    let (tag, tone) = match &info.partition {
+                        Some((col, _)) => {
+                            let col_l = col.to_ascii_lowercase();
+                            let has_where = full_lower.contains("where") || full_lower.contains(" on ");
+                            let filtered = has_where && full_lower.contains(&col_l);
+                            if filtered {
+                                (format!("  {sz} · ✓ {col}"), 1u8)
+                            } else {
+                                (format!("  {sz} · ! unpartitioned ({col})"), 2u8)
+                            }
+                        }
+                        None if !info.clustering.is_empty() => (format!("  {sz} · clustered"), 0u8),
+                        None => (format!("  {sz}"), 0u8),
+                    };
+                    map.insert(line_no, (tag, tone));
+                }
+            }
+        }
+        map
+    };
+    let ai_enabled_sel = app.cfg.ai.enabled;
+    let no_overlay = app.overlay.is_none();
     let q = app.q()?;
     {
         let running = matches!(q.state, RunState::Running { .. });
@@ -111,6 +163,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let mut caret = None;
     let mut n = ed.top;
     let mut rows: Vec<std::ops::Range<usize>> = vec![];
+    let mut sel_bounds: Option<(u16, u16)> = None;
     while y < body.bottom() && n < ed.line_count() {
         let line = ed.line(n);
         let segs = ed.segments(n);
@@ -165,6 +218,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             if s.end > l.end && line.is_empty() {
                 tint(b, Rect { x: body.x, y, width: 1, height: 1 }, t.sel);
             }
+            sel_bounds = Some(match sel_bounds {
+                Some((top_y, bot_y)) => (top_y.min(y), bot_y.max(y)),
+                None => (y, y),
+            });
         }
         if let Some((_, s)) = block.iter().flatten().find(|x| x.0 == n) {
             mark(b, s.start, s.end, Style::new().bg(t.sel));
@@ -190,6 +247,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             below = parts;
             below.extend(ghost[1..].iter().flat_map(|g| wrap(g, w, w)));
         }
+        let mut drew_err = false;
         if let Some((m, Some(at))) = err
             && l.start <= at
             && (at < l.end || last && at <= l.end)
@@ -200,6 +258,21 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             let room = body.right().saturating_sub(end_x + 3);
             if room > 12 && !(on && focused) {
                 put(b, end_x + 2, y, room, &util::fit(&format!("● {}", util::one_line(short, 200)), room as usize), t.s(t.bad));
+                drew_err = true;
+            }
+        }
+        // Inline SQL "Cost X-Ray" whisper tag when spare columns exist on a FROM/JOIN line.
+        if !drew_err && i == 0 && last && !(on && !ghost.is_empty() && focused)
+            && let Some((tag, tone)) = xray.get(&n)
+        {
+            let tw = width(tag) as u16;
+            if end_x + tw + 3 <= body.right() {
+                let st = match tone {
+                    2 => t.s(t.warn),
+                    1 => t.s(t.good),
+                    _ => t.s(t.faint),
+                };
+                put(b, end_x + 1, y, tw, tag, st);
             }
         }
         if on {
@@ -226,10 +299,55 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     }
     scrollbar(b, Rect { y: body.y, height: body.height, ..r }, &t, ed.top, ed.line_count());
     let long = ed.line_count() > body.height as usize;
+    // Selection-First Floating Action Pill (Helix/Zed-inspired): appears calmly below
+    // or above an active SQL selection when no completion popup is covering it.
+    let mut sel_hits = vec![];
+    if focused
+        && no_overlay
+        && q.popup.is_none()
+        && let Some((sel_top, sel_bot)) = sel_bounds
+        && body.width >= 40
+        && body.height >= 4
+    {
+        let py = if sel_bot + 1 < body.bottom() {
+            Some(sel_bot + 1)
+        } else if sel_top > body.y {
+            Some(sel_top - 1)
+        } else {
+            None
+        };
+        if let Some(py) = py {
+            let mut items: Vec<(&str, Style, Hit)> = vec![
+                (" ▶ Run ", t.bold(t.bg).bg(t.accent), Hit::Do(Action::Run)),
+            ];
+            if ai_enabled_sel {
+                items.push((" ✦ Ask AI ", t.bold(t.accent2).bg(t.raised), Hit::AskSelection));
+            }
+            items.push((" = Format ", t.s(t.text).bg(t.raised), Hit::Do(Action::Format)));
+            items.push((" y Copy ", t.s(t.dim).bg(t.raised), Hit::Press(ratatui::crossterm::event::KeyCode::Char('y'), ratatui::crossterm::event::KeyModifiers::NONE)));
+            let total_w: u16 = items.iter().map(|(l, _, _)| width(l) as u16).sum::<u16>() + items.len().saturating_sub(1) as u16;
+            if total_w + 2 <= body.width {
+                let mut px = body.x + 1;
+                let pill_bg = Rect { x: px, y: py, width: total_w, height: 1 };
+                fill(b, pill_bg, t.raised);
+                for (idx, (lbl, st, hit)) in items.into_iter().enumerate() {
+                    if idx > 0 {
+                        put(b, px, py, 1, "·", t.s(t.faint).bg(t.raised));
+                        px += 1;
+                    }
+                    let lw = width(lbl) as u16;
+                    put(b, px, py, lw, lbl, st);
+                    sel_hits.push((Rect { x: px, y: py, width: lw, height: 1 }, hit));
+                    px += lw;
+                }
+            }
+        }
+    }
     if let Some(q) = app.q() {
         q.ed.rows = rows;
     }
     app.pointer.hits.extend(header_hits);
+    app.pointer.hits.extend(sel_hits);
     if long {
         app.pointer.hits.push((Rect { x: r.right() - 1, width: 1, ..body }, Hit::Bar(Pane::Editor)));
     }
@@ -296,6 +414,7 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     }
     let on = app.cfg.animations && t.blends();
     let chip = scanned.map(|n| app.fx.chip(tab, t.cost(util::cost(n, usd)), on));
+    let shimmer = app.fx.left(|w| *w == crate::ui::fx::What::Shimmer(tab));
     let Some(q) = app.q() else { return };
     let x = r.x + 2;
     if let Some((step, secs, chars, thinking_now, has_thought, show_thinking)) = work {
@@ -406,6 +525,9 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
             let from = x;
             let mut x = runs(b, x, r.y, right, &[(&cost, t.bold(t.bg).bg(col)), (&size, t.s(t.text))]);
             let chip = Rect { x: from, y: r.y, width: x - from, height: 1 };
+            if shimmer > 0.0 && on {
+                crate::ui::fx::emerald_shimmer(b, chip, t.good, shimmer);
+            }
             let st = d.statement.to_lowercase().replace('_', " ");
             if d.statement != "SELECT" && !st.is_empty() {
                 x = runs(b, x, r.y, right, &[("  ", Style::new()), (&st, t.bold(t.warn))]);

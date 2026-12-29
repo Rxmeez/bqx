@@ -839,6 +839,10 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         Overlay::DashFilter(df) => dashboard::draw_filter(b, area, app, &t, df),
         Overlay::AiDash(st) => ai_studio::draw_ai_dash(b, area, app, &t, st),
         Overlay::AiSetup(st) => ai_studio::draw_ai_setup(b, area, app, &t, st),
+        Overlay::Vault(v) => {
+            draw_vault(b, area, app, &t, v);
+            None
+        }
     };
     if app.overlay.is_none() {
         app.overlay = Some(o);
@@ -1212,4 +1216,152 @@ fn script_jobs(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut cra
         }
     }
     put(b, x, r.bottom() - 2, r.width - 4, "Enter: load statement results   e: open SQL in new tab   y: copy SQL   i: copy job ID   Esc: close", t.s(t.dim));
+}
+
+/// Renders the BigQuery Savings Vault & 12-week GitHub-style query activity heatmap (`Space u $`).
+fn draw_vault(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &crate::store::VaultStats) {
+    let w = area.width.saturating_sub(6).clamp(64, 92);
+    let h = 23u16.min(area.height.saturating_sub(2));
+    if w < 46 || h < 14 {
+        return;
+    }
+    let r = card(b, area, t, w, h);
+    for cx in r.left()..r.right() {
+        if r.y < b.area.bottom() && cx < b.area.right() {
+            b[(cx, r.y)].set_fg(t.good);
+        }
+    }
+    app.pointer.hits.push((r, Hit::Card));
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let inner_w = right.saturating_sub(x);
+
+    // Header
+    put(b, x, r.y + 1, inner_w, "✦ BigQuery Savings Vault & Activity", t.bold(t.text));
+    put_right(b, x + 20, right, r.y + 1, "local SQLite · $0", t.s(t.faint));
+
+    // Hero Emerald Shimmer Banner
+    let banner = Rect { x, y: r.y + 3, width: inner_w, height: 3 };
+    fill(b, banner, t.panel);
+    for by in banner.y..banner.bottom() {
+        put(b, banner.x, by, 1, "▌", t.s(t.good).bg(t.panel));
+    }
+    let usd = util::cost(v.saved_bytes, app.cfg.usd_per_tib);
+    let hero = if v.saved_bytes > 0 {
+        format!("{} saved  ·  {}", util::bytes(v.saved_bytes), util::usd(usd))
+    } else {
+        "0 B saved yet — try Alt+P or Ask AI to cut scan costs".into()
+    };
+    put(b, banner.x + 2, banner.y + 1, banner.width.saturating_sub(4), &hero, t.bold(t.good).bg(t.panel));
+    let sub = format!(
+        "{} optimization{} · {} write{} guarded",
+        v.saved_events,
+        if v.saved_events == 1 { "" } else { "s" },
+        v.blocked_writes,
+        if v.blocked_writes == 1 { "" } else { "s" }
+    );
+    if banner.width > width(&hero) as u16 + width(&sub) as u16 + 6 {
+        put_right(b, banner.x + 4, banner.right().saturating_sub(2), banner.y + 1, &sub, t.s(t.dim).bg(t.panel));
+    }
+    let shimmer = app.fx.left(|w| *w == crate::ui::fx::What::Shimmer(0));
+    if shimmer > 0.0 && app.cfg.animations {
+        crate::ui::fx::emerald_shimmer(b, banner, t.good, shimmer);
+    }
+
+    // 4-metric KPI strip
+    let ky = r.y + 7;
+    let ok_pct = if v.total_runs == 0 { 100.0 } else { v.ok_runs as f64 / v.total_runs as f64 * 100.0 };
+    let kpis = [
+        ("QUERIES RUN", util::count(v.total_runs), t.text),
+        ("SUCCESS RATE", format!("{ok_pct:.0}%"), t.good),
+        ("ZERO-ERR STREAK", format!("{} in a row", v.zero_error_streak), t.accent2),
+        ("TOTAL SCANNED", util::bytes(v.scanned_bytes), t.dim),
+    ];
+    let col_w = inner_w / 4;
+    for (i, (lbl, val, col)) in kpis.iter().enumerate() {
+        let kx = x + i as u16 * col_w;
+        put(b, kx, ky, col_w.saturating_sub(1), lbl, t.s(t.faint));
+        put(b, kx, ky + 1, col_w.saturating_sub(1), val, t.bold(*col));
+    }
+
+    // Left: 12-week GitHub-style Activity Heatmap (7 rows × 12 weeks)
+    // Right: Top Queried Tables
+    let hy = r.y + 10;
+    if hy + 8 < r.bottom() {
+        put(b, x, hy, 36, "LAST 12 WEEKS ACTIVITY", t.bold(t.accent2));
+        let max_d = v.days.iter().copied().max().unwrap_or(1).max(1);
+        let day_labels = ["Mon", "", "Wed", "", "Fri", "", "Sun"];
+        for (row, lbl) in day_labels.iter().enumerate() {
+            let yy = hy + 1 + row as u16;
+            put(b, x, yy, 3, lbl, t.s(t.faint));
+            for wk in 0..12usize {
+                let idx = wk * 7 + row;
+                let cnt = *v.days.get(idx).unwrap_or(&0);
+                let (glyph, col) = if cnt == 0 {
+                    ("▪ ", t.border)
+                } else {
+                    let frac = cnt as f32 / max_d as f32;
+                    let c = if t.blends() {
+                        crate::ui::fx::mix(t.panel, t.good, 0.35 + frac * 0.65)
+                    } else {
+                        t.good
+                    };
+                    ("■ ", c)
+                };
+                put(b, x + 5 + wk as u16 * 2, yy, 2, glyph, t.s(col));
+            }
+        }
+        // Legend row
+        let ly = hy + 8;
+        if ly + 2 < r.bottom() {
+            let mut lx = put(b, x + 5, ly, 6, "Less ", t.s(t.faint));
+            for lvl in [0.0f32, 0.35, 0.65, 1.0] {
+                let col = if lvl == 0.0 {
+                    t.border
+                } else if t.blends() {
+                    crate::ui::fx::mix(t.panel, t.good, lvl)
+                } else {
+                    t.good
+                };
+                lx = put(b, lx, ly, 2, if lvl == 0.0 { "▪ " } else { "■ " }, t.s(col));
+            }
+            put(b, lx, ly, 6, "More", t.s(t.faint));
+        }
+
+        // Right column: Top Tables (if width permits)
+        let tx = x + 33;
+        let tw = right.saturating_sub(tx);
+        if tw >= 22 {
+            put(b, tx, hy, tw, "MOST QUERIED TABLES", t.bold(t.accent));
+            if v.top_tables.is_empty() {
+                put(b, tx, hy + 2, tw, "Run queries to populate", t.s(t.faint));
+            } else {
+                let top_n = v.top_tables[0].1.max(1);
+                for (i, (name, cnt)) in v.top_tables.iter().enumerate() {
+                    let ty = hy + 1 + i as u16 * 2;
+                    if ty + 1 >= r.bottom().saturating_sub(2) {
+                        break;
+                    }
+                    let short = name.rsplit('.').next().unwrap_or(name);
+                    let cnt_s = format!("{cnt}×");
+                    let cx = put_right(b, tx + 8, right, ty, &cnt_s, t.s(t.dim));
+                    put(b, tx, ty, cx.saturating_sub(tx + 1), &util::fit(short, cx.saturating_sub(tx + 1) as usize), t.s(t.text));
+                    let bar_w = tw.saturating_sub(2) as usize;
+                    let fill_n = ((cnt * bar_w) / top_n).max(1).min(bar_w);
+                    let bar = format!("{}{}", "━".repeat(fill_n), "─".repeat(bar_w - fill_n));
+                    put(b, tx, ty + 1, bar_w as u16, &bar, t.s(t.accent2));
+                }
+            }
+        }
+    }
+
+    // Footer pills (with 1-row bottom card padding)
+    let fy = r.bottom() - 2;
+    let copy_lbl = " y Copy Markdown ";
+    let cw = width(copy_lbl) as u16;
+    put(b, x, fy, cw, copy_lbl, t.s(t.text).bg(t.panel));
+    app.pointer.hits.push((Rect { x, y: fy, width: cw, height: 1 }, Hit::Press(KeyCode::Char('y'), KeyModifiers::NONE)));
+    let close_lbl = " Esc Close ";
+    let clw = width(close_lbl) as u16;
+    put(b, x + cw + 2, fy, clw, close_lbl, t.s(t.dim).bg(t.panel));
+    app.pointer.hits.push((Rect { x: x + cw + 2, y: fy, width: clw, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
 }

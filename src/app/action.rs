@@ -122,6 +122,12 @@ pub enum Action {
     ForceVerifyRefactor,
     /// Diff two BigQuery table schemas & nested STRUCT fields ($0 metadata).
     SchemaDiff,
+    /// Toggle inline numeric heatmap shading and header distribution sparklines in Results.
+    ToggleHeatmap,
+    /// Compile active Results filters, sorts, and hidden columns into clean BigQuery SQL.
+    RecipeSql,
+    /// Open the BigQuery Savings Vault & 12-week query activity heatmap.
+    SavingsVault,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -204,6 +210,9 @@ pub const SPECS: &[Spec] = &[
     s(A::LoadAll, "Load all rows", "L", "dl", "Results"),
     s(A::Filters, "List filters and remove one", "", "dx", "Results"),
     s(A::FacetFilter, "Filter column values (checkbox facets)", "I", "dF", "Results"),
+    s(A::ToggleHeatmap, "Toggle numeric heatmap & header sparklines", "H", "dh", "Results"),
+    s(A::RecipeSql, "Compile Results filters & sorts into SQL", "Q", "dq", "Results"),
+    s(A::SavingsVault, "Savings Vault & query activity heatmap", "", "u$", "View"),
     s(A::Freq, "Frequency table of column", "F", "df", "Results"),
     s(A::Group, "Group by pinned columns", "A", "dg", "Results"),
     s(A::Describe, "Describe all columns", "D", "dd", "Results"),
@@ -263,6 +272,9 @@ impl Action {
             A::CopyAs => "markdown slack sql in unnest csv json tsv clipboard export",
             A::CopyTsv => "excel spreadsheet clipboard",
             A::FacetFilter => "checkboxes multi select values filter facets in list include exclude",
+            A::ToggleHeatmap => "heatmap sparkline histogram color shade numeric outlier distribution",
+            A::RecipeSql => "actions to sql recipe compile filter sort generate query visidata",
+            A::SavingsVault => "savings vault stats wrapped heatmap money saved bytes streak trophy",
             A::RunCte => "cte step through debug intermediate with preview cursor",
             A::FocusExplorer => "sidebar tree browse schema filter find search",
             A::ToggleExplorer => "sidebar tree show hide",

@@ -2,6 +2,73 @@
 //! SSH, and a click leads back to it. Otherwise the system is asked.
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Native terminal tab / OS taskbar progress state emitted via `OSC 9;4`.
+/// Supported natively by Ghostty, WezTerm, iTerm2, Windows Terminal, Konsole, and VTE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Clear,
+    Normal(u8),
+    Error,
+    Indeterminate,
+    Warning,
+}
+
+impl Progress {
+    fn pack(self) -> u32 {
+        match self {
+            Self::Clear => 0,
+            Self::Normal(p) => 1 | (u32::from(p.min(100)) << 8),
+            Self::Error => 2,
+            Self::Indeterminate => 3,
+            Self::Warning => 4,
+        }
+    }
+
+    pub fn sequence(self) -> String {
+        match self {
+            Self::Clear => "\x1b]9;4;0;0\x1b\\".into(),
+            Self::Normal(p) => format!("\x1b]9;4;1;{}\x1b\\", p.min(100)),
+            Self::Error => "\x1b]9;4;2;100\x1b\\".into(),
+            Self::Indeterminate => "\x1b]9;4;3;0\x1b\\".into(),
+            Self::Warning => "\x1b]9;4;4;100\x1b\\".into(),
+        }
+    }
+}
+
+fn supports_osc94(program: &str, term: &str) -> bool {
+    if program == "tmux" || term.starts_with("tmux") || term.starts_with("screen") {
+        return false;
+    }
+    let is = |n: &str| program.eq_ignore_ascii_case(n) || term.eq_ignore_ascii_case(&format!("xterm-{n}"));
+    is("ghostty")
+        || is("wezterm")
+        || is("kitty")
+        || is("foot")
+        || program == "iTerm.app"
+        || program == "WezTerm"
+        || program == "rio"
+        || std::env::var_os("WT_SESSION").is_some()
+        || std::env::var_os("KONSOLE_VERSION").is_some()
+}
+
+static LAST_PROGRESS: AtomicU32 = AtomicU32::new(0);
+
+/// Emits an `OSC 9;4` progress sequence when state changes on a supporting terminal.
+pub fn progress(state: Progress) {
+    let packed = state.pack();
+    if LAST_PROGRESS.swap(packed, Ordering::Relaxed) == packed {
+        return;
+    }
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    if !supports_osc94(&var("TERM_PROGRAM"), &var("TERM")) {
+        return;
+    }
+    let seq = state.sequence();
+    let mut out = std::io::stdout();
+    _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+}
 
 #[derive(Debug, PartialEq)]
 enum Way {
@@ -89,5 +156,18 @@ mod tests {
     fn a_message_cannot_break_out() {
         let s = sequence(&Way::Titled, "a;b\x1b\\", "x\x07\x1b]52;c;aGk=\x07\ny").unwrap();
         assert_eq!(s, "\x1b]777;notify;a,b \\;x  ]52;c;aGk=  y\x1b\\");
+    }
+
+    #[test]
+    fn osc94_progress_sequences_and_terminal_detection() {
+        assert_eq!(Progress::Clear.sequence(), "\x1b]9;4;0;0\x1b\\");
+        assert_eq!(Progress::Normal(42).sequence(), "\x1b]9;4;1;42\x1b\\");
+        assert_eq!(Progress::Normal(150).sequence(), "\x1b]9;4;1;100\x1b\\");
+        assert_eq!(Progress::Error.sequence(), "\x1b]9;4;2;100\x1b\\");
+        assert_eq!(Progress::Indeterminate.sequence(), "\x1b]9;4;3;0\x1b\\");
+        assert_eq!(Progress::Warning.sequence(), "\x1b]9;4;4;100\x1b\\");
+        assert!(supports_osc94("ghostty", "xterm-ghostty"));
+        assert!(supports_osc94("iTerm.app", "xterm-256color"));
+        assert!(!supports_osc94("tmux", "tmux-256color"));
     }
 }

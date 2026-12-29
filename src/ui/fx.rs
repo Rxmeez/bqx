@@ -8,12 +8,16 @@ use std::time::{Duration, Instant};
 
 /// Long enough to be seen, short enough not to be waited for.
 const LONG: Duration = Duration::from_millis(200);
+/// Emerald shimmer sweeps crisply across a cost-savings badge (~12 frames at 60 FPS).
+const SHIMMER_LONG: Duration = Duration::from_millis(200);
 pub const FRAME: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
     /// The price changed its colour, from this one.
     Cost(Color),
+    /// Sweeping emerald highlight celebrating a big cost drop or savings vault view.
+    Shimmer(u64),
     /// New rows arrived in a tab.
     Rows(u64),
     /// The other side of a comparison is on screen.
@@ -23,6 +27,15 @@ pub enum What {
     /// The cell under the cursor was copied, or whole rows.
     Cell,
     CopiedRows,
+}
+
+impl What {
+    fn duration(&self) -> Duration {
+        match self {
+            Self::Shimmer(_) => SHIMMER_LONG,
+            _ => LONG,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -44,7 +57,7 @@ impl Fx {
     }
 
     pub fn tick(&mut self, now: Instant) {
-        self.live.retain(|x| now < x.1 + LONG);
+        self.live.retain(|x| now < x.1 + x.0.duration());
     }
 
     pub fn running(&self) -> bool {
@@ -54,7 +67,7 @@ impl Fx {
     /// What is left of an effect: 1 at its start, falling to 0.
     pub fn left(&self, f: impl Fn(&What) -> bool) -> f32 {
         self.live.iter().find(|x| f(&x.0)).map_or(0.0, |x| {
-            let p = 1.0 - x.1.elapsed().as_secs_f32() / LONG.as_secs_f32();
+            let p = 1.0 - x.1.elapsed().as_secs_f32() / x.0.duration().as_secs_f32();
             p.clamp(0.0, 1.0)
         })
     }
@@ -91,6 +104,35 @@ pub fn glow(b: &mut Buffer, r: Rect, c: Color, share: f32) {
     for p in r.positions() {
         let bg = mix(b[p].bg, c, share);
         b[p].set_bg(bg);
+    }
+}
+
+/// Sweeps a crisp diagonal emerald shimmer wave across `r` (`left` decays 1.0 -> 0.0).
+/// Graceful no-op on non-RGB terminals or once finished.
+pub fn emerald_shimmer(b: &mut Buffer, r: Rect, emerald: Color, left: f32) {
+    if left <= 0.01 {
+        return;
+    }
+    let r = r.intersection(b.area);
+    if r.is_empty() {
+        return;
+    }
+    // Bright mint-emerald specular crest mixed cleanly against the theme's good color.
+    let crest = mix(emerald, Color::Rgb(210, 255, 232), 0.65);
+    let progress = 1.0 - left;
+    let center = progress * 1.5 - 0.25;
+    let fade = (left * 2.2).min(1.0);
+    let span = f32::from(r.width.max(1));
+    for p in r.positions() {
+        let nx = f32::from(p.x - r.x) / span + f32::from(p.y - r.y) * 0.08;
+        let dist = (nx - center).abs();
+        let band = (1.0 - dist / 0.24).clamp(0.0, 1.0);
+        let intensity = band * band * fade;
+        if intensity > 0.02 {
+            let c = &mut b[p];
+            c.set_bg(mix(c.bg, emerald, intensity * 0.48));
+            c.set_fg(mix(c.fg, crest, intensity * 0.72));
+        }
     }
 }
 

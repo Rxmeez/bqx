@@ -698,7 +698,8 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
             ChatRow::TurnActions { idx } => {
                 if let Some(turn) = turns.get(*idx) {
                     let is_latest = *idx + 1 == turns.len();
-                    draw_turn_action_row(b, x + 2, y, right, t, turn, *idx, is_latest, &mut hits);
+                    let shimmer = if is_latest { app.fx.left(|w| *w == crate::ui::fx::What::Shimmer(tab_id)) } else { 0.0 };
+                    draw_turn_action_row(b, x + 2, y, right, t, turn, *idx, is_latest, shimmer, &mut hits);
                 }
             }
             ChatRow::Note { text } => {
@@ -796,6 +797,7 @@ fn draw_turn_action_row(
     turn: &AiTurn,
     idx: usize,
     is_latest: bool,
+    shimmer: f32,
     hits: &mut Vec<(Rect, Hit)>,
 ) {
     // 1. Collapsible Thinking pill
@@ -832,6 +834,9 @@ fn draw_turn_action_row(
         let lw = width(&lbl) as u16;
         if cx + lw <= right {
             put(b, cx, y, lw, &lbl, t.s(col).bg(t.panel));
+            if shimmer > 0.0 && col == t.good {
+                crate::ui::fx::emerald_shimmer(b, Rect { x: cx, y, width: lw, height: 1 }, t.good, shimmer);
+            }
             cx += lw + 1;
         }
     }

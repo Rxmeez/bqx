@@ -590,6 +590,7 @@ fn enter(mouse: bool) -> Result<()> {
 }
 
 fn leave() {
+    notify::progress(notify::Progress::Clear);
     let _ = execute!(
         stdout(),
         cursor::SetCursorStyle::DefaultUserShape,
@@ -814,6 +815,8 @@ fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     let mut out = stdout().lock();
     execute!(out, cursor_style_for(app), terminal::EndSynchronizedUpdate)?;
     out.flush()?;
+    drop(out);
+    notify::progress(app.terminal_progress());
     Ok(())
 }
 

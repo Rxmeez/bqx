@@ -287,6 +287,15 @@ struct View {
     sort: bool,
 }
 
+/// Cached per-column numeric distribution for Results heatmap shading and
+/// 1-row header distribution sparklines.
+#[derive(Clone, Debug)]
+pub struct ColHeat {
+    pub min: f64,
+    pub max: f64,
+    pub bins: [u32; 8],
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub title: String,
@@ -318,6 +327,10 @@ pub struct Sheet {
     pub diff: Option<super::diff::Diff>,
     /// Drawn as a chart, one row for each point.
     pub chart: Option<Box<super::chart::Chart>>,
+    /// Subtle numeric heatmap cell shading + 1-row header distribution sparklines.
+    pub heatmap: bool,
+    /// Cached `(sheet.version, per-column stats)` so 60 FPS heatmap draws are O(1).
+    heat_cache: Option<(u64, Vec<Option<ColHeat>>)>,
 }
 
 const MAX_W: u16 = 40;
@@ -345,9 +358,124 @@ impl Sheet {
             expanded: vec![],
             diff: None,
             chart: None,
+            heatmap: false,
+            heat_cache: None,
         };
         s.autosize();
         s
+    }
+
+    /// Recomputes per-numeric-column min/max and 8-bin sparkline histograms
+    /// whenever `self.version` changes (O(1) on subsequent frames).
+    pub fn ensure_heatmap(&mut self) {
+        if self.heat_cache.as_ref().is_some_and(|(v, _)| *v == self.version) {
+            return;
+        }
+        let n_cols = self.frame.fields.len();
+        let mut stats = Vec::with_capacity(n_cols);
+        for ci in 0..n_cols {
+            let f = &self.frame.fields[ci];
+            if !f.ty.numeric() || f.repeated {
+                stats.push(None);
+                continue;
+            }
+            let col = &self.frame.cols[ci];
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            let mut count = 0usize;
+            for &r in &self.rows {
+                if let Some(v) = col.num(r as usize)
+                    && v.is_finite()
+                {
+                    if v < min {
+                        min = v;
+                    }
+                    if v > max {
+                        max = v;
+                    }
+                    count += 1;
+                }
+            }
+            if count < 2 || !min.is_finite() || !max.is_finite() {
+                stats.push(None);
+                continue;
+            }
+            let mut bins = [0u32; 8];
+            let span = (max - min).abs();
+            if span > 0.0 {
+                for &r in &self.rows {
+                    if let Some(v) = col.num(r as usize)
+                        && v.is_finite()
+                    {
+                        let b = (((v - min) / span) * 7.999).floor().clamp(0.0, 7.0) as usize;
+                        bins[b] += 1;
+                    }
+                }
+            } else {
+                bins[4] = count as u32;
+            }
+            stats.push(Some(ColHeat { min, max, bins }));
+        }
+        self.heat_cache = Some((self.version, stats));
+    }
+
+    pub fn col_heat(&self, src: usize) -> Option<&ColHeat> {
+        self.heat_cache.as_ref().and_then(|(_, v)| v.get(src)).and_then(|o| o.as_ref())
+    }
+
+    /// Number of interactive transformations (filters, sorts, hidden columns)
+    /// active on this sheet for the "Actions -> SQL" recipe badge.
+    pub fn recipe_steps(&self) -> usize {
+        let hidden = self.cols.iter().filter(|c| c.hidden).count();
+        self.filters.len() + self.sorts.len() + usize::from(hidden > 0)
+    }
+
+    /// Compiles active Results filters, sorts, and column visibility into clean,
+    /// runnable BigQuery GoogleSQL (wrapping `base_sql` in a `WITH base AS (...)` CTE).
+    pub fn recipe_sql(&self, base_sql: Option<&str>) -> Option<String> {
+        if self.recipe_steps() == 0 {
+            return None;
+        }
+        let vis = self.visible();
+        let all_shown = vis.len() == self.cols.len();
+        let select_cols = if all_shown {
+            "*".to_string()
+        } else {
+            vis.iter()
+                .map(|&i| {
+                    let f = &self.frame.fields[self.cols[i].src];
+                    f.name.split('.').map(|p| format!("`{p}`")).collect::<Vec<_>>().join(".")
+                })
+                .collect::<Vec<_>>()
+                .join(",\n  ")
+        };
+
+        let mut sql = String::new();
+        let from = match base_sql.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(base) => {
+                let clean = base.trim_end_matches(';').trim_end();
+                let indented = clean.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
+                sql.push_str(&format!("WITH base AS (\n{indented}\n)\n"));
+                "base"
+            }
+            None => "`your_project.your_dataset.your_table`",
+        };
+        sql.push_str(&format!("SELECT\n  {select_cols}\nFROM {from}"));
+        if !self.filters.is_empty() {
+            for (i, flt) in self.filters.iter().enumerate() {
+                let cond = super::remote::condition(&self.frame.fields[flt.col], &flt.op, &flt.val);
+                sql.push_str(&format!("\n{} {cond}", if i == 0 { "WHERE" } else { "  AND" }));
+            }
+        }
+        if !self.sorts.is_empty() {
+            let ord: Vec<String> = self
+                .sorts
+                .iter()
+                .map(|&(c, desc)| super::remote::order(&self.frame.fields[c], desc))
+                .collect();
+            sql.push_str(&format!("\nORDER BY {}", ord.join(", ")));
+        }
+        Some(sql)
     }
 
     fn natural(&self, src: usize, sample: usize) -> u16 {

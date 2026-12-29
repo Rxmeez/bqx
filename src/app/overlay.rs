@@ -485,6 +485,8 @@ pub enum Overlay {
     AiDash(Box<super::ai_dash::AiDashState>),
     /// Two-pane AI Connection Studio (No AI, providers with logos, model & effort).
     AiSetup(Box<super::ai_dash::AiSetupState>),
+    /// BigQuery Savings Vault & 12-week query activity heatmap (`Space u $`).
+    Vault(Box<crate::store::VaultStats>),
 }
 
 pub struct MenuItem {
