@@ -588,6 +588,12 @@ impl App {
                 j.internal = !j.internal;
                 j.refilter();
             }
+            K::Char('o') => {
+                j.bqx_only = !j.bqx_only;
+                let on = j.bqx_only;
+                j.refilter();
+                self.store.set("jobs_bqx_only", if on { "1" } else { "0" });
+            }
             K::Char('r') => return self.reload_jobs(),
             K::Char('q') => return self.close_tab(),
             K::Esc if !j.filter.is_empty() => {

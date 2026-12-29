@@ -4950,3 +4950,61 @@ fn tui_delight_xray_selection_pill_heatmap_recipe_and_vault() {
     assert!(s4.contains("BigQuery Savings Vault") && s4.contains("LAST 12 WEEKS ACTIVITY") && s4.contains("MOST QUERIED TABLES") && s4.contains("clickouts"), "{s4}");
     dump_buf(&mut r, "04_savings_vault_heatmap_shimmer");
 }
+
+#[test]
+fn jobs_and_history_bqx_only_filters_out_external_and_scheduled_queries() {
+    let mut r = Rig::new(136, 36).in_colour();
+
+    // Parse realistic BigQuery jobs.list responses: one from bqx (with labels),
+    // one from Google Sheets / scheduled query (no bqx labels).
+    let bqx_job = Job::from_api(&serde_json::json!({
+        "jobReference": { "projectId": "p", "jobId": "job-bqx-1", "location": "US" },
+        "state": "DONE",
+        "user_email": "me@example.com",
+        "configuration": {
+            "jobType": "QUERY",
+            "labels": { "client": "bqx", "app": "bqx", "app_version": "0-22-0" },
+            "query": { "query": "SELECT * FROM `p.d.bqx_query`" }
+        },
+        "statistics": { "creationTime": "1700000002000", "query": { "totalBytesBilled": "10485760" } }
+    }));
+    let sheets_job = Job::from_api(&serde_json::json!({
+        "jobReference": { "projectId": "p", "jobId": "job-sheets-1", "location": "US" },
+        "state": "DONE",
+        "user_email": "me@example.com",
+        "configuration": {
+            "jobType": "QUERY",
+            "labels": { "sheets_connector": "connected_sheets" },
+            "query": { "query": "SELECT * FROM `p.d.google_sheet_scheduled`" }
+        },
+        "statistics": { "creationTime": "1700000001000", "query": { "totalBytesBilled": "20971520" } }
+    }));
+    assert!(bqx_job.from_bqx);
+    assert!(!sheets_job.from_bqx);
+
+    // 1. Jobs Explorer (`F3`): shows both by default, `o` toggles `bqx only` (hiding Sheets/scheduled) and persists!
+    r.app.open_jobs();
+    if let TabKind::Jobs(j) = &mut r.app.tab().kind {
+        j.jobs = vec![bqx_job.clone(), sheets_job.clone()];
+        j.refilter();
+    }
+    let s_all = r.screen();
+    assert!(s_all.contains("bqx_query") && s_all.contains("google_sheet_scheduled") && s_all.contains("bqx only"), "{s_all}");
+
+    r.key(KeyCode::Char('o'), KeyModifiers::NONE);
+    let s_bqx = r.screen();
+    assert!(s_bqx.contains("bqx_query") && !s_bqx.contains("google_sheet_scheduled") && s_bqx.contains("✦ bqx only"), "{s_bqx}");
+    assert_eq!(r.app.store.get("jobs_bqx_only").as_deref(), Some("1"));
+
+    // 2. Ctrl+R Query History: imports both, `Ctrl+B` toggles `bqx only` (hiding Sheets/scheduled) and persists!
+    r.app.update(Msg::Imported("p".into(), vec![bqx_job, sheets_job]));
+    r.app.act(Action::History);
+    let h_all = r.screen();
+    assert!(h_all.contains("bqx_query") && h_all.contains("google_sheet_scheduled") && h_all.contains("all sources (Ctrl+B)"), "{h_all}");
+
+    r.ctrl('b');
+    let h_bqx = r.screen();
+    assert!(h_bqx.contains("bqx_query") && !h_bqx.contains("google_sheet_scheduled") && h_bqx.contains("✦ bqx only (Ctrl+B)"), "{h_bqx}");
+    assert!(h_bqx.contains("via bqx"), "{h_bqx}");
+    assert_eq!(r.app.store.get("hist_bqx_only").as_deref(), Some("1"));
+}

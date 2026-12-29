@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.22.0 — `bqx only` Filter in Jobs Explorer (`F3`) & Query History (`Ctrl+R`)
+- **Job Origin Detection (`Job.from_bqx`)**: Reads the BigQuery `client=bqx` / `app=bqx` job labels attached by `bqx` so queries run from `bqx` are cleanly distinguished from Google Sheets, Looker Studio, scheduled queries, and BigQuery Web Console jobs.
+- **Jobs Explorer `bqx only` Toggle (`F3` → `o` / clickable `✦ bqx only`)**: Adds a persistent `bqx only` toggle chip right beside `mine | everyone | all ▾` and tags `bqx`-originated jobs with a subtle `bqx` badge in the Jobs list.
+- **Query History `bqx only` Toggle (`Ctrl+R` → `Ctrl+B` / clickable pill)**: Migrates SQLite (`SCHEMA_VERSION = 4`) to persist `history.from_bqx` for both locally executed queries and imported BigQuery jobs, adds a sticky `Ctrl+B` (`✦ bqx only`) filter pill in `Ctrl+R`, and labels each query preview `· via bqx` vs `· external / scheduled`.
+
 ## v0.21.0 — Inline Cost X-Ray, Selection Actions, Results Heatmaps & Sparklines, Actions→SQL, OSC 9;4, Savings Vault & Emerald Shimmer
 - **Inline SQL "Cost X-Ray" Ghost Tags**: Displays `$0` cached table size and partition-filter awareness directly beside `FROM` / `JOIN` lines in the SQL editor (`420 GB · ! unpartitioned (event_date)` → `420 GB · ✓ event_date`, `1.4 GB · clustered`) whenever trailing columns are free.
 - **Selection-First Floating Action Pill**: Highlighting SQL in Visual mode or via mouse drag floats a compact 1-row quick-action bar (`▶ Run · ✦ Ask AI · = Format · y Copy`) right beside the selection; clicking `✦ Ask AI` opens the bottom AI chat pane with the selected SQL pre-attached as a collapsible `[[ query1 ]]` chip.

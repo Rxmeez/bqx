@@ -856,7 +856,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Commands | PickKind::Keys | PickKind::Next => ("Commands", ""),
         PickKind::Projects => ("Switch project", "The active project is billed for queries"),
         PickKind::Tables => ("Find table", "Enter: open   Alt+Enter: insert name   Ctrl+Y: copy"),
-        PickKind::History => ("Query history", "Enter open  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
+        PickKind::History => ("Query history", "Enter open  Ctrl+B bqx only  Tab all projects  Ctrl+S star  Ctrl+Y copy  Ctrl+D forget  Alt+Enter new tab"),
         PickKind::Tabs => ("Switch tab", "Press a number to jump"),
         PickKind::Versus => ("Compare this query with", "Matched by dimensions, in BigQuery. Any number of rows"),
         PickKind::VerifyRefactor => ("Verify refactor against", "Runs both queries in parallel and compares cost, latency & rows"),
@@ -879,8 +879,18 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     let r = card(b, area, t, w, h);
     app.pointer.hits.push((r, Hit::Card));
     let scope = if hist && app.hist_all { " · all projects" } else { "" };
-    put(b, r.x + 2, r.y + 1, r.width - 4, &format!("{name}{scope}"), t.bold(t.text));
-    put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} / {}", p.view.len(), p.items.len()), t.s(t.faint));
+    let hdr_end = put(b, r.x + 2, r.y + 1, r.width - 4, &format!("{name}{scope}"), t.bold(t.text));
+    let cnt_x = put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} / {}", p.view.len(), p.items.len()), t.s(t.faint));
+    if hist {
+        let blbl = if app.hist_bqx_only { " ✦ bqx only (Ctrl+B) " } else { " all sources (Ctrl+B) " };
+        let bw = width(blbl) as u16;
+        if cnt_x > hdr_end + bw + 4 {
+            let bx = cnt_x.saturating_sub(bw + 2);
+            let bst = if app.hist_bqx_only { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.panel) };
+            put(b, bx, r.y + 1, bw, blbl, bst);
+            app.pointer.hits.push((Rect { x: bx, y: r.y + 1, width: bw, height: 1 }, Hit::Press(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+        }
+    }
     put(b, r.x + 2, r.y + 2, 1, "›", t.bold(t.accent));
     let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, t, &p.input, true);
     let foot = if hint.is_empty() {
@@ -971,7 +981,11 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
             facts += &format!(" · run {}×", h.runs);
         }
         put(b, x, preview.y, w, &facts, t.s(t.dim));
-        put(b, x, preview.y + 1, w, &h.project, t.s(t.faint));
+        let src_tag = if h.from_bqx { " · via bqx" } else { " · external / scheduled" };
+        let proj_end = put(b, x, preview.y + 1, w, &h.project, t.s(t.faint));
+        if proj_end + width(src_tag) as u16 <= x + w {
+            put(b, proj_end, preview.y + 1, (x + w).saturating_sub(proj_end), src_tag, t.s(if h.from_bqx { t.accent2 } else { t.faint }));
+        }
         let mut y = preview.y + 3;
         if let Some(e) = &h.error {
             for l in wrap(e, w as usize - 1).iter().take(3) {

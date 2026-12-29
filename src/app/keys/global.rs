@@ -444,7 +444,7 @@ impl App {
         self.history
             .iter()
             .enumerate()
-            .filter(|(_, h)| self.hist_all || h.project == self.project)
+            .filter(|(_, h)| (self.hist_all || h.project == self.project) && (!self.hist_bqx_only || h.from_bqx))
             .map(|(id, h)| {
                 let sql = util::one_line(crate::sql::skip_comments(&h.sql), 4000);
                 PickItem {
@@ -452,7 +452,7 @@ impl App {
                     label: h.name.as_ref().map_or_else(|| sql.clone(), |n| format!("{n} · {sql}")),
                     detail: String::new(),
                     right: util::ago(h.at),
-                    icon: if h.starred { "★" } else if h.error.is_some() { "✗" } else { "·" },
+                    icon: if h.starred { "★" } else if h.error.is_some() { "✗" } else if h.from_bqx { "✦" } else { "·" },
                     id,
                     kind: PickKind::History,
                 }

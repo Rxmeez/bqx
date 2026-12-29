@@ -33,6 +33,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     cx = put(b, cx, r.y, r.right().saturating_sub(cx), only, chip(j.only != JobFilter::All));
     hits.push((Rect { x: fx, y: r.y, width: cx.saturating_sub(fx), height: 1 }, Hit::PaneKey(Focus::Results, 'f')));
     cx += 1;
+    let ox = cx;
+    let bqx_lbl = if j.bqx_only { " ✦ bqx only " } else { " bqx only " };
+    let bqx_st = if j.bqx_only { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+    cx = put(b, cx, r.y, r.right().saturating_sub(cx), bqx_lbl, bqx_st);
+    hits.push((Rect { x: ox, y: r.y, width: cx.saturating_sub(ox), height: 1 }, Hit::PaneKey(Focus::Results, 'o')));
+    cx += 1;
     if j.filtering || !j.filter.is_empty() {
         let sx = cx;
         cx = runs(b, cx, r.y, r.right(), &[(" / ", t.s(t.accent).bg(t.raised)), (&j.filter, t.s(t.text).bg(t.raised)), (if j.filtering { "▏ " } else { " " }, t.s(t.accent).bg(t.raised))]);
@@ -121,9 +127,16 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
         let c = util::cost(job.billed as u64, usd);
         put_right(b, x, x + w, y, &util::usd(c), t.s(if job.billed == 0 { t.faint } else { t.cost(c) }));
         let room = list.right().saturating_sub(cx + 2);
-        let q = if job.sql.is_empty() { job.kind.to_lowercase() } else { util::one_line(crate::sql::skip_comments(&job.sql), room as usize) };
+        let mut qx = cx + 1;
+        let mut qroom = room;
+        if job.from_bqx && qroom > 14 {
+            let tag = "bqx ";
+            qx = put(b, qx, y, 4, tag, t.bold(t.accent2));
+            qroom = qroom.saturating_sub(4);
+        }
+        let q = if job.sql.is_empty() { job.kind.to_lowercase() } else { util::one_line(crate::sql::skip_comments(&job.sql), qroom as usize) };
         let toks = crate::sql::lex(&q);
-        sql_line(b, cx + 1, y, room, &t, &q, &toks, 0, q.len(), 0);
+        sql_line(b, qx, y, qroom, &t, &q, &toks, 0, q.len(), 0);
     }
     scrollbar(b, Rect { y: list.y + 1, height: h as u16, ..list }, &t, j.top, j.view.len());
     if j.view.is_empty() && !j.loading {

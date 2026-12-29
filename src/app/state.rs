@@ -482,6 +482,8 @@ pub enum JobFilter {
 pub struct JobsTab {
     /// Also list the jobs bqx runs for sizes and slices.
     pub internal: bool,
+    /// Only list jobs executed by `bqx` (`labels.client/app == "bqx"`), hiding Sheets/scheduled noise.
+    pub bqx_only: bool,
     pub project: String,
     pub everyone: bool,
     pub only: JobFilter,
@@ -514,7 +516,10 @@ impl JobsTab {
                 JobFilter::Failed => j.error.is_some(),
                 JobFilter::Running => j.running(),
             };
-            (self.internal || !j.slice) && ok && (f.is_empty() || [&j.sql, &j.user, &j.id.id].iter().any(|s| crate::util::contains_ci(s, &f)))
+            (self.internal || !j.slice)
+                && (!self.bqx_only || j.from_bqx)
+                && ok
+                && (f.is_empty() || [&j.sql, &j.user, &j.id.id].iter().any(|s| crate::util::contains_ci(s, &f)))
         };
         self.view = (0..self.jobs.len()).filter(|&i| hit(&self.jobs[i])).collect();
         self.sel = self.sel.min(self.view.len().saturating_sub(1));

@@ -208,6 +208,8 @@ pub struct App {
     pub exporting: Option<(u64, u64)>,
     pub spend_today: i64,
     pub hist_all: bool,
+    /// Filter `Ctrl+R` query history to queries executed from `bqx` (hides Sheets/scheduled/console).
+    pub hist_bqx_only: bool,
     /// Queries offered to compare with, by position in the open picker.
     pub versus_with: Vec<versus::Operand>,
     /// Pending `(before, after)` pair awaiting cost confirmation for `VerifyRefactor`.
@@ -274,6 +276,7 @@ impl App {
                 cat.infos.insert(i.r.clone(), Arc::new(i));
             }
         }
+        let hist_bqx_only = store.get("hist_bqx_only").as_deref() == Some("1");
         let mut app = Self {
             theme,
             fx: Fx::default(),
@@ -312,6 +315,7 @@ impl App {
             exporting: None,
             spend_today: 0,
             hist_all: false,
+            hist_bqx_only,
             versus_with: vec![],
             pending_refactor: None,
             requested: HashSet::new(),
@@ -570,9 +574,11 @@ impl App {
             self.switch(i);
         } else {
             let id = self.id();
+            let bqx_only = self.store.get("jobs_bqx_only").as_deref() == Some("1");
             let j = JobsTab {
                 project: self.project.clone(),
                 internal: false,
+                bqx_only,
                 everyone: false,
                 only: JobFilter::All,
                 jobs: vec![],
@@ -1576,6 +1582,7 @@ impl App {
                     bytes: j.bytes,
                     rows: -1,
                     error: j.error,
+                    from_bqx: j.from_bqx,
                     ..Default::default()
                 });
             }
