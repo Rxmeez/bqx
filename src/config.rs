@@ -40,6 +40,31 @@ pub struct Config {
     /// Seconds a query has to take to be worth a notification. 0 turns them off.
     pub notify_after_s: u32,
     pub ai: Ai,
+    pub dbt: Dbt,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dbt {
+    /// Command used for the explicit `dbt compile --inline` CLI fallback.
+    pub dbt_cmd: String,
+    /// Override the active dbt target (empty uses `profiles.yml` default target).
+    pub default_target: String,
+    /// Optional target (e.g. `"prod"`) used when deferring missing dev `ref()` tables.
+    pub defer_target: String,
+    /// Optional folder containing `profiles.yml` (overrides `$DBT_PROFILES_DIR` / `~/.dbt`).
+    pub profiles_dir: String,
+}
+
+impl Default for Dbt {
+    fn default() -> Self {
+        Self {
+            dbt_cmd: "dbt".into(),
+            default_target: String::new(),
+            defer_target: String::new(),
+            profiles_dir: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,6 +125,7 @@ impl Default for Config {
             storage_read_api: true,
             notify_after_s: 10,
             ai: Ai::default(),
+            dbt: Dbt::default(),
         }
     }
 }
@@ -176,6 +202,10 @@ pub const SETTINGS: &[Setting] = &[
     s("ai.ask_model", "Model for drafts", "AI Assistant", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
     s("ai.effort", "Reasoning effort", "AI Assistant", Kind::Choice(&["low", "medium", "high", "max"]), "Reasoning depth for Claude, Codex, Ollama thinking, and reasoning models"),
     s("ai.debounce_ms", "Pause before ghost text", "AI Assistant", Kind::Count, "Milliseconds without typing before the model is asked"),
+    s("dbt.dbt_cmd", "dbt CLI command", "dbt Integration", Kind::Text, "Command invoked by the explicit dbt compile fallback (e.g. dbt or uv run dbt)"),
+    s("dbt.default_target", "Default dbt target", "dbt Integration", Kind::Text, "Target name from profiles.yml to use by default (empty uses profiles.yml target)"),
+    s("dbt.defer_target", "dbt defer target", "dbt Integration", Kind::Text, "Target such as prod to resolve missing dev ref() tables against when deferring"),
+    s("dbt.profiles_dir", "dbt profiles folder", "dbt Integration", Kind::Text, "Folder containing profiles.yml (empty checks $DBT_PROFILES_DIR, project root, ~/.dbt)"),
 ];
 
 impl Setting {
@@ -319,7 +349,15 @@ mod tests {
         assert_eq!(Config::parse(&Config::template()).unwrap(), Config::default(), "{}", Config::template());
         for s in SETTINGS {
             let v = Config::default().get(s.key);
-            assert!(!v.is_empty() || matches!(s.key, "location" | "ai.api_key_env"), "{} is not in the config", s.key);
+            assert!(
+                !v.is_empty()
+                    || matches!(
+                        s.key,
+                        "location" | "ai.api_key_env" | "dbt.default_target" | "dbt.defer_target" | "dbt.profiles_dir"
+                    ),
+                "{} is not in the config",
+                s.key
+            );
         }
     }
 }

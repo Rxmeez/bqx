@@ -871,6 +871,8 @@ fn has_multiline_trigger(s: &str) -> bool {
         || s.contains("}}")
         || s.contains("{%")
         || s.contains("%}")
+        || s.contains("{#")
+        || s.contains("#}")
 }
 
 fn normalise(s: &str) -> String {

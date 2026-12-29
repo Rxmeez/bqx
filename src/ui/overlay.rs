@@ -763,6 +763,10 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         Overlay::DashFilter(df) => dashboard::draw_filter(b, area, app, &t, df),
         Overlay::AiDash(st) => ai_studio::draw_ai_dash(b, area, app, &t, st),
         Overlay::AiSetup(st) => ai_studio::draw_ai_setup(b, area, app, &t, st),
+        Overlay::CompiledSql { scroll } => {
+            compiled_sql(b, area, app, &t, scroll);
+            None
+        }
     };
     if app.overlay.is_none() {
         app.overlay = Some(o);
@@ -786,12 +790,13 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Dashboards => ("Mini-dashboards", "Enter: open or create   Ctrl+D: delete dashboard file"),
         PickKind::Workspaces => ("Workspaces (tab groups)", "Enter: switch or create   Ctrl+R: rename   Ctrl+D: delete"),
         PickKind::Themes => ("Theme", ""),
+        PickKind::DbtTargets => ("dbt target (from profiles.yml)", "Enter: switch target and re-compile"),
     };
     let hist = p.kind == PickKind::History;
     let (w, h) = match p.kind {
         PickKind::History => (area.width.saturating_sub(8).min(170), area.height.saturating_sub(4)),
         PickKind::Tables | PickKind::Versus | PickKind::VerifyRefactor => (100, 24),
-        PickKind::Themes => (34, 11),
+        PickKind::Themes | PickKind::DbtTargets => (48, 12),
         PickKind::Workspaces => (78, (p.items.len() as u16 + 7).clamp(10, 18)),
         PickKind::Anything => (100, area.height * 7 / 10),
         _ => (76, 22),
@@ -1129,4 +1134,169 @@ fn script_jobs(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut cra
         }
     }
     put(b, x, r.bottom() - 1, r.width - 4, "Enter: load statement results   e: open SQL in new tab   y: copy SQL   i: copy job ID   Esc: close", t.s(t.dim));
+}
+
+/// Scrollable, syntax-highlighted inspector for the active tab's compiled dbt SQL,
+/// with live toggles for `is_incremental()`, target, defer, `var()`, and dbt CLI fallback.
+fn compiled_sql(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, scroll: &mut usize) {
+    let w = area.width.saturating_sub(6).clamp(58, 136);
+    let h = area.height.saturating_sub(4).clamp(14, 38);
+    let r = card(b, area, t, w, h);
+    app.pointer.hits.push((r, Hit::Card));
+    let (x, right) = (r.x + 2, r.right() - 2);
+    let inner_w = right.saturating_sub(x);
+
+    let title = app.tab().title.clone();
+    let (dbt_snap, dry_err) = match app.q() {
+        Some(q) => (
+            q.dbt.as_deref().cloned(),
+            match &q.dry {
+                Dry::Err(m, _) => Some(m.clone()),
+                _ => None,
+            },
+        ),
+        None => (None, None),
+    };
+
+    let Some(dbt) = dbt_snap else {
+        put(b, x, r.y + 1, inner_w, &format!("dbt Compiled SQL · {title}"), t.bold(t.text));
+        put(b, x, r.y + 3, inner_w, "Compiling dbt model…", t.s(t.dim));
+        put(b, x, r.bottom() - 2, inner_w, "Esc: close", t.s(t.dim));
+        return;
+    };
+
+    let tgt = if !dbt.target.is_empty() {
+        dbt.target.clone()
+    } else if let Some(c) = &dbt.compiled {
+        c.target_name.clone()
+    } else {
+        "dev".into()
+    };
+
+    let mut hdr_x = put(b, x, r.y + 1, inner_w, &format!("dbt Compiled SQL · {title}"), t.bold(t.text)) + 2;
+    let pills: Vec<(String, Style, Option<KeyCode>)> = vec![
+        (format!(" target: {tgt} "), t.s(t.accent2).bg(t.panel), Some(KeyCode::Char('t'))),
+        (
+            if dbt.is_incremental { " incremental: ON ".into() } else { " incremental: off ".into() },
+            if dbt.is_incremental { t.bold(t.bg).bg(t.good) } else { t.s(t.dim).bg(t.panel) },
+            Some(KeyCode::Char('i')),
+        ),
+        (
+            if dbt.defer { " defer: ON ".into() } else { " defer: off ".into() },
+            if dbt.defer { t.bold(t.bg).bg(t.accent) } else { t.s(t.dim).bg(t.panel) },
+            Some(KeyCode::Char('d')),
+        ),
+    ];
+    for (lbl, st, key) in pills {
+        let pw = width(&lbl) as u16;
+        if hdr_x + pw <= right {
+            put(b, hdr_x, r.y + 1, pw, &lbl, st);
+            if let Some(kc) = key {
+                app.pointer.hits.push((Rect { x: hdr_x, y: r.y + 1, width: pw, height: 1 }, Hit::Press(kc, KeyModifiers::NONE)));
+            }
+            hdr_x += pw + 1;
+        }
+    }
+    if dbt.from_cli && hdr_x + 11 <= right {
+        put(b, hdr_x, r.y + 1, 11, " dbt CLI ", t.bold(t.bg).bg(t.accent2));
+    }
+
+    let mut y = r.y + 3;
+    // Banner: compile error, BigQuery compiled-line error, or `run_query()` warning.
+    if let Some(err) = &dbt.error {
+        let msg = format!("✗ dbt compile error: {err}");
+        put(b, x, y, inner_w, &util::fit(&msg, inner_w as usize), t.bold(t.bad));
+        y += 1;
+        if let Some(det) = &err.detail {
+            put(b, x + 2, y, inner_w.saturating_sub(2), &util::fit(det, inner_w as usize - 2), t.s(t.dim));
+            y += 1;
+        }
+        y += 1;
+    } else if let Some(bql) = dbt.bq_err_line {
+        let short = dry_err.as_deref().map(|m| util::one_line(m, inner_w as usize)).unwrap_or_default();
+        let msg = format!("✗ BigQuery error on compiled line {bql}: {short}");
+        put(b, x, y, inner_w, &util::fit(&msg, inner_w as usize), t.bold(t.bad));
+        y += 2;
+    } else if let Some(c) = &dbt.compiled {
+        if c.uses_run_query {
+            put(b, x, y, inner_w, &util::fit("▲ Model calls run_query() (not executed while typing). Press D to compile via dbt CLI.", inner_w as usize), t.s(t.warn));
+            y += 2;
+        } else if !c.refs.is_empty() {
+            let ref_txt: Vec<String> = c
+                .refs
+                .iter()
+                .take(4)
+                .map(|rf| {
+                    let tag = if rf.ephemeral { " (cte)" } else if rf.deferred { " (deferred)" } else { "" };
+                    format!("{}{tag}", rf.table.full())
+                })
+                .collect();
+            let more = if c.refs.len() > 4 { format!(" +{}", c.refs.len() - 4) } else { String::new() };
+            let line = format!("Refs ({}): {}{more}", c.refs.len(), ref_txt.join(", "));
+            put(b, x, y, inner_w, &util::fit(&line, inner_w as usize), t.s(t.dim));
+            y += 2;
+        }
+    }
+
+    let foot_y = r.bottom() - 2;
+    let body_h = foot_y.saturating_sub(y + 1).max(2);
+
+    if let Some(c) = &dbt.compiled {
+        let sql = &c.compiled_sql;
+        let toks = crate::sql::lex(sql);
+        let mut lines: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        for (idx, ch) in sql.bytes().enumerate() {
+            if ch == b'\n' {
+                lines.push((start, idx));
+                start = idx + 1;
+            }
+        }
+        lines.push((start, sql.len()));
+        let total_lines = lines.len();
+        let vis = body_h as usize;
+        *scroll = (*scroll).min(total_lines.saturating_sub(vis));
+        let gw = total_lines.to_string().len().max(2) as u16 + 2;
+        let sql_x = x + gw + 1;
+        let sql_w = inner_w.saturating_sub(gw + 2);
+        for (row, &(a, z)) in lines.iter().skip(*scroll).take(vis).enumerate() {
+            let ln1 = *scroll + row + 1;
+            let ly = y + row as u16;
+            let is_err = dbt.bq_err_line == Some(ln1);
+            if is_err {
+                fill(b, Rect { x, y: ly, width: inner_w, height: 1 }, t.sel);
+                put(b, x, ly, 1, "▸", t.bold(t.bad));
+            }
+            let num_st = if is_err { t.bold(t.bad) } else { t.s(t.faint) };
+            put_right(b, x + 1, x + gw, ly, &ln1.to_string(), num_st);
+            sql_line(b, sql_x, ly, sql_w, t, sql, &toks, a, z, 0);
+        }
+        scrollbar(b, Rect { x: r.x, y, width: r.width, height: body_h }, t, *scroll, total_lines);
+    } else if dbt.error.is_none() {
+        put(b, x, y, inner_w, &format!("{} compiling dbt Jinja…", spin()), t.s(t.dim));
+    }
+
+    // Action footer (all clickable)
+    let mut cx = x;
+    let keys: &[(&str, &str, KeyCode)] = &[
+        ("y", "copy", KeyCode::Char('y')),
+        ("o", "new tab", KeyCode::Char('o')),
+        ("i", "incr", KeyCode::Char('i')),
+        ("t", "target", KeyCode::Char('t')),
+        ("d", "defer", KeyCode::Char('d')),
+        ("v", "vars", KeyCode::Char('v')),
+        ("D", "dbt CLI", KeyCode::Char('D')),
+        ("V", "vs prod", KeyCode::Char('V')),
+        ("Esc", "close", KeyCode::Esc),
+    ];
+    for (k, lbl, kc) in keys {
+        let need = width(k) + width(lbl) + 3;
+        if cx as usize + need > right as usize {
+            break;
+        }
+        let from = cx;
+        cx = runs(b, cx, foot_y, right, &[(k, t.s(t.accent)), (" ", Style::new()), (lbl, t.s(t.dim))]);
+        app.pointer.hits.push((Rect { x: from, y: foot_y, width: cx - from, height: 1 }, Hit::Press(*kc, KeyModifiers::NONE)));
+        cx += 2;
+    }
 }

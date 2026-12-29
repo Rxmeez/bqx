@@ -1148,6 +1148,79 @@ pub fn run_schema_diff(
     })
 }
 
+// ---- Single-File dbt Compilation (`bqx dbt compile`) -------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_dbt_compile(
+    cfg: &Config,
+    file: &Path,
+    project_override: Option<String>,
+    target: Option<String>,
+    defer: Option<String>,
+    profiles_dir: Option<std::path::PathBuf>,
+    incremental: bool,
+    vars_raw: &[String],
+    as_json: bool,
+) -> Result<()> {
+    let raw_sql = std::fs::read_to_string(file).with_context(|| format!("Cannot read {}", file.display()))?;
+    let fallback_project = project_override
+        .or_else(|| cfg.project.clone())
+        .or_else(crate::bq::auth::gcloud_project)
+        .unwrap_or_default();
+    let mut vars = std::collections::BTreeMap::new();
+    for item in vars_raw {
+        vars.extend(crate::dbt::parse_vars_input(item));
+    }
+    let opts = crate::dbt::DbtOptions {
+        file_path: Some(file.to_path_buf()),
+        cwd: std::env::current_dir().ok(),
+        fallback_project,
+        target_override: target.or_else(|| (!cfg.dbt.default_target.trim().is_empty()).then(|| cfg.dbt.default_target.clone())),
+        defer_target: defer.or_else(|| (!cfg.dbt.defer_target.trim().is_empty()).then(|| cfg.dbt.defer_target.clone())),
+        profiles_dir: profiles_dir.or_else(|| (!cfg.dbt.profiles_dir.trim().is_empty()).then(|| std::path::PathBuf::from(cfg.dbt.profiles_dir.trim()))),
+        is_incremental: incremental,
+        full_refresh: !incremental,
+        vars,
+        existing_tables: Default::default(),
+        missing_tables: Default::default(),
+    };
+    let compiled = crate::dbt::compile(&raw_sql, &opts).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if as_json {
+        let refs: Vec<Value> = compiled
+            .refs
+            .iter()
+            .map(|r| {
+                json!({
+                    "label": r.label,
+                    "table": r.table.full(),
+                    "is_source": r.is_source,
+                    "deferred": r.deferred,
+                    "ephemeral": r.ephemeral,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "project": compiled.project_name,
+                "target": compiled.target_name,
+                "this": compiled.this_relation.as_ref().map(|t| t.full()),
+                "materialized": compiled.config.materialized,
+                "incremental": incremental,
+                "uses_run_query": compiled.uses_run_query,
+                "ephemerals": compiled.ephemerals,
+                "refs": refs,
+                "warnings": compiled.warnings,
+                "compiled_sql": compiled.compiled_sql,
+            }))?
+        );
+    } else {
+        println!("{}", compiled.compiled_sql);
+    }
+    Ok(())
+}
+
 // ---- Per-Subcommand Help & Shell Completions ---------------------------
 
 pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
@@ -1167,6 +1240,7 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "spend" => "Usage: bqx spend [--days=7] [--by=shape|user|table] [--all] [-n 20] [--json]",
         "load" => "Usage: bqx load <local.parquet|csv|tsv|jsonl> <table> [options]\n\n  --replace / --append / --create   write disposition (default: create new)\n  --skip-rows=<n>                   header rows to skip for CSV/TSV\n  --location=<loc>                  job location\n  --json                            structured JSON output\n\nFiles <= 4 MB use multipart upload; larger files stream via resumable upload.",
         "dashboard" => "Usage: bqx dashboard <validate|snapshot|list|open> [board.toml] [options]\n\n  validate <board.toml> [--max-usd=0.50] [--json]   $0 dry-run + chart column check\n  snapshot <board.toml> [--check] [--json]          run widgets, print Markdown/JSON, check warn_below/warn_above\n  list [--json]                                     list saved dashboards\n  open <board.toml>                                 open directly in the TUI",
+        "dbt" => "Usage: bqx dbt compile <model.sql> [options]\n\n  --target=<name>       dbt profile target (e.g. dev, prod)\n  --var=<k=v>           override a dbt var() (repeatable or comma-separated)\n  --incremental         compile with is_incremental() = true\n  --defer=<target>      defer missing dev ref() tables to another target (e.g. prod)\n  --profiles-dir=<dir>  folder containing profiles.yml\n  --json                structured JSON output with compiled SQL, refs, ephemerals & warnings",
         "context" => "Usage: bqx context [init] [--json]\n\n  init    scaffold .bqx/context.md in the current directory",
         "skill" => "Usage: bqx skill [install [--target=claude|codex|antigravity|agents|workspace|all|--dir=<path>]]\n\nPrints or installs the version-stamped SKILL.md playbook for AI coding agents.\nUse --target=all to install for Claude, Codex, Antigravity, and ~/.agents in one command.",
         "doctor" => "Usage: bqx doctor [--live] [--project=<id>] [--json]\n\nChecks binary version, config, SQLite cache, GCP ADC auth, $0 BigQuery reachability,\nStorage Read API readiness, and all AI provider auth states (add --live to ping active AI).",
@@ -1178,7 +1252,7 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
 }
 
 pub fn run_completions(shell: &str) -> Result<()> {
-    let subs = "query dry-run diff schema-diff check ls head show schema search profile lineage spend load cancel wait dashboard context skill doctor completions update";
+    let subs = "query dry-run diff schema-diff check ls head show schema search profile lineage spend load cancel wait dashboard dbt context skill doctor completions update";
     match shell.trim().to_ascii_lowercase().as_str() {
         "zsh" => print!(
             r#"#compdef bqx
@@ -1202,6 +1276,7 @@ _bqx() {{
     'cancel:Cancel a running BigQuery job'
     'wait:Wait for a BigQuery job to finish'
     'dashboard:Validate, snapshot, list, or open mini-dashboards'
+    'dbt:Compile a single dbt SQL model locally without Python'
     'context:Show or init .bqx/context.md team grounding'
     'skill:Print or install agent SKILL.md'
     'doctor:Diagnose GCP auth, BigQuery, storage API, and AI providers'

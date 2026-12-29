@@ -1145,6 +1145,13 @@ bqx dashboard validate ~/.config/bqx/dashboards/orders-monitor.toml --json
 bqx dashboard snapshot ~/.config/bqx/dashboards/orders-monitor.toml --check --json
 bqx dashboard open ~/.config/bqx/dashboards/orders-monitor.toml
 ```
+
+## 6. Single-file dbt compilation (`bqx dbt compile`)
+Compile any single dbt model locally without Python or `target/manifest.json` (resolves `ref()`, `source()`, `config()`, `var()`, `is_incremental()`, ephemerals, custom macros, and `dbt_packages/`):
+```bash
+bqx dbt compile models/marts/fct_orders.sql --target dev --incremental --json
+bqx dry-run models/marts/fct_orders.sql --audit --json
+```
 "#;
 
 /// Generates the version-stamped `SKILL.md` matching the running `bqx` binary.
@@ -1398,6 +1405,7 @@ mod tests {
             "cancel",
             "wait",
             "dashboard",
+            "dbt",
             "context",
             "skill",
             "completions",

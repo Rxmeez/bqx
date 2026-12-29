@@ -321,6 +321,7 @@ pub enum PickKind {
     Dashboards,
     Workspaces,
     Themes,
+    DbtTargets,
 }
 
 #[derive(Clone, Default)]
@@ -442,6 +443,7 @@ pub enum PromptKind {
     NewWorkspace,
     RenameWorkspace,
     SchemaDiff,
+    DbtVars,
     Ask,
 }
 
@@ -481,6 +483,8 @@ pub enum Overlay {
     AiDash(Box<super::ai_dash::AiDashState>),
     /// Two-pane AI Connection Studio (No AI, providers with logos, model & effort).
     AiSetup(Box<super::ai_dash::AiSetupState>),
+    /// Scrollable, syntax-highlighted inspector for the active tab's compiled dbt SQL.
+    CompiledSql { scroll: usize },
 }
 
 pub struct MenuItem {

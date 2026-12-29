@@ -89,7 +89,12 @@ impl App {
         let title = self.tab().title.clone();
         let Some(q) = self.q() else { return };
         let name = if a.name == "Before" { "After".into() } else { title };
-        let b = Operand { name, sql: clean(q.statement_text()).into() };
+        let b = Operand { name, sql: clean(q.exec_sql()).into() };
+        self.versus_operands(a, b);
+    }
+
+    /// Opens the Versus dialog directly for two explicit SQL operands.
+    pub(super) fn versus_operands(&mut self, a: Operand, b: Operand) {
         let (key, project, bq, o) = (self.id(), self.bill_to(), self.bq.clone(), self.opts(vec![]));
         let (x, y) = (a.sql.clone(), b.sql.clone());
         self.overlay = Some(Overlay::Versus(Box::new(Versus { a, b, key, cols: None, notes: vec![], sel: 0, top: 0, sql: String::new(), price: None })));

@@ -171,8 +171,10 @@ bqx show   proj.ds.orders --ddl                     # print view SQL (or --job <
 bqx profile proj.ds.orders --sample 500 --json      # nulls, distinct, min/max, top values
 bqx lineage proj.ds.orders --days 14 --json         # upstream tables, downstream views, top queries
 
-# 2. Dry-run & cost/partition audit ($0 scan)
+# 2. Dry-run, cost/partition audit & single-file dbt compilation ($0 scan)
 bqx dry-run -e "SELECT * FROM proj.ds.orders" --audit --max-usd 0.25 --json
+bqx dbt compile models/marts/fct_orders.sql --target dev --incremental --json
+bqx dry-run models/marts/fct_orders.sql --audit --json  # auto-compiles dbt Jinja before dry-run
 
 # 3. Execute cost-guarded queries, diffs, quality checks, FinOps spend, and local uploads
 bqx query -e "SELECT ..." --max-usd 0.25 --limit 100 --profile --json
