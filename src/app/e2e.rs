@@ -5008,3 +5008,199 @@ fn jobs_and_history_bqx_only_filters_out_external_and_scheduled_queries() {
     assert!(h_bqx.contains("via bqx"), "{h_bqx}");
     assert_eq!(r.app.store.get("hist_bqx_only").as_deref(), Some("1"));
 }
+
+#[test]
+fn consistent_input_selection_hover_and_sql_paste_chips_everywhere() {
+    let mut r = Rig::new(136, 36).in_colour();
+    let dump_dir = std::env::var("BQX_DUMP_INPUT_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = u8::from(c.modifier.contains(ratatui::style::Modifier::BOLD));
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", c.symbol().replace('\t', " "), rgb(c.fg), rgb(c.bg), bold));
+            }
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    // 1. looks_like_sql distinguishes real SQL (even 1-2 lines or with comments) from plain English.
+    assert!(overlay::looks_like_sql("SELECT * FROM proj.ds.clickouts WHERE dt >= '2026-01-01'"));
+    assert!(overlay::looks_like_sql("-- daily check\nSELECT country, COUNT(*) FROM proj.ds.orders GROUP BY 1"));
+    assert!(overlay::looks_like_sql("WITH base AS (SELECT id FROM proj.ds.orders) SELECT * FROM base"));
+    assert!(!overlay::looks_like_sql("create a chart of daily orders and revenue by country"));
+    assert!(!overlay::looks_like_sql("with this query can you group by country please?"));
+    assert!(!overlay::looks_like_sql("select the best metric to track revenue"));
+
+    // 2. AI multi-turn chat box: hovering NEVER paints the entire box with `theme.sel`,
+    //    while mouse drag highlights ONLY the selected substring!
+    r.app.ai.ready = true;
+    r.app.ai.ask_ready = true;
+    r.app.cfg.ai.enabled = true;
+    r.app.open_ai_pane();
+    r.app.q().unwrap().ai_thread.input = overlay::Input::new("Optimize daily revenue by country");
+    let _ = r.screen();
+
+    let inp_rect = r
+        .app
+        .pointer
+        .hits
+        .iter()
+        .rev()
+        .find_map(|(rect, h)| matches!(h, Hit::TextInput(TextInputGeo::Multiline { target: TextInputTarget::AiChat, .. })).then_some(*rect))
+        .expect("expected Hit::TextInput for AI chat composer");
+
+    // Hover over the AI composer: NO cell in the composer should be highlighted in `t.sel`.
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: inp_rect.x + 5,
+        row: inp_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let _ = r.screen();
+    let sel_bg = r.app.theme.sel;
+    let buf = r.term.backend().buffer();
+    let hovered_sel_cells = (inp_rect.x..inp_rect.right())
+        .filter(|&x| buf[(x, inp_rect.y)].bg == sel_bg)
+        .count();
+    assert_eq!(hovered_sel_cells, 0, "hovering AI chat input must never paint the box in theme.sel");
+
+    // Drag-select `"daily revenue"` (columns 9..22 of "Optimize daily revenue by country").
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: inp_rect.x + 9,
+        row: inp_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: inp_rect.x + 22,
+        row: inp_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: inp_rect.x + 22,
+        row: inp_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(r.app.q().unwrap().ai_thread.input.selected_text().as_deref(), Some("daily revenue"));
+    let _ = r.screen();
+    let buf = r.term.backend().buffer();
+    assert_ne!(buf[(inp_rect.x + 2, inp_rect.y)].bg, sel_bg, "unselected prefix must not be highlighted");
+    assert_eq!(buf[(inp_rect.x + 10, inp_rect.y)].bg, sel_bg, "selected substring must be highlighted");
+    assert_ne!(buf[(inp_rect.x + 25, inp_rect.y)].bg, sel_bg, "unselected suffix must not be highlighted");
+    dump_buf(&mut r, "01_ai_chat_partial_selection");
+
+    // Esc clears selection without leaving typing mode; typing after Ctrl+A replaces everything cleanly.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.q().unwrap().ai_thread.input.selection().is_none());
+    assert!(r.app.q().unwrap().ai_thread.typing);
+    r.ctrl('a');
+    assert_eq!(r.app.q().unwrap().ai_thread.input.selected_text().as_deref(), Some("Optimize daily revenue by country"));
+    r.key(KeyCode::Backspace, KeyModifiers::NONE);
+    assert!(r.app.q().unwrap().ai_thread.input.text.is_empty());
+
+    // 3. Pasting a 2-line SQL query AND a 1-line SQL query (>= 40 chars) collapses to `[[ query1 ]]` / `[[ query2 ]]`,
+    //    AND `✦ Ask AI` from editor selection collapses to `[[ query1 ]]` too!
+    r.app.input(Event::Paste("SELECT country, COUNT(*) AS clicks\nFROM acme.analytics.clickouts GROUP BY 1".into()));
+    assert_eq!(r.app.q().unwrap().ai_thread.input.text, "[[ query1 ]]");
+    r.app.input(Event::Paste(" and compare with ".into()));
+    r.app.input(Event::Paste("SELECT * FROM acme.analytics.session_started WHERE dt >= '2026-01-01'".into()));
+    assert_eq!(r.app.q().unwrap().ai_thread.input.text, "[[ query1 ]] and compare with [[ query2 ]]");
+    let _ = r.screen();
+    let chip_rect = r
+        .app
+        .pointer
+        .hits
+        .iter()
+        .find_map(|(rect, h)| (*h == Hit::PasteChip(0)).then_some(*rect))
+        .expect("expected Hit::PasteChip(0)");
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: chip_rect.x + 2,
+        row: chip_rect.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let s_chip = r.screen();
+    assert!(s_chip.contains("[[ query1 ]]  ·  Formatted SQL"), "{s_chip}");
+    dump_buf(&mut r, "03_ai_chat_sql_chip_and_hover");
+
+    // ✦ Ask AI selection pill collapses selected SQL into `[[ query1 ]]`!
+    r.app.focus = Focus::Editor;
+    {
+        let q = r.app.q().unwrap();
+        q.ed.set("SELECT user_id, COUNT(*) AS n\nFROM acme.analytics.orders\nGROUP BY 1");
+        q.ed.select_all();
+    }
+    let _ = r.screen();
+    r.click(MouseButton::Left, &Hit::AskSelection);
+    assert_eq!(r.app.q().unwrap().ai_thread.input.text.trim(), "[[ query1 ]]");
+
+    // 4. Single-line overlay inputs (Command Palette Ctrl+K) have identical hover & partial selection!
+    r.ctrl('k');
+    r.app.input(Event::Paste("export csv table".into()));
+    let _ = r.screen();
+    let pick_inp = r
+        .app
+        .pointer
+        .hits
+        .iter()
+        .rev()
+        .find_map(|(rect, h)| matches!(h, Hit::TextInput(TextInputGeo::Single { .. })).then_some(*rect))
+        .expect("expected Hit::TextInput for Command Palette");
+    // Hover over picker input: no full-box highlight.
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: pick_inp.x + 2,
+        row: pick_inp.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let _ = r.screen();
+    let buf = r.term.backend().buffer();
+    assert_eq!((pick_inp.x..pick_inp.right()).filter(|&x| buf[(x, pick_inp.y)].bg == sel_bg).count(), 0);
+    // Drag-select `"csv"` (columns 7..10).
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pick_inp.x + 7,
+        row: pick_inp.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: pick_inp.x + 10,
+        row: pick_inp.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: pick_inp.x + 10,
+        row: pick_inp.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    let _ = r.screen();
+    let buf = r.term.backend().buffer();
+    assert_ne!(buf[(pick_inp.x + 1, pick_inp.y)].bg, sel_bg);
+    assert_eq!(buf[(pick_inp.x + 8, pick_inp.y)].bg, sel_bg);
+    assert_ne!(buf[(pick_inp.x + 12, pick_inp.y)].bg, sel_bg);
+    dump_buf(&mut r, "02_picker_partial_selection");
+    // Ctrl+C copies selection WITHOUT closing the overlay!
+    r.ctrl('c');
+    assert!(matches!(r.app.overlay, Some(Overlay::Picker(_))), "Ctrl+C with active selection must copy, not close");
+    // Ctrl+X cuts ONLY `"csv"`.
+    r.ctrl('x');
+    if let Some(Overlay::Picker(p)) = &r.app.overlay {
+        assert_eq!(p.input.text, "export  table");
+    } else {
+        panic!("expected Picker still open after Ctrl+X");
+    }
+}

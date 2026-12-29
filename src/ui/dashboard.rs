@@ -551,9 +551,7 @@ pub fn draw_studio(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut
         let vw = left.right().saturating_sub(vx);
         if on && s.editing_text {
             let inp = if *row == "title" { &s.title } else { &s.new_dash_name };
-            fill(b, Rect { x: vx, y, width: vw, height: 1 }, t.panel);
-            put(b, vx, y, vw, &util::fit(&inp.text, vw as usize), t.s(t.text));
-            caret = Some((vx + (width(&inp.text[..inp.cur]) as u16).min(vw.saturating_sub(1)), y));
+            caret = Some(single_field(b, Rect { x: vx, y, width: vw, height: 1 }, t, inp, true, &mut app.pointer.hits));
             continue;
         }
         let val = studio_row_value(s, row);
@@ -775,9 +773,14 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
             let cy = r.y + 3 + DATE_PRESETS.len() as u16;
             if o.editing {
                 put(b, x, cy, 10, "Custom:", t.s(t.accent));
-                fill(b, Rect { x: x + 9, y: cy, width: inner_w - 9, height: 1 }, t.panel);
-                put(b, x + 9, cy, inner_w - 9, &o.custom_input.text, t.s(t.text));
-                caret = Some((x + 9 + width(&o.custom_input.text[..o.custom_input.cur]) as u16, cy));
+                caret = Some(single_field(
+                    b,
+                    Rect { x: x + 9, y: cy, width: inner_w - 9, height: 1 },
+                    t,
+                    &o.custom_input,
+                    true,
+                    &mut app.pointer.hits,
+                ));
             } else {
                 let line = Rect { x: r.x + 1, y: cy, width: r.width - 2, height: 1 };
                 if o.sel == DATE_PRESETS.len() {
@@ -809,9 +812,14 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
             put(b, x, r.y + 1, inner_w, &format!("Shared Filter · {name}"), t.bold(t.text));
             if o.editing {
                 put(b, x, r.y + 3, inner_w, "Type value (leave empty for All):", t.s(t.dim));
-                fill(b, Rect { x, y: r.y + 4, width: inner_w, height: 1 }, t.panel);
-                put(b, x, r.y + 4, inner_w, &o.custom_input.text, t.s(t.text));
-                caret = Some((x + width(&o.custom_input.text[..o.custom_input.cur]) as u16, r.y + 4));
+                caret = Some(single_field(
+                    b,
+                    Rect { x, y: r.y + 4, width: inner_w, height: 1 },
+                    t,
+                    &o.custom_input,
+                    true,
+                    &mut app.pointer.hits,
+                ));
             } else if o.loading_choices {
                 put(b, x, r.y + 3, inner_w, &format!("{} loading dropdown values from BigQuery…", spin()), t.s(t.accent));
             } else {
@@ -850,23 +858,38 @@ pub fn draw_filter(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, o: &Das
         FilterMode::AddNew => {
             put(b, x, r.y + 1, inner_w, "Add shared @param filter", t.bold(t.text));
             let ty_str = ["STRING", "INT64", "DATE", "BOOL"][o.new_ty];
-            let fields = [
-                ("Name (@param):", o.new_name.text.as_str(), o.new_field == 0),
-                ("Type (←/→):", ty_str, o.new_field == 1),
-                ("Dropdown SQL (opt):", o.new_sql.text.as_str(), o.new_field == 2),
-            ];
-            for (i, (lbl, val, on)) in fields.iter().enumerate() {
+            for (i, (lbl, on)) in [
+                ("Name (@param):", o.new_field == 0),
+                ("Type (←/→):", o.new_field == 1),
+                ("Dropdown SQL (opt):", o.new_field == 2),
+            ]
+            .iter()
+            .enumerate()
+            {
                 let y = r.y + 3 + i as u16 * 2;
                 let row_r = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
                 app.pointer.hits.push((row_r, Hit::DashFilterRow(i)));
                 put(b, x, y, 20, lbl, t.s(if *on { t.accent } else { t.dim }));
                 let fx = x + 21;
                 let fw = inner_w.saturating_sub(21);
-                fill(b, Rect { x: fx, y, width: fw, height: 1 }, if *on { t.panel } else { t.raised });
-                put(b, fx, y, fw, &util::fit(val, fw as usize), t.s(t.text));
-                if *on && i != 1 {
-                    let cur = if i == 0 { o.new_name.cur } else { o.new_sql.cur };
-                    caret = Some((fx + (width(&val[..cur]) as u16).min(fw.saturating_sub(1)), y));
+                let fr = Rect { x: fx, y, width: fw, height: 1 };
+                match i {
+                    0 => {
+                        let c = single_field(b, fr, t, &o.new_name, *on, &mut app.pointer.hits);
+                        if *on {
+                            caret = Some(c);
+                        }
+                    }
+                    2 => {
+                        let c = single_field(b, fr, t, &o.new_sql, *on, &mut app.pointer.hits);
+                        if *on {
+                            caret = Some(c);
+                        }
+                    }
+                    _ => {
+                        fill(b, fr, if *on { t.panel } else { t.raised });
+                        put(b, fx, y, fw, &util::fit(ty_str, fw as usize), t.s(t.text));
+                    }
                 }
             }
             if let Some(e) = &o.error {

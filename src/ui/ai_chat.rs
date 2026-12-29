@@ -330,7 +330,16 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
 
     let mut chip_hits = vec![];
     let caret = app.q().map(|q| {
-        multiline_field_on(b, field_rect, &t, surface_bg, &q.ai_thread.input, placeholder, &mut chip_hits)
+        multiline_field_on(
+            b,
+            field_rect,
+            &t,
+            surface_bg,
+            &q.ai_thread.input,
+            placeholder,
+            crate::app::state::TextInputTarget::AiChat,
+            &mut chip_hits,
+        )
     });
     app.pointer.hits.extend(chip_hits);
     caret.filter(|_| active_composer)

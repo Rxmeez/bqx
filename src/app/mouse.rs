@@ -16,6 +16,8 @@ pub enum Drag {
     /// Visible column, the pointer's start and the width it had.
     Column(usize, u16, u16),
     Text(Rect),
+    /// Text selection drag inside any single-line or multi-line `Input` box.
+    Input(Rect, TextInputGeo),
     /// Scrollbar track.
     Bar(Rect, Pane),
 }
@@ -332,6 +334,17 @@ impl App {
                         cv.searching = !cv.searching;
                     }
                 }
+                Some((r, Hit::TextInput(geo))) => {
+                    if b == MouseButton::Left {
+                        self.place_input_cursor(r, geo, m, m.modifiers.contains(M::SHIFT));
+                        if twice && let Some(inp) = self.input_for_geo(geo) {
+                            let w = inp.word_at(inp.cur);
+                            inp.go(w.start, false);
+                            inp.go(w.end, true);
+                        }
+                        self.pointer.drag = Some(Drag::Input(r, geo));
+                    }
+                }
                 Some((_, Hit::PasteChip(idx))) => {
                     if let Some(att) = self.active_paste_attachment(idx).cloned() {
                         let text = if att.is_sql {
@@ -553,7 +566,7 @@ impl App {
                     self.open_ai_pane();
                     if let Some(q) = self.q() {
                         q.ai_thread.input = super::overlay::Input::default();
-                        q.ai_thread.input.paste(&sel_sql);
+                        q.ai_thread.input.paste_multiline(&sel_sql);
                         q.ai_thread.input.key(KeyEvent::from(K::Char(' ')));
                         q.ai_thread.typing = true;
                     }
@@ -582,6 +595,27 @@ impl App {
                     q.bottom = BottomView::Ai;
                     q.ai_thread.typing = true;
                     q.ai_thread.scroll_up = 0;
+                    q.ai_thread.input.clear_selection();
+                }
+                return;
+            }
+            Hit::TextInput(geo) => {
+                if matches!(geo, TextInputGeo::Multiline { target: TextInputTarget::AiChat, .. }) {
+                    self.focus = Focus::Results;
+                    if let Some(q) = self.q() {
+                        q.bottom = BottomView::Ai;
+                        q.ai_thread.typing = true;
+                        q.ai_thread.scroll_up = 0;
+                    }
+                }
+                if !right {
+                    self.place_input_cursor(r, geo, m, m.modifiers.contains(M::SHIFT));
+                    if twice && let Some(inp) = self.input_for_geo(geo) {
+                        let w = inp.word_at(inp.cur);
+                        inp.go(w.start, false);
+                        inp.go(w.end, true);
+                    }
+                    self.pointer.drag = Some(Drag::Input(r, geo));
                 }
                 return;
             }
@@ -849,6 +883,14 @@ impl App {
                 let m = MouseEvent { column: m.column.clamp(r.x, r.right() - 1), row: m.row.clamp(r.y, r.bottom() - 1), ..m };
                 self.place_cursor(r, m, true);
             }
+            Some(Drag::Input(r, geo)) => {
+                let m = MouseEvent {
+                    column: m.column.clamp(r.x, r.right()),
+                    row: m.row.clamp(r.y, r.bottom().saturating_sub(1)),
+                    ..m
+                };
+                self.place_input_cursor(r, geo, m, true);
+            }
             Some(Drag::Bar(r, p)) => {
                 let at = |n: usize| (m.row.saturating_sub(r.y) as usize).min(r.height as usize - 1) * n.saturating_sub(1) / (r.height as usize - 1).max(1);
                 match p {
@@ -879,6 +921,28 @@ impl App {
         q.ed.go(p, select);
         q.popup = None;
         q.ghost = None;
+    }
+
+    fn input_for_geo(&mut self, geo: TextInputGeo) -> Option<&mut Input> {
+        match geo {
+            TextInputGeo::Multiline { target: TextInputTarget::AiChat, .. } => self.q().map(|q| &mut q.ai_thread.input),
+            TextInputGeo::Multiline { target: TextInputTarget::Overlay, .. } | TextInputGeo::Single { .. } => {
+                self.overlay.as_mut().and_then(|o| o.active_input_mut())
+            }
+        }
+    }
+
+    fn place_input_cursor(&mut self, r: Rect, geo: TextInputGeo, m: MouseEvent, select: bool) {
+        let Some(inp) = self.input_for_geo(geo) else { return };
+        let col = m.column.saturating_sub(r.x) as usize;
+        let pos = match geo {
+            TextInputGeo::Multiline { wrap_w, skip_rows, .. } => {
+                let row = m.row.saturating_sub(r.y) as usize;
+                inp.byte_at_cell(wrap_w, skip_rows, row, col)
+            }
+            TextInputGeo::Single { skip_cols } => inp.byte_at_single_cell(skip_cols, col),
+        };
+        inp.go(pos, select);
     }
 
     /// Actions for the focused item. `at` is the pointer; without it the menu

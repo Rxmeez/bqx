@@ -31,17 +31,8 @@ fn card_at(b: &mut Buffer, area: Rect, t: &Theme, w: u16, h: u16, y: Option<u16>
     r
 }
 
-fn field(b: &mut Buffer, r: Rect, t: &Theme, i: &Input, on: bool) -> (u16, u16) {
-    fill(b, r, if on { t.panel } else { t.raised });
-    let before = width(&i.text[..i.cur]);
-    let skip = (before + 1).saturating_sub(r.width as usize);
-    let shown: String = i.text.chars().scan(0, |w, c| {
-        let at = *w;
-        *w += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        Some((at, c))
-    }).filter(|x| x.0 >= skip).map(|x| x.1).collect();
-    put(b, r.x, r.y, r.width, &shown, t.s(t.text));
-    (r.x + (before - skip.min(before)) as u16, r.y)
+fn field(b: &mut Buffer, r: Rect, t: &Theme, i: &Input, on: bool, hits: &mut Vec<(Rect, Hit)>) -> (u16, u16) {
+    single_field(b, r, t, i, on, hits)
 }
 
 /// The ideas that lower the cost, with what each of them would scan.
@@ -159,7 +150,7 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
                 let vx = x + 27;
                 let room = right.saturating_sub(vx);
                 if let Some(i) = d.edit.as_ref().filter(|_| on) {
-                    caret = Some(field(b, Rect { x: vx, y, width: room, height: 1 }, t, i, true));
+                    caret = Some(field(b, Rect { x: vx, y, width: room, height: 1 }, t, i, true, &mut hits));
                     continue;
                 }
                 let v = app.cfg.get(s.key);
@@ -333,7 +324,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 let r = card_at(b, area, &t, w, 7, small.then(|| area.bottom().saturating_sub(9)));
                 app.pointer.hits.push((r, Hit::Card));
                 put(b, r.x + 2, r.y + 1, r.width - 4, title, t.bold(t.text));
-                let c = field(b, Rect { x: r.x + 2, y: r.y + 3, width: r.width - 4, height: 1 }, &t, input, true);
+                let c = field(b, Rect { x: r.x + 2, y: r.y + 3, width: r.width - 4, height: 1 }, &t, input, true, &mut app.pointer.hits);
                 put(b, r.x + 2, r.y + 5, r.width - 4, hint, t.s(t.dim));
                 Some(c)
             }
@@ -349,7 +340,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 let on = i == *sel;
                 put(b, r.x + 2, y, nw, &format!("@{}", p.name), t.s(if on { t.accent } else { t.text }));
                 put(b, r.x + 2 + nw, y, 11, &p.ty.sql().to_lowercase(), t.s(t.ty));
-                let c = field(b, Rect { x: r.x + nw + 13, y, width: r.width.saturating_sub(nw + 15), height: 1 }, &t, v, on);
+                let c = field(b, Rect { x: r.x + nw + 13, y, width: r.width.saturating_sub(nw + 15), height: 1 }, &t, v, on, &mut app.pointer.hits);
                 if on {
                     caret = Some(c);
                 }
@@ -382,7 +373,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 }
                 y += 1;
             }
-            let c = field(b, Rect { x: r.x + 2, y, width: r.width - 4, height: 1 }, &t, path, true);
+            let c = field(b, Rect { x: r.x + 2, y, width: r.width - 4, height: 1 }, &t, path, true, &mut app.pointer.hits);
             let fy = r.bottom() - 2;
             put(b, r.x + 2, fy, r.width - 4, if *can_all { "Enter: export   Tab: format   ↑↓: rows   Esc: cancel" } else { "Enter: export   Tab: format   Esc: cancel" }, t.s(t.dim));
             app.pointer.hits.push((Rect { x: r.x + 2, y: fy, width: 13, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
@@ -614,7 +605,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 let caret = if cv.searching || !cv.filter.text.is_empty() {
                     put(b, sr.x, sr.y, 1, "/", t.bold(t.accent));
                     let frect = Rect { x: sr.x + 2, width: sr.width.saturating_sub(2), ..sr };
-                    let c = field(b, frect, &t, &cv.filter, cv.searching);
+                    let c = field(b, frect, &t, &cv.filter, cv.searching, &mut app.pointer.hits);
                     cv.searching.then_some(c)
                 } else {
                     put(b, sr.x, sr.y, sr.width, "Press / to filter keys & values · j/k or click path · c copies BigQuery SQL", t.s(t.faint));
@@ -767,7 +758,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
 
             // Fuzzy search bar
             put(b, r.x + 2, r.y + 2, 1, "›", t.bold(t.accent));
-            let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, &t, &st.filter, true);
+            let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, &t, &st.filter, true, &mut app.pointer.hits);
 
             // Checkbox rows
             let list = Rect { x: r.x + 1, y: r.y + 4, width: r.width - 2, height: r.height.saturating_sub(7).max(2) };
@@ -892,7 +883,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         }
     }
     put(b, r.x + 2, r.y + 2, 1, "›", t.bold(t.accent));
-    let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, t, &p.input, true);
+    let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, t, &p.input, true, &mut app.pointer.hits);
     let foot = if hint.is_empty() {
         u16::from(r.height >= 8)
     } else if r.height >= 9 {
@@ -1003,12 +994,13 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     Some(caret)
 }
 
-fn help(b: &mut Buffer, area: Rect, app: &App, t: &Theme, top: &mut usize, filter: &Input) -> Option<(u16, u16)> {
+fn help(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, top: &mut usize, filter: &Input) -> Option<(u16, u16)> {
     let r = card(b, area, t, 136, area.height.saturating_sub(4));
+    app.pointer.hits.push((r, Hit::Card));
     let title_s = "Keyboard shortcuts · Start here or type to search";
     put(b, r.x + 2, r.y + 1, r.width - 4, title_s, t.bold(t.text));
     put(b, r.x + 2, r.y + 2, 1, "›", t.bold(t.accent));
-    let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, t, filter, true);
+    let caret = field(b, Rect { x: r.x + 4, y: r.y + 2, width: r.width - 6, height: 1 }, t, filter, true, &mut app.pointer.hits);
     if filter.text.is_empty() {
         put(b, r.x + 4, r.y + 2, r.width - 6, "Type to filter shortcuts (e.g. chart, export, dashboard, vim)…", t.s(t.faint));
     }
@@ -1147,7 +1139,7 @@ fn save_table(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &crate::a
     put(b, cx + 1, r.y + 3, 12, "Tab", t.s(t.faint));
 
     put(b, x, r.y + 5, r.width - 4, "Destination (dataset.table or project.dataset.table):", t.s(t.dim));
-    let caret = field(b, Rect { x, y: r.y + 6, width: r.width - 4, height: 1 }, t, &s.dest, true);
+    let caret = field(b, Rect { x, y: r.y + 6, width: r.width - 4, height: 1 }, t, &s.dest, true, &mut app.pointer.hits);
 
     if let Some(note) = &s.note {
         let st = if s.armed { t.bold(t.warn) } else { t.s(t.bad) };
