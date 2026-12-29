@@ -52,9 +52,10 @@ pub fn pulse_bar(b: &mut Buffer, x: u16, y: u16, w: u16, t: &Theme, accent: Colo
     }
 }
 
-/// Renders either a live rolling dim-italic thinking viewport or a folded
-/// `✓ Thought for X.Xs` summary line once answer tokens have arrived.
-/// Returns the next available row `y`.
+/// Renders a collapsible AI thinking disclosure row (`▸ Thinking…` / `▾ Thinking…`).
+/// When collapsed, displays a single unobtrusive line with a live tail snippet;
+/// when expanded, displays up to `max_lines` of wrapped italic reasoning text.
+/// Returns the next available row `y` (equals `y` when no thinking has arrived yet).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_thinking_box(
     b: &mut Buffer,
@@ -66,49 +67,93 @@ pub fn draw_thinking_box(
     thinking: &str,
     thought_ms: Option<u64>,
     think_since: Option<std::time::Instant>,
-    collapsed: bool,
+    done: bool,
+    expanded: bool,
+    key_hint: &str,
 ) -> u16 {
     if w < 12 || y >= b.area.bottom() {
         return y;
     }
-    if collapsed {
-        if let Some(ms) = thought_ms {
-            let secs = format!("{:.1}s", ms as f64 / 1000.0);
-            runs(
-                b,
-                x,
-                y,
-                x + w,
-                &[
-                    ("✓ ", t.s(t.good)),
-                    ("Thought for ", t.s(t.dim)),
-                    (&secs, t.s(t.text)),
-                ],
-            );
-            return y + 1;
+    let clean = thinking.replace('\r', "");
+    let has_text = !clean.trim().is_empty();
+    if !has_text && thought_ms.is_none() {
+        return y;
+    }
+    let secs = if let Some(ms) = thought_ms {
+        ms as f64 / 1000.0
+    } else {
+        think_since.map_or(0.0, |s| s.elapsed().as_secs_f64())
+    };
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let hint = if expanded {
+        format!("click / {key_hint} to collapse")
+    } else {
+        format!("click / {key_hint} to expand")
+    };
+    let hint_w = width(&hint) as u16;
+    let right = x + w;
+    let hdr_limit = if w > hint_w + 26 {
+        put_right(b, x + 22, right, y, &hint, t.s(t.faint)).saturating_sub(2)
+    } else {
+        right
+    };
+
+    let after_hdr = if done {
+        let secs_s = format!("{secs:.1}s");
+        runs(
+            b,
+            x,
+            y,
+            hdr_limit,
+            &[
+                (arrow, t.s(t.accent2)),
+                ("✓ ", t.s(t.good)),
+                ("Thought for ", t.s(t.dim)),
+                (&secs_s, t.s(t.text)),
+            ],
+        )
+    } else {
+        let hdr_time = format!(" · {secs:.1}s");
+        runs(
+            b,
+            x,
+            y,
+            hdr_limit,
+            &[
+                (arrow, t.s(t.accent2)),
+                ("◈ ", t.s(t.accent2)),
+                ("Thinking", t.bold(t.accent2)),
+                (&hdr_time, t.s(t.dim)),
+            ],
+        )
+    };
+
+    if !expanded {
+        // Show the latest non-empty line as a compact 1-line dim-italic preview right beside the header.
+        if let Some(snippet) = clean.lines().rev().map(str::trim).find(|l| !l.is_empty())
+            && after_hdr + 6 < hdr_limit
+        {
+            let avail = hdr_limit.saturating_sub(after_hdr + 3) as usize;
+            if avail >= 8 {
+                let preview = util::fit(snippet, avail);
+                runs(
+                    b,
+                    after_hdr,
+                    y,
+                    hdr_limit,
+                    &[
+                        ("  ", Style::new()),
+                        (&preview, t.s(t.faint).add_modifier(Modifier::ITALIC)),
+                    ],
+                );
+            }
         }
-        return y;
+        return y + 1;
     }
-    if thinking.is_empty() {
-        return y;
-    }
-    let elapsed = think_since.map_or(0.0, |s| s.elapsed().as_secs_f64());
-    let hdr_time = format!(" · {elapsed:.1}s");
-    runs(
-        b,
-        x,
-        y,
-        x + w,
-        &[
-            ("◈ ", t.s(t.accent2)),
-            ("Thinking", t.bold(t.accent2)),
-            (&hdr_time, t.s(t.dim)),
-        ],
-    );
+
     let mut cy = y + 1;
     let body_w = w.saturating_sub(2) as usize;
-    if body_w >= 8 && max_lines > 0 {
-        let clean = thinking.replace('\r', "");
+    if has_text && body_w >= 8 && max_lines > 0 {
         let mut lines: Vec<String> = vec![];
         for raw in clean.lines() {
             let trimmed = raw.trim();

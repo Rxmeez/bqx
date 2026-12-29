@@ -49,7 +49,7 @@ pub struct Ai {
     pub enabled: bool,
     /// Suggestions while typing.
     pub ghost: bool,
-    /// `"ollama"` (default) or `"openai"` for any OpenAI-compatible endpoint.
+    /// Active AI provider: `"ollama"`, `"claude"`, `"codex"`, `"antigravity"`, `"anthropic"`, or `"openai"`.
     pub provider: String,
     pub url: String,
     /// Environment variable holding a Bearer token for OpenAI-compatible servers.
@@ -131,7 +131,7 @@ pub enum Kind {
     Text,
     Url,
     List,
-    /// A model of the local server.
+    /// A model name for the active AI provider.
     Model,
 }
 
@@ -167,10 +167,10 @@ pub const SETTINGS: &[Setting] = &[
     s("export_dir", "Export folder", "Folders & Files", Kind::Text, "Where exports are written"),
     s("queries_dir", "Saved SQL folder", "Folders & Files", Kind::Text, "Folder of .sql files searchable in Ctrl+K (great for a git repo)"),
     s("dashboards_dir", "Dashboards folder", "Folders & Files", Kind::Text, "Folder of mini-dashboard .toml files"),
-    s("ai.enabled", "AI enabled", "AI Assistant", Kind::Bool, "Off: nothing talks to a model"),
-    s("ai.ghost", "AI ghost text", "AI Assistant", Kind::Bool, "Suggestions from the model while you type"),
+    s("ai.enabled", "AI enabled", "AI Assistant", Kind::Bool, "Off disables all AI features"),
+    s("ai.ghost", "AI ghost text", "AI Assistant", Kind::Bool, "Inline AI completions while typing (Ollama / OpenAI-compatible)"),
     s("ai.provider", "AI provider", "AI Assistant", Kind::Choice(&["ollama", "claude", "codex", "antigravity", "anthropic", "openai"]), "ollama (local), claude/codex/antigravity (CLI), anthropic, or openai"),
-    s("ai.url", "AI server address", "AI Assistant", Kind::Url, "Queries and schemas are sent here and nowhere else"),
+    s("ai.url", "AI server address", "AI Assistant", Kind::Url, "Endpoint URL for Ollama or OpenAI-compatible servers"),
     s("ai.api_key_env", "AI API key env var", "AI Assistant", Kind::Text, "Name of the env var holding the Bearer token (e.g. OPENAI_API_KEY)"),
     s("ai.complete_model", "Model for ghost text", "AI Assistant", Kind::Model, "Small and fast is better here"),
     s("ai.ask_model", "Model for drafts", "AI Assistant", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),

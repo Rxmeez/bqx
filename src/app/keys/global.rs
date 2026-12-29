@@ -776,17 +776,16 @@ impl App {
             A::OptimizePlan => self.optimize_plan(),
             A::ShowThought => {
                 let tab = self.tab().id;
-                let prov = self.ai.client.provider().badge().to_string();
-                let found = self
+                if let Some(w) = self
                     .ai
                     .work
-                    .as_ref()
-                    .filter(|w| w.tab == tab && !w.full_thinking.trim().is_empty())
-                    .map(|w| {
-                        let ms = w.thought_ms.unwrap_or_else(|| w.think_since.map_or(0, |t0| t0.elapsed().as_millis() as u64));
-                        (ms, prov, w.full_thinking.clone())
-                    })
-                    .or_else(|| self.q().and_then(|q| q.last_thought.clone()));
+                    .as_mut()
+                    .filter(|w| w.tab == tab && (!w.thinking.trim().is_empty() || !w.full_thinking.trim().is_empty()))
+                {
+                    w.show_thinking = !w.show_thinking;
+                    return;
+                }
+                let found = self.q().and_then(|q| q.last_thought.clone());
                 match found {
                     Some((ms, badge, text)) => {
                         let title = format!("AI Thinking · {badge} ({:.1}s)", ms as f64 / 1000.0);

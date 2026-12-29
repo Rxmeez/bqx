@@ -459,6 +459,10 @@ pub fn parse_claude_stream_line(line: &str, already_streamed: bool) -> Result<Op
                 if !text.is_empty() {
                     return Ok(Some(CliChunk::Full(text)));
                 }
+                let think: String = arr.iter().filter_map(|c| (c["type"].as_str() == Some("thinking")).then(|| c["thinking"].as_str()).flatten()).collect();
+                if !think.is_empty() {
+                    return Ok(Some(CliChunk::Thinking(think)));
+                }
             }
         }
         Some("result") => {

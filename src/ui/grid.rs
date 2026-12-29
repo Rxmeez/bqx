@@ -230,20 +230,14 @@ fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
     let sql = crate::ai::partial_sql(&w.draft);
     let has_sql = !sql.is_empty();
 
-    // Live rolling thinking viewport (folds to `✓ Thought for X.Xs` once SQL starts streaming).
+    // Collapsible AI thinking disclosure (starts collapsed with a live 1-line snippet;
+    // click or press `Space a t` to expand/collapse full reasoning inline).
     if y < r.bottom().saturating_sub(1) {
-        let max_think = if r.height >= 16 { 3 } else { 2 };
+        let max_think = if r.height >= 16 { 6 } else { 3 };
         let th_y = y;
-        let next_y = draw_thinking_box(b, x, y, room, max_think, &t, &w.thinking, w.thought_ms, w.think_since, has_sql);
+        let next_y = draw_thinking_box(b, x, y, room, max_think, &t, &w.thinking, w.thought_ms, w.think_since, has_sql, w.show_thinking, "Space a t");
         if next_y > y {
-            if has_sql && w.thought_ms.is_some() {
-                let hint = "  click / Space a t to expand";
-                let hx = x + 22;
-                if hx + width(hint) as u16 <= x + room {
-                    put(b, hx, th_y, (x + room).saturating_sub(hx), hint, t.s(t.faint));
-                }
-                hits.push((Rect { x, y: th_y, width: room, height: 1 }, Hit::Do(crate::app::Action::ShowThought)));
-            }
+            hits.push((Rect { x, y: th_y, width: room, height: 1 }, Hit::ToggleThinking));
             y = next_y;
         }
     }

@@ -394,6 +394,11 @@ impl App {
                         st.sel = idx;
                     }
                 }
+                Some((_, Hit::ToggleThinking)) => {
+                    if let Some(Overlay::AiDash(st)) = &mut self.overlay {
+                        st.show_thinking = !st.show_thinking;
+                    }
+                }
                 Some((_, Hit::Card)) => {}
                 // Clicking beside a dialog closes it, like everywhere else.
                 _ => {
@@ -515,6 +520,15 @@ impl App {
             Hit::TutNext => return self.tutorial_next(),
             Hit::TutSkip => return self.finish_tutorial(false),
             Hit::AiBadge => return self.open_ai_provider_picker(),
+            Hit::ToggleThinking => {
+                let tab = self.tab().id;
+                if let Some(w) = self.ai.work.as_mut().filter(|w| w.tab == tab) {
+                    w.show_thinking = !w.show_thinking;
+                } else {
+                    self.act(Action::ShowThought);
+                }
+                return;
+            }
             Hit::Do(a) => return self.act(a),
             Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),
