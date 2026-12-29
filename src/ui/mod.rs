@@ -189,14 +189,29 @@ pub fn multiline_field(
     active: bool,
     hits: &mut Vec<(Rect, Hit)>,
 ) -> (u16, u16) {
-    fill(b, r, if active { t.panel } else { t.raised });
+    let bg = if active { t.panel } else { t.raised };
+    multiline_field_on(b, r, t, bg, input, placeholder, hits)
+}
+
+/// Like [`multiline_field`], painting onto an explicit background surface `bg`
+/// (e.g. a recessed `t.bg` rounded composer card).
+pub fn multiline_field_on(
+    b: &mut Buffer,
+    r: Rect,
+    t: &Theme,
+    bg: Color,
+    input: &crate::app::overlay::Input,
+    placeholder: &str,
+    hits: &mut Vec<(Rect, Hit)>,
+) -> (u16, u16) {
+    fill(b, r, bg);
     if r.width < 4 || r.height == 0 {
         return (r.x, r.y);
     }
     let inner_w = r.width.saturating_sub(2) as usize;
     if input.text.is_empty() {
         for (i, line) in wrap(placeholder, inner_w).into_iter().take(r.height as usize).enumerate() {
-            put(b, r.x + 1, r.y + i as u16, inner_w as u16, &line, t.s(t.faint));
+            put(b, r.x + 1, r.y + i as u16, inner_w as u16, &line, t.s(t.faint).bg(bg));
         }
         return (r.x + 1, r.y);
     }
@@ -208,7 +223,7 @@ pub fn multiline_field(
         let y = r.y + row as u16;
         let seg = &input.text[a..z];
         if input.pastes.is_empty() {
-            put(b, r.x + 1, y, inner_w as u16, seg, t.s(t.text));
+            put(b, r.x + 1, y, inner_w as u16, seg, t.s(t.text).bg(bg));
         } else {
             let mut cur_x = r.x + 1;
             let mut off = 0usize;
@@ -232,12 +247,12 @@ pub fn multiline_field(
                     }
                     Some((pos, _, _)) => {
                         let chunk = &seg[off..off + pos];
-                        cur_x = put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text));
+                        cur_x = put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text).bg(bg));
                         off += pos;
                     }
                     None => {
                         let chunk = &seg[off..];
-                        put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text));
+                        put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text).bg(bg));
                         break;
                     }
                 }
@@ -1219,7 +1234,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         }
         (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+E", "explore"), ("Ctrl+K", "commands"), ("Esc", "results"), ("F1", "help")],
         (_, TabKind::Query(q)) if q.bottom == BottomView::Ai && q.ai_thread.typing => {
-            vec![("Enter", "send"), ("Shift+Enter", "newline"), ("Esc", "browse"), ("Ctrl+L", "editor"), ("Alt+Z", if app.layout.zoom { "split" } else { "full" })]
+            vec![("Enter", "send"), ("Shift+Enter", "newline"), ("Esc", "browse"), ("Alt+Z", if app.layout.zoom { "split" } else { "full" })]
         }
         (_, TabKind::Query(q)) if q.bottom == BottomView::Ai => {
             vec![

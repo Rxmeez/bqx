@@ -62,7 +62,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     let sum = format!("{}{more} jobs · {failed} failed · {} · {}", j.view.len(), util::bytes(billed as u64), util::usd(util::cost(billed as u64, usd)));
     put_right(b, x + 2, r.right() - 1, r.y, &sum, t.s(t.dim));
 
-    let body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
+    let body = Rect { y: r.y + 2, height: r.height.saturating_sub(2), ..r };
     if let Some(e) = &j.error {
         let e = if j.everyone && e.contains("Access Denied") { format!("{e}\n\nSeeing everyone's jobs needs the bigquery.jobs.listAll permission. Press m for your own.") } else { e.clone() };
         for (n, l) in wrap(&e, body.width as usize - 4).iter().enumerate() {

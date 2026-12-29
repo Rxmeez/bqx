@@ -159,7 +159,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
             runs(b, bar.x, y, bar.right(), &[(" / ", t.s(t.accent)), ("Filter tables…", t.s(t.faint))]);
         }
         app.pointer.hits.push((bar, Hit::PaneKey(Focus::Explorer, '/')));
-        y += 1;
+        y += if r.height >= 14 { 2 } else { 1 };
     }
     let info = match e.nodes.get(e.sel) {
         Some(Node::Table(tr, ..)) => app.cat.infos.get(&app.cat.concrete(tr)).cloned(),

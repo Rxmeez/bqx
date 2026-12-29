@@ -191,28 +191,42 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         return None;
     }
 
-    // 2. Measure the docked auto-expanding prompt input box at the bottom of the AI pane.
+    // 2. Measure the floating rounded composer card docked cleanly above the status bar.
+    //    Uses a 2-col horizontal inset, a rounded `╭─╮` / `╰─╯` frame on recessed `t.bg`,
+    //    and a 1-row bottom breathing margin above the global status bar whenever room allows,
+    //    preventing the composer's border/Send pill from colliding with the status bar below.
     let typing = app.q().is_some_and(|q| q.ai_thread.typing);
     let send_lbl = " Send ↵ ";
     let send_w = width(send_lbl) as u16;
-    let input_x = r.x + 2;
-    let input_w = r.width.saturating_sub(send_w + 5).max(16);
+    let framed = r.height >= 8 && r.width >= 36;
+    // Give the rounded composer card a full 1-row breathing gap above the status bar
+    // whenever the pane has comfortable split height (`>= 16` rows).
+    let bottom_gap: u16 = u16::from(r.height >= 16);
+    let top_gap: u16 = u16::from(r.height >= 14);
+    let inset_x: u16 = if r.width >= 44 { 2 } else { 1 };
+    let box_x = r.x + inset_x;
+    let box_w = r.width.saturating_sub(inset_x * 2).max(20);
+    // Inside the rounded box: `│ › <field...> <Send ↵> │`
+    let inner_x = box_x + if framed { 3 } else { 2 };
+    let input_w = box_w.saturating_sub(send_w + if framed { 6 } else { 4 }).max(14);
     let (input_lines, has_pastes) = app
         .q()
         .map(|q| {
-            let (ls, _) = q.ai_thread.input.wrap_lines(input_w as usize);
+            let (ls, _) = q.ai_thread.input.wrap_lines(input_w.saturating_sub(2) as usize);
             (ls.len(), q.ai_thread.input.has_active_pastes())
         })
         .unwrap_or((1, false));
     let max_input_h = (r.height / 3).clamp(1, 4) as usize;
     let input_h = input_lines.clamp(1, max_input_h) as u16;
-    // Prompt area occupies: 1 separator/hint row + `input_h` rows at the bottom.
-    let prompt_sep_y = r.bottom().saturating_sub(input_h + 1);
+    let composer_h = input_h + if framed { 2 } else { 0 };
+    let composer_top = r.bottom().saturating_sub(composer_h + bottom_gap);
+    let transcript_y = r.y + 1 + top_gap;
+    let transcript_gap = u16::from(r.height >= 22 && composer_top > transcript_y + 2);
     let transcript_rect = Rect {
         x: r.x + 1,
-        y: r.y + 1,
+        y: transcript_y,
         width: r.width.saturating_sub(2),
-        height: prompt_sep_y.saturating_sub(r.y + 1),
+        height: composer_top.saturating_sub(transcript_y + transcript_gap),
     };
 
     // 3. Render Transcript (or clean empty welcome + starter chips).
@@ -226,45 +240,72 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         draw_transcript(b, transcript_rect, app, &t, brand, focused, moving, zoomed)
     };
 
-    // 4. Render calm docked prompt separator (no duplicate status-bar hints!) + input box.
-    if prompt_sep_y > r.y && prompt_sep_y < r.bottom() {
-        for cx in r.x..r.right() {
-            put(b, cx, prompt_sep_y, 1, "─", t.s(t.border));
+    // 4. Render the inset rounded composer card with embedded scroll/paste hint badge.
+    let badge_opt: Option<(String, Color)> = if has_pastes {
+        Some((" hover [[ … ]] to preview ".into(), t.accent2))
+    } else if hidden_below > 0 {
+        Some((format!(" ↓ {hidden_below} newer · G bottom "), t.accent2))
+    } else if hidden_above > 0 {
+        Some((format!(" ↑ {hidden_above} earlier · wheel / PgUp "), t.faint))
+    } else {
+        None
+    };
+
+    let active_composer = focused && typing;
+    let border_col = if active_composer { t.accent2 } else { t.border };
+    let surface_bg = if framed { t.bg } else { t.raised };
+    let box_right = box_x + box_w;
+
+    let input_y = if framed {
+        let top_y = composer_top;
+        let bot_y = composer_top + input_h + 1;
+        // Top border: `╭─────────────────────╮` (with optional scroll/paste badge embedded right)
+        put(b, box_x, top_y, 1, "╭", t.s(border_col).bg(t.panel));
+        for cx in (box_x + 1)..box_right.saturating_sub(1) {
+            put(b, cx, top_y, 1, "─", t.s(border_col).bg(t.panel));
         }
-        let sep_badge: Option<(String, Color)> = if has_pastes {
-            Some((" hover [[ … ]] to preview ".into(), t.accent2))
-        } else if hidden_below > 0 {
-            Some((format!(" ↓ {hidden_below} newer lines · G bottom "), t.accent2))
-        } else if hidden_above > 0 {
-            Some((format!(" ↑ {hidden_above} earlier lines · wheel / PgUp "), t.faint))
-        } else {
-            None
-        };
-        if let Some((badge, col)) = sep_badge {
-            let bw = width(&badge) as u16;
-            if r.width > bw + 8 {
-                let bx = r.right().saturating_sub(bw + 1);
-                put(b, bx, prompt_sep_y, bw, &badge, t.s(col));
+        put(b, box_right.saturating_sub(1), top_y, 1, "╮", t.s(border_col).bg(t.panel));
+        if let Some((badge, col)) = &badge_opt {
+            let bw = width(badge) as u16;
+            if box_w > bw + 8 {
+                let bx = box_right.saturating_sub(bw + 2);
+                put(b, bx, top_y, bw, badge, t.s(*col).bg(t.panel));
             }
         }
-    }
+        // Bottom border: `╰─────────────────────╯`
+        if bot_y < r.bottom() {
+            put(b, box_x, bot_y, 1, "╰", t.s(border_col).bg(t.panel));
+            for cx in (box_x + 1)..box_right.saturating_sub(1) {
+                put(b, cx, bot_y, 1, "─", t.s(border_col).bg(t.panel));
+            }
+            put(b, box_right.saturating_sub(1), bot_y, 1, "╯", t.s(border_col).bg(t.panel));
+        }
+        // Side rails + recessed interior fill
+        let body_r = Rect { x: box_x + 1, y: top_y + 1, width: box_w.saturating_sub(2), height: input_h };
+        fill(b, body_r, surface_bg);
+        for row in 0..input_h {
+            let ry = top_y + 1 + row;
+            put(b, box_x, ry, 1, "│", t.s(border_col).bg(t.panel));
+            put(b, box_right.saturating_sub(1), ry, 1, "│", t.s(border_col).bg(t.panel));
+        }
+        put(b, box_x + 2, top_y + 1, 1, "›", t.bold(if active_composer { t.accent2 } else { t.dim }).bg(surface_bg));
+        top_y + 1
+    } else {
+        let body_r = Rect { x: box_x, y: composer_top, width: box_w, height: input_h };
+        fill(b, body_r, surface_bg);
+        for row in 0..input_h {
+            put(b, box_x, composer_top + row, 1, if active_composer { "▌" } else { "▎" }, t.s(border_col).bg(surface_bg));
+        }
+        put(b, box_x + 1, composer_top, 1, "›", t.bold(if active_composer { t.accent2 } else { t.dim }).bg(surface_bg));
+        composer_top
+    };
 
-    let input_area = Rect { x: r.x, y: prompt_sep_y + 1, width: r.width, height: r.bottom().saturating_sub(prompt_sep_y + 1) };
-    if input_area.height == 0 {
-        return None;
-    }
-    fill(b, input_area, t.panel);
-    let bar_col = if focused && typing { t.accent2 } else { t.border };
-    for row in 0..input_area.height {
-        put(b, input_area.x, input_area.y + row, 1, if focused && typing { "▌" } else { "▎" }, t.s(bar_col).bg(t.panel));
-    }
-    put(b, input_area.x + 1, input_area.y, 1, "›", t.bold(if focused && typing { t.accent2 } else { t.dim }).bg(t.panel));
+    let field_rect = Rect { x: inner_x, y: input_y, width: input_w, height: input_h };
+    let hit_w = box_w.saturating_sub(send_w + 3);
+    app.pointer.hits.push((Rect { x: box_x, y: input_y, width: hit_w, height: input_h }, Hit::AiChatInput));
 
-    let field_rect = Rect { x: input_x, y: input_area.y, width: input_w, height: input_area.height };
-    app.pointer.hits.push((Rect { x: input_area.x, y: input_area.y, width: input_area.width.saturating_sub(send_w + 2), height: input_area.height }, Hit::AiChatInput));
-
-    // Right-aligned Send pill
-    let sx = input_area.right().saturating_sub(send_w + 1);
+    // Right-aligned Send pill cleanly seated inside the composer frame (never touching status bar).
+    let sx = box_right.saturating_sub(send_w + if framed { 2 } else { 1 });
     let has_text = app.q().is_some_and(|q| !q.ai_thread.input.text.trim().is_empty());
     let busy = app.ai.work.as_ref().is_some_and(|w| w.tab == tab_id && w.sql);
     let send_st = if busy {
@@ -275,8 +316,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         t.s(t.dim).bg(t.raised)
     };
     if sx > field_rect.right() {
-        put(b, sx, input_area.y, send_w, send_lbl, send_st);
-        app.pointer.hits.push((Rect { x: sx, y: input_area.y, width: send_w, height: 1 }, Hit::AiChatSend));
+        put(b, sx, input_y, send_w, send_lbl, send_st);
+        app.pointer.hits.push((Rect { x: sx, y: input_y, width: send_w, height: 1 }, Hit::AiChatSend));
     }
 
     let placeholder = if has_turns {
@@ -289,10 +330,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
 
     let mut chip_hits = vec![];
     let caret = app.q().map(|q| {
-        multiline_field(b, field_rect, &t, &q.ai_thread.input, placeholder, focused && typing, &mut chip_hits)
+        multiline_field_on(b, field_rect, &t, surface_bg, &q.ai_thread.input, placeholder, &mut chip_hits)
     });
     app.pointer.hits.extend(chip_hits);
-    caret.filter(|_| focused && typing)
+    caret.filter(|_| active_composer)
 }
 
 fn draw_empty_welcome(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Color, has_sql: bool) {
@@ -491,7 +532,15 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         if turn.show_sql
             && let Some(sql) = &turn.sql
         {
-            let max_code = if zoomed { 40 } else if r.height >= 24 { 16 } else { 8 };
+            let max_code = if zoomed {
+                40
+            } else if r.height >= 24 {
+                16
+            } else if turn.show_thought && turn.thought.is_some() {
+                5
+            } else {
+                8
+            };
             let more_hint = if zoomed { "scroll with j/k" } else { "Alt+Z for fullscreen" };
             if let Some(prev) = &turn.prev_sql {
                 let raw_diff = compute_sql_diff(prev, sql);
