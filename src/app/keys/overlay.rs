@@ -78,6 +78,14 @@ impl App {
             st.refilter();
             return self.overlay = Some(o);
         }
+        if k.code == K::Char('c') && ctrl
+            && let Some(sel) = o.active_input_mut().and_then(|inp| inp.selected_text())
+        {
+            util::copy(&sel);
+            self.toast(Tone::Info, "Copied selection");
+            self.overlay = Some(o);
+            return;
+        }
         if k.code == K::Esc || (k.code == K::Char('c') && ctrl) {
             if let Overlay::Picker(p) = &o
                 && p.kind == PickKind::Themes
@@ -208,28 +216,29 @@ impl App {
                 }
             }
             Overlay::Prompt { kind, input, .. } => {
+                let shift = k.modifiers.contains(M::SHIFT);
                 if *kind == PromptKind::Ask {
-                    let newline = (k.code == K::Enter && (k.modifiers.contains(M::SHIFT) || k.modifiers.contains(M::ALT)))
+                    let newline = (k.code == K::Enter && (shift || k.modifiers.contains(M::ALT)))
                         || (ctrl && k.code == K::Char('j'));
                     if newline {
                         input.insert_newline();
                         return self.overlay = Some(o);
                     }
                     if k.code == K::Up {
-                        input.move_vert(-1, 78);
+                        input.move_vert(-1, 78, shift);
                         return self.overlay = Some(o);
                     }
                     if k.code == K::Down {
-                        input.move_vert(1, 78);
+                        input.move_vert(1, 78, shift);
                         return self.overlay = Some(o);
                     }
                 }
                 if k.code == K::Enter {
                     let text = if *kind == PromptKind::Ask { input.expanded() } else { input.text.clone() };
                     let kind = *kind;
-                    return self.submit(kind, &text, k.modifiers.contains(M::SHIFT));
+                    return self.submit(kind, &text, shift);
                 }
-                let changed = input.key(k);
+                let changed = if *kind == PromptKind::Ask { input.key_multiline(k) } else { input.key(k) };
                 let text = input.text.clone();
                 if changed {
                     match kind {

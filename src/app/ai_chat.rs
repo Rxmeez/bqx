@@ -755,6 +755,12 @@ impl App {
             }
             match k.code {
                 K::Esc => {
+                    if let Some(q) = self.q()
+                        && q.ai_thread.input.selection().is_some()
+                    {
+                        q.ai_thread.input.clear_selection();
+                        return;
+                    }
                     if busy {
                         self.stop_ai();
                         if let Some(q) = self.q() {
@@ -801,17 +807,32 @@ impl App {
                 }
                 K::Up => {
                     if let Some(q) = self.q() {
-                        if q.ai_thread.input.text.is_empty() && !q.ai_thread.turns.is_empty() {
+                        if !shift && q.ai_thread.input.text.is_empty() && !q.ai_thread.turns.is_empty() {
                             q.ai_thread.typing = false;
                             q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
                         } else {
-                            q.ai_thread.input.move_vert(-1, 84);
+                            q.ai_thread.input.move_vert(-1, 84, shift);
                         }
                     }
                 }
                 K::Down => {
                     if let Some(q) = self.q() {
-                        q.ai_thread.input.move_vert(1, 84);
+                        q.ai_thread.input.move_vert(1, 84, shift);
+                    }
+                }
+                K::Char('c') if ctrl => {
+                    if let Some(sel) = self.q().and_then(|q| q.ai_thread.input.selected_text()) {
+                        util::copy(&sel);
+                        self.toast(Tone::Info, "Copied selection");
+                    }
+                }
+                K::Char('x') if ctrl => {
+                    if let Some(q) = self.q()
+                        && let Some(sel) = q.ai_thread.input.selected_text()
+                    {
+                        util::copy(&sel);
+                        q.ai_thread.input.delete_selection();
+                        self.toast(Tone::Info, "Cut selection");
                     }
                 }
                 K::PageUp => {
@@ -826,7 +847,7 @@ impl App {
                 }
                 _ => {
                     if let Some(q) = self.q() {
-                        q.ai_thread.input.key(k);
+                        q.ai_thread.input.key_multiline(k);
                     }
                 }
             }

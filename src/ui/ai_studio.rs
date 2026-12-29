@@ -189,10 +189,9 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                     let active = st.edit_field == fi;
                     put(b, x, row_y, lw, lbl, if active { t.bold(t.accent) } else { t.s(t.dim) });
                     let fr = Rect { x: x + lw + 1, y: row_y, width: fw, height: 1 };
-                    fill(b, fr, if active { t.panel } else { t.raised });
-                    put(b, fr.x, fr.y, fr.width, &util::fit(&inp.text, fr.width as usize), t.s(t.text));
+                    let c = single_field(b, fr, t, inp, active, &mut app.pointer.hits);
                     if active {
-                        caret = Some((fr.x + (width(&inp.text[..inp.cur]) as u16).min(fr.width.saturating_sub(1)), fr.y));
+                        caret = Some(c);
                     }
                 }
             } else if st.phase == AiDashPhase::Revising {
@@ -527,9 +526,7 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
         y += 1;
         if st.editing_model {
             let fr = Rect { x: rx0, y, width: rw, height: 1 };
-            fill(b, fr, t.raised);
-            put(b, fr.x, fr.y, fr.width, &util::fit(&st.custom_model.text, fr.width as usize), t.s(t.text));
-            caret = Some((fr.x + (width(&st.custom_model.text[..st.custom_model.cur]) as u16).min(fr.width.saturating_sub(1)), fr.y));
+            caret = Some(single_field(b, fr, t, &st.custom_model, true, &mut app.pointer.hits));
             y += 3;
         } else {
             let models = st.models_for(&app.ai.detected, &app.ai.models, active_prov);

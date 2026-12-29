@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.24.0 — Consistent Text Selection, Hover Polish & Reliable `[[ query1 ]]` SQL Paste Chips
+- **No Full-Box Hover Highlight**: Excluded `Hit::AiChatInput` and `Hit::TextInput` from the generic hover background paint so hovering over the AI composer or any input box never lights up the entire box as selected.
+- **Consistent Partial Text Selection Everywhere**: Unified all single-line and multi-line `Input` boxes across the entire app (AI multi-turn chat, AI Dashboard prompt/revise, Ask overlay, Command Palette, History, Find/Filter, Export, Save Table, Params, Settings, Widget Studio, Dashboard Filters, AI Connection Studio) on two shared renderers (`single_field` / `multiline_field_on`) with click-to-place caret, mouse drag & double-click word/pill selection, `Shift+Arrows/Home/End`, `Ctrl/Cmd+A`, `Ctrl/Cmd+C` (copies selection without dismissing overlays), `Ctrl/Cmd+X`, `Ctrl/Cmd+V`, and selection-aware typing/Backspace/Delete.
+- **Reliable `[[ query1 ]]` SQL Paste Chips**: Switched `✦ Ask AI` (selection pill) from `paste()` to `paste_multiline()`, added `Ctrl/Cmd+V` multiline paste support, upgraded `looks_like_sql()` to token-based detection (handling leading SQL comments and avoiding English false positives), and lowered the SQL collapse threshold so 2+ line or 40+ char SQL queries consistently collapse into hoverable `[[ query1 ]]` chips.
+
 ## v0.23.0 — Faster CI & Local Release Builds (`lto = "thin"` + `[profile.dist]` + `mold`)
 - **Split `[profile.release]` vs `[profile.dist]`**: Switched `[profile.release]` to parallel `lto = "thin"` (default `codegen-units` & shared `panic = "unwind"` so `cargo test --release` and `cargo build --release` reuse 100% of compiled dependencies), cutting local release rebuilds **3.8×** (`1m 43s` → `27s`) while keeping `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) exclusively for GitHub Releases & Homebrew tarballs in `.github/workflows/release.yml`.
 - **Faster GitHub Actions CI**: Added PR-only `concurrency` (`cancel-in-progress` on pull requests, never on `main`), enabled `mold` fast linker on `ubuntu-latest`, and kept 100% release binary build + `perf_regression` coverage on every PR.

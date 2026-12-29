@@ -640,6 +640,8 @@ pub enum Hit {
     BottomTab(BottomView),
     /// Focuses the prompt input box inside the bottom AI pane.
     AiChatInput,
+    /// Interactive text input surface (click to place caret, drag/double-click to select).
+    TextInput(TextInputGeo),
     /// Clears / starts a new AI conversation thread for the active tab.
     AiThreadClear,
     /// Toggles auto-apply vs preview-first in the bottom AI pane.
@@ -717,6 +719,18 @@ pub enum Hit {
     PasteChip(usize),
     /// Floating selection quick-action: opens bottom AI pane with selected SQL pre-attached.
     AskSelection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInputTarget {
+    AiChat,
+    Overlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextInputGeo {
+    Multiline { target: TextInputTarget, wrap_w: usize, skip_rows: usize },
+    Single { skip_cols: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

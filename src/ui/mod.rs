@@ -178,8 +178,53 @@ pub fn draw_thinking_box(
     cy
 }
 
+/// Single-line horizontally scrollable text field with partial selection highlight
+/// and mouse click/drag hit registration.
+pub fn single_field(
+    b: &mut Buffer,
+    r: Rect,
+    t: &Theme,
+    i: &crate::app::overlay::Input,
+    on: bool,
+    hits: &mut Vec<(Rect, Hit)>,
+) -> (u16, u16) {
+    use unicode_width::UnicodeWidthChar;
+    let bg = if on { t.panel } else { t.raised };
+    fill(b, r, bg);
+    if r.width == 0 || r.height == 0 {
+        return (r.x, r.y);
+    }
+    let before = width(&i.text[..i.cur.min(i.text.len())]);
+    let skip = (before + 1).saturating_sub(r.width as usize);
+    let sel = i.selection();
+    let mut col = 0usize;
+    let mut x = r.x;
+    let right = r.right();
+    for (off, ch) in i.text.char_indices() {
+        let cw = ch.width().unwrap_or(0);
+        if col + cw <= skip {
+            col += cw;
+            continue;
+        }
+        if x >= right {
+            break;
+        }
+        let selected = sel.as_ref().is_some_and(|s| off >= s.start && off < s.end);
+        let st = t.s(t.text).bg(if selected { t.sel } else { bg });
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        x = put(b, x, r.y, right.saturating_sub(x), s, st);
+        col += cw;
+    }
+    if on {
+        hits.push((r, Hit::TextInput(crate::app::state::TextInputGeo::Single { skip_cols: skip })));
+    }
+    (r.x + (before - skip.min(before)).min(r.width.saturating_sub(1) as usize) as u16, r.y)
+}
+
 /// Word-wrapped, vertically scrollable multi-line text field for AI prompt boxes.
-/// Renders collapsed `[[ query1 ]]` / `[[ paste1 ]]` attachments as styled hoverable pills.
+/// Renders collapsed `[[ query1 ]]` / `[[ paste1 ]]` attachments as styled hoverable pills
+/// and highlights only the active text selection range (never the whole box on hover).
 pub fn multiline_field(
     b: &mut Buffer,
     r: Rect,
@@ -190,11 +235,12 @@ pub fn multiline_field(
     hits: &mut Vec<(Rect, Hit)>,
 ) -> (u16, u16) {
     let bg = if active { t.panel } else { t.raised };
-    multiline_field_on(b, r, t, bg, input, placeholder, hits)
+    multiline_field_on(b, r, t, bg, input, placeholder, crate::app::state::TextInputTarget::Overlay, hits)
 }
 
 /// Like [`multiline_field`], painting onto an explicit background surface `bg`
 /// (e.g. a recessed `t.bg` rounded composer card).
+#[allow(clippy::too_many_arguments)]
 pub fn multiline_field_on(
     b: &mut Buffer,
     r: Rect,
@@ -202,6 +248,7 @@ pub fn multiline_field_on(
     bg: Color,
     input: &crate::app::overlay::Input,
     placeholder: &str,
+    target: crate::app::state::TextInputTarget,
     hits: &mut Vec<(Rect, Hit)>,
 ) -> (u16, u16) {
     fill(b, r, bg);
@@ -209,21 +256,54 @@ pub fn multiline_field_on(
         return (r.x, r.y);
     }
     let inner_w = r.width.saturating_sub(2) as usize;
+    let text_rect = Rect { x: r.x + 1, y: r.y, width: inner_w as u16, height: r.height };
     if input.text.is_empty() {
         for (i, line) in wrap(placeholder, inner_w).into_iter().take(r.height as usize).enumerate() {
             put(b, r.x + 1, r.y + i as u16, inner_w as u16, &line, t.s(t.faint).bg(bg));
         }
+        hits.push((
+            text_rect,
+            Hit::TextInput(crate::app::state::TextInputGeo::Multiline { target, wrap_w: inner_w, skip_rows: 0 }),
+        ));
         return (r.x + 1, r.y);
     }
     let (lines, (crow, ccol)) = input.wrap_lines(inner_w);
     let vis = r.height as usize;
     let skip = (crow + 1).saturating_sub(vis);
+    hits.push((
+        text_rect,
+        Hit::TextInput(crate::app::state::TextInputGeo::Multiline { target, wrap_w: inner_w, skip_rows: skip }),
+    ));
     let right = r.x + 1 + inner_w as u16;
+    let sel = input.selection();
+
+    let draw_plain = |b: &mut Buffer, mut cur_x: u16, y: u16, base_byte: usize, chunk: &str| -> u16 {
+        let Some(sr) = &sel else {
+            return put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text).bg(bg));
+        };
+        let end_byte = base_byte + chunk.len();
+        if sr.end <= base_byte || sr.start >= end_byte {
+            return put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text).bg(bg));
+        }
+        let s0 = sr.start.max(base_byte) - base_byte;
+        let s1 = sr.end.min(end_byte) - base_byte;
+        if s0 > 0 {
+            cur_x = put(b, cur_x, y, right.saturating_sub(cur_x), &chunk[..s0], t.s(t.text).bg(bg));
+        }
+        if s1 > s0 {
+            cur_x = put(b, cur_x, y, right.saturating_sub(cur_x), &chunk[s0..s1], t.s(t.text).bg(t.sel));
+        }
+        if s1 < chunk.len() {
+            cur_x = put(b, cur_x, y, right.saturating_sub(cur_x), &chunk[s1..], t.s(t.text).bg(bg));
+        }
+        cur_x
+    };
+
     for (row, &(a, z)) in lines.iter().skip(skip).take(vis).enumerate() {
         let y = r.y + row as u16;
         let seg = &input.text[a..z];
         if input.pastes.is_empty() {
-            put(b, r.x + 1, y, inner_w as u16, seg, t.s(t.text).bg(bg));
+            draw_plain(b, r.x + 1, y, a, seg);
         } else {
             let mut cur_x = r.x + 1;
             let mut off = 0usize;
@@ -239,7 +319,11 @@ pub fn multiline_field_on(
                     Some((0, idx, p)) => {
                         let pw = width(&p.token) as u16;
                         let draw_w = pw.min(right.saturating_sub(cur_x));
-                        let pill_st = if p.is_sql { t.bold(t.accent2).bg(t.raised) } else { t.bold(t.accent).bg(t.raised) };
+                        let tok_a = a + off;
+                        let tok_b = tok_a + p.token.len();
+                        let pill_sel = sel.as_ref().is_some_and(|sr| sr.start < tok_b && sr.end > tok_a);
+                        let pill_bg = if pill_sel { t.sel } else { t.raised };
+                        let pill_st = if p.is_sql { t.bold(t.accent2).bg(pill_bg) } else { t.bold(t.accent).bg(pill_bg) };
                         put(b, cur_x, y, draw_w, &p.token, pill_st);
                         hits.push((Rect { x: cur_x, y, width: draw_w, height: 1 }, Hit::PasteChip(idx)));
                         cur_x += draw_w;
@@ -247,12 +331,12 @@ pub fn multiline_field_on(
                     }
                     Some((pos, _, _)) => {
                         let chunk = &seg[off..off + pos];
-                        cur_x = put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text).bg(bg));
+                        cur_x = draw_plain(b, cur_x, y, a + off, chunk);
                         off += pos;
                     }
                     None => {
                         let chunk = &seg[off..];
-                        put(b, cur_x, y, right.saturating_sub(cur_x), chunk, t.s(t.text).bg(bg));
+                        draw_plain(b, cur_x, y, a + off, chunk);
                         break;
                     }
                 }
@@ -517,7 +601,16 @@ fn hover(b: &mut Buffer, app: &App) {
     }
     let t = &app.theme;
     match h {
-        Hit::EditorPane | Hit::ResultsPane | Hit::ExplorerPane | Hit::Card | Hit::GridCell(..) | Hit::Bar(_) | Hit::DashWidget(_) | Hit::Point(_) => {}
+        Hit::EditorPane
+        | Hit::ResultsPane
+        | Hit::ExplorerPane
+        | Hit::Card
+        | Hit::GridCell(..)
+        | Hit::Bar(_)
+        | Hit::DashWidget(_)
+        | Hit::Point(_)
+        | Hit::AiChatInput
+        | Hit::TextInput(..) => {}
         Hit::Splitter | Hit::ExplorerEdge | Hit::HeadEdge(_) => {
             for y in r.top()..r.bottom() {
                 for x in r.left()..r.right() {

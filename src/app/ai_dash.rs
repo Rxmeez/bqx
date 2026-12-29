@@ -521,6 +521,7 @@ impl App {
     pub(super) fn ai_dash_key(&mut self, k: KeyEvent) {
         let Some(Overlay::AiDash(mut st)) = self.overlay.take() else { return };
         let ctrl = k.modifiers.contains(M::CONTROL);
+        let shift = k.modifiers.contains(M::SHIFT);
         // Ctrl+P switches AI provider right from the dialog!
         if ctrl && k.code == K::Char('p') {
             st.cancel_work();
@@ -529,7 +530,7 @@ impl App {
         }
         match st.phase {
             AiDashPhase::Prompt => {
-                let newline = (k.code == K::Enter && (k.modifiers.contains(M::SHIFT) || k.modifiers.contains(M::ALT)))
+                let newline = (k.code == K::Enter && (shift || k.modifiers.contains(M::ALT)))
                     || (ctrl && k.code == K::Char('j'));
                 if newline {
                     st.error = None;
@@ -539,8 +540,8 @@ impl App {
                 }
                 match k.code {
                     K::Esc => return,
-                    K::Up => st.prompt.move_vert(-1, 96),
-                    K::Down => st.prompt.move_vert(1, 96),
+                    K::Up => st.prompt.move_vert(-1, 96, shift),
+                    K::Down => st.prompt.move_vert(1, 96, shift),
                     K::Enter => {
                         let req = st.prompt.expanded().trim().to_string();
                         if req.is_empty() {
@@ -560,7 +561,7 @@ impl App {
                     }
                     _ => {
                         st.error = None;
-                        st.prompt.key(k);
+                        st.prompt.key_multiline(k);
                     }
                 }
             }
@@ -585,7 +586,7 @@ impl App {
                 }
             }
             AiDashPhase::Revising => {
-                let newline = (k.code == K::Enter && (k.modifiers.contains(M::SHIFT) || k.modifiers.contains(M::ALT)))
+                let newline = (k.code == K::Enter && (shift || k.modifiers.contains(M::ALT)))
                     || (ctrl && k.code == K::Char('j'));
                 if newline {
                     st.revise.insert_newline();
@@ -597,8 +598,8 @@ impl App {
                         st.phase = AiDashPhase::Blueprint;
                         st.revise = Input::default();
                     }
-                    K::Up => st.revise.move_vert(-1, 96),
-                    K::Down => st.revise.move_vert(1, 96),
+                    K::Up => st.revise.move_vert(-1, 96, shift),
+                    K::Down => st.revise.move_vert(1, 96, shift),
                     K::Enter => {
                         let tweak = st.revise.expanded().trim().to_string();
                         st.revise = Input::default();
@@ -610,7 +611,7 @@ impl App {
                             return;
                         }
                     }
-                    _ => _ = st.revise.key(k),
+                    _ => _ = st.revise.key_multiline(k),
                 }
             }
             AiDashPhase::EditingWidget => match k.code {

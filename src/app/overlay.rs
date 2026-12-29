@@ -14,62 +14,336 @@ pub struct PasteAttachment {
     pub lines: usize,
 }
 
-/// Text field (single-line by default, with word-wrapped multi-line & collapsed
-/// paste-attachment support for AI prompts).
+/// Text field (single-line by default, with word-wrapped multi-line, text
+/// selection, clipboard shortcuts, and collapsed paste-attachment support).
 #[derive(Clone, Debug, Default)]
 pub struct Input {
     pub text: String,
     pub cur: usize,
+    /// Selection anchor byte offset (`Some(pos)` when a range between `pos` and `cur` is selected).
+    pub anchor: Option<usize>,
     pub pastes: Vec<PasteAttachment>,
 }
 
-/// Heuristic: true when pasted text looks like a SQL query or statement.
+/// Strips leading `-- ...` line comments and `/* ... */` block comments so SQL
+/// detection works even when a pasted query begins with comments.
+fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => s = &rest[end + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Heuristic: true when pasted text looks like a real SQL query or statement
+/// (avoiding false positives on plain English sentences like "create a chart…").
 pub fn looks_like_sql(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if crate::sql::runnable(trimmed) {
+    let body = strip_leading_sql_comments(trimmed);
+    if body.is_empty() {
+        return false;
+    }
+    let toks: Vec<crate::sql::Token> = crate::sql::lex(body)
+        .into_iter()
+        .filter(|t| t.kind != crate::sql::Kind::Comment)
+        .collect();
+    if toks.len() < 3 {
+        return false;
+    }
+    let word = |i: usize| toks.get(i).map(|t| t.text(body)).unwrap_or("");
+    let is = |i: usize, kw: &str| word(i).eq_ignore_ascii_case(kw);
+    let has_kw = |kw: &str| {
+        toks.iter().any(|t| {
+            matches!(t.kind, crate::sql::Kind::Keyword | crate::sql::Kind::Ident | crate::sql::Kind::Function)
+                && t.text(body).eq_ignore_ascii_case(kw)
+        })
+    };
+    let has_punct = |p: &str| {
+        toks.iter().any(|t| matches!(t.kind, crate::sql::Kind::Punct | crate::sql::Kind::Op) && t.text(body) == p)
+    };
+
+    let first = (0..toks.len()).find(|&i| !is(i, "(")).unwrap_or(0);
+    if is(first, "select") {
+        return has_kw("from")
+            || has_kw("as")
+            || has_kw("where")
+            || has_kw("unnest")
+            || has_punct("*")
+            || has_punct(",")
+            || has_punct(".")
+            || has_punct("(")
+            || has_punct(";");
+    }
+    if is(first, "with") {
+        // CTE syntax: `WITH name AS (`
+        return toks
+            .windows(2)
+            .any(|w| w[0].text(body).eq_ignore_ascii_case("as") && w[1].text(body) == "(");
+    }
+    if is(first, "create") {
+        return ["or", "temp", "temporary", "table", "view", "materialized", "function", "procedure", "model", "schema", "dataset", "external", "snapshot"]
+            .iter()
+            .any(|kw| is(first + 1, kw));
+    }
+    if is(first, "insert") {
+        return is(first + 1, "into") || is(first + 1, "overwrite") || has_kw("values") || has_kw("select");
+    }
+    if is(first, "update") {
+        return has_kw("set");
+    }
+    if is(first, "delete") || is(first, "truncate") {
+        return has_kw("from") || has_kw("table");
+    }
+    if is(first, "merge") {
+        return has_kw("into") && has_kw("using");
+    }
+    if is(first, "alter") || is(first, "drop") {
+        return ["table", "view", "materialized", "schema", "dataset", "model", "function", "procedure", "external", "column"]
+            .iter()
+            .any(|kw| is(first + 1, kw));
+    }
+    if is(first, "export") {
+        return is(first + 1, "data");
+    }
+    if is(first, "declare") || is(first, "begin") || is(first, "call") {
+        return has_punct(";") || has_punct("(") || body.contains('\n');
+    }
+    if is(first, "from") && body.contains("|>") {
         return true;
     }
-    let up = trimmed.to_ascii_uppercase();
-    let has_select = up.contains("SELECT ") || up.contains("SELECT\n") || up.contains("SELECT\t");
-    let has_from = up.contains(" FROM ") || up.contains("\nFROM ") || up.contains("\nFROM\n");
-    has_select && has_from
+    if has_kw("select") && has_kw("from") {
+        return true;
+    }
+    // Multi-line SQL fragment (e.g. copied FROM/JOIN/WHERE/GROUP BY block).
+    body.contains('\n')
+        && (is(first, "from") || has_kw("from"))
+        && (has_kw("where") || has_kw("join") || has_kw("group"))
 }
 
 impl Input {
     pub fn new(s: impl Into<String>) -> Self {
         let text = s.into();
-        Self { cur: text.len(), text, pastes: vec![] }
+        Self { cur: text.len(), text, anchor: None, pastes: vec![] }
+    }
+
+    /// Selected byte range `start..end` when a non-empty selection is active.
+    pub fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let a = self.anchor?.min(self.text.len());
+        let b = self.cur.min(self.text.len());
+        (a != b).then(|| a.min(b)..a.max(b))
+    }
+
+    /// Returns the selected substring, expanding any complete `[[ queryN ]]` /
+    /// `[[ pasteN ]]` tokens inside it so copying a chip copies its real content.
+    pub fn selected_text(&self) -> Option<String> {
+        let r = self.selection()?;
+        let mut out = self.text[r].to_string();
+        for p in &self.pastes {
+            if out.contains(&p.token) {
+                let repl = if p.is_sql { crate::sql::format::format(&p.content) } else { p.content.clone() };
+                out = out.replace(&p.token, &repl);
+            }
+        }
+        Some(out)
+    }
+
+    pub fn select_all(&mut self) {
+        if !self.text.is_empty() {
+            self.anchor = Some(0);
+            self.cur = self.text.len();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Deletes the active selection (if any) and leaves `cur` at its start.
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(r) = self.selection() else { return false };
+        self.text.drain(r.clone());
+        self.cur = r.start;
+        self.anchor = None;
+        true
+    }
+
+    /// Moves the caret to `pos`, extending or clearing the selection.
+    pub fn go(&mut self, pos: usize, select: bool) {
+        let pos = pos.min(self.text.len());
+        let pos = self.text.floor_char_boundary(pos);
+        if select {
+            self.anchor.get_or_insert(self.cur);
+        } else {
+            self.anchor = None;
+        }
+        self.cur = pos;
+        if self.anchor == Some(self.cur) {
+            self.anchor = None;
+        }
+    }
+
+    /// Byte range of the word or `[[ queryN ]]` pill at `pos` (for double-click selection).
+    pub fn word_at(&self, pos: usize) -> std::ops::Range<usize> {
+        if self.text.is_empty() {
+            return 0..0;
+        }
+        let pos = self.text.floor_char_boundary(pos.min(self.text.len()));
+        // If clicking inside a collapsed paste pill, select the entire pill token.
+        for p in &self.pastes {
+            let mut search = 0;
+            while let Some(rel) = self.text[search..].find(&p.token) {
+                let a = search + rel;
+                let b = a + p.token.len();
+                if pos >= a && pos <= b {
+                    return a..b;
+                }
+                search = b;
+            }
+        }
+        let probe = if pos == self.text.len() {
+            self.text[..pos].char_indices().next_back().map_or(0, |x| x.0)
+        } else {
+            pos
+        };
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let ch = self.text[probe..].chars().next().unwrap_or(' ');
+        let cls = if is_word(ch) { 0u8 } else if ch.is_whitespace() { 1 } else { 2 };
+        let same = |c: char| {
+            let k = if is_word(c) { 0u8 } else if c.is_whitespace() { 1 } else { 2 };
+            k == cls
+        };
+        let start = self.text[..probe]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| same(c))
+            .last()
+            .map_or(probe, |x| x.0);
+        let end = self.text[probe..]
+            .char_indices()
+            .take_while(|&(_, c)| same(c))
+            .last()
+            .map_or(probe, |(i, c)| probe + i + c.len_utf8());
+        start..end
     }
 
     /// Returns whether the text changed. Unknown keys are ignored.
+    /// Single-line mode: `Ctrl+V` pastes as single line.
     pub fn key(&mut self, k: KeyEvent) -> bool {
+        self.key_inner(k, false)
+    }
+
+    /// Returns whether the text changed. Multi-line mode: `Ctrl+V` uses
+    /// `paste_multiline` so SQL pastes collapse into `[[ query1 ]]` chips.
+    pub fn key_multiline(&mut self, k: KeyEvent) -> bool {
+        self.key_inner(k, true)
+    }
+
+    fn key_inner(&mut self, k: KeyEvent, multiline: bool) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        let word = ctrl || k.modifiers.contains(KeyModifiers::ALT);
+        let cmd = ctrl || k.modifiers.contains(KeyModifiers::SUPER);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let word = ctrl || alt || k.modifiers.contains(KeyModifiers::SUPER);
         let prev = |s: &str, c: usize| s[..c].char_indices().next_back().map_or(0, |x| x.0);
+        let next = |s: &str, c: usize| c + s[c..].chars().next().map_or(0, char::len_utf8);
         let word_start = |s: &str, c: usize| {
             let t = s[..c].trim_end();
-            t.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(0, |i| i + t[i..].chars().next().unwrap().len_utf8()).min(t.len().saturating_sub(1))
+            t.rfind(|c: char| !c.is_alphanumeric() && c != '_')
+                .map_or(0, |i| i + t[i..].chars().next().unwrap().len_utf8())
+                .min(t.len().saturating_sub(1))
+        };
+        let word_end = |s: &str, c: usize| {
+            let rest = &s[c..];
+            let mut off = 0usize;
+            for ch in rest.chars() {
+                if !ch.is_alphanumeric() && ch != '_' {
+                    off += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            for ch in rest[off..].chars() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    off += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            c + off
         };
         match k.code {
+            KeyCode::Char('a') if cmd => {
+                self.select_all();
+                return false;
+            }
+            KeyCode::Char('c') if cmd => {
+                if let Some(sel) = self.selected_text() {
+                    crate::util::copy(&sel);
+                }
+                return false;
+            }
+            KeyCode::Char('x') if cmd => {
+                if let Some(sel) = self.selected_text() {
+                    crate::util::copy(&sel);
+                    self.delete_selection();
+                    return true;
+                }
+                return false;
+            }
+            KeyCode::Char('v') if cmd => {
+                if let Some(clip) = crate::util::paste() {
+                    if multiline {
+                        self.paste_multiline(&clip);
+                    } else {
+                        self.paste(&clip);
+                    }
+                    return true;
+                }
+                return false;
+            }
             KeyCode::Char('u') if ctrl => {
-                self.text.drain(..self.cur);
-                self.cur = 0;
+                if !self.delete_selection() {
+                    self.text.drain(..self.cur);
+                    self.cur = 0;
+                }
             }
             KeyCode::Char('w') if ctrl => {
-                let a = word_start(&self.text, self.cur);
-                self.text.drain(a..self.cur);
-                self.cur = a;
+                if !self.delete_selection() {
+                    let a = word_start(&self.text, self.cur);
+                    self.text.drain(a..self.cur);
+                    self.cur = a;
+                }
             }
-            KeyCode::Char('a') if ctrl => return self.jump(0),
-            KeyCode::Char('e') if ctrl => return self.jump(self.text.len()),
+            KeyCode::Char('e') if ctrl => {
+                self.go(self.text.len(), shift);
+                return false;
+            }
             KeyCode::Char(c) if !word => {
+                self.delete_selection();
                 self.text.insert(self.cur, c);
                 self.cur += c.len_utf8();
             }
-            KeyCode::Backspace if self.cur > 0 => {
+            KeyCode::Backspace => {
+                if self.delete_selection() {
+                    return true;
+                }
+                if self.cur == 0 {
+                    return false;
+                }
                 // Atomically remove a collapsed `[[ query1 ]]` / `[[ paste1 ]]` pill on Backspace.
                 if let Some(tok_len) = self
                     .pastes
@@ -86,7 +360,13 @@ impl Input {
                     self.cur = a;
                 }
             }
-            KeyCode::Delete if self.cur < self.text.len() => {
+            KeyCode::Delete => {
+                if self.delete_selection() {
+                    return true;
+                }
+                if self.cur >= self.text.len() {
+                    return false;
+                }
                 if let Some(tok_len) = self
                     .pastes
                     .iter()
@@ -98,33 +378,52 @@ impl Input {
                     self.text.remove(self.cur);
                 }
             }
-            KeyCode::Left => return self.jump(prev(&self.text, self.cur)),
-            KeyCode::Right => return self.jump(self.cur + self.text[self.cur..].chars().next().map_or(0, char::len_utf8)),
-            KeyCode::Home => return self.jump(0),
-            KeyCode::End => return self.jump(self.text.len()),
+            KeyCode::Left => {
+                if !shift && let Some(r) = self.selection() {
+                    self.go(r.start, false);
+                } else {
+                    let target = if word { word_start(&self.text, self.cur) } else { prev(&self.text, self.cur) };
+                    self.go(target, shift);
+                }
+                return false;
+            }
+            KeyCode::Right => {
+                if !shift && let Some(r) = self.selection() {
+                    self.go(r.end, false);
+                } else {
+                    let target = if word { word_end(&self.text, self.cur) } else { next(&self.text, self.cur) };
+                    self.go(target, shift);
+                }
+                return false;
+            }
+            KeyCode::Home => {
+                self.go(0, shift);
+                return false;
+            }
+            KeyCode::End => {
+                self.go(self.text.len(), shift);
+                return false;
+            }
             _ => return false,
         }
         true
     }
 
-    fn jump(&mut self, p: usize) -> bool {
-        self.cur = p;
-        false
-    }
-
     pub fn paste(&mut self, s: &str) {
+        self.delete_selection();
         let s = s.replace(['\n', '\r'], " ");
         self.text.insert_str(self.cur, &s);
         self.cur += s.len();
     }
 
     pub fn paste_multiline(&mut self, s: &str) {
+        self.delete_selection();
         let clean = s.replace("\r\n", "\n").replace('\r', "\n");
         let trimmed = clean.trim();
         let line_count = clean.lines().count().max(1);
         let char_count = clean.chars().count();
         let is_sql = looks_like_sql(trimmed);
-        let should_collapse = (is_sql && (line_count >= 3 || char_count >= 120))
+        let should_collapse = (is_sql && (line_count >= 2 || char_count >= 40))
             || line_count >= 6
             || char_count >= 360;
         if should_collapse && !trimmed.is_empty() {
@@ -183,6 +482,7 @@ impl Input {
     }
 
     pub fn insert_newline(&mut self) {
+        self.delete_selection();
         self.text.insert(self.cur, '\n');
         self.cur += 1;
     }
@@ -267,7 +567,7 @@ impl Input {
     }
 
     /// Moves the cursor vertically by `delta` visual lines for a given wrap width.
-    pub fn move_vert(&mut self, delta: isize, max_w: usize) {
+    pub fn move_vert(&mut self, delta: isize, max_w: usize, select: bool) {
         use unicode_width::UnicodeWidthChar;
         let (lines, (row, want_col)) = self.wrap_lines(max_w);
         if lines.is_empty() {
@@ -275,6 +575,9 @@ impl Input {
         }
         let target = row.saturating_add_signed(delta).min(lines.len() - 1);
         if target == row {
+            if !select {
+                self.clear_selection();
+            }
             return;
         }
         let (a, b) = lines[target];
@@ -288,7 +591,44 @@ impl Input {
             col += cw;
             pos = a + off + ch.len_utf8();
         }
-        self.cur = pos;
+        self.go(pos, select);
+    }
+
+    /// Maps a cell `(row_in_view, col_in_view)` inside a wrapped multiline box
+    /// (with wrap width `max_w` and top scroll offset `skip_rows`) to a byte offset.
+    pub fn byte_at_cell(&self, max_w: usize, skip_rows: usize, row_in_view: usize, col_in_view: usize) -> usize {
+        use unicode_width::UnicodeWidthChar;
+        if self.text.is_empty() {
+            return 0;
+        }
+        let (lines, _) = self.wrap_lines(max_w);
+        let idx = (skip_rows + row_in_view).min(lines.len().saturating_sub(1));
+        let (a, b) = lines[idx];
+        let mut col = 0usize;
+        for (off, ch) in self.text[a..b].char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            if col >= col_in_view {
+                return a + off;
+            }
+            col += cw;
+        }
+        b
+    }
+
+    /// Maps a column inside a horizontally scrolled single-line field (scrolled
+    /// left by `skip_cols` terminal cells) to a byte offset.
+    pub fn byte_at_single_cell(&self, skip_cols: usize, col_in_view: usize) -> usize {
+        use unicode_width::UnicodeWidthChar;
+        let want = skip_cols + col_in_view;
+        let mut col = 0usize;
+        for (off, ch) in self.text.char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            if col >= want {
+                return off;
+            }
+            col += cw;
+        }
+        self.text.len()
     }
 }
 
@@ -515,5 +855,55 @@ pub const PARAM_TYPES: &[Ty] = &[Ty::String, Ty::Int, Ty::Float, Ty::Bool, Ty::D
 impl Overlay {
     pub fn formats() -> [Format; 3] {
         Format::ALL
+    }
+
+    /// Returns the currently active `Input` inside this overlay, if any.
+    pub fn active_input_mut(&mut self) -> Option<&mut Input> {
+        match self {
+            Overlay::Picker(p) => Some(&mut p.input),
+            Overlay::Prompt { input, .. } => Some(input),
+            Overlay::Params { items, sel } => items.get_mut(*sel).map(|x| &mut x.1),
+            Overlay::Export { path, .. } => Some(path),
+            Overlay::Cell(cv) if cv.searching => Some(&mut cv.filter),
+            Overlay::Facet(st) => Some(&mut st.filter),
+            Overlay::Help { filter, .. } => Some(filter),
+            Overlay::Settings(d) => d.edit.as_mut(),
+            Overlay::SaveTable(s) => Some(&mut s.dest),
+            Overlay::WidgetStudio(st) if st.editing_text => {
+                let rows = st.control_rows();
+                if rows.get(st.ctrl_sel) == Some(&"dashboard") {
+                    Some(&mut st.new_dash_name)
+                } else {
+                    Some(&mut st.title)
+                }
+            }
+            Overlay::DashFilter(df) => {
+                if df.editing {
+                    Some(&mut df.custom_input)
+                } else if df.mode == super::dashboard::FilterMode::AddNew {
+                    match df.new_field {
+                        0 => Some(&mut df.new_name),
+                        2 => Some(&mut df.new_sql),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Overlay::AiDash(st) => match st.phase {
+                super::ai_dash::AiDashPhase::Prompt => Some(&mut st.prompt),
+                super::ai_dash::AiDashPhase::Revising => Some(&mut st.revise),
+                super::ai_dash::AiDashPhase::EditingWidget => {
+                    if st.edit_field == 0 {
+                        Some(&mut st.edit_title)
+                    } else {
+                        Some(&mut st.edit_goal)
+                    }
+                }
+                _ => None,
+            },
+            Overlay::AiSetup(st) if st.editing_model => Some(&mut st.custom_model),
+            _ => None,
+        }
     }
 }
