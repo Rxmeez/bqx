@@ -397,62 +397,35 @@ fn draw_empty_welcome(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: 
     }
 }
 
-/// Wraps `text` using `first_w` for the first line (e.g. after an inline `✦ Claude: `
-/// prefix) and `rest_w` for every subsequent continuation line so no character clips.
-fn wrap_first(text: &str, first_w: usize, rest_w: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut limit = first_w.max(8);
-    for word in text.split_whitespace() {
-        let ww = width(word);
-        if cur.is_empty() {
-            cur.push_str(word);
-        } else if width(&cur) + 1 + ww <= limit {
-            cur.push(' ');
-            cur.push_str(word);
-        } else {
-            out.push(std::mem::take(&mut cur));
-            limit = rest_w.max(8);
-            cur.push_str(word);
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MdStyle {
+    Plain,
+    Code,
+    Bold,
+    Bullet,
 }
 
-/// Renders a single line of AI prose with lightweight inline Markdown styling:
-/// - Leading `- ` / `* ` lists render as a crisp `• ` bullet
-/// - `` `code` `` renders as an accented inline code pill on `t.raised`
-/// - `**bold**` renders in bold `t.text`
-fn draw_md_line(b: &mut Buffer, mut x: u16, y: u16, right: u16, text: &str, base: Style, t: &Theme) -> u16 {
-    let rest = if let Some(after) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
-        x = put(b, x, y, right.saturating_sub(x), "• ", t.bold(t.accent2));
-        after
-    } else {
-        text
+/// Parses a single paragraph into inline Markdown segments (`Plain`, `Code`, `Bold`,
+/// and leading `Bullet`) BEFORE word-wrapping so `` `code` `` and `**bold**` spans
+/// stay cleanly styled even when they wrap across multiple display lines.
+fn parse_md_segments(raw: &str) -> (bool, Vec<(MdStyle, String)>) {
+    let (is_bullet, rest) = match raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
+        Some(after) => (true, after),
+        None => (false, raw),
     };
+    let mut segs: Vec<(MdStyle, String)> = Vec::new();
     let mut i = 0usize;
     let bytes = rest.as_bytes();
     let mut plain_start = 0usize;
-    let flush_plain = |b: &mut Buffer, x: &mut u16, from: usize, to: usize| {
-        if to > from && *x < right {
-            *x = put(b, *x, y, right.saturating_sub(*x), &rest[from..to], base);
-        }
-    };
-    while i < bytes.len() && x < right {
+    while i < bytes.len() {
         if bytes[i] == b'`'
             && let Some(rel_end) = rest[i + 1..].find('`')
             && rel_end > 0
         {
-            flush_plain(b, &mut x, plain_start, i);
-            let code = &rest[i + 1..i + 1 + rel_end];
-            let code_st = t.s(t.accent2).bg(t.raised);
-            x = put(b, x, y, right.saturating_sub(x), code, code_st);
+            if i > plain_start {
+                segs.push((MdStyle::Plain, rest[plain_start..i].to_string()));
+            }
+            segs.push((MdStyle::Code, rest[i + 1..i + 1 + rel_end].to_string()));
             i = i + 2 + rel_end;
             plain_start = i;
             continue;
@@ -461,25 +434,146 @@ fn draw_md_line(b: &mut Buffer, mut x: u16, y: u16, right: u16, text: &str, base
             && let Some(rel_end) = rest[i + 2..].find("**")
             && rel_end > 0
         {
-            flush_plain(b, &mut x, plain_start, i);
-            let bold_txt = &rest[i + 2..i + 2 + rel_end];
-            x = put(b, x, y, right.saturating_sub(x), bold_txt, base.add_modifier(Modifier::BOLD));
+            if i > plain_start {
+                segs.push((MdStyle::Plain, rest[plain_start..i].to_string()));
+            }
+            segs.push((MdStyle::Bold, rest[i + 2..i + 2 + rel_end].to_string()));
             i = i + 4 + rel_end;
             plain_start = i;
             continue;
         }
-        let ch_len = rest[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
+        i += rest[i..].chars().next().map_or(1, char::len_utf8);
     }
-    flush_plain(b, &mut x, plain_start, rest.len());
+    if plain_start < rest.len() {
+        segs.push((MdStyle::Plain, rest[plain_start..].to_string()));
+    }
+    (is_bullet, segs)
+}
+
+/// Word-wraps an inline-Markdown paragraph into display lines of at most `max_w`
+/// columns, preserving `Code` / `Bold` styling across line breaks and aligning
+/// continuation lines of bullet items neatly under the bullet text.
+fn wrap_md_paragraph(raw: &str, max_w: usize) -> Vec<Vec<(MdStyle, String)>> {
+    let max_w = max_w.max(12);
+    let (is_bullet, segs) = parse_md_segments(raw);
+    let mut lines: Vec<Vec<(MdStyle, String)>> = Vec::new();
+    let mut cur: Vec<(MdStyle, String)> = Vec::new();
+    let mut cur_w = 0usize;
+    let push_span = |line: &mut Vec<(MdStyle, String)>, st: MdStyle, s: &str| {
+        if s.is_empty() {
+            return;
+        }
+        if let Some((last_st, last_s)) = line.last_mut()
+            && *last_st == st
+        {
+            last_s.push_str(s);
+        } else {
+            line.push((st, s.to_string()));
+        }
+    };
+    if is_bullet {
+        push_span(&mut cur, MdStyle::Bullet, "• ");
+        cur_w = 2;
+    }
+    for (st, txt) in segs {
+        // Split segment into alternating whitespace and non-whitespace runs so spaces
+        // stay inside `Code` spans when on the same line, while still wrapping cleanly.
+        let mut idx = 0usize;
+        while idx < txt.len() {
+            let is_ws = txt[idx..].chars().next().is_some_and(char::is_whitespace);
+            let mut end = idx;
+            for (o, ch) in txt[idx..].char_indices() {
+                if ch.is_whitespace() != is_ws {
+                    break;
+                }
+                end = idx + o + ch.len_utf8();
+            }
+            let tok = &txt[idx..end];
+            idx = end;
+            if is_ws {
+                // Skip leading whitespace at the start of a wrapped line.
+                let at_line_start = cur_w == 0 || (is_bullet && cur_w == 2);
+                if !at_line_start && cur_w < max_w {
+                    push_span(&mut cur, st, " ");
+                    cur_w += 1;
+                }
+                continue;
+            }
+            let tw = width(tok);
+            let at_line_start = cur_w == 0 || (is_bullet && cur_w == 2);
+            if !at_line_start && cur_w + tw > max_w {
+                // Trim trailing space at end of wrapped line before pushing.
+                if let Some((_, last_s)) = cur.last_mut() {
+                    let trimmed_len = last_s.trim_end().len();
+                    last_s.truncate(trimmed_len);
+                }
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+                if is_bullet {
+                    push_span(&mut cur, MdStyle::Plain, "  ");
+                    cur_w = 2;
+                }
+            }
+            push_span(&mut cur, st, tok);
+            cur_w += tw;
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Paints a pre-wrapped line of inline-Markdown `(MdStyle, String)` spans.
+fn draw_md_spans(b: &mut Buffer, mut x: u16, y: u16, right: u16, spans: &[(MdStyle, String)], base: Style, t: &Theme) -> u16 {
+    for (st, s) in spans {
+        if x >= right {
+            break;
+        }
+        let style = match st {
+            MdStyle::Plain => base,
+            MdStyle::Code => t.s(t.accent2).bg(t.raised),
+            MdStyle::Bold => base.add_modifier(Modifier::BOLD),
+            MdStyle::Bullet => t.bold(t.accent2),
+        };
+        x = put(b, x, y, right.saturating_sub(x), s, style);
+    }
     x
+}
+
+/// Paints user prompt text on an elevated `t.raised` strip, styling embedded
+/// `[[ queryN ]]` / `[[ pasteN ]]` pills distinctly so they pop cleanly.
+fn draw_user_text(b: &mut Buffer, mut x: u16, y: u16, right: u16, text: &str, t: &Theme) {
+    let base = t.bold(t.text).bg(t.raised);
+    let mut off = 0usize;
+    while off < text.len() && x < right {
+        if let Some(rel) = text[off..].find("[[ ")
+            && let Some(end_rel) = text[off + rel + 3..].find(" ]]")
+            && end_rel <= 16
+        {
+            let a = off + rel;
+            let z = a + 3 + end_rel + 3;
+            if a > off {
+                x = put(b, x, y, right.saturating_sub(x), &text[off..a], base);
+            }
+            let pill = &text[a..z];
+            let pill_col = if pill.starts_with("[[ query") { t.accent2 } else { t.accent };
+            x = put(b, x, y, right.saturating_sub(x), pill, t.bold(pill_col).bg(t.bg));
+            off = z;
+            continue;
+        }
+        put(b, x, y, right.saturating_sub(x), &text[off..], base);
+        break;
+    }
 }
 
 /// One pre-laid-out visual row in the scrollable AI conversation transcript.
 enum ChatRow {
     Blank,
+    Divider,
     User { text: String, first: bool, selected: bool },
-    Assistant { prov: String, text: String, first: bool, selected: bool },
+    AssistantHeader { prov: String, selected: bool },
+    AssistantLine { spans: Vec<(MdStyle, String)>, selected: bool },
     TurnActions { idx: usize },
     Note { text: String },
     ThoughtLine { text: String },
@@ -501,6 +595,8 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     let tab_id = app.tabs[app.active].id;
     let body_w = r.width.saturating_sub(4) as usize;
     let text_w = body_w.saturating_sub(2).max(12);
+    // User prompt text starts right after `▌  YOU  ` (8 cells) on the elevated strip.
+    let user_w = body_w.saturating_sub(8).max(12);
 
     // Snapshot turns + live work cleanly so we can lay out every row and then paint the visible slice.
     let (turns, sel_idx, browsing, pending_user) = match app.q() {
@@ -525,11 +621,17 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     for (idx, turn) in turns.iter().enumerate() {
         if idx > 0 {
             rows.push(ChatRow::Blank);
+            rows.push(ChatRow::Divider);
+            rows.push(ChatRow::Blank);
         }
         let selected = browsing && sel_idx == Some(idx);
-        for (li, line) in wrap(&turn.user, text_w).into_iter().enumerate() {
+        for (li, line) in wrap(&turn.user, user_w).into_iter().enumerate() {
             rows.push(ChatRow::User { text: line, first: li == 0, selected });
         }
+        // Clean 1-row breathing gap separating the elevated `YOU` strip from the Agent's reply.
+        rows.push(ChatRow::Blank);
+        rows.push(ChatRow::AssistantHeader { prov: turn.provider.clone(), selected });
+
         let prose = if !turn.reply.trim().is_empty() {
             turn.reply.trim().to_string()
         } else if turn.sql.is_some() {
@@ -541,18 +643,13 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         } else {
             "(empty response)".into()
         };
-        let tag_label = format!("✦ {}: ", if turn.provider.is_empty() { "AI" } else { turn.provider.as_str() });
-        let tag_w = width(&tag_label);
-        let mut first_asst = true;
         for raw_l in prose.lines() {
             let trimmed = raw_l.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let first_w = if first_asst { body_w.saturating_sub(tag_w).max(12) } else { text_w };
-            for l in wrap_first(trimmed, first_w, text_w) {
-                rows.push(ChatRow::Assistant { prov: turn.provider.clone(), text: l, first: first_asst, selected });
-                first_asst = false;
+            for spans in wrap_md_paragraph(trimmed, text_w) {
+                rows.push(ChatRow::AssistantLine { spans, selected });
             }
         }
         // Compact interactive chip row (Thinking toggle, cost delta, Diff/SQL toggle, Apply/Verify/Revert).
@@ -644,12 +741,16 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     if let Some((steps, grounded, why, thinking, thought_ms, think_since, show_thinking, draft, step_name)) = &work_snap {
         if !rows.is_empty() {
             rows.push(ChatRow::Blank);
+            rows.push(ChatRow::Divider);
+            rows.push(ChatRow::Blank);
         }
         if let Some(u) = &pending_user {
-            for (li, l) in wrap(u, text_w).into_iter().enumerate() {
+            for (li, l) in wrap(u, user_w).into_iter().enumerate() {
                 rows.push(ChatRow::User { text: l, first: li == 0, selected: false });
             }
+            rows.push(ChatRow::Blank);
         }
+        rows.push(ChatRow::AssistantHeader { prov: app.ai.client.provider().badge().to_string(), selected: false });
         let max_steps = 3usize;
         let skip_steps = steps.len().saturating_sub(max_steps);
         for (lbl, done) in steps.iter().skip(skip_steps) {
@@ -733,27 +834,33 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         let y = r.y + vi as u16;
         match row {
             ChatRow::Blank => {}
+            ChatRow::Divider => {
+                let dw = w.saturating_sub(2) as usize;
+                put(b, x + 1, y, dw as u16, &"─".repeat(dw), t.s(t.border));
+            }
             ChatRow::User { text, first, selected } => {
-                if *selected {
-                    put(b, r.x, y, 1, "▌", t.s(t.accent2));
-                }
+                let rail_col = if *selected { t.accent2 } else { t.accent };
+                fill(b, Rect { x, y, width: w, height: 1 }, t.raised);
+                put(b, x, y, 1, "▌", t.s(rail_col).bg(t.raised));
                 if *first {
-                    runs(b, x, y, right, &[("› ", t.bold(t.accent)), (text.as_str(), t.bold(t.text))]);
+                    put(b, x + 2, y, 5, " YOU ", t.bold(t.bg).bg(rail_col));
+                    draw_user_text(b, x + 8, y, right.saturating_sub(1), text, t);
                 } else {
-                    put(b, x + 2, y, w.saturating_sub(2), text, t.bold(t.text));
+                    draw_user_text(b, x + 8, y, right.saturating_sub(1), text, t);
                 }
             }
-            ChatRow::Assistant { prov, text, first, selected } => {
+            ChatRow::AssistantHeader { prov, selected } => {
                 if *selected {
                     put(b, r.x, y, 1, "▌", t.s(t.accent2));
                 }
-                if *first {
-                    let tag = format!("✦ {}: ", if prov.is_empty() { "AI" } else { prov.as_str() });
-                    let tx = put(b, x, y, right.saturating_sub(x), &tag, t.bold(brand));
-                    draw_md_line(b, tx, y, right, text, t.s(t.text), t);
-                } else {
-                    draw_md_line(b, x + 2, y, right, text, t.s(t.text), t);
+                let tag = format!("✦ {}", if prov.is_empty() { "AI" } else { prov.as_str() });
+                put(b, x, y, w, &tag, t.bold(brand));
+            }
+            ChatRow::AssistantLine { spans, selected } => {
+                if *selected {
+                    put(b, r.x, y, 1, "▌", t.s(t.accent2));
                 }
+                draw_md_spans(b, x + 2, y, right, spans, t.s(t.text), t);
             }
             ChatRow::TurnActions { idx } => {
                 if let Some(turn) = turns.get(*idx) {
@@ -818,7 +925,12 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                     sql_line(b, x + 4, y, avail, t, &shown, &toks, 0, shown.len(), 0);
                     (x + 4 + width(&shown) as u16).min(right)
                 } else {
-                    draw_md_line(b, x + 4, y, right, &shown, t.s(t.text), t)
+                    let wrapped = wrap_md_paragraph(&shown, avail as usize);
+                    if let Some(first_line) = wrapped.first() {
+                        draw_md_spans(b, x + 4, y, right, first_line, t.s(t.text), t)
+                    } else {
+                        x + 4
+                    }
                 };
                 if *caret && end_x < right {
                     put(b, end_x, y, 1, "▍", t.bold(brand));
