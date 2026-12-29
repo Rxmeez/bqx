@@ -14,7 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Release.yml builds and publishes both macOS targets. Keep routine
+        # lint and tests on Ubuntu to avoid paying the macOS runner multiplier
+        # on every push and pull request.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -26,5 +29,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Performance regression guard (release)
+        run: cargo test --locked --release perf_regression -- --nocapture --test-threads=1
       - name: Release build
         run: cargo build --locked --release

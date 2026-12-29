@@ -87,6 +87,8 @@ jobs:
             target: x86_64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -141,6 +143,7 @@ jobs:
             MAC_ARM=$(sha_of "bqx-aarch64-apple-darwin.tar.gz")
             MAC_X64=$(sha_of "bqx-x86_64-apple-darwin.tar.gz")
             LIN_X64=$(sha_of "bqx-x86_64-unknown-linux-gnu.tar.gz")
+            LIN_ARM=$(sha_of "bqx-aarch64-unknown-linux-gnu.tar.gz")
 
             sed \
               -e "s/{{VERSION}}/${VER}/g" \
@@ -148,6 +151,7 @@ jobs:
               -e "s/{{SHA_MACOS_ARM64}}/${MAC_ARM}/g" \
               -e "s/{{SHA_MACOS_X64}}/${MAC_X64}/g" \
               -e "s/{{SHA_LINUX_X64}}/${LIN_X64}/g" \
+              -e "s/{{SHA_LINUX_ARM64}}/${LIN_ARM}/g" \
               ../packaging/homebrew/bqx.rb > bqx.rb
           fi
       - name: Create or Update GitHub Release

@@ -34,7 +34,19 @@ pub struct Theme {
 const DARK: [u32; 6] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23];
 const LIGHT: [u32; 6] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17];
 
-pub const NAMES: &[&str] = &["midnight", "mocha", "tokyo", "ember", "forest", "daylight"];
+pub const NAMES: &[&str] = &["auto", "midnight", "mocha", "tokyo", "ember", "forest", "daylight"];
+
+/// Detects light vs. dark terminal background via `COLORFGBG` (standard across
+/// iTerm2, Ghostty, WezTerm, Kitty, xterm, rxvt). Defaults to `"midnight"`.
+pub fn detect_auto() -> &'static str {
+    if let Ok(v) = std::env::var("COLORFGBG")
+        && let Some(bg) = v.rsplit(';').next().and_then(|s| s.trim().parse::<u8>().ok())
+        && (bg == 7 || bg == 15)
+    {
+        return "daylight";
+    }
+    "midnight"
+}
 
 const fn c(h: u32) -> Color {
     Color::Rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
@@ -82,7 +94,8 @@ impl Theme {
 
     /// The theme in true colour, whatever the terminal can show.
     pub fn full(n: &str) -> Self {
-        let mut th = match n {
+        let resolved = if n == "auto" { detect_auto() } else { n };
+        let mut th = match resolved {
             "mocha" => t(
                 [0x11111b, 0x1e1e2e, 0x2a2b3d, 0x262637, 0x45475a, 0x313244],
                 [0xcdd6f4, 0x9399b2, 0x585b70],
@@ -126,7 +139,7 @@ impl Theme {
                 [0xa78bfa, 0x67b7ff, 0x5eead4, 0x8fdca0, 0xffab70, 0x5c6684],
             ),
         };
-        if n == "daylight" {
+        if resolved == "daylight" {
             th.series = LIGHT.map(c);
         }
         th

@@ -1,10 +1,14 @@
 [package]
 name = "bqx"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 description = "Fast, cost-guarded BigQuery TUI and agent-first CLI"
 license = "MIT"
 repository = "https://github.com/Rxmeez/bqx"
+readme = "README.md"
+keywords = ["bigquery", "sql", "tui", "cli", "data"]
+categories = ["command-line-utilities", "database"]
+exclude = ["docs/screenshots/*", "scripts/*"]
 default-run = "bqx"
 
 [dependencies]
@@ -42,8 +46,13 @@ tempfile = "3"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "unwind"
+panic = "abort"
 strip = "symbols"
+
+# Size-optimise heavy third-party dependencies (Arrow/Parquet/SQLite/TLS) while
+# keeping `bqx`'s own hot loops at full opt-level = 3.
+[profile.release.package."*"]
+opt-level = "s"
 
 # Dependencies are always optimised: the grid and lexer stay usable in dev builds.
 [profile.dev.package."*"]

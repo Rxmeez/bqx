@@ -97,7 +97,7 @@ impl Default for Config {
             export_dir: "~/Downloads".into(),
             queries_dir: "~/.config/bqx/queries".into(),
             dashboards_dir: "~/.config/bqx/dashboards".into(),
-            storage_read_api: false,
+            storage_read_api: true,
             notify_after_s: 10,
             ai: Ai::default(),
         }

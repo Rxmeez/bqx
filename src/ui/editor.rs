@@ -54,7 +54,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         header_hits.push((Rect { x: bx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Do(a)));
         let mut rx = bx.saturating_sub(1);
         if !running
-            && let Some((cte_name, _)) = q.cte_at_cursor()
+            && let Some(cte_name) = q.ed.cached_cte_name()
         {
             let clbl = format!(" ↳ CTE: {} ", util::fit(&cte_name, 14));
             let cw = width(&clbl) as u16;
@@ -93,12 +93,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
     }
     q.ed.scroll(body.height as usize, body.width as usize);
+    let stmt = q.ed.cached_statement();
+    let multi = q.ed.semicolons() > 1 || stmt.1 + 1 < q.ed.text().trim_end().len();
     let ed = &q.ed;
     let block = ed.block();
     let sel = ed.selection().filter(|_| block.is_none());
     let cur_line = ed.line_of(ed.cur);
-    let stmt = ed.statement();
-    let multi = ed.toks().iter().filter(|k| k.text(ed.text()) == ";").count() > 1 || stmt.1 + 1 < ed.text().trim_end().len();
     let err = match &q.dry {
         Dry::Err(m, at) => Some((m.as_str(), *at)),
         _ => None,

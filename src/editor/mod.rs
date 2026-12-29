@@ -20,6 +20,10 @@ pub struct Editor {
     text: String,
     lines: Vec<usize>,
     toks: Vec<Token>,
+    semicolons: usize,
+    has_params: bool,
+    stmt_cache: Option<(u64, usize, (usize, usize))>,
+    cte_cache: Option<(u64, usize, Option<String>)>,
     pub cur: usize,
     pub anchor: Option<usize>,
     goal: Option<usize>,
@@ -55,6 +59,10 @@ impl Editor {
             text: normalise(text),
             lines: vec![],
             toks: vec![],
+            semicolons: 0,
+            has_params: false,
+            stmt_cache: None,
+            cte_cache: None,
             cur: 0,
             anchor: None,
             goal: None,
@@ -85,12 +93,61 @@ impl Editor {
     pub fn line_count(&self) -> usize {
         self.lines.len()
     }
+    pub fn semicolons(&self) -> usize {
+        self.semicolons
+    }
+    pub fn has_params(&self) -> bool {
+        self.has_params
+    }
+    /// Statement range cached by `(version, cursor)` so rendering never re-scans
+    /// a multi-thousand-line file on unchanged frames.
+    pub fn cached_statement(&mut self) -> (usize, usize) {
+        if let Some((v, c, r)) = self.stmt_cache
+            && v == self.version
+            && c == self.cur
+        {
+            return r;
+        }
+        let r = self.statement();
+        self.stmt_cache = Some((self.version, self.cur, r));
+        r
+    }
+    /// CTE name under the cursor cached by `(version, cursor)` without allocating
+    /// the full preview SQL string on every render frame.
+    pub fn cached_cte_name(&mut self) -> Option<String> {
+        if let Some((v, c, ref name)) = self.cte_cache
+            && v == self.version
+            && c == self.cur
+        {
+            return name.clone();
+        }
+        let stmt = self.cached_statement();
+        let name = sql::cte_name_at(&self.text, &self.toks, stmt, self.cur);
+        self.cte_cache = Some((self.version, self.cur, name.clone()));
+        name
+    }
 
     fn reindex(&mut self) {
         self.lines.clear();
         self.lines.push(0);
         self.lines.extend(self.text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
         self.toks = sql::lex(&self.text);
+        self.recount_meta();
+    }
+
+    fn recount_meta(&mut self) {
+        let mut semis = 0usize;
+        let mut params = false;
+        let b = self.text.as_bytes();
+        for t in &self.toks {
+            if t.kind == sql::Kind::Punct && t.end - t.start == 1 && b[t.start] == b';' {
+                semis += 1;
+            } else if t.kind == sql::Kind::Param {
+                params = true;
+            }
+        }
+        self.semicolons = semis;
+        self.has_params = params;
     }
 
     /// Byte range of a line without its newline.
@@ -140,8 +197,10 @@ impl Editor {
     /// Screen rows the whole text takes, counting at most `max`.
     pub fn height(&self, max: usize) -> usize {
         let mut n = 0;
+        let w = self.wrap;
         for l in 0..self.line_count() {
-            n += self.segments(l).len();
+            let r = self.line(l);
+            n += if w < 8 || r.len() <= w { 1 } else { self.segments(l).len() };
             if n >= max {
                 return max;
             }
@@ -236,12 +295,101 @@ impl Editor {
         let before = self.cur;
         self.text.replace_range(r.clone(), &s);
         self.cur = r.start + s.len();
+        let ins_len = s.len();
+        let rem_len = removed.len();
+        let single_line = !removed.contains('\n') && !s.contains('\n');
+        let safe_inline = single_line
+            && !has_multiline_trigger(&removed)
+            && !has_multiline_trigger(&s);
         if joins {
             self.undo.last_mut().unwrap().inserted.push_str(&s);
         } else {
             self.undo.push(Edit { at: r.start, removed, inserted: s, before, group: self.group });
         }
-        self.touch();
+        self.anchor = None;
+        self.goal = None;
+        self.version += 1;
+        let delta = ins_len as isize - rem_len as isize;
+        if single_line {
+            let line_idx = self.line_of(r.start);
+            let old_line_start = self.lines[line_idx];
+            let old_line_end = self.lines.get(line_idx + 1).map_or(self.text.len().wrapping_sub_signed(delta), |e| e - 1);
+            if delta != 0 {
+                for off in &mut self.lines[line_idx + 1..] {
+                    *off = off.wrapping_add_signed(delta);
+                }
+            }
+            let new_line_end = self.lines.get(line_idx + 1).map_or(self.text.len(), |e| e - 1);
+            if safe_inline && self.try_incremental_lex(old_line_start, old_line_end, new_line_end, delta) {
+                return;
+            }
+            self.toks = sql::lex(&self.text);
+            self.recount_meta();
+        } else {
+            self.reindex();
+        }
+    }
+
+    /// Re-lexes only the single edited line when no multi-line token (block
+    /// comment, triple-quoted string, or dbt template) crosses its boundaries.
+    /// Returns `false` if a full re-lex is required to guarantee 100% parity.
+    fn try_incremental_lex(&mut self, line_start: usize, old_line_end: usize, new_line_end: usize, delta: isize) -> bool {
+        let new_line = &self.text[line_start..new_line_end];
+        if has_multiline_trigger(new_line) {
+            return false;
+        }
+        // Check if any existing token straddles `line_start` or `old_line_end` (multi-line
+        // comment/string/template).
+        let lo = self.toks.partition_point(|t| t.end <= line_start);
+        if let Some(prev) = lo.checked_sub(1).and_then(|i| self.toks.get(i))
+            && prev.end > line_start
+        {
+            return false;
+        }
+        let hi = self.toks.partition_point(|t| t.start < old_line_end);
+        for t in &self.toks[lo..hi] {
+            if t.start < line_start || t.end > old_line_end {
+                return false;
+            }
+        }
+        // Cross-line `foo\n(` call-lookahead guard: if the old or new line starts
+        // with `(`, or the next line's first token is `(`, re-lex the full buffer.
+        if new_line.bytes().find(|b| !b.is_ascii_whitespace()) == Some(b'(') {
+            return false;
+        }
+        if self.toks.get(lo).is_some_and(|t| t.kind == sql::Kind::Punct && t.end - t.start == 1) {
+            return false;
+        }
+        if let Some(next_tok) = self.toks.get(hi) {
+            let shifted_start = next_tok.start.wrapping_add_signed(delta);
+            if next_tok.kind == sql::Kind::Punct && next_tok.end - next_tok.start == 1 && self.text.as_bytes().get(shifted_start) == Some(&b'(') {
+                return false;
+            }
+        }
+        let mut line_toks = sql::lex(new_line);
+        for t in &mut line_toks {
+            t.start += line_start;
+            t.end += line_start;
+        }
+        let new_b = self.text.as_bytes();
+        let added_semis = line_toks.iter().filter(|t| t.kind == sql::Kind::Punct && t.end - t.start == 1 && new_b[t.start] == b';').count();
+        let added_params = line_toks.iter().any(|t| t.kind == sql::Kind::Param);
+        let removed_semis = self.toks[lo..hi]
+            .iter()
+            .filter(|t| t.kind == sql::Kind::Punct && t.end - t.start == 1)
+            .count();
+        let removed_params = self.toks[lo..hi].iter().any(|t| t.kind == sql::Kind::Param);
+        if delta != 0 {
+            for t in &mut self.toks[hi..] {
+                t.start = t.start.wrapping_add_signed(delta);
+                t.end = t.end.wrapping_add_signed(delta);
+            }
+        }
+        self.toks.splice(lo..hi, line_toks);
+        if removed_semis > 0 || added_semis > 0 || removed_params || added_params {
+            self.recount_meta();
+        }
+        true
     }
 
     fn touch(&mut self) {
@@ -712,6 +860,17 @@ impl Editor {
         }
         self.skip = if self.top == l { (row + 1).saturating_sub(h) } else { 0 };
     }
+}
+
+fn has_multiline_trigger(s: &str) -> bool {
+    s.contains("/*")
+        || s.contains("*/")
+        || s.contains("'''")
+        || s.contains("\"\"\"")
+        || s.contains("{{")
+        || s.contains("}}")
+        || s.contains("{%")
+        || s.contains("%}")
 }
 
 fn normalise(s: &str) -> String {

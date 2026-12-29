@@ -13,19 +13,109 @@ pub fn statement_at(sql: &str, toks: &[Token], pos: usize) -> (usize, usize) {
     if is_script(sql, toks) {
         return (0, sql.len());
     }
+    let b = sql.as_bytes();
     let mut ranges = vec![];
     let mut start = 0;
-    for t in toks.iter().filter(|t| t.kind == Kind::Punct && &sql[t.start..t.end] == ";") {
-        ranges.push((start, t.end));
-        start = t.end;
+    for t in toks {
+        if t.kind == Kind::Punct && t.end - t.start == 1 && b[t.start] == b';' {
+            ranges.push((start, t.end));
+            start = t.end;
+        }
+    }
+    if ranges.is_empty() {
+        let trimmed_start = sql.len() - sql.trim_start().len();
+        let trimmed_end = sql.trim_end().len().max(trimmed_start);
+        return (trimmed_start, trimmed_end);
     }
     ranges.push((start, sql.len()));
-    let code = |&(a, b): &(usize, usize)| toks.iter().any(|t| t.start >= a && t.end <= b && t.kind != Kind::Comment && &sql[t.start..t.end] != ";");
+    let code = |&(a, z): &(usize, usize)| {
+        let lo = toks.partition_point(|t| t.start < a);
+        toks[lo..].iter().take_while(|t| t.end <= z).any(|t| t.kind != Kind::Comment && !(t.kind == Kind::Punct && t.end - t.start == 1 && b[t.start] == b';'))
+    };
     ranges.retain(code);
     // Past the last `;` the cursor still means the statement it just finished.
     let hit = ranges.iter().find(|r| pos <= r.1).or(ranges.last()).copied().unwrap_or((0, sql.len()));
     let lead = sql[hit.0..hit.1].len() - sql[hit.0..hit.1].trim_start().len();
     (hit.0 + lead, hit.0 + sql[hit.0..hit.1].trim_end().len().max(lead))
+}
+
+/// Fast, zero-copy CTE name lookup under `pos` for rendering the editor header
+/// pill without allocating a full `preview_sql` string on every frame.
+pub fn cte_name_at(sql: &str, toks: &[Token], stmt: (usize, usize), pos: usize) -> Option<String> {
+    let (s0, s1) = stmt;
+    let lo = toks.partition_point(|t| t.start < s0);
+    let hi = toks.partition_point(|t| t.end <= s1);
+    let slice = &toks[lo..hi];
+    let next_code = |mut k: usize| -> Option<usize> {
+        while k < slice.len() {
+            if slice[k].kind != Kind::Comment {
+                return Some(k);
+            }
+            k += 1;
+        }
+        None
+    };
+    let mut i = next_code(0)?;
+    if !slice[i].is(sql, "WITH") {
+        return None;
+    }
+    i = next_code(i + 1)?;
+    if slice[i].is(sql, "RECURSIVE") {
+        i = next_code(i + 1)?;
+    }
+    let b = sql.as_bytes();
+    while i < slice.len() {
+        let name_tok = slice[i];
+        if !matches!(name_tok.kind, Kind::Ident | Kind::Quoted | Kind::Type) {
+            break;
+        }
+        let as_i = next_code(i + 1)?;
+        if !slice[as_i].is(sql, "AS") {
+            break;
+        }
+        let open_i = next_code(as_i + 1)?;
+        if !(slice[open_i].end - slice[open_i].start == 1 && b[slice[open_i].start] == b'(') {
+            break;
+        }
+        let mut depth = 0i32;
+        let mut close_i = None;
+        for (k, tok) in slice.iter().enumerate().skip(open_i) {
+            if tok.kind == Kind::Comment {
+                continue;
+            }
+            if tok.end - tok.start == 1 {
+                match b[tok.start] {
+                    b'(' | b'[' => depth += 1,
+                    b')' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close_i = Some(k);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let ci = close_i?;
+        let close_end = slice[ci].end;
+        if pos >= name_tok.start && pos <= close_end {
+            return Some(name_tok.text(sql).trim_matches('`').to_string());
+        }
+        // Early stop: CTEs are strictly ordered in the buffer, so once a CTE
+        // starts past `pos`, no later CTE can contain `pos`.
+        if name_tok.start > pos {
+            return None;
+        }
+        let Some(sep_i) = next_code(ci + 1) else { break };
+        if slice[sep_i].end - slice[sep_i].start == 1 && b[slice[sep_i].start] == b',' {
+            let Some(ni) = next_code(sep_i + 1) else { break };
+            i = ni;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 /// If `pos` lies inside a top-level CTE (`WITH [RECURSIVE] name AS (...)`) of the

@@ -395,10 +395,11 @@ impl App {
     }
 
     /// Extends the root sheet of a tab's grid up to `upto` rows, using the
-    /// BigQuery Storage Read API Arrow stream when enabled for large full loads,
-    /// and otherwise fetching several REST pages in parallel.
+    /// BigQuery Storage Read API Arrow stream for multi-page loads (both partial
+    /// and full) with transparent REST JSON fallback if unavailable.
     pub fn load_rows(&mut self, tab: u64, upto: u64) {
-        let use_storage = self.cfg.storage_read_api;
+        let use_storage = self.cfg.storage_read_api && !self.storage_api_disabled.load(std::sync::atomic::Ordering::Relaxed);
+        let storage_flag = self.storage_api_disabled.clone();
         let billing = self.bill_to();
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
         let Some(g) = t.grid() else { return };
@@ -407,7 +408,7 @@ impl App {
         let Some(src) = g.source.clone().filter(|_| !g.loading && from < to) else { return };
         g.loading = true;
         let (gen_id, fields, bq) = (g.gen_id, g.fields.clone(), self.bq.clone());
-        let try_storage = use_storage && to == total && to.saturating_sub(from) >= PAGE * 2;
+        let try_storage = use_storage && to.saturating_sub(from) >= PAGE * 2;
         self.spawn(|tx| async move {
             let mut rest_from = from;
             if try_storage {
@@ -421,8 +422,9 @@ impl App {
                     let mut delivered = from;
                     let mut compat_checked = false;
                     let tx_s = tx.clone();
+                    let row_limit = (to < total).then_some(to);
                     let res = bq
-                        .read_table_storage(&billing, &table, &[], None, |f| {
+                        .read_table_storage(&billing, &table, &[], row_limit, |f| {
                             if !compat_checked {
                                 let ok = f.cols.len() == expected.cols.len()
                                     && f.cols
@@ -460,6 +462,13 @@ impl App {
                         let empty = crate::grid::frame::Frame::new((*fields).clone());
                         _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, res: Ok((empty, total.max(delivered))), last: true });
                         return;
+                    }
+                    // If the project lacks Storage Read API permissions/enablement, stop retrying it this session.
+                    if let Err(ref e) = res {
+                        let msg = e.to_string().to_ascii_lowercase();
+                        if msg.contains("permission") || msg.contains("403") || msg.contains("not been used") || msg.contains("disabled") {
+                            storage_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     // If Storage API failed before delivering any rows (or partway), resume cleanly via REST.
                     rest_from = delivered;

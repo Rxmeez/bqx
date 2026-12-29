@@ -149,6 +149,15 @@ pub const FIRST_PAGE: u64 = 500;
 /// 4x fewer round trips on narrow tables while wide tables self-throttle cleanly.
 pub const PAGE: u64 = 20_000;
 
+struct ScopeCache {
+    tab_id: u64,
+    ed_ver: u64,
+    stmt: (usize, usize),
+    project: String,
+    infos_len: usize,
+    tables: Vec<TableRef>,
+}
+
 pub struct App {
     pub cfg: Config,
     pub fx: Fx,
@@ -227,6 +236,11 @@ pub struct App {
     pub edit_external: bool,
     /// Set by AI Connection Studio to suspend the TUI and run an interactive CLI login (`agy login`, etc.).
     pub ai_login_cmd: Option<(crate::ai::Provider, Vec<String>)>,
+    /// Cached `scope_tables` for the active query tab so unchanged frames are O(1).
+    scope_cache: Option<ScopeCache>,
+    /// Set once per session if BigQuery Storage Read API returns an unrecoverable error
+    /// (e.g. API disabled / missing IAM), so subsequent fetches go straight to REST JSON.
+    pub(super) storage_api_disabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub frame_no: u64,
     pub quit: bool,
 }
@@ -312,6 +326,8 @@ impl App {
             tutorial: None,
             edit_external: false,
             ai_login_cmd: None,
+            scope_cache: None,
+            storage_api_disabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             frame_no: 0,
             quit: false,
             cfg,
@@ -1714,15 +1730,32 @@ impl App {
         }
     }
 
-    /// Tables with known columns in the statement under the cursor.
+    /// Tables with known columns in the statement under the cursor (cached per
+    /// `(tab, version, statement, project, schema count)` so unchanged frames are O(1)).
     pub fn scope_tables(&mut self) -> Vec<TableRef> {
         let project = self.project.clone();
+        let tab_id = self.tabs[self.active].id;
+        let infos_len = self.cat.infos.len();
+        let (ver, stmt) = match &mut self.tabs[self.active].kind {
+            TabKind::Query(q) => (q.ed.version, q.ed.cached_statement()),
+            _ => return vec![],
+        };
+        if let Some(c) = &self.scope_cache
+            && c.tab_id == tab_id
+            && c.ed_ver == ver
+            && c.stmt == stmt
+            && c.project == project
+            && c.infos_len == infos_len
+        {
+            return c.tables.clone();
+        }
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return vec![] };
-        let mut v = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project).tables();
+        let mut v = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), stmt, &project).tables();
         v.retain(|t| self.cat.infos.contains_key(&self.cat.concrete(t)));
         let mut seen = HashSet::new();
         v.retain(|t| seen.insert(t.clone()));
         v.truncate(3);
+        self.scope_cache = Some(ScopeCache { tab_id, ed_ver: ver, stmt, project, infos_len, tables: v.clone() });
         v
     }
 
@@ -1954,11 +1987,18 @@ impl QueryTab {
         sql::cte_preview_sql(self.ed.text(), self.ed.toks(), self.ed.cur, 1000)
     }
     pub fn param_list(&self) -> Vec<Param> {
-        let text = self.statement_text();
-        let used: HashSet<String> = sql::lex(text)
+        if !self.ed.has_params() || self.params.is_empty() {
+            return vec![];
+        }
+        let (s0, s1) = self.ed.statement();
+        let sql = self.ed.text();
+        let toks = self.ed.toks();
+        let lo = toks.partition_point(|t| t.start < s0);
+        let used: HashSet<String> = toks[lo..]
             .iter()
-            .filter(|t| t.kind == sql::Kind::Param && !t.text(text).starts_with("@@"))
-            .map(|t| t.text(text)[1..].to_lowercase())
+            .take_while(|t| t.end <= s1)
+            .filter(|t| t.kind == sql::Kind::Param && !t.text(sql).starts_with("@@"))
+            .map(|t| t.text(sql)[1..].to_lowercase())
             .collect();
         let mut v: Vec<Param> = self
             .params
@@ -1973,27 +2013,34 @@ impl QueryTab {
     /// Returns all `@param` placeholders in the current statement, merging known
     /// dry-run types/values with newly typed `@param` tokens before dry-run finishes.
     pub fn detected_params(&self) -> Vec<Param> {
-        let text = self.statement_text();
+        // O(1) fast path: 95%+ of queries have no `@param` tokens at all.
+        if !self.ed.has_params() {
+            return vec![];
+        }
+        let (s0, s1) = self.ed.statement();
+        let sql = self.ed.text();
+        let toks = self.ed.toks();
+        let lo = toks.partition_point(|t| t.start < s0);
         let mut by_lo: HashMap<String, Param> = HashMap::new();
         for (n, (ty, v)) in &self.params {
             by_lo.insert(n.to_lowercase(), Param { name: n.clone(), ty: *ty, value: v.clone() });
         }
         let mut out: Vec<Param> = vec![];
         let mut seen: HashSet<String> = HashSet::new();
-        for t in sql::lex(text) {
+        for t in toks[lo..].iter().take_while(|t| t.end <= s1) {
             if t.kind != sql::Kind::Param {
                 continue;
             }
-            let raw = t.text(text);
+            let raw = t.text(sql);
             if raw.starts_with("@@") || raw.len() < 2 {
                 continue;
             }
             let name = &raw[1..];
-            let lo = name.to_lowercase();
-            if !seen.insert(lo.clone()) {
+            let lo_name = name.to_lowercase();
+            if !seen.insert(lo_name.clone()) {
                 continue;
             }
-            let p = by_lo.remove(&lo).unwrap_or_else(|| Param { name: name.into(), ty: Ty::String, value: String::new() });
+            let p = by_lo.remove(&lo_name).unwrap_or_else(|| Param { name: name.into(), ty: Ty::String, value: String::new() });
             out.push(p);
         }
         out

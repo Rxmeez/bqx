@@ -2,6 +2,13 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.15.0 — Performance, Smaller Binary, Default Storage Read API, CI Perf Guard & ARM64 Linux Releases
+- **Large SQL Editor Performance (3,000+ lines)**: Added incremental line-table updates and single-line incremental re-lexing in `Editor::replace` (verified bit-identical to full `sql::lex` via deterministic 2,000-edit fuzz parity tests), plus per-`(version, cursor)` caching for statement bounds, zero-copy CTE header lookup, zero-relex `@param` detection, and cached scope table resolution.
+- **Smaller Release Binary & `crates.io` Readiness**: Enabled `panic = "abort"` and `opt-level = "s"` for third-party dependency crates while keeping `bqx` hot loops at `opt-level = 3`, plus added `crates.io` package metadata (`readme`, `keywords`, `categories`).
+- **Default BigQuery Storage Read API for TUI Grids**: Turned `storage_read_api = true` on by default and enabled Arrow `RecordBatch` streaming for all multi-page TUI grid fetches (both partial and full) with automatic transparent REST JSON fallback and session-level auto-skip if a project lacks Storage Read API permissions.
+- **Auto Light/Dark Terminal Theme (`theme = "auto"`)**: Added automatic `COLORFGBG` light/dark terminal detection alongside the 6 built-in palettes.
+- **CI Performance Regression Guard & ARM64 Linux Binaries**: Added release-mode `perf_regression` benchmarks (3,000-line SQL edit/render, 100k-row grid filter/sort/profile/render, 50k-row Arrow Parquet roundtrip, and deterministic SQL/filter fuzzing) to `.github/workflows/ci.yml`, added free `ubuntu-24.04-arm` (`aarch64-unknown-linux-gnu`) builds to `.github/workflows/release.yml`, and synced `packaging/homebrew/bqx.rb`.
+
 ## v0.14.0 — Results Polish, Universal Status Context Badges, Formula Bar & Dry-Run Error Actions
 - **Universal Bottom-Bar Context Badges**: Flush-left pane badges and live telemetry now anchor every view — `RESULTS` (`row/total · col/total · type`), `BOARD` (`widgets · range`), `EXPLORER` (`items`), `JOBS`, and `TABLE`, matching the `NORMAL`/`INSERT`/`VISUAL` Editor bar.
 - **Decluttered Results Action Strip & Tactile Hover**: Converted the 9 Results action pills to lightweight inline text-buttons on `t.panel` (creating clear visual separation above the `t.raised` column header), upgraded pill hover contrast (`t.sel`), and added a `⋯ drag ⋯` affordance when hovering the Editor↔Results splitter.

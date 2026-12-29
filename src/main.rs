@@ -14,6 +14,8 @@ mod editor;
 mod export;
 mod grid;
 mod notify;
+#[cfg(test)]
+mod perf_tests;
 mod queries;
 mod sql;
 mod store;
