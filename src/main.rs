@@ -10,6 +10,7 @@ mod cli_ops;
 mod config;
 mod context;
 mod dashboard;
+mod dbt;
 mod editor;
 mod export;
 mod grid;
@@ -53,6 +54,7 @@ Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
        bqx load        <local.parquet|csv|tsv|jsonl> <table> [--replace|--append] [--skip-rows=1] [--json]
        bqx cancel      <job_id> | wait <job_id>
        bqx dashboard   validate|snapshot|list|open [board.toml] [--check] [--json]
+       bqx dbt         compile <model.sql> [--target=<t>] [--var=k=v] [--incremental] [--defer=<t>] [--json]
        bqx context     [init] [--json]
        bqx skill       [install [--target=claude|codex|antigravity|agents|workspace|all|--dir=<path>]]
        bqx doctor      [--live] [--project=<id>] [--json]
@@ -86,6 +88,7 @@ enum SubCmd {
     DashSnapshot(std::path::PathBuf),
     DashList,
     DashOpen(std::path::PathBuf),
+    DbtCompile(std::path::PathBuf),
     Skill { install: bool, target: Option<String>, dir: Option<std::path::PathBuf> },
     Doctor { live: bool },
     Completions(String),
@@ -130,6 +133,10 @@ struct Args {
     skill_dir: Option<std::path::PathBuf>,
     live: bool,
     update_source: bool,
+    dbt_vars: Vec<String>,
+    dbt_incremental: bool,
+    dbt_defer: Option<String>,
+    dbt_profiles_dir: Option<std::path::PathBuf>,
 }
 
 /// Two-pass CLI parser: parses flags regardless of position (before or after the
@@ -174,6 +181,10 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
         skill_dir: None,
         live: false,
         update_source: false,
+        dbt_vars: vec![],
+        dbt_incremental: false,
+        dbt_defer: None,
+        dbt_profiles_dir: None,
     };
     let val = |flag: &str, v: Option<&str>| {
         v.map(str::trim)
@@ -261,6 +272,13 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             s if s.starts_with("--target=") => a.skill_target = Some(val("--target", s.split_once('=').map(|x| x.1))?),
             "--dir" => a.skill_dir = Some(val("--dir", raw.next().as_deref())?.into()),
             s if s.starts_with("--dir=") => a.skill_dir = Some(val("--dir", s.split_once('=').map(|x| x.1))?.into()),
+            "--var" => a.dbt_vars.push(val("--var", raw.next().as_deref())?),
+            s if s.starts_with("--var=") => a.dbt_vars.push(val("--var", s.split_once('=').map(|x| x.1))?),
+            "--incremental" => a.dbt_incremental = true,
+            "--defer" => a.dbt_defer = Some(val("--defer", raw.next().as_deref())?),
+            s if s.starts_with("--defer=") => a.dbt_defer = Some(val("--defer", s.split_once('=').map(|x| x.1))?),
+            "--profiles-dir" => a.dbt_profiles_dir = Some(val("--profiles-dir", raw.next().as_deref())?.into()),
+            s if s.starts_with("--profiles-dir=") => a.dbt_profiles_dir = Some(val("--profiles-dir", s.split_once('=').map(|x| x.1))?.into()),
             s if s.starts_with('-') => anyhow::bail!("Unknown option {s}\n\n{USAGE}"),
             s => pos.push(s.to_string()),
         }
@@ -381,6 +399,16 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
                     other => anyhow::bail!("Unknown dashboard subcommand '{other}'. Use validate, snapshot, list, or open"),
                 }
             }
+            "dbt" => {
+                let sub = pit.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx dbt compile <model.sql> [--target=<t>] [--var=k=v] [--incremental] [--json]"))?;
+                match sub.as_str() {
+                    "compile" => {
+                        let f = pit.next().ok_or_else(|| anyhow::anyhow!("Usage: bqx dbt compile <model.sql>"))?;
+                        a.cmd = SubCmd::DbtCompile(f.into());
+                    }
+                    other => anyhow::bail!("Unknown dbt subcommand '{other}'. Use: compile"),
+                }
+            }
             "skill" => {
                 let install = pit.next().is_some_and(|x| x == "install");
                 a.cmd = SubCmd::Skill { install, target: a.skill_target.take(), dir: a.skill_dir.take() };
@@ -471,6 +499,19 @@ fn main() -> Result<()> {
         SubCmd::Profile(tbl) => return cli::run_profile(&cfg, &tbl, args.project, args.sample.unwrap_or(500), args.json),
         SubCmd::DashValidate(p) => return cli::run_dashboard_validate(&cfg, &p, args.project, args.max_usd, args.json),
         SubCmd::DashList => return cli::run_dashboard_list(&cfg, args.json),
+        SubCmd::DbtCompile(f) => {
+            return cli_ops::run_dbt_compile(
+                &cfg,
+                &f,
+                args.project,
+                args.skill_target,
+                args.dbt_defer,
+                args.dbt_profiles_dir,
+                args.dbt_incremental,
+                &args.dbt_vars,
+                args.json,
+            );
+        }
         SubCmd::DashOpen(_) | SubCmd::Query | SubCmd::DryRun | SubCmd::None => {}
     }
 
@@ -491,7 +532,7 @@ fn main() -> Result<()> {
             || args.profile
             || piped);
     if headless {
-        let sql = match args.exec.as_deref() {
+        let mut sql = match args.exec.as_deref() {
             Some("-") | None => {
                 if let Some(f) = &args.file {
                     std::fs::read_to_string(f)?
@@ -504,6 +545,47 @@ fn main() -> Result<()> {
             Some(s) => s.to_string(),
         };
         anyhow::ensure!(!sql.trim().is_empty(), "No SQL provided. Pass -e \"SELECT ...\" or pipe SQL on stdin");
+        // Auto-compile single-file dbt SQL when Jinja is present in a dbt project (or explicit dbt flags passed).
+        if dbt::has_jinja(&sql)
+            && (args.skill_target.is_some()
+                || !args.dbt_vars.is_empty()
+                || args.dbt_incremental
+                || dbt::find_project_root(args.file.as_deref(), std::env::current_dir().ok().as_deref()).is_some())
+        {
+            let mut vars = std::collections::BTreeMap::new();
+            for item in &args.dbt_vars {
+                vars.extend(dbt::parse_vars_input(item));
+            }
+            let opts = dbt::DbtOptions {
+                file_path: args.file.clone(),
+                cwd: std::env::current_dir().ok(),
+                fallback_project: args
+                    .project
+                    .clone()
+                    .or_else(|| cfg.project.clone())
+                    .or_else(bq::auth::gcloud_project)
+                    .unwrap_or_default(),
+                target_override: args
+                    .skill_target
+                    .clone()
+                    .or_else(|| (!cfg.dbt.default_target.trim().is_empty()).then(|| cfg.dbt.default_target.clone())),
+                defer_target: args
+                    .dbt_defer
+                    .clone()
+                    .or_else(|| (!cfg.dbt.defer_target.trim().is_empty()).then(|| cfg.dbt.defer_target.clone())),
+                profiles_dir: args
+                    .dbt_profiles_dir
+                    .clone()
+                    .or_else(|| (!cfg.dbt.profiles_dir.trim().is_empty()).then(|| std::path::PathBuf::from(cfg.dbt.profiles_dir.trim()))),
+                is_incremental: args.dbt_incremental,
+                full_refresh: !args.dbt_incremental,
+                vars,
+                existing_tables: Default::default(),
+                missing_tables: Default::default(),
+            };
+            let compiled = dbt::compile(&sql, &opts).map_err(|e| anyhow::anyhow!("dbt compile failed: {e}"))?;
+            sql = compiled.compiled_sql;
+        }
         let format = args
             .format
             .or_else(|| args.json.then_some(cli::OutFormat::Json))

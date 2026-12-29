@@ -388,6 +388,29 @@ pub struct Popup {
     pub touched: bool,
 }
 
+/// Per-tab dbt single-file compilation state (only allocated on tabs containing Jinja).
+#[derive(Clone, Debug, Default)]
+pub struct DbtTabState {
+    /// Active dbt target override (empty = project default / `cfg.dbt.default_target`).
+    pub target: String,
+    /// Value of `is_incremental()` during compilation (default `false`).
+    pub is_incremental: bool,
+    /// Defer missing dev `ref()` / `this` tables to `cfg.dbt.defer_target` (or `"prod"`).
+    pub defer: bool,
+    /// Tab-local `var()` overrides.
+    pub vars: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Latest compiled dbt model output.
+    pub compiled: Option<Arc<crate::dbt::CompiledModel>>,
+    /// Latest Jinja / dbt compile error.
+    pub error: Option<crate::dbt::DbtError>,
+    /// 1-based line number in the *compiled* SQL where BigQuery reported an error.
+    pub bq_err_line: Option<usize>,
+    /// True when the active compiled SQL came from the explicit `dbt compile --inline` CLI fallback.
+    pub from_cli: bool,
+    /// Tables confirmed missing in BigQuery (powers `defer_target` & `adapter.get_relation`).
+    pub missing: HashSet<TableRef>,
+}
+
 #[derive(Default)]
 pub struct QueryTab {
     pub ed: Editor,
@@ -401,6 +424,8 @@ pub struct QueryTab {
     pub cte_override: Option<(String, String)>,
     /// Label of the CTE currently shown in `grid`, if launched via `RunCte`.
     pub cte_label: Option<String>,
+    /// Single-file dbt state when the buffer contains Jinja (`{{` / `{%` / `{#`).
+    pub dbt: Option<Box<DbtTabState>>,
     pub params: HashMap<String, (Ty, String)>,
     /// Set when the parameter dialog was just submitted.
     pub params_ok: bool,

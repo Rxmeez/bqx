@@ -12,7 +12,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let title_s = app.tab().title.to_uppercase();
     let ed_active = focused && app.overlay.is_none();
     let mode_color = app.q().filter(|q| q.ed.vim.on && ed_active).map_or(t.accent, |q| t.vim_mode(q.ed.vim.mode));
-    let x = title_colored(b, r, &t, &title_s, ed_active, mode_color);
+    let mut x = title_colored(b, r, &t, &title_s, ed_active, mode_color);
     let zoomed = app.layout.zoom && app.focus == Focus::Editor;
     let ln = app.q().map_or(0, |q| q.ed.line_count());
     let gw = ln.to_string().len().max(2) as u16 + 3;
@@ -24,6 +24,42 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
     let mut header_hits = vec![(Rect { x: r.x, y: r.y, width: x.saturating_sub(r.x), height: 1 }, Hit::PaneHeader(Focus::Editor))];
+    if let Some((dbt_lbl, dbt_err)) = app.q().filter(|q| q.is_dbt()).map(|q| {
+        if let Some(d) = &q.dbt {
+            let tgt = if !d.target.is_empty() {
+                d.target.clone()
+            } else if let Some(c) = &d.compiled {
+                c.target_name.clone()
+            } else {
+                "dev".into()
+            };
+            let mut tags = vec![format!("dbt · {tgt}")];
+            if d.is_incremental {
+                tags.push("incr".into());
+            }
+            if d.defer {
+                tags.push("defer".into());
+            }
+            if d.from_cli {
+                tags.push("cli".into());
+            }
+            if d.error.is_some() {
+                (format!(" {} · err ", tags.join(" · ")), true)
+            } else {
+                (format!(" {} ", tags.join(" · ")), false)
+            }
+        } else {
+            (" dbt ".into(), false)
+        }
+    }) {
+        let dw = width(&dbt_lbl) as u16;
+        if x + dw + 14 < r.right() {
+            let dst = if dbt_err { t.bold(t.bg).bg(t.bad) } else { t.s(t.accent2).bg(t.raised) };
+            put(b, x, r.y, dw, &dbt_lbl, dst);
+            header_hits.push((Rect { x, y: r.y, width: dw, height: 1 }, Hit::Do(Action::DbtCompiled)));
+            x += dw + 1;
+        }
+    }
     if show_param_bar {
         let py = r.y + 1;
         let mut px = put(b, r.x + 2, py, r.width.saturating_sub(4), "Params:", t.s(t.dim)) + 1;
@@ -338,9 +374,19 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
         Dry::Err(m, at) => {
             let full_err = m.clone();
             let err_at = *at;
+            let compiled_err_line = q.dbt.as_ref().and_then(|d| d.bq_err_line);
             let ai_on = app.cfg.ai.enabled;
             let mut eright = right;
             let mut err_hits = vec![];
+            if let Some(cl) = compiled_err_line {
+                let clbl = format!(" Compiled L{cl} ");
+                let clw = width(&clbl) as u16;
+                if eright > x + clw + 18 {
+                    let cx = put_right(b, x + 16, eright, r.y, &clbl, t.bold(t.bg).bg(t.warn));
+                    err_hits.push((Rect { x: cx, y: r.y, width: clw, height: 1 }, Hit::Do(Action::DbtCompiled)));
+                    eright = cx.saturating_sub(1);
+                }
+            }
             let copy_lbl = " y Copy ";
             let cw = width(copy_lbl) as u16;
             if eright > x + cw + 18 {
@@ -358,11 +404,12 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
                 }
             }
             let one = util::one_line(&full_err, 400);
-            let shown = if err_at.is_some() { one } else { one.rsplit_once(" at [").map_or(one.clone(), |p| p.0.into()) };
+            let shown = if err_at.is_some() || compiled_err_line.is_some() { one } else { one.rsplit_once(" at [").map_or(one.clone(), |p| p.0.into()) };
             let end = runs(b, x, r.y, eright, &[("✗ ", t.s(t.bad)), (&util::fit(&shown, eright.saturating_sub(x + 2) as usize), t.s(t.bad))]);
-            let click_hit = match err_at {
-                Some(off) => Hit::JumpToOffset(off),
-                None => Hit::CopyText(full_err),
+            let click_hit = match (err_at, compiled_err_line) {
+                (Some(off), _) => Hit::JumpToOffset(off),
+                (None, Some(_)) => Hit::Do(Action::DbtCompiled),
+                (None, None) => Hit::CopyText(full_err),
             };
             app.pointer.hits.push((Rect { x, y: r.y, width: end.saturating_sub(x), height: 1 }, click_hit));
             app.pointer.hits.extend(err_hits);
@@ -394,6 +441,12 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
             }
             if !d.fields.is_empty() {
                 x = runs(b, x, r.y, right, &[(&format!("  {} column{}", d.fields.len(), if d.fields.len() == 1 { "" } else { "s" }), t.s(t.dim))]);
+            }
+            if q.dbt.as_ref().and_then(|db| db.compiled.as_ref()).is_some_and(|c| c.uses_run_query) {
+                let rq = "  ▲ run_query() · Space q d";
+                if x + width(rq) as u16 + 4 < right {
+                    x = runs(b, x, r.y, right, &[(rq, t.s(t.warn))]);
+                }
             }
             let mut part_hit = None;
             if let Some((_, col, _)) = &part_target {

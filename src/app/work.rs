@@ -166,8 +166,49 @@ impl App {
         if self.tutorial.as_ref().is_some_and(|t| t.sandbox_tab == tab) {
             return;
         }
+        let default_defer = !self.cfg.dbt.defer_target.trim().is_empty();
+        let cfg_target = self.cfg.dbt.default_target.clone();
+        let cfg_defer = self.cfg.dbt.defer_target.clone();
+        let cfg_profiles = (!self.cfg.dbt.profiles_dir.trim().is_empty()).then(|| PathBuf::from(self.cfg.dbt.profiles_dir.trim()));
+        let infos_snap = self.cat.infos.clone();
         let Some(q) = self.q() else { return };
         let (key, project) = (q.dry_key, q.project.clone());
+        // Single-file dbt path: compile Jinja off the UI thread before BigQuery dry-run.
+        if q.cte_override.is_none() && q.is_dbt() {
+            let dbt = q.dbt.get_or_insert_with(|| Box::new(DbtTabState { defer: default_defer, ..Default::default() }));
+            let raw_sql = q.ed.text().to_string();
+            let target_override = if !dbt.target.is_empty() {
+                Some(dbt.target.clone())
+            } else if !cfg_target.is_empty() {
+                Some(cfg_target)
+            } else {
+                None
+            };
+            let defer_target = if dbt.defer {
+                if !cfg_defer.is_empty() { Some(cfg_defer) } else { Some("prod".into()) }
+            } else {
+                None
+            };
+            let opts = crate::dbt::DbtOptions {
+                file_path: q.file_path.clone(),
+                cwd: std::env::current_dir().ok(),
+                fallback_project: project,
+                target_override,
+                defer_target,
+                profiles_dir: cfg_profiles,
+                is_incremental: dbt.is_incremental,
+                full_refresh: !dbt.is_incremental,
+                vars: dbt.vars.clone(),
+                existing_tables: infos_snap,
+                missing_tables: dbt.missing.clone(),
+            };
+            let tx = self.tx.clone();
+            self.rt.spawn_blocking(move || {
+                let res = crate::dbt::compile(&raw_sql, &opts);
+                let _ = tx.send(Msg::DbtCompiled { tab, key, res });
+            });
+            return;
+        }
         let (offset, text) = if let Some((_, cte_sql)) = &q.cte_override {
             (0, cte_sql.clone())
         } else {
@@ -191,6 +232,298 @@ impl App {
                 self.fetch_tables(&t.project, &t.dataset);
             }
         }
+    }
+
+    /// Handles the result of off-UI-thread single-file dbt compilation, triggers
+    /// `$0` schema fetches for referenced tables, and launches the BigQuery dry-run.
+    pub(super) fn got_dbt_compiled(
+        &mut self,
+        tab: u64,
+        key: u64,
+        res: std::result::Result<crate::dbt::CompiledModel, crate::dbt::DbtError>,
+    ) {
+        let Some(q) = self.q_by(tab).filter(|q| q.dry_key == key) else { return };
+        match res {
+            Ok(compiled) => {
+                let compiled_sql = compiled.compiled_sql.clone();
+                let needed = compiled.needed_schemas.clone();
+                let ref_tables: Vec<TableRef> = compiled.refs.iter().filter(|r| !r.ephemeral).map(|r| r.table.clone()).collect();
+                let project = q.project.clone();
+                let params: Vec<Param> = q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect();
+                let dbt = q.dbt.get_or_insert_with(|| Box::new(DbtTabState::default()));
+                dbt.error = None;
+                dbt.from_cli = false;
+                dbt.compiled = Some(Arc::new(compiled));
+                self.scope_cache = None;
+
+                // Fetch `$0` BigQuery metadata for `adapter.get_columns_in_relation` / `defer_target` / autocomplete.
+                for t in needed.into_iter().chain(ref_tables) {
+                    self.fetch_table(&t, false);
+                }
+
+                if compiled_sql.trim().is_empty() {
+                    if let Some(q) = self.q_by(tab).filter(|q| q.dry_key == key) {
+                        q.dry = Dry::Idle;
+                    }
+                    return;
+                }
+                let (bq, o) = (self.bq.clone(), self.opts(params));
+                self.spawn(|tx| async move {
+                    let res = bq.dry_run(&project, &compiled_sql, &o).await;
+                    _ = tx.send(Msg::Dry { tab, key, offset: 0, res });
+                });
+            }
+            Err(err) => {
+                let at = if err.file.is_none()
+                    && let Some(line1) = err.line
+                    && line1 > 0
+                    && line1 <= q.ed.line_count()
+                {
+                    Some(q.ed.line(line1 - 1).start)
+                } else {
+                    None
+                };
+                let msg = format!("dbt: {err}");
+                let dbt = q.dbt.get_or_insert_with(|| Box::new(DbtTabState::default()));
+                dbt.error = Some(err);
+                dbt.bq_err_line = None;
+                q.dry = Dry::Err(msg, at);
+                q.run_after_dry = false;
+            }
+        }
+    }
+
+    pub(super) fn got_dbt_cli_compiled(&mut self, tab: u64, key: u64, res: anyhow::Result<String>) {
+        match res {
+            Ok(sql) => {
+                let Some(q) = self.q_by(tab).filter(|q| q.dry_key == key) else { return };
+                let project = q.project.clone();
+                let params: Vec<Param> = q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect();
+                let dbt = q.dbt.get_or_insert_with(|| Box::new(DbtTabState::default()));
+                let mut model = dbt.compiled.as_deref().cloned().unwrap_or(crate::dbt::CompiledModel {
+                    project_root: None,
+                    project_name: "dbt".into(),
+                    target_name: if dbt.target.is_empty() { "dev".into() } else { dbt.target.clone() },
+                    available_targets: vec![],
+                    this_relation: None,
+                    prod_this_relation: None,
+                    compiled_sql: String::new(),
+                    refs: vec![],
+                    needed_schemas: vec![],
+                    config: crate::dbt::ModelConfig::default(),
+                    uses_run_query: false,
+                    warnings: vec![],
+                    ephemerals: vec![],
+                });
+                model.compiled_sql = sql.clone();
+                model.uses_run_query = false;
+                dbt.compiled = Some(Arc::new(model));
+                dbt.error = None;
+                dbt.bq_err_line = None;
+                dbt.from_cli = true;
+                q.dry = Dry::Pending;
+                self.toast(Tone::Good, "Compiled via dbt CLI — running BigQuery dry-run");
+                let (bq, o) = (self.bq.clone(), self.opts(params));
+                self.spawn(|tx| async move {
+                    let res = bq.dry_run(&project, &sql, &o).await;
+                    _ = tx.send(Msg::Dry { tab, key, offset: 0, res });
+                });
+            }
+            Err(e) => self.toast(Tone::Bad, e.to_string()),
+        }
+    }
+
+    pub(crate) fn retrigger_dbt_dry(&mut self) {
+        let Some(q) = self.q() else { return };
+        if !q.is_dbt() {
+            return;
+        }
+        q.dry_key = super::dry_key(q);
+        q.dry = Dry::Pending;
+        self.timers.dry_at = None;
+        self.start_dry();
+    }
+
+    pub(crate) fn open_dbt_compiled(&mut self) {
+        let Some(q) = self.q() else {
+            return self.toast(Tone::Info, "Open a dbt SQL query tab first");
+        };
+        if !q.is_dbt() {
+            return self.toast(Tone::Info, "This tab has no dbt Jinja ({{ / {%). Open a dbt model file first");
+        }
+        let scroll = q
+            .dbt
+            .as_ref()
+            .and_then(|d| d.bq_err_line)
+            .map(|l| l.saturating_sub(4))
+            .unwrap_or(0);
+        if q.dbt.as_ref().is_none_or(|d| d.compiled.is_none() && d.error.is_none()) {
+            self.retrigger_dbt_dry();
+        }
+        self.overlay = Some(Overlay::CompiledSql { scroll });
+    }
+
+    pub(crate) fn toggle_dbt_incremental(&mut self) {
+        let default_defer = !self.cfg.dbt.defer_target.trim().is_empty();
+        let Some(q) = self.q() else { return };
+        if !q.is_dbt() {
+            return self.toast(Tone::Info, "Active tab is not a dbt Jinja model");
+        }
+        let d = q.dbt.get_or_insert_with(|| Box::new(DbtTabState { defer: default_defer, ..Default::default() }));
+        d.is_incremental = !d.is_incremental;
+        let on = d.is_incremental;
+        self.retrigger_dbt_dry();
+        self.toast(Tone::Info, if on { "dbt is_incremental() = true" } else { "dbt is_incremental() = false (full refresh)" });
+    }
+
+    pub(crate) fn toggle_dbt_defer(&mut self) {
+        let defer_lbl = if self.cfg.dbt.defer_target.trim().is_empty() { "prod".to_string() } else { self.cfg.dbt.defer_target.clone() };
+        let Some(q) = self.q() else { return };
+        if !q.is_dbt() {
+            return self.toast(Tone::Info, "Active tab is not a dbt Jinja model");
+        }
+        let d = q.dbt.get_or_insert_with(|| Box::new(DbtTabState::default()));
+        d.defer = !d.defer;
+        let on = d.defer;
+        self.retrigger_dbt_dry();
+        self.toast(Tone::Info, if on { format!("dbt defer enabled -> {defer_lbl}") } else { "dbt defer disabled".into() });
+    }
+
+    pub(crate) fn open_dbt_targets(&mut self) {
+        let Some(q) = self.q() else { return };
+        if !q.is_dbt() {
+            return self.toast(Tone::Info, "Active tab is not a dbt Jinja model");
+        }
+        let mut targets: Vec<String> = q
+            .dbt
+            .as_ref()
+            .and_then(|d| d.compiled.as_ref())
+            .map(|c| c.available_targets.clone())
+            .unwrap_or_default();
+        if targets.is_empty() {
+            targets = vec!["dev".into(), "prod".into()];
+        }
+        let active = q
+            .dbt
+            .as_ref()
+            .and_then(|d| (!d.target.is_empty()).then(|| d.target.clone()).or_else(|| d.compiled.as_ref().map(|c| c.target_name.clone())))
+            .unwrap_or_else(|| "dev".into());
+        let items: Vec<super::overlay::PickItem> = targets
+            .into_iter()
+            .enumerate()
+            .map(|(id, name)| super::overlay::PickItem {
+                right: if name == active { "active".into() } else { String::new() },
+                label: name,
+                icon: "◈",
+                id,
+                kind: super::overlay::PickKind::DbtTargets,
+                ..Default::default()
+            })
+            .collect();
+        self.pick(super::overlay::PickKind::DbtTargets, items);
+    }
+
+    pub(crate) fn set_dbt_target(&mut self, target: &str) {
+        let default_defer = !self.cfg.dbt.defer_target.trim().is_empty();
+        let Some(q) = self.q() else { return };
+        let d = q.dbt.get_or_insert_with(|| Box::new(DbtTabState { defer: default_defer, ..Default::default() }));
+        d.target = target.trim().to_string();
+        d.missing.clear();
+        let t = d.target.clone();
+        self.retrigger_dbt_dry();
+        self.toast(Tone::Good, format!("dbt target -> {t}"));
+    }
+
+    pub(crate) fn open_dbt_vars(&mut self) {
+        let Some(q) = self.q() else { return };
+        if !q.is_dbt() {
+            return self.toast(Tone::Info, "Active tab is not a dbt Jinja model");
+        }
+        let cur = q
+            .dbt
+            .as_ref()
+            .map(|d| {
+                d.vars
+                    .iter()
+                    .map(|(k, v)| match v {
+                        serde_json::Value::String(s) => format!("{k}={s}"),
+                        other => format!("{k}={other}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        self.prompt(
+            super::overlay::PromptKind::DbtVars,
+            "dbt var() overrides",
+            "Comma-separated key=value pairs (e.g. start_date=2025-01-01, limit=100) or JSON object",
+            cur,
+        );
+    }
+
+    pub(crate) fn apply_dbt_vars(&mut self, raw: &str) {
+        let default_defer = !self.cfg.dbt.defer_target.trim().is_empty();
+        let parsed = crate::dbt::parse_vars_input(raw);
+        let Some(q) = self.q() else { return };
+        let d = q.dbt.get_or_insert_with(|| Box::new(DbtTabState { defer: default_defer, ..Default::default() }));
+        d.vars = parsed;
+        let n = d.vars.len();
+        self.retrigger_dbt_dry();
+        self.toast(Tone::Good, if n == 0 { "Cleared dbt var() overrides".into() } else { format!("Set {n} dbt var() override{}", if n == 1 { "" } else { "s" }) });
+    }
+
+    pub(crate) fn compile_dbt_cli(&mut self) {
+        let tab = self.tab().id;
+        let dbt_cmd = self.cfg.dbt.dbt_cmd.clone();
+        let profiles_dir = (!self.cfg.dbt.profiles_dir.trim().is_empty()).then(|| PathBuf::from(self.cfg.dbt.profiles_dir.trim()));
+        let Some(q) = self.q() else { return };
+        if !q.is_dbt() {
+            return self.toast(Tone::Info, "Active tab is not a dbt Jinja model");
+        }
+        let key = q.dry_key;
+        let sql = q.ed.text().to_string();
+        let root = q
+            .dbt
+            .as_ref()
+            .and_then(|d| d.compiled.as_ref().and_then(|c| c.project_root.clone()))
+            .or_else(|| crate::dbt::find_project_root(q.file_path.as_deref(), std::env::current_dir().ok().as_deref()));
+        let Some(root) = root else {
+            return self.toast(Tone::Warn, "No dbt_project.yml found for dbt CLI compile");
+        };
+        let target = q.dbt.as_ref().and_then(|d| (!d.target.is_empty()).then(|| d.target.clone()));
+        let vars = q.dbt.as_ref().map(|d| d.vars.clone()).unwrap_or_default();
+        self.toast(Tone::Info, format!("Running `{dbt_cmd} compile --inline`…"));
+        let tx = self.tx.clone();
+        self.rt.spawn_blocking(move || {
+            let res = crate::dbt::cli_fallback::compile_via_dbt_cli(
+                &dbt_cmd,
+                &root,
+                &sql,
+                target.as_deref(),
+                profiles_dir.as_deref(),
+                &vars,
+            );
+            let _ = tx.send(Msg::DbtCliCompiled { tab, key, res });
+        });
+    }
+
+    pub(crate) fn dbt_versus_prod(&mut self) {
+        let Some(q) = self.q() else { return };
+        let Some(compiled) = q.dbt.as_ref().and_then(|d| d.compiled.as_ref()).cloned() else {
+            return self.toast(Tone::Info, "Compile a dbt model first before comparing against prod");
+        };
+        let Some(prod_rel) = compiled.prod_this_relation.clone().or_else(|| compiled.this_relation.clone()) else {
+            return self.toast(Tone::Info, "No prod {{ this }} relation configured in profiles.yml");
+        };
+        let a = super::versus::Operand {
+            name: format!("prod: {}", prod_rel.table),
+            sql: format!("SELECT * FROM `{}`.`{}`.`{}`", prod_rel.project, prod_rel.dataset, prod_rel.table),
+        };
+        let b = super::versus::Operand {
+            name: format!("{}: {}", compiled.target_name, self.tab().title),
+            sql: compiled.compiled_sql.trim().trim_end_matches(';').to_string(),
+        };
+        self.versus_operands(a, b);
     }
 
     // ---- running -------------------------------------------------------

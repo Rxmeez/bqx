@@ -141,6 +141,10 @@ pub enum Msg {
     SchemaDiffDone(Result<crate::bq::schema_diff::SchemaDiff>),
     /// Upstream/downstream table lineage loaded for a `TabKind::Table` tab.
     TableLineage(TableRef, Result<crate::bq::client::TableLineage>),
+    /// Single-file dbt compilation finished off the UI thread.
+    DbtCompiled { tab: u64, key: u64, res: std::result::Result<crate::dbt::CompiledModel, crate::dbt::DbtError> },
+    /// Explicit `dbt compile --inline` CLI fallback finished off the UI thread.
+    DbtCliCompiled { tab: u64, key: u64, res: Result<String> },
 }
 
 /// Rows in the first response. Small enough to feel instant, larger than any screen.
@@ -155,6 +159,7 @@ struct ScopeCache {
     stmt: (usize, usize),
     project: String,
     infos_len: usize,
+    dbt_refs_len: usize,
     tables: Vec<TableRef>,
 }
 
@@ -980,11 +985,18 @@ impl App {
             }
             Msg::Table(r, res) => {
                 self.requested.remove(&r);
+                let mut recompile_dbt = false;
                 match res {
                     Ok(i) => {
                         self.store.cache_put(&format!("ti/{}", r.full()), &i);
                         self.cat.infos.insert(r.clone(), Arc::new(i));
                         self.resume_popup();
+                        if let Some(q) = self.q()
+                            && let Some(d) = &q.dbt
+                            && d.compiled.as_ref().is_some_and(|c| c.needed_schemas.contains(&r))
+                        {
+                            recompile_dbt = true;
+                        }
                     }
                     Err(e) => {
                         for t in &mut self.tabs {
@@ -993,8 +1005,18 @@ impl App {
                             {
                                 t.error = Some(e.to_string());
                             }
+                            if let TabKind::Query(q) = &mut t.kind
+                                && let Some(d) = &mut q.dbt
+                                && d.compiled.as_ref().is_some_and(|c| c.needed_schemas.contains(&r))
+                                && d.missing.insert(r.clone())
+                            {
+                                recompile_dbt = true;
+                            }
                         }
                     }
+                }
+                if recompile_dbt {
+                    self.retrigger_dbt_dry();
                 }
             }
             Msg::Dry { tab, key, offset, res } => {
@@ -1005,8 +1027,12 @@ impl App {
                     d.tables.iter().take(10).for_each(|t| self.fetch_table(t, false));
                 }
                 let Some(q) = self.q_by(tab).filter(|q| q.dry_key == key) else { return };
+                let is_compiled_dbt = q.is_dbt() && q.dbt.as_ref().and_then(|d| d.compiled.as_ref()).is_some();
                 q.dry = match res {
                     Ok(d) => {
+                        if let Some(dbt) = &mut q.dbt {
+                            dbt.bq_err_line = None;
+                        }
                         for (n, t) in &d.params {
                             q.params.entry(n.clone()).or_insert((*t, String::new())).0 = *t;
                         }
@@ -1014,9 +1040,18 @@ impl App {
                     }
                     Err(e) => {
                         let m = e.to_string();
-                        let stmt = &q.ed.text()[offset.min(q.ed.text().len())..];
-                        let at = sql::error_pos(&m, stmt).map(|p| p + offset);
-                        Dry::Err(m, at)
+                        if is_compiled_dbt {
+                            // BigQuery `at [line:col]` refers to the *compiled* SQL, not raw Jinja.
+                            let bq_line = extract_bq_error_line(&m);
+                            if let Some(dbt) = &mut q.dbt {
+                                dbt.bq_err_line = bq_line;
+                            }
+                            Dry::Err(m, None)
+                        } else {
+                            let stmt = &q.ed.text()[offset.min(q.ed.text().len())..];
+                            let at = sql::error_pos(&m, stmt).map(|p| p + offset);
+                            Dry::Err(m, at)
+                        }
                     }
                 };
                 if std::mem::take(&mut q.run_after_dry) && self.tab().id == tab {
@@ -1325,6 +1360,8 @@ impl App {
                     self.cat.infos.entry(i.r.clone()).or_insert_with(|| Arc::new(i));
                 }
             }
+            Msg::DbtCompiled { tab, key, res } => self.got_dbt_compiled(tab, key, res),
+            Msg::DbtCliCompiled { tab, key, res } => self.got_dbt_cli_compiled(tab, key, res),
         }
     }
 
@@ -1736,8 +1773,12 @@ impl App {
         let project = self.project.clone();
         let tab_id = self.tabs[self.active].id;
         let infos_len = self.cat.infos.len();
-        let (ver, stmt) = match &mut self.tabs[self.active].kind {
-            TabKind::Query(q) => (q.ed.version, q.ed.cached_statement()),
+        let (ver, stmt, dbt_refs_len) = match &mut self.tabs[self.active].kind {
+            TabKind::Query(q) => (
+                q.ed.version,
+                q.ed.cached_statement(),
+                q.dbt.as_ref().and_then(|d| d.compiled.as_ref()).map_or(0, |c| c.refs.len()),
+            ),
             _ => return vec![],
         };
         if let Some(c) = &self.scope_cache
@@ -1746,16 +1787,24 @@ impl App {
             && c.stmt == stmt
             && c.project == project
             && c.infos_len == infos_len
+            && c.dbt_refs_len == dbt_refs_len
         {
             return c.tables.clone();
         }
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return vec![] };
         let mut v = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), stmt, &project).tables();
+        if let Some(compiled) = q.dbt.as_ref().and_then(|d| d.compiled.as_ref()) {
+            for r in &compiled.refs {
+                if !r.ephemeral {
+                    v.push(r.table.clone());
+                }
+            }
+        }
         v.retain(|t| self.cat.infos.contains_key(&self.cat.concrete(t)));
         let mut seen = HashSet::new();
         v.retain(|t| seen.insert(t.clone()));
         v.truncate(3);
-        self.scope_cache = Some(ScopeCache { tab_id, ed_ver: ver, stmt, project, infos_len, tables: v.clone() });
+        self.scope_cache = Some(ScopeCache { tab_id, ed_ver: ver, stmt, project, infos_len, dbt_refs_len, tables: v.clone() });
         v
     }
 
@@ -1836,12 +1885,26 @@ impl App {
         })?
     }
 
-    /// Resolves the table name under the editor cursor.
+    /// Resolves the table name under the editor cursor (including dbt `{{ ref(...) }}`
+    /// and `{{ source(...) }}` calls).
     pub fn table_at_cursor(&mut self) -> Option<TableRef> {
         let project = self.project.clone();
         let q = self.q()?;
-        let c = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project);
         let cur = q.ed.cur;
+        // If the cursor sits on a dbt `{{ ref(...) }}` or `{{ source(...) }}` token, resolve it directly.
+        if let Some(compiled) = q.dbt.as_ref().and_then(|d| d.compiled.as_ref())
+            && let Some(tok) = q.ed.toks().iter().find(|t| t.kind == sql::Kind::Template && t.start <= cur && cur <= t.end)
+        {
+            let raw = tok.text(q.ed.text());
+            if let Some(hit) = compiled.refs.iter().find(|r| {
+                !r.ephemeral
+                    && (raw.contains(&r.table.table)
+                        || raw.contains(r.label.trim_start_matches("ref(").trim_start_matches("source(").trim_end_matches(')')))
+            }) {
+                return Some(hit.table.clone());
+            }
+        }
+        let c = sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project);
         let word: String = q.ed.toks().iter().filter(|t| t.start <= cur && cur <= t.end).map(|t| t.text(q.ed.text()).replace('`', "")).collect();
         let tables = c.tables();
         let rels = c.rels(0..c.toks.len());
@@ -1849,7 +1912,15 @@ impl App {
             sql::scope::Target::Table(t) => Some(t.clone()),
             _ => None,
         });
-        by_alias.or_else(|| tables.iter().find(|t| !word.is_empty() && t.full().contains(word.trim_matches('.'))).cloned()).or_else(|| tables.first().cloned())
+        by_alias
+            .or_else(|| tables.iter().find(|t| !word.is_empty() && t.full().contains(word.trim_matches('.'))).cloned())
+            .or_else(|| tables.first().cloned())
+            .or_else(|| {
+                q.dbt
+                    .as_ref()
+                    .and_then(|d| d.compiled.as_ref())
+                    .and_then(|c| c.refs.iter().find(|r| !r.ephemeral).map(|r| r.table.clone()))
+            })
     }
 
     /// Advice from cached schemas: partitioned tables read without a filter.
@@ -1977,13 +2048,43 @@ impl QueryTab {
         let (a, b) = self.target();
         &self.ed.text()[a..b]
     }
+    /// True when the editor buffer contains dbt Jinja delimiters (`{{`, `{%`, `{#`).
+    pub fn is_dbt(&self) -> bool {
+        crate::dbt::has_jinja(self.ed.text())
+    }
     /// SQL used for dry-run and execution: the temporary CTE preview if active,
-    /// otherwise the active statement or selection.
+    /// the compiled dbt SQL when editing a dbt model, otherwise the active
+    /// statement or selection.
     pub fn exec_sql(&self) -> &str {
-        self.cte_override.as_ref().map(|(_, s)| s.as_str()).unwrap_or_else(|| self.statement_text())
+        if let Some((_, s)) = &self.cte_override {
+            return s.as_str();
+        }
+        if self.is_dbt()
+            && let Some(compiled) = self.dbt.as_ref().and_then(|d| d.compiled.as_ref())
+        {
+            return compiled.compiled_sql.as_str();
+        }
+        self.statement_text()
     }
     /// Returns `(cte_name, preview_sql)` if the editor cursor currently sits inside a CTE.
+    /// On dbt tabs, synthesizes the CTE preview against the compiled SQL so `Ctrl+Shift+Enter`
+    /// works seamlessly inside dbt models.
     pub fn cte_at_cursor(&self) -> Option<(String, String)> {
+        if self.is_dbt()
+            && let Some(compiled) = self.dbt.as_ref().and_then(|d| d.compiled.as_ref())
+        {
+            let name = sql::cte_name_at(self.ed.text(), self.ed.toks(), self.ed.statement(), self.ed.cur)?;
+            let csql = &compiled.compiled_sql;
+            let ctoks = sql::lex(csql);
+            // Locate the named CTE inside the compiled SQL.
+            let ctx = sql::scope::Ctx::new(csql, &ctoks, (0, csql.len()), &self.project);
+            if let Some((_, range)) = ctx.ctes.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))
+                && let Some(tok) = ctx.toks.get(range.start)
+            {
+                return sql::cte_preview_sql(csql, &ctoks, tok.start, 1000);
+            }
+            return None;
+        }
         sql::cte_preview_sql(self.ed.text(), self.ed.toks(), self.ed.cur, 1000)
     }
     pub fn param_list(&self) -> Vec<Param> {
@@ -2077,9 +2178,32 @@ fn plausible(ed: &Editor, ghost: &str, project: &str, cat: &Catalog) -> bool {
     (0..toks.len()).filter(|&i| toks[i].end > at && toks[i].kind == sql::Kind::Ident).all(|i| t(i + 1) == "(" || known.contains(&t(i).to_lowercase()))
 }
 
+/// Extracts the 1-based line number from BigQuery's `... at [line:col]` error suffix.
+pub(crate) fn extract_bq_error_line(msg: &str) -> Option<usize> {
+    let (_, tail) = msg.rsplit_once(" at [")?;
+    let (coords, _) = tail.split_once(']')?;
+    let (line_s, _) = coords.split_once(':')?;
+    line_s.trim().parse::<usize>().ok()
+}
+
 pub fn dry_key(q: &QueryTab) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&q.project, q.exec_sql()).hash(&mut h);
+    let raw = q.cte_override.as_ref().map(|(_, s)| s.as_str()).unwrap_or_else(|| {
+        if q.is_dbt() {
+            q.ed.text()
+        } else {
+            q.statement_text()
+        }
+    });
+    (&q.project, raw).hash(&mut h);
+    if q.is_dbt()
+        && let Some(d) = &q.dbt
+    {
+        (&d.target, d.is_incremental, d.defer, d.missing.len()).hash(&mut h);
+        for (k, v) in &d.vars {
+            (k, v.to_string()).hash(&mut h);
+        }
+    }
     h.finish()
 }
 

@@ -122,6 +122,20 @@ pub enum Action {
     ForceVerifyRefactor,
     /// Diff two BigQuery table schemas & nested STRUCT fields ($0 metadata).
     SchemaDiff,
+    /// Inspect the compiled SQL of the active dbt model.
+    DbtCompiled,
+    /// Toggle dbt `is_incremental()` between true and false.
+    DbtIncremental,
+    /// Switch the active dbt target (e.g. dev / prod).
+    DbtTarget,
+    /// Edit dbt `var()` overrides for the active tab.
+    DbtVars,
+    /// Toggle deferring missing dev `ref()` tables to prod.
+    DbtDefer,
+    /// Explicitly compile the active dbt model via the local `dbt` CLI fallback.
+    DbtCliCompile,
+    /// Compare the active dev dbt model against its prod `{{ this }}` table via Versus.
+    DbtVersusProd,
 }
 
 /// Names of the leader groups, for the key guide.
@@ -226,6 +240,13 @@ pub const SPECS: &[Spec] = &[
     s(A::Config, "Settings", "", ",", "App"),
     s(A::Help, "Keyboard shortcuts", "F1 / ?", "?", "App"),
     s(A::Tutorial, "Start walkthrough tutorial", "", "", "App"),
+    s(A::DbtCompiled, "dbt: View compiled SQL", "", "qm", "Query"),
+    s(A::DbtIncremental, "dbt: Toggle is_incremental()", "", "qi", "Query"),
+    s(A::DbtTarget, "dbt: Switch target (dev / prod)", "", "qT", "Query"),
+    s(A::DbtVars, "dbt: Edit var() overrides", "", "qV", "Query"),
+    s(A::DbtDefer, "dbt: Toggle defer to prod", "", "qF", "Query"),
+    s(A::DbtCliCompile, "dbt: Compile via dbt CLI fallback", "", "qd", "Query"),
+    s(A::DbtVersusProd, "dbt: Compare dev model vs prod {{ this }}", "", "qv", "Query"),
     s(A::Quit, "Quit", "Ctrl+Q", "Q", "App"),
 ];
 
@@ -280,6 +301,13 @@ impl Action {
             A::Config => "config configuration options preferences toml limit model price url location",
             A::Theme => "colour color dark light",
             A::Refresh => "reload",
+            A::DbtCompiled => "dbt jinja compile compiled sql preview ref source",
+            A::DbtIncremental => "dbt incremental full refresh is_incremental toggle",
+            A::DbtTarget => "dbt target profile dev prod staging switch",
+            A::DbtVars => "dbt var vars variables override",
+            A::DbtDefer => "dbt defer prod fallback dev missing table",
+            A::DbtCliCompile => "dbt cli run_query compile inline fallback",
+            A::DbtVersusProd => "dbt versus diff compare dev prod this model",
             _ => "",
         }
     }

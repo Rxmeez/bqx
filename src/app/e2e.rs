@@ -4373,3 +4373,131 @@ fn ui_polish_context_badges_formula_bar_overflow_dry_err_jump_and_splitter_hover
     let toast_r = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Toast).unwrap().0;
     assert_eq!(toast_r.y, 2, "expected non-blocking top-right toast at y=2, got {:?}", toast_r);
 }
+
+#[test]
+fn dbt_single_file_compile_overlay_incremental_and_peek() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("models/staging")).unwrap();
+    std::fs::create_dir_all(root.join("models/marts")).unwrap();
+    std::fs::create_dir_all(root.join("macros")).unwrap();
+    std::fs::write(
+        root.join("dbt_project.yml"),
+        "name: 'shop_dbt'\nprofile: 'shop'\nmodels:\n  shop_dbt:\n    staging:\n      +schema: stg\n    marts:\n      +schema: marts\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("profiles.yml"),
+        "shop:\n  target: dev\n  outputs:\n    dev:\n      type: bigquery\n      project: acme-dev\n      dataset: dbt_dev\n    prod:\n      type: bigquery\n      project: acme-prod\n      dataset: analytics\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/staging/sources.yml"),
+        "version: 2\nsources:\n  - name: raw_shop\n    database: acme-raw\n    schema: shop\n    tables:\n      - name: orders\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("models/staging/stg_orders.sql"),
+        "{{ config(alias='stg_orders_clean') }}\nSELECT * FROM {{ source('raw_shop', 'orders') }}\n",
+    )
+    .unwrap();
+    let model_path = root.join("models/marts/fct_orders.sql");
+    let model_sql = r#"{{ config(materialized='incremental', unique_key='order_id') }}
+
+SELECT
+  o.order_id,
+  o.customer_id,
+  o.amount_usd
+FROM {{ ref('stg_orders') }} AS o
+{% if is_incremental() %}
+WHERE o.updated_at > (SELECT MAX(updated_at) FROM {{ this }})
+{% endif %}"#;
+    std::fs::write(&model_path, model_sql).unwrap();
+
+    let mut r = Rig::new(124, 30).in_colour();
+    r.app.project = "acme-dev".into();
+    r.app.tab().title = "fct_orders".into();
+    if let Some(q) = r.app.q() {
+        q.project = "acme-dev".into();
+        q.file_path = Some(model_path.clone());
+        q.named = true;
+        q.ed.set(model_sql);
+        q.ed.vim.mode = crate::editor::vim::Mode::Normal;
+    }
+
+    // Compile off-thread via `start_dry` and pump the `Msg::DbtCompiled` message!
+    r.app.after_input();
+    r.app.timers.dry_at = None;
+    r.app.start_dry();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(m) = r._rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            let is_dbt = matches!(&m, Msg::DbtCompiled { .. });
+            r.app.update(m);
+            if is_dbt {
+                break;
+            }
+        }
+    }
+
+    let compiled = r.app.q().unwrap().dbt.as_ref().and_then(|d| d.compiled.as_ref()).expect("dbt compiled model").clone();
+    assert!(compiled.compiled_sql.contains("`acme-dev`.`dbt_dev_stg`.`stg_orders_clean`"), "{}", compiled.compiled_sql);
+    assert!(!compiled.compiled_sql.contains("MAX(updated_at)"), "is_incremental defaults to false");
+
+    // Simulate BigQuery dry-run succeeding on the compiled SQL.
+    r.dry(128 << 20, vec![]);
+    let s1 = r.screen();
+    assert!(s1.contains("dbt · dev"), "expected dbt header badge:\n{s1}");
+
+    // Dump optional screenshots when BQX_SHOT_DIR is set.
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Ok(dir) = std::env::var("BQX_SHOT_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let buf = r.term.backend().buffer();
+        let mut out = format!("{}x{}\n", buf.area.width, buf.area.height);
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let fmt_c = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                    _ => "none".into(),
+                };
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", c.symbol().replace('\t', " "), fmt_c(c.fg), fmt_c(c.bg), c.modifier.bits()));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+    dump_buf(&mut r, "01_dbt_editor");
+
+    // Cursor on `{{ ref('stg_orders') }}` resolves directly via `table_at_cursor()` (powers `K` Peek & `gd`).
+    let ref_pos = model_sql.find("ref('stg_orders')").unwrap();
+    r.app.q().unwrap().ed.cur = ref_pos;
+    assert_eq!(
+        r.app.table_at_cursor(),
+        Some(TableRef::new("acme-dev", "dbt_dev_stg", "stg_orders_clean"))
+    );
+
+    // Open Compiled SQL overlay (`Space q m`), verify compiled SQL & toggle `i` (`is_incremental()`).
+    r.app.act(Action::DbtCompiled);
+    let s2 = r.screen();
+    assert!(s2.contains("dbt Compiled SQL") && s2.contains("stg_orders_clean") && s2.contains("incremental: off"), "{s2}");
+    dump_buf(&mut r, "02_dbt_compiled_overlay");
+
+    // Press `i` inside Compiled SQL overlay -> re-compiles with `is_incremental() = true`!
+    r.typed("i");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(m) = r._rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            let is_dbt = matches!(&m, Msg::DbtCompiled { .. });
+            r.app.update(m);
+            if is_dbt {
+                break;
+            }
+        }
+    }
+    let s3 = r.screen();
+    assert!(s3.contains("incremental: ON") && s3.contains("MAX(updated_at)"), "expected incremental SQL:\n{s3}");
+    dump_buf(&mut r, "03_dbt_compiled_incremental");
+}

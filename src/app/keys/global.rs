@@ -774,6 +774,13 @@ impl App {
                 }
             }
             A::OptimizePlan => self.optimize_plan(),
+            A::DbtCompiled => self.open_dbt_compiled(),
+            A::DbtIncremental => self.toggle_dbt_incremental(),
+            A::DbtTarget => self.open_dbt_targets(),
+            A::DbtVars => self.open_dbt_vars(),
+            A::DbtDefer => self.toggle_dbt_defer(),
+            A::DbtCliCompile => self.compile_dbt_cli(),
+            A::DbtVersusProd => self.dbt_versus_prod(),
             A::ShowThought => {
                 let tab = self.tab().id;
                 let prov = self.ai.client.provider().badge().to_string();

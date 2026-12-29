@@ -552,6 +552,63 @@ impl App {
                 self.overlay = Some(o);
                 return self.ai_setup_key(k);
             }
+            Overlay::CompiledSql { scroll } => {
+                match k.code {
+                    K::Down | K::Char('j') => *scroll = scroll.saturating_add(1),
+                    K::Up | K::Char('k') => *scroll = scroll.saturating_sub(1),
+                    K::PageDown => *scroll = scroll.saturating_add(16),
+                    K::PageUp => *scroll = scroll.saturating_sub(16),
+                    K::Home | K::Char('g') => *scroll = 0,
+                    K::End | K::Char('G') => *scroll = usize::MAX / 2,
+                    K::Char('q') => return,
+                    K::Char('y') => {
+                        if let Some(sql) = self
+                            .q()
+                            .and_then(|q| q.dbt.as_ref())
+                            .and_then(|d| d.compiled.as_ref())
+                            .map(|c| c.compiled_sql.clone())
+                        {
+                            util::copy(&sql);
+                            self.toast(Tone::Good, "Copied compiled dbt SQL");
+                        }
+                    }
+                    K::Char('o') => {
+                        let base_title = self.tab().title.clone();
+                        if let Some(sql) = self
+                            .q()
+                            .and_then(|q| q.dbt.as_ref())
+                            .and_then(|d| d.compiled.as_ref())
+                            .map(|c| c.compiled_sql.clone())
+                        {
+                            self.new_query(&sql, Some(format!("{base_title} (compiled)")));
+                            self.focus = Focus::Editor;
+                            return;
+                        }
+                    }
+                    K::Char('i') => {
+                        self.toggle_dbt_incremental();
+                    }
+                    K::Char('d') => {
+                        self.toggle_dbt_defer();
+                    }
+                    K::Char('t') => {
+                        self.open_dbt_targets();
+                        return;
+                    }
+                    K::Char('v') => {
+                        self.open_dbt_vars();
+                        return;
+                    }
+                    K::Char('D') => {
+                        self.compile_dbt_cli();
+                    }
+                    K::Char('V') => {
+                        self.dbt_versus_prod();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
         // A command above may have opened its own overlay; keep the newer one.
         if self.overlay.is_none() {
@@ -598,6 +655,9 @@ impl App {
             PickKind::Themes => {
                 self.theme = theme::Theme::named(&i.label);
                 self.change("theme", &i.label, &format!("Theme {}", i.label));
+            }
+            PickKind::DbtTargets => {
+                self.set_dbt_target(&i.label);
             }
             PickKind::Columns => {
                 if let Some(g) = self.grid() {
@@ -813,6 +873,7 @@ impl App {
                     _ = tx.send(super::super::Msg::SchemaDiffDone(res));
                 });
             }
+            PromptKind::DbtVars => self.apply_dbt_vars(text),
             PromptKind::Ask if !text.trim().is_empty() => self.ask(text),
             _ => {}
         }
