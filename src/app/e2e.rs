@@ -2654,6 +2654,96 @@ fn mini_dashboard_and_studio_are_responsive_at_every_size() {
             d.rebuild_widget(i);
         }
     }
+    if let Ok(dump_dir) = std::env::var("BQX_DUMP_HERO_DASH") {
+        let mut h = Rig::new(136, 36).in_colour();
+        h.app.project = "analytics-prod".into();
+        h.app.ai.ask_ready = true;
+        h.app.spend_today = 6_442_450_944; // ~6.0 GB -> ~$0.04
+        let hdef = DashboardDef {
+            name: "Checkout Launch".into(),
+            project: "analytics-prod".into(),
+            date_range: "14d".into(),
+            filters: vec![
+                DashFilter { name: "region".into(), ty: "STRING".into(), value: "All".into(), options: vec!["".into(), "AMER".into(), "EMEA".into(), "APAC".into()], options_sql: String::new() },
+                DashFilter { name: "platform".into(), ty: "STRING".into(), value: "All".into(), options: vec!["".into(), "web".into(), "ios".into(), "android".into()], options_sql: String::new() },
+            ],
+            widgets: vec![
+                WidgetDef { id: "k1".into(), title: "Orders (14d)".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None, ..Default::default() },
+                WidgetDef { id: "k2".into(), title: "Daily Revenue".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None, ..Default::default() },
+                WidgetDef { id: "k3".into(), title: "Checkout Error Rate".into(), kind: WidgetKind::Tile, width: CardWidth::Half, sql: "select 1".into(), chart: None, ..Default::default() },
+                WidgetDef { id: "c1".into(), title: "Daily Revenue by Region".into(), kind: WidgetKind::Chart, width: CardWidth::Half, sql: "select 1".into(), chart: Some(ChartCfg { bars: false, x: "day".into(), y: vec!["revenue_usd".into()], split: Some("region".into()), agg: "sum".into(), grain: "day".into() }), ..Default::default() },
+                WidgetDef { id: "t1".into(), title: "Top Failing Endpoints".into(), kind: WidgetKind::Table, width: CardWidth::Half, sql: "select 1".into(), chart: None, ..Default::default() },
+            ],
+        };
+        let hp = save_new(dir.path(), &hdef).unwrap();
+        h.app.cfg.dashboards_dir = dir.path().display().to_string();
+        h.app.open_dashboard_path(hp);
+        h.app.toast = None;
+        let mut ord_f = Frame::new(vec![Field::new("day", Ty::Date), Field::new("orders", Ty::Int)]);
+        let mut rev_f = Frame::new(vec![Field::new("day", Ty::Date), Field::new("revenue_usd", Ty::Float)]);
+        let mut err_f = Frame::new(vec![Field::new("day", Ty::Date), Field::new("error_pct", Ty::Float)]);
+        let mut reg_f = Frame::new(vec![Field::new("day", Ty::Date), Field::new("region", Ty::String), Field::new("revenue_usd", Ty::Float)]);
+        for i in 0..14 {
+            let day = format!("2026-12-{:02}", 15 + i);
+            ord_f.cols[0].push_str(&day);
+            ord_f.cols[1].push_int(1180 + i * 51 + (i % 3) * 18);
+            ord_f.len += 1;
+            rev_f.cols[0].push_str(&day);
+            rev_f.cols[1].push_float(54_200.0 + i as f64 * 2_340.0);
+            rev_f.len += 1;
+            err_f.cols[0].push_str(&day);
+            err_f.cols[1].push_float((0.68 - i as f64 * 0.026).max(0.31));
+            err_f.len += 1;
+            for (reg, base, slope) in [("AMER", 23_400.0, 1_190.0), ("EMEA", 17_800.0, 845.0), ("APAC", 12_100.0, 370.0)] {
+                reg_f.cols[0].push_str(&day);
+                reg_f.cols[1].push_str(reg);
+                reg_f.cols[2].push_float(base + i as f64 * slope + ((i * 7) % 5) as f64 * 120.0);
+                reg_f.len += 1;
+            }
+        }
+        let mut ep_f = Frame::new(vec![Field::new("endpoint", Ty::String), Field::new("errors", Ty::Int), Field::new("p99_ms", Ty::Int)]);
+        for (ep, errs, p99) in [
+            ("/v2/checkout/confirm", 41, 812),
+            ("/v2/payments/3ds", 27, 940),
+            ("/v2/cart/apply-promo", 19, 410),
+            ("/v2/shipping/quote", 14, 385),
+            ("/v2/tax/estimate", 9, 290),
+            ("/v2/orders/status", 5, 145),
+        ] {
+            ep_f.cols[0].push_str(ep);
+            ep_f.cols[1].push_int(errs);
+            ep_f.cols[2].push_int(p99);
+            ep_f.len += 1;
+        }
+        if let TabKind::Dashboard(d) = &mut h.app.tab().kind {
+            d.widgets[0].frame = Some(Arc::new(ord_f));
+            d.widgets[1].frame = Some(Arc::new(rev_f));
+            d.widgets[2].frame = Some(Arc::new(err_f));
+            d.widgets[3].frame = Some(Arc::new(reg_f));
+            d.widgets[4].frame = Some(Arc::new(ep_f));
+            for i in 0..5 {
+                d.rebuild_widget(i);
+            }
+        }
+        let _ = std::fs::create_dir_all(&dump_dir);
+        let _ = h.screen();
+        let buf = h.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(std::path::Path::new(&dump_dir).join("dashboard.cells"), out);
+    }
     for (w, h) in [(40, 12), (60, 20), (76, 32), (100, 36), (140, 42), (200, 55)] {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
@@ -2671,8 +2761,8 @@ fn mini_dashboard_and_studio_are_responsive_at_every_size() {
 fn discoverability_action_bars_context_palette_and_searchable_help() {
     let mut r = Rig::with_rows(20);
     let s = r.screen();
-    // Top bar pills + editor pills + results action strip with inline 1-key hints.
-    assert!(s.contains("Boards") && s.contains("Ctrl+K"), "{s}");
+    // Top bar compact icon pills + editor pills + results action strip with inline 1-key hints.
+    assert!(s.contains("☰") && s.contains("◫") && s.contains("Ctrl+K"), "{s}");
     assert!(s.contains("Format") && s.contains("Save") && s.contains("Pin"), "{s}");
     assert!(s.contains("Filter f") && s.contains("Chart t") && s.contains("Export e") && s.contains("More m"), "{s}");
 
@@ -4164,7 +4254,7 @@ fn vim_modes_render_distinct_colors_for_normal_insert_visual() {
 
     // Normal mode (accent / blue)
     let sn = r.screen();
-    assert!(sn.contains(" NORMAL "), "{sn}");
+    assert!(sn.contains(" NORMAL ") && sn.contains(" 3:3 "), "{sn}");
     assert_eq!(status_badge_bg(&mut r), th.vim_mode(Mode::Normal));
     assert_eq!(header_bar_fg(&mut r), th.vim_mode(Mode::Normal));
     dump_buf(&mut r, "01_vim_normal");
@@ -4172,7 +4262,7 @@ fn vim_modes_render_distinct_colors_for_normal_insert_visual() {
     // Switch to Insert mode (`i`) -> green
     r.typed("i");
     let si = r.screen();
-    assert!(si.contains(" INSERT "), "{si}");
+    assert!(si.contains(" INSERT ") && si.contains(" 3:3 "), "{si}");
     assert_eq!(status_badge_bg(&mut r), th.vim_mode(Mode::Insert));
     assert_eq!(header_bar_fg(&mut r), th.vim_mode(Mode::Insert));
     dump_buf(&mut r, "02_vim_insert");
@@ -4181,7 +4271,7 @@ fn vim_modes_render_distinct_colors_for_normal_insert_visual() {
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     r.typed("Vjj");
     let sv = r.screen();
-    assert!(sv.contains(" V-LINE "), "{sv}");
+    assert!(sv.contains(" V-LINE ") && sv.contains(" 62 sel "), "{sv}");
     assert_eq!(status_badge_bg(&mut r), th.vim_mode(Mode::VisualLine));
     assert_eq!(header_bar_fg(&mut r), th.vim_mode(Mode::VisualLine));
     dump_buf(&mut r, "03_vim_visual");

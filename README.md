@@ -80,12 +80,14 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 
 ### 1. Interactive SQL Workbench & Live Cost Guard
 
+![SQL Workbench with Color-Coded Vim Modes](docs/screenshots/editor-vim.png)
+
 - **Live Dry-Run Cost Bar**: every edit runs a `$0` dry run showing bytes scanned and estimated USD. Queries above `confirm_above_usd` or dynamic SQL prompt before execution.
 - **Partition Warning + 1-Click `+ Filter` (`Alt+P`)**: detects unfiltered partitioned tables and injects a type-aware 7-day partition filter in one click.
 - **Live `@param` Bar**: parameterized queries render clickable `@param` pills directly under the editor header.
 - **CTE Step-Through (`Ctrl+Shift+Enter` / `Space q C` / `↳ CTE` pill)**: place your cursor inside any `WITH` CTE to preview `SELECT * FROM <cte> LIMIT 1000` through the normal cost guard without mutating your query.
 - **Actionable Error Diagnostics & 1-Click `Fix with AI` (`F`)**: failed queries highlight typo matches (`Did you mean: revenue?`) with clickable **` F Fix with AI `** and **` y Copy error `** pills.
-- **Vim or Standard Editing**: starts in insert mode; `Space u v` toggles vim mode; `Ctrl+X Ctrl+E` hands off to `$EDITOR`; `queries_dir` (`~/.config/bqx/queries`) integrates git-friendly `.sql` files with `Ctrl+K`.
+- **Color-Coded Vim or Standard Editing**: distinct colors & terminal cursor shapes across **Normal** (blue, block), **Insert** (green, bar), and **Visual / V-Line / V-Block** (amber, block); `Space u v` toggles vim mode; `Ctrl+X Ctrl+E` hands off to `$EDITOR`; `queries_dir` (`~/.config/bqx/queries`) integrates git-friendly `.sql` files with `Ctrl+K`.
 
 ---
 

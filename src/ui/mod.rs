@@ -708,165 +708,327 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
 
 fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme;
-    let mut x = runs(b, r.x + 1, r.y, r.right(), &[("▰", t.s(t.accent2)), ("▰ ", t.s(t.accent)), ("bqx", t.bold(t.text)), (" ", Style::new())]);
-    let on = app.focus == Focus::Explorer;
-    let browse = if r.width >= 90 { " ≡ Explore " } else { " ≡ " };
+    let hover = app.pointer.hover;
+    let is_hov = |rx: u16, rw: u16| hover.is_some_and(|(hx, hy)| hy == r.y && hx >= rx && hx < rx + rw);
+
+    let mut x = runs(
+        b,
+        r.x + 1,
+        r.y,
+        r.right(),
+        &[("▰", t.s(t.accent2)), ("▰ ", t.s(t.accent)), ("bqx", t.bold(t.text)), (" ", Style::new())],
+    );
+
+    // Compact left icon buttons (`☰` Explore, `◫` Dashboards) keep mouse entry points
+    // 1 click away (hover coach reveals labels & shortcuts) while reclaiming ~21 cols for tabs.
+    let on_exp = app.focus == Focus::Explorer;
+    let ex_w = 3u16;
+    let ex_st = if on_exp {
+        t.bold(t.bg).bg(t.accent)
+    } else if is_hov(x, ex_w) {
+        t.s(t.accent).bg(t.sel)
+    } else {
+        t.s(t.accent).bg(t.raised)
+    };
     let bx = x;
-    x = put(b, x, r.y, r.width, browse, if on { t.bold(t.bg).bg(t.accent) } else { t.s(t.accent) });
-    app.pointer.hits.push((Rect { x: bx, width: x - bx, ..r }, Hit::Do(crate::app::action::Action::FocusExplorer)));
-    if r.width >= 82 {
+    x = put(b, x, r.y, ex_w, " ☰ ", ex_st);
+    app.pointer.hits.push((Rect { x: bx, width: ex_w, ..r }, Hit::Do(crate::app::action::Action::FocusExplorer)));
+
+    if r.width >= 60 {
+        x += 1;
         let on_board = matches!(app.tabs[app.active].kind, TabKind::Dashboard(_));
-        let lbl = if r.width >= 122 { " ◫ Boards " } else { " ◫ " };
+        let dw = 3u16;
+        let db_st = if on_board {
+            t.bold(t.bg).bg(t.accent2)
+        } else if is_hov(x, dw) {
+            t.s(t.accent2).bg(t.sel)
+        } else {
+            t.s(t.dim).bg(t.raised)
+        };
         let dx = x;
-        x = put(b, x, r.y, r.width.saturating_sub(x), lbl, if on_board { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim) });
-        app.pointer.hits.push((Rect { x: dx, width: x.saturating_sub(dx), ..r }, Hit::Do(crate::app::action::Action::Dashboards)));
-        let cmd_lbl = if r.width >= 122 { " ⌘ Ctrl+K " } else { " ⌘ " };
-        let cx = x;
-        x = put(b, x, r.y, r.width.saturating_sub(x), cmd_lbl, t.s(t.dim));
-        app.pointer.hits.push((Rect { x: cx, width: x.saturating_sub(cx), ..r }, Hit::Do(crate::app::action::Action::Palette)));
+        x = put(b, x, r.y, dw, " ◫ ", db_st);
+        app.pointer.hits.push((Rect { x: dx, width: dw, ..r }, Hit::Do(crate::app::action::Action::Dashboards)));
     }
-    x += 1;
-    let proj = format!(" ◆ {} ", if app.project.is_empty() { "choose a project" } else { &app.project });
-    let pw = width(&proj) as u16;
-    let px = r.right().saturating_sub(pw + 1);
-    put(b, px, r.y, pw, &proj, t.bold(t.bg).bg(t.accent));
+    if app.active == 0 {
+        x += 2;
+    } else {
+        x = put(b, x, r.y, 3, " │ ", t.s(t.border));
+    }
+
+    // Right-aligned context pills: quiet elevated Project badge so `▶ Run` below stands
+    // alone as the primary CTA; turns high-contrast amber only when no project is set.
+    let (pw, px) = if app.project.is_empty() {
+        let lbl = " ◆ choose project ";
+        let pw = width(lbl) as u16;
+        let px = r.right().saturating_sub(pw + 1);
+        put(b, px, r.y, pw, lbl, t.bold(t.bg).bg(t.warn));
+        (pw, px)
+    } else {
+        let name = util::fit(&app.project, 26);
+        let lbl = format!(" ◆ {name} ▾ ");
+        let pw = width(&lbl) as u16;
+        let px = r.right().saturating_sub(pw + 1);
+        let pbg = if is_hov(px, pw) { t.sel } else { t.raised };
+        runs(
+            b,
+            px,
+            r.y,
+            px + pw,
+            &[(" ◆ ", t.s(t.accent).bg(pbg)), (name.as_str(), t.s(t.text).bg(pbg)), (" ▾ ", t.s(t.faint).bg(pbg))],
+        );
+        (pw, px)
+    };
     app.pointer.hits.push((Rect { x: px, width: pw, ..r }, Hit::Project));
 
-    // Zero-clutter workspace pill: hidden while only `"default"` exists; appears cleanly
-    // beside the project badge once you use named workspaces (`Space W`).
+    // Zero-clutter workspace pill: hidden while only `"default"` exists; appears beside
+    // the project pill once named workspaces (`Space W`) are in use.
     let mut right = px.saturating_sub(1);
     if (app.workspace != "default" || app.workspace_count > 1) && r.width >= 76 {
-        let ws_lbl = format!(" ◈ {} ▾ ", util::fit(&app.workspace, 14));
+        let ws = util::fit(&app.workspace, 14);
+        let ws_lbl = format!(" ◈ {ws} ▾ ");
         let ww = width(&ws_lbl) as u16;
         if right > x + ww + 12 {
             let wx = right.saturating_sub(ww);
-            put(b, wx, r.y, ww, &ws_lbl, t.s(t.accent2).bg(t.raised));
+            let wbg = if is_hov(wx, ww) { t.sel } else { t.raised };
+            runs(
+                b,
+                wx,
+                r.y,
+                wx + ww,
+                &[(" ◈ ", t.s(t.accent2).bg(wbg)), (ws.as_str(), t.s(t.accent2).bg(wbg)), (" ▾ ", t.s(t.faint).bg(wbg))],
+            );
             app.pointer.hits.push((Rect { x: wx, width: ww, ..r }, Hit::Do(crate::app::action::Action::Workspaces)));
             right = wx.saturating_sub(1);
         }
     }
-    let label = |i: usize, tab: &Tab| {
-        let mark = match &tab.kind {
-            TabKind::Query(q) => match q.state {
-                RunState::Running { .. } => spin(),
-                RunState::Failed(_) => "✗",
-                RunState::Done => "✓",
-                RunState::Idle => "",
-            },
-            TabKind::Table(_) => "▦",
-            TabKind::Jobs(_) => "◷",
-            TabKind::File(_) => "▤",
-            TabKind::Catalog(_) => "▦",
-            TabKind::Dashboard(_) => "◫",
-        };
-        let sp = if mark.is_empty() { "" } else { " " };
-        format!(" {} {mark}{sp}{} ", i + 1, util::fit(&tab.title, 22))
+
+    // Active tab leading accent colour reflects Vim mode when editing, or teal on dashboards.
+    let active_accent = match &app.tabs[app.active].kind {
+        TabKind::Dashboard(_) => t.accent2,
+        TabKind::Query(q) if app.focus == Focus::Editor && app.overlay.is_none() && q.ed.vim.on => t.vim_mode(q.ed.vim.mode),
+        _ => t.accent,
     };
-    let labels: Vec<String> = app.tabs.iter().enumerate().map(|(i, tab)| label(i, tab)).collect();
-    // Drop tabs from the left until the active one fits.
+
+    struct TabMeta {
+        num: String,
+        mark: &'static str,
+        mark_color: Option<Color>,
+        title: String,
+        body_w: u16,
+    }
+    let metas: Vec<TabMeta> = app
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let (mark, mark_color) = match &tab.kind {
+                TabKind::Query(q) => match q.state {
+                    RunState::Running { .. } => (spin(), Some(t.warn)),
+                    RunState::Failed(_) => ("●", Some(t.bad)),
+                    RunState::Done => ("●", Some(t.good)),
+                    RunState::Idle => ("", None),
+                },
+                TabKind::Dashboard(_) => ("◫", Some(t.accent2)),
+                TabKind::Table(_) | TabKind::Catalog(_) => ("▦", Some(t.dim)),
+                TabKind::Jobs(_) => ("◷", Some(t.dim)),
+                TabKind::File(_) => ("▤", Some(t.dim)),
+            };
+            let num = (i + 1).to_string();
+            let title = util::fit(&tab.title, 22);
+            let mark_w = if mark.is_empty() { 0 } else { width(mark) + 1 };
+            // `▎` / ` ` + num + ` ` + [mark + ` `] + title + ` `
+            let body_w = (1 + num.len() + 1 + mark_w + width(&title) + 1) as u16;
+            TabMeta { num, mark, mark_color, title, body_w }
+        })
+        .collect();
+
+    // Drop tabs from the left until the active tab fits cleanly.
     let mut first = 0;
-    while first < app.active && x as usize + labels[first..=app.active].iter().map(|l| width(l) + 1).sum::<usize>() > right as usize {
+    while first < app.active
+        && x as usize + metas[first..=app.active].iter().map(|m| m.body_w as usize + 3).sum::<usize>() > right as usize
+    {
         first += 1;
     }
     if first > 0 {
         x = put(b, x, r.y, 2, "‹ ", t.s(t.dim));
     }
-    let hover = app.pointer.hover;
-    for (i, l) in labels.iter().enumerate().skip(first) {
-        let w = width(l) as u16;
-        if x + w > right {
+
+    for (i, m) in metas.iter().enumerate().skip(first) {
+        let is_act = i == app.active;
+        let close_w: u16 = 2;
+        if x + m.body_w > right {
             put(b, x.min(right), r.y, 1, "›", t.s(t.dim));
             break;
         }
-        let hovered = hover.is_some_and(|(hx, hy)| hy == r.y && hx >= x && hx < x + w + 2);
-        let st = if i == app.active { t.bold(t.text).bg(t.panel) } else if hovered { t.s(t.text).bg(t.line) } else { t.s(t.dim) };
-        put(b, x, r.y, w, l, st);
-        let shut = (i == app.active || hovered) && x + w + 2 <= right;
+        let hovered = is_hov(x, m.body_w + close_w);
+        let shut = (is_act || hovered) && x + m.body_w + close_w <= right;
+        let bg = if is_act { t.panel } else if hovered { t.line } else { t.bg };
+        let mut cx = x;
+        if is_act {
+            cx = put(b, cx, r.y, 1, "▎", t.s(active_accent).bg(bg));
+        } else {
+            cx = put(b, cx, r.y, 1, " ", Style::new().bg(bg));
+        }
+        cx = put(b, cx, r.y, m.num.len() as u16 + 1, &format!("{} ", m.num), t.s(t.faint).bg(bg));
+        if !m.mark.is_empty() {
+            let mc = m.mark_color.unwrap_or(t.dim);
+            cx = put(b, cx, r.y, width(m.mark) as u16 + 1, &format!("{} ", m.mark), t.s(mc).bg(bg));
+        }
+        let title_st = if is_act {
+            t.bold(t.text).bg(bg)
+        } else if hovered {
+            t.s(t.text).bg(bg)
+        } else {
+            t.s(t.dim).bg(bg)
+        };
+        let rem = (x + m.body_w).saturating_sub(cx);
+        put(b, cx, r.y, rem, &format!("{} ", m.title), title_st);
+        app.pointer.hits.push((Rect { x, width: m.body_w, ..r }, Hit::Tab(i)));
+
+        let mut next_x = x + m.body_w;
         if shut {
-            let xbg = if i == app.active { t.panel } else { t.line };
-            put(b, x + w, r.y, 2, "× ", t.s(t.faint).bg(xbg));
+            let x_hov = is_hov(next_x, close_w);
+            let x_st = t.s(if x_hov { t.bad } else { t.faint }).bg(bg);
+            put(b, next_x, r.y, close_w, "× ", x_st);
+            app.pointer.hits.push((Rect { x: next_x, width: close_w, ..r }, Hit::CloseTab(i)));
+            next_x += close_w;
         }
-        if let (TabKind::Query(q), true) = (&app.tabs[i].kind, i == app.active) {
-            let c = match q.state {
-                RunState::Done => Some(t.good),
-                RunState::Failed(_) => Some(t.bad),
-                RunState::Running { .. } => Some(t.warn),
-                RunState::Idle => None,
-            };
-            if let Some(c) = c {
-                b[(x + 2 + (i + 1).to_string().len() as u16, r.y)].set_fg(c);
-            }
+
+        // Quiet hairline separator between inactive tabs; skip directly adjacent to active tab.
+        let next_is_active = i + 1 == app.active;
+        let has_more = i + 1 < metas.len();
+        if !is_act && !next_is_active && has_more && next_x + 1 < right {
+            put(b, next_x, r.y, 1, "│", t.s(t.border));
+            next_x += 1;
         }
-        app.pointer.hits.push((Rect { x, width: w, ..r }, Hit::Tab(i)));
-        if shut {
-            app.pointer.hits.push((Rect { x: x + w, width: 2, ..r }, Hit::CloseTab(i)));
-            x += 2;
-        }
-        x += w + 1;
+        x = next_x;
     }
+
     if x + 3 < right {
-        put(b, x, r.y, 3, " + ", t.s(t.faint));
+        let plus_st = if is_hov(x, 3) { t.s(t.text).bg(t.line) } else { t.s(t.faint) };
+        put(b, x, r.y, 3, " + ", plus_st);
         app.pointer.hits.push((Rect { x, width: 3, ..r }, Hit::NewTab));
     }
 }
 
 fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let t = app.theme;
-    let mut x = r.x + 1;
+    // Full-width anchored surface separates app telemetry cleanly from editor/grid content.
+    fill(b, r, t.line);
+    let hover = app.pointer.hover;
+    let is_hov = |rx: u16, rw: u16| hover.is_some_and(|(hx, hy)| hy == r.y && hx >= rx && hx < rx + rw);
+
+    let mut x = r.x;
     let editing = app.focus == Focus::Editor;
     if let Some(q) = app.q()
-        && q.ed.vim.on
         && editing
     {
-        let m = format!(" {} ", q.ed.vim.label());
-        let mw = width(&m) as u16;
+        let vim_on = q.ed.vim.on;
         let mc = t.vim_mode(q.ed.vim.mode);
-        x = put(b, x, r.y, mw, &m, t.bold(t.bg).bg(mc)) + 1;
+        if vim_on {
+            let m = format!(" {} ", q.ed.vim.label());
+            let mw = width(&m) as u16;
+            x = put(b, x, r.y, mw, &m, t.bold(t.bg).bg(mc));
+        }
+        // Cursor line:col (or Visual selection count) sits flush next to the mode badge.
+        let (pos, pos_st) = match q.ed.selection() {
+            Some(_) if q.ed.block().is_some() => (format!(" {} lines ", q.ed.block().map_or(0, |bl| bl.len())), t.bold(mc).bg(t.raised)),
+            Some(s) => (format!(" {} sel ", s.len()), t.bold(mc).bg(t.raised)),
+            None => (format!(" {}:{} ", q.ed.line_of(q.ed.cur) + 1, q.ed.col_of(q.ed.cur) + 1), t.s(t.text).bg(t.raised)),
+        };
+        let pw = width(&pos) as u16;
+        if x + pw < r.right() {
+            x = put(b, x, r.y, pw, &pos, pos_st);
+        }
+        x += 1;
+    } else {
+        x += 1;
     }
     if let Some((c, _)) = &app.macros.recording {
-        x = put(b, x, r.y, 16, &format!(" ● recording {c} "), t.bold(t.bg).bg(t.bad)) + 1;
+        let lbl = format!(" ● rec {c} ");
+        let lw = width(&lbl) as u16;
+        x = put(b, x, r.y, lw, &lbl, t.bold(t.bg).bg(t.bad)) + 1;
     }
-    let mut right = r.right() - 1;
-    let spend = util::cost(app.spend_today.max(0) as u64, app.cfg.usd_per_tib);
-    let s = if app.spend_today > 0 { format!("today {} · {}", util::bytes(app.spend_today as u64), util::usd(spend)) } else { "today $0".into() };
-    right = put_right(b, x, right, r.y, &s, t.s(t.dim)).saturating_sub(2);
+
+    // Right-aligned clickable telemetry segments (lualine style).
+    let mut right = r.right();
+
+    // 1. Daily spend pill (click opens Jobs & spend history).
     {
-        let prov = app.ai.client.provider();
-        let (m, c) = if !app.cfg.ai.enabled {
-            ("⊘ No AI".into(), t.faint)
-        } else if app.ai.work.is_some() {
-            (format!("{} {}", spin(), prov.badge()), t.warn)
-        } else if app.ai.ask_ready || app.ai.ready {
-            (format!("{} {}", prov.icon(), prov.badge()), t.accent2)
+        let spend = util::cost(app.spend_today.max(0) as u64, app.cfg.usd_per_tib);
+        let (usd_s, tail_s, usd_c) = if app.spend_today > 0 {
+            (util::usd(spend), format!(" · {} ", util::bytes(app.spend_today as u64)), t.cost(spend))
         } else {
-            (format!("{} {}", prov.icon(), prov.badge()), t.dim)
+            ("$0".into(), " today ".into(), t.dim)
         };
-        let aw = width(&m) as u16;
-        let ax = put_right(b, x, right, r.y, &m, t.s(c));
-        app.pointer.hits.push((Rect { x: ax, y: r.y, width: aw, height: 1 }, Hit::AiBadge));
-        right = ax.saturating_sub(2);
-    }
-    if r.width >= 108 {
-        let (mlbl, mst) = if app.cfg.mouse {
-            (" Mouse: App ", t.s(t.faint))
-        } else {
-            (" Mouse: Select (Alt+M) ", t.bold(t.bg).bg(t.warn))
-        };
-        let mw = width(mlbl) as u16;
-        if right > x + mw + 16 {
-            let mx = put_right(b, x, right, r.y, mlbl, mst);
-            app.pointer.hits.push((Rect { x: mx, y: r.y, width: mw, height: 1 }, Hit::Do(crate::app::action::Action::ToggleMouse)));
-            right = mx.saturating_sub(1);
+        let sw = (1 + width(&usd_s) + width(&tail_s)) as u16;
+        if right >= x + sw + 4 {
+            let sx = right - sw;
+            let sbg = if is_hov(sx, sw) { t.sel } else { t.raised };
+            let usd_st = if app.spend_today > 0 { t.bold(usd_c).bg(sbg) } else { t.s(usd_c).bg(sbg) };
+            runs(b, sx, r.y, right, &[(" ", Style::new().bg(sbg)), (usd_s.as_str(), usd_st), (tail_s.as_str(), t.s(t.faint).bg(sbg))]);
+            app.pointer.hits.push((Rect { x: sx, y: r.y, width: sw, height: 1 }, Hit::Do(crate::app::action::Action::Jobs)));
+            right = sx;
         }
     }
-    if let Some((a, z)) = app.exporting {
-        right = put_right(b, x, right, r.y, &format!("{} exporting {}/{}", spin(), util::short_count(a), util::short_count(z)), t.s(t.warn)).saturating_sub(2);
+
+    // 2. AI provider pill (click opens AI Connection Studio).
+    {
+        let prov = app.ai.client.provider();
+        let (icon, ic, badge, bc) = if !app.cfg.ai.enabled {
+            ("⊘", t.faint, "No AI", t.faint)
+        } else if app.ai.work.is_some() {
+            (spin(), t.warn, prov.badge(), t.warn)
+        } else if app.ai.ask_ready || app.ai.ready {
+            (prov.icon(), t.accent2, prov.badge(), t.text)
+        } else {
+            (prov.icon(), t.dim, prov.badge(), t.dim)
+        };
+        let aw = (width(icon) + width(badge) + 3) as u16;
+        if right >= x + aw + 4 {
+            let ax = right - aw;
+            let abg = if is_hov(ax, aw) { t.sel } else { t.panel };
+            runs(
+                b,
+                ax,
+                r.y,
+                right,
+                &[(" ", Style::new().bg(abg)), (icon, t.s(ic).bg(abg)), (" ", Style::new().bg(abg)), (badge, t.s(bc).bg(abg)), (" ", Style::new().bg(abg))],
+            );
+            app.pointer.hits.push((Rect { x: ax, y: r.y, width: aw, height: 1 }, Hit::AiBadge));
+            right = ax;
+        }
     }
+
+    // 3. Mouse Select alert pill — progressive disclosure: hidden in default App mode,
+    // high-contrast amber when terminal text-selection mode (`Alt+M`) is active.
+    if !app.cfg.mouse {
+        let mlbl = " ⎙ Mouse: Select (Alt+M) ";
+        let mw = width(mlbl) as u16;
+        if right >= x + mw + 2 {
+            let mx = right - mw;
+            put(b, mx, r.y, mw, mlbl, t.bold(t.bg).bg(t.warn));
+            app.pointer.hits.push((Rect { x: mx, y: r.y, width: mw, height: 1 }, Hit::Do(crate::app::action::Action::ToggleMouse)));
+            right = mx;
+        }
+    }
+
+    // 4. Exporting progress (only while active).
+    if let Some((a, z)) = app.exporting {
+        let lbl = format!(" {} exporting {}/{} ", spin(), util::short_count(a), util::short_count(z));
+        let ew = width(&lbl) as u16;
+        if right >= x + ew + 2 {
+            right -= ew;
+            put(b, right, r.y, ew, &lbl, t.bold(t.warn).bg(t.line));
+        }
+    }
+
+    right = right.saturating_sub(1);
     if let Some((tip, key)) = hover_tip(app) {
-        let mut cx = put(b, x, r.y, right.saturating_sub(x), &tip, t.s(t.text));
+        let mut cx = put(b, x, r.y, right.saturating_sub(x), &tip, t.s(t.text).bg(t.line));
         if !key.is_empty() && cx + 3 < right {
-            cx = put(b, cx, r.y, right.saturating_sub(cx), "  ", t.s(t.dim));
-            put(b, cx, r.y, right.saturating_sub(cx), &key, t.bold(t.accent));
+            cx = put(b, cx, r.y, right.saturating_sub(cx), "  ", Style::new().bg(t.line));
+            put(b, cx, r.y, right.saturating_sub(cx), &key, t.bold(t.accent).bg(t.line));
         }
         return;
     }
@@ -878,7 +1040,13 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         if let Some((c, m)) = key_of(k) {
             app.pointer.hits.push((Rect { x: x.saturating_sub(1), width: w, ..r }, Hit::Press(c, m)));
         }
-        x = runs(b, x, r.y, right, &[(k, t.s(t.accent)), (" ", Style::new()), (v, t.s(t.dim)), ("  ", Style::new())]);
+        x = runs(
+            b,
+            x,
+            r.y,
+            right,
+            &[(k, t.s(t.accent).bg(t.line)), (" ", Style::new().bg(t.line)), (v, t.s(t.dim).bg(t.line)), ("  ", Style::new().bg(t.line))],
+        );
     }
 }
 

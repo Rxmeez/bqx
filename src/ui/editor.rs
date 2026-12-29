@@ -10,15 +10,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let foot = Rect { y: r.bottom() - 1, height: 1, ..r };
     footer(b, foot, app, &t);
     let title_s = app.tab().title.to_uppercase();
-    let vim_ui = app.q().filter(|q| q.ed.vim.on).map(|q| (q.ed.vim.mode, q.ed.vim.label(), t.vim_mode(q.ed.vim.mode)));
     let ed_active = focused && app.overlay.is_none();
-    let mode_color = vim_ui.filter(|_| ed_active).map_or(t.accent, |(_, _, c)| c);
-    let mut x = title_colored(b, r, &t, &title_s, ed_active, mode_color);
-    if let Some((_, lbl, mc)) = vim_ui.filter(|_| ed_active && r.width >= 68) {
-        let badge = format!(" {lbl} ");
-        let bw = width(&badge) as u16;
-        x = put(b, x, r.y, bw, &badge, t.bold(t.bg).bg(mc)) + 2;
-    }
+    let mode_color = app.q().filter(|q| q.ed.vim.on && ed_active).map_or(t.accent, |q| t.vim_mode(q.ed.vim.mode));
+    let x = title_colored(b, r, &t, &title_s, ed_active, mode_color);
     let zoomed = app.layout.zoom && app.focus == Focus::Editor;
     let ln = app.q().map_or(0, |q| q.ed.line_count());
     let gw = ln.to_string().len().max(2) as u16 + 3;
@@ -54,12 +48,6 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let (copied, flash) = app.q().map(|q| q.ed.version).map_or((vec![], 0.0), |v| app.fx.copied(v));
     let q = app.q()?;
     {
-        let l = q.ed.line_of(q.ed.cur);
-        let pos = match q.ed.selection() {
-            Some(_) if q.ed.block().is_some() => format!("{} lines", q.ed.block().map_or(0, |b| b.len())),
-            Some(s) => format!("{} selected", s.len()),
-            None => format!("{}:{}", l + 1, q.ed.col_of(q.ed.cur) + 1),
-        };
         let running = matches!(q.state, RunState::Running { .. });
         let (l, c, a) = if running { (" ■ Stop ", t.bad, Action::Cancel) } else { (" ▶ Run ", t.accent, Action::Run) };
         let bx = put_right(b, x, r.right() - 1, r.y, l, t.bold(t.bg).bg(c));
@@ -103,8 +91,6 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
                 rx = px.saturating_sub(1);
             }
         }
-        let pos_st = if q.ed.vim.on && q.ed.vim.visual() && ed_active { t.bold(mode_color) } else { t.s(t.faint) };
-        put_right(b, x, rx, r.y, &pos, pos_st);
     }
     q.ed.scroll(body.height as usize, body.width as usize);
     let ed = &q.ed;

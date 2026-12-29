@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.13.0 — Redesigned Top Tab Bar & Anchored Status Bar + Fresh README Screenshots
+- **Clean Single-Row Top Bar**: Compact `☰` (Explore) and `◫` (Dashboards) icon toggles reclaim ~21 columns for tabs; connected folder-style active tab with mode-colored leading accent bar (`▎`), status dots (`●`), hairline inactive tab separators (`│`), and a quiet elevated project pill (`◆ project ▾`) so `▶ Run` stands out cleanly as the primary top-right CTA.
+- **Anchored Segmented Bottom Status Bar**: Full-width surface with flush color-coded Vim mode pill + cursor/selection counter (`3:14` / `62 sel`), contextual key hints / hover coach, progressive-disclosure `Mouse: Select (Alt+M)` alert pill (hidden in default app mode), and clickable AI & cost-colored daily spend segments.
+- **Updated README Screenshots**: Refreshed all screenshots in `docs/screenshots/` with the new chrome and added an SQL Workbench showcase screenshot (`docs/screenshots/editor-vim.png`).
+
 ## v0.12.0 — Color-Coded Vim Modes (Normal, Insert, Visual) & Cursor Shape
 - **Distinct Vim Mode Colors Across All 6 Themes**: `NORMAL` (blue/accent), `INSERT` (green), and `VISUAL` / `V-LINE` / `V-BLOCK` (amber/gold) now color-code the bottom status pill, the editor header accent bar (`▌`) + inline mode badge, the active line gutter indicator (`▎`) and line number, the Visual selection count (`N selected`), and the Widget Studio SQL editor.
 - **Terminal Cursor Shape**: Automatically switches between a solid block cursor (`SteadyBlock`) in Normal/Visual mode and a bar cursor (`SteadyBar`) in Insert mode (and restores the terminal's default cursor shape on exit).
