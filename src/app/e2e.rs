@@ -4765,3 +4765,188 @@ fn multi_turn_ai_bottom_pane_conversation_diff_thinking_and_zoom() {
     r.key(KeyCode::Char('i'), KeyModifiers::NONE); // browse -> typing
     assert!(r.app.q().unwrap().ai_thread.typing);
 }
+
+#[test]
+fn tui_delight_xray_selection_pill_heatmap_recipe_and_vault() {
+    let dump_dir = std::env::var("BQX_DUMP_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(136, 36).in_colour();
+    r.app.cfg.ai.provider = "claude".into();
+    r.app.ai.client = crate::ai::Ai::configured(&r.app.cfg.ai.url, "claude", "", "high");
+    r.app.ai.ask_ready = true;
+    r.app.ai.confirmed_remote = r.app.ai_remote_key();
+
+    // Seed $0 cached table metadata for inline SQL Cost X-Ray tags!
+    let t_clicks = TableRef { project: "acme-prod".into(), dataset: "events".into(), table: "clickouts".into() };
+    let t_users = TableRef { project: "acme-prod".into(), dataset: "dim".into(), table: "users".into() };
+    r.app.cat.infos.insert(
+        t_clicks.clone(),
+        Arc::new(TableInfo {
+            r: t_clicks.clone(),
+            kind: "TABLE".into(),
+            bytes: 420 << 30,
+            rows: 980_000_000,
+            partition: Some(("event_date".into(), "DAY".into())),
+            clustering: vec!["user_id".into()],
+            fields: vec![Field::new("event_date", Ty::Date), Field::new("user_id", Ty::String), Field::new("revenue", Ty::Float)],
+            ..Default::default()
+        }),
+    );
+    r.app.cat.infos.insert(
+        t_users.clone(),
+        Arc::new(TableInfo {
+            r: t_users.clone(),
+            kind: "TABLE".into(),
+            bytes: 1_400 << 20,
+            rows: 12_000_000,
+            clustering: vec!["user_id".into()],
+            fields: vec![Field::new("user_id", Ty::String), Field::new("country", Ty::String)],
+            ..Default::default()
+        }),
+    );
+
+    let sql = "SELECT\n  u.country,\n  COUNT(*) AS clicks,\n  ROUND(SUM(c.revenue), 2) AS revenue\nFROM `acme-prod.events.clickouts` c\nJOIN `acme-prod.dim.users` u USING (user_id)\nGROUP BY 1\nORDER BY revenue DESC";
+    r.typed(sql);
+    r.dry(420 << 30, vec![]);
+
+    // 1. Select the FROM/JOIN lines -> verify inline Cost X-Ray ghost tags + Selection-First Floating Action Pill!
+    if let Some(q) = r.app.q() {
+        let from_off = q.ed.text().find("FROM").unwrap();
+        let join_end = q.ed.text().find("GROUP").unwrap().saturating_sub(1);
+        q.ed.anchor = Some(from_off);
+        q.ed.cur = join_end;
+    }
+    let s1 = r.screen();
+    assert!(s1.contains("420 GB · ! unpartitioned (event_date)"), "expected X-Ray warning tag:\n{s1}");
+    assert!(s1.contains("clustered"), "expected X-Ray clustered tag:\n{s1}");
+    assert!(s1.contains("▶ Run") && s1.contains("✦ Ask AI") && s1.contains("= Format"), "expected selection floating pill:\n{s1}");
+    dump_buf(&mut r, "01_editor_cost_xray_and_selection_pill");
+
+    // Clicking `✦ Ask AI` on the floating selection pill opens bottom AI pane with selected SQL attached!
+    r.click(MouseButton::Left, &Hit::AskSelection);
+    assert_eq!(r.app.q().unwrap().bottom, BottomView::Ai);
+    assert!(r.app.q().unwrap().ai_thread.input.expanded().contains("clickouts"));
+
+    // 2. Simulate partition optimization (420 GB -> 18 MB) -> triggers Emerald Shimmer + records Savings Vault!
+    r.app.focus = Focus::Editor;
+    if let Some(q) = r.app.q() {
+        q.bottom = BottomView::Results;
+        let len = q.ed.text().len();
+        q.ed.replace(0..len, "SELECT\n  u.country,\n  COUNT(*) AS clicks,\n  ROUND(SUM(c.revenue), 2) AS revenue\nFROM `acme-prod.events.clickouts` c\nJOIN `acme-prod.dim.users` u USING (user_id)\nWHERE c.event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)\nGROUP BY 1\nORDER BY revenue DESC");
+    }
+    r.app.after_input();
+    let (tab_id, key) = {
+        let q = r.app.q().unwrap();
+        q.dry_key += 1;
+        let k = q.dry_key;
+        (r.app.tab().id, k)
+    };
+    r.app.update(Msg::Dry {
+        tab: tab_id,
+        key,
+        offset: 0,
+        res: Ok(DryRun { bytes: 18 << 20, statement: "SELECT".into(), precise: true, ..Default::default() }),
+    });
+    assert!(r.app.fx.left(|w| *w == crate::ui::fx::What::Shimmer(tab_id)) > 0.0, "expected Emerald Shimmer on big scan reduction");
+    let s2 = r.screen();
+    assert!(s2.contains("✓ event_date"), "X-Ray should flip to green pruned check:\n{s2}");
+    dump_buf(&mut r, "02_editor_cost_drop_emerald_shimmer");
+
+    // 3. Populate a rich numeric Results table -> enable Heatmap (`H`), filter + sort -> verify Sparklines + `⟐ SQL (2) Q`!
+    let mut f = Frame::new(vec![
+        Field::new("country", Ty::String),
+        Field::new("clicks", Ty::Int),
+        Field::new("revenue", Ty::Float),
+        Field::new("ctr", Ty::Float),
+    ]);
+    for (ctry, clk, rev, ctr) in [
+        ("US", 48200, 128450.5, 4.82),
+        ("UK", 29100, 84210.0, 3.91),
+        ("DE", 21400, 61900.2, 3.45),
+        ("FR", 14800, 39200.0, 2.98),
+        ("CA", 19500, 52100.8, 4.12),
+        ("JP", 33600, 96400.3, 5.25),
+        ("AU", 9200, 24100.1, 2.64),
+        ("BR", 6400, 12800.0, 1.95),
+    ] {
+        f.cols[0].push_str(ctry);
+        f.cols[1].push_int(clk);
+        f.cols[2].push_float(rev);
+        f.cols[3].push_float(ctr);
+        f.len += 1;
+    }
+    let mut sh = Sheet::new("results", Kind::Data, Arc::new(f));
+    sh.add_filter(crate::grid::sheet::Filter::parse(2, ">20000").unwrap());
+    sh.col = 2;
+    sh.sort(true, false);
+    sh.heatmap = true;
+    let tid = r.app.tab().id;
+    let base_q = r.app.q().unwrap().ed.text().to_string();
+    if let Some(q) = r.app.q() {
+        q.sql = base_q;
+        q.grid = Some(Grid::new(sh, None, 8, tid));
+        q.state = RunState::Done;
+        q.took = 412;
+    }
+    r.app.focus = Focus::Results;
+    let s3 = r.screen();
+    assert!(s3.contains("↳ SQL (2) Q") && s3.contains("Heat H"), "expected Actions->SQL pill & active Heat button:\n{s3}");
+    dump_buf(&mut r, "03_results_heatmap_sparklines_and_recipe_sql");
+
+    // Pressing `Q` compiles active Results filters & sorts into a brand-new runnable SQL tab!
+    let tabs_before = r.app.tabs.len();
+    r.key(KeyCode::Char('Q'), KeyModifiers::NONE);
+    assert_eq!(r.app.tabs.len(), tabs_before + 1);
+    let recipe_txt = r.text();
+    assert!(recipe_txt.contains("WITH base AS") && recipe_txt.contains("`revenue` > 20000") && recipe_txt.contains("ORDER BY `revenue` DESC"), "unexpected recipe SQL:\n{recipe_txt}");
+
+    // 4. Open BigQuery Savings Vault (`Space u $`) -> verify hero savings banner, Emerald Shimmer, 12-week heatmap & Top Tables!
+    let now = crate::util::now_ms();
+    for d in 0..18i64 {
+        let _ = r.app.store.record(
+            &crate::store::HistoryItem {
+                sql: format!("SELECT {d} FROM `acme-prod.events.clickouts`"),
+                project: "acme-prod".into(),
+                at: now - d * 86_400_000,
+                ms: 520,
+                bytes: 45 << 20,
+                rows: 100,
+                runs: ((d % 4) + 1),
+                ..Default::default()
+            },
+            false,
+        );
+    }
+    r.app.store.record_blocked_write();
+    r.app.store.record_blocked_write();
+    r.app.history = r.app.store.history().unwrap();
+    r.app.cat.usage.insert(t_clicks, 42);
+    r.app.cat.usage.insert(t_users, 28);
+    r.app.cat.usage.insert(TableRef { project: "acme-prod".into(), dataset: "events".into(), table: "session_started".into() }, 19);
+    r.app.act(Action::SavingsVault);
+    assert!(matches!(r.app.overlay, Some(Overlay::Vault(_))));
+    let s4 = r.screen();
+    assert!(s4.contains("BigQuery Savings Vault") && s4.contains("LAST 12 WEEKS ACTIVITY") && s4.contains("MOST QUERIED TABLES") && s4.contains("clickouts"), "{s4}");
+    dump_buf(&mut r, "04_savings_vault_heatmap_shimmer");
+}

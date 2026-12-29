@@ -608,6 +608,53 @@ impl App {
         Ok(())
     }
 
+    /// Computes the ambient terminal tab / taskbar progress ring (`OSC 9;4`)
+    /// for Ghostty, WezTerm, iTerm2, Windows Terminal, Konsole, and VTE.
+    pub fn terminal_progress(&self) -> crate::notify::Progress {
+        use crate::notify::Progress;
+        if matches!(self.overlay, Some(Overlay::ApproveWrite { .. } | Overlay::Confirm { .. })) {
+            return Progress::Warning;
+        }
+        if let Some((done, total)) = self.exporting
+            && total > 0
+        {
+            return Progress::Normal(((done * 100) / total).min(100) as u8);
+        }
+        if let Some(q) = self.tabs.get(self.active).and_then(|t| match &t.kind {
+            TabKind::Query(q) => Some(q),
+            _ => None,
+        }) && let RunState::Running { live, .. } = &q.state
+        {
+            if let Some(lv) = live {
+                let done = lv.job.stages.iter().filter(|s| s.status == "COMPLETE").count();
+                if let Some(pct) = (done * 100).checked_div(lv.job.stages.len()) {
+                    return Progress::Normal(pct.clamp(5, 95) as u8);
+                }
+            }
+            return Progress::Indeterminate;
+        }
+        if self.ai.work.is_some()
+            || matches!(
+                self.overlay,
+                Some(Overlay::AiDash(ref st))
+                    if matches!(st.phase, ai_dash::AiDashPhase::Planning | ai_dash::AiDashPhase::Generating)
+            )
+        {
+            return Progress::Indeterminate;
+        }
+        if let Some(TabKind::Dashboard(d)) = self.tabs.get(self.active).map(|t| &t.kind)
+            && d.any_running()
+        {
+            let total = d.widgets.len().max(1);
+            let done = d.widgets.iter().filter(|w| !w.running).count();
+            return Progress::Normal(((done * 100) / total).clamp(5, 95) as u8);
+        }
+        if self.toast.as_ref().is_some_and(|t| t.tone == Tone::Bad) {
+            return Progress::Error;
+        }
+        Progress::Clear
+    }
+
     pub fn save_tabs(&mut self) {
         let (v, active) = self.collect_workspace_tabs();
         let _ = self.store.save_workspace(&self.workspace, &self.project, &v, active);
@@ -1012,12 +1059,15 @@ impl App {
                 {
                     d.tables.iter().take(10).for_each(|t| self.fetch_table(t, false));
                 }
+                let prev_bytes = self.q_by(tab).and_then(|q| q.last_dry_bytes);
+                let new_bytes = res.as_ref().ok().map(|d| d.bytes);
                 let Some(q) = self.q_by(tab).filter(|q| q.dry_key == key) else { return };
                 q.dry = match res {
                     Ok(d) => {
                         for (n, t) in &d.params {
                             q.params.entry(n.clone()).or_insert((*t, String::new())).0 = *t;
                         }
+                        q.last_dry_bytes = Some(d.bytes);
                         Dry::Ok(Arc::new(d))
                     }
                     Err(e) => {
@@ -1027,7 +1077,22 @@ impl App {
                         Dry::Err(m, at)
                     }
                 };
-                if std::mem::take(&mut q.run_after_dry) && self.tab().id == tab {
+                // Celebrate big scan reductions (>=40% and >=10 MB saved) with Emerald Shimmer!
+                if let (Some(was), Some(now)) = (prev_bytes, new_bytes)
+                    && was >= 20 << 20
+                    && now < was
+                    && (was - now) >= (10 << 20)
+                    && now.saturating_mul(10) <= was.saturating_mul(6)
+                {
+                    let _ = self.store.record_saving(was - now);
+                    if self.cfg.animations {
+                        self.fx.start(crate::ui::fx::What::Shimmer(tab));
+                    }
+                }
+                if let Some(q) = self.q_by(tab)
+                    && std::mem::take(&mut q.run_after_dry)
+                    && self.tab().id == tab
+                {
                     self.run(false);
                 }
             }

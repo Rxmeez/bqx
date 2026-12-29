@@ -571,6 +571,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         let query_items: &[(&str, &str, Hit)] = &[
             ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
             ("Facets", "I", Hit::Do(crate::app::Action::FacetFilter)),
+            ("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap)),
             ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
             ("Group", "A", Hit::Do(crate::app::Action::Group)),
             ("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs)),
@@ -582,12 +583,15 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         let file_items: &[(&str, &str, Hit)] = &[
             ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
             ("Facets", "I", Hit::Do(crate::app::Action::FacetFilter)),
+            ("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap)),
             ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
             ("Group", "A", Hit::Do(crate::app::Action::Group)),
             ("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs)),
             ("Export", "e", Hit::Do(crate::app::Action::Export)),
             ("⋯ More", "m", Hit::PaneMenu(Focus::Results)),
         ];
+        let heat_on = g.top().heatmap;
+        let recipe_n = g.top().recipe_steps();
         let items = if plain { file_items } else { query_items };
         let mut ax = bar.x + 1;
         let mut aright = bar.right().saturating_sub(1);
@@ -602,19 +606,36 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
                 aright = zx.saturating_sub(1);
             }
         }
+        // "Actions -> SQL" live pill appears whenever filters, sorts, or hidden columns are active.
+        if recipe_n > 0 {
+            let rlbl = format!(" ↳ SQL ({recipe_n}) Q ");
+            let rw = width(&rlbl) as u16;
+            if aright > ax + rw + 8 {
+                let rx = aright - rw;
+                put(b, rx, bar.y, rw, &rlbl, t.bold(t.bg).bg(t.accent2));
+                chips.push((Rect { x: rx, y: bar.y, width: rw, height: 1 }, Hit::Do(crate::app::Action::RecipeSql)));
+                aright = rx.saturating_sub(1);
+            }
+        }
         // Lightweight inline buttons on `t.panel` so the toolbar separates cleanly from
         // the elevated `t.raised` column header row below; buttons light up on hover.
         for (label, key, hit) in items {
+            let is_heat_active = *label == "Heat" && heat_on;
             let show_k = show_keys && !key.is_empty();
             let pw = (width(label) + 2 + if show_k { width(key) + 1 } else { 0 }) as u16;
             if ax + pw > aright {
                 break;
             }
-            let mut px = put(b, ax, bar.y, pw, &format!(" {label}"), t.s(t.dim).bg(t.panel));
+            let (bg, fg, kg) = if is_heat_active {
+                (t.raised, t.bold(t.good).bg(t.raised), t.bold(t.good).bg(t.raised))
+            } else {
+                (t.panel, t.s(t.dim).bg(t.panel), t.s(t.accent).bg(t.panel))
+            };
+            let mut px = put(b, ax, bar.y, pw, &format!(" {label}"), fg);
             if show_k {
-                px = put(b, px, bar.y, aright.saturating_sub(px), &format!(" {key}"), t.s(t.accent).bg(t.panel));
+                px = put(b, px, bar.y, aright.saturating_sub(px), &format!(" {key}"), kg);
             }
-            put(b, px, bar.y, 1, " ", t.s(t.dim).bg(t.panel));
+            put(b, px, bar.y, 1, " ", t.s(t.dim).bg(bg));
             chips.push((Rect { x: ax, y: bar.y, width: pw, height: 1 }, hit.clone()));
             ax += pw + 1;
         }
@@ -751,13 +772,21 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let [flipped, copied, copied_rows] = [What::Changes, What::Cell, What::CopiedRows].map(|k| app.fx.left(|w| *w == k));
     let Some(g) = app.grid() else { return };
     let s = g.top();
+    let show_spark = s.heatmap && r.height >= 4;
+    if s.heatmap {
+        s.ensure_heatmap();
+    }
+    let header_h: u16 = 1 + u16::from(show_spark);
     let gutter = (s.rows.len().max(1).to_string().len() as u16).max(2) + 2;
-    let h = r.height as usize - 1;
+    let h = r.height.saturating_sub(header_h) as usize;
     let body_w = r.width.saturating_sub(gutter + 1);
     s.scroll(h, body_w as usize);
     let vis = s.visible();
     let pinned = vis.iter().filter(|&&i| s.cols[i].pinned).count();
     fill(b, Rect { height: 1, ..r }, t.raised);
+    if show_spark {
+        fill(b, Rect { y: r.y + 1, height: 1, ..r }, t.panel);
+    }
     let search = s.search.to_lowercase();
     let mut x = r.x + gutter;
     let right = r.right() - 1;
@@ -830,13 +859,42 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         if !edge_r.is_empty() {
             hits.push((edge_r, Hit::HeadEdge(ci)));
         }
+        // Optional 1-row inline numeric distribution sparkline right under column headers!
+        let col_heat = s.heatmap.then(|| s.col_heat(cv.src)).flatten();
+        if show_spark
+            && let Some(ch) = col_heat
+            && w >= 3
+        {
+            const SPARK: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+            let n_bins = (w as usize).min(8);
+            let mut merged = [0u32; 8];
+            for (bi, &cnt) in ch.bins.iter().enumerate() {
+                let dst = (bi * n_bins) / 8;
+                merged[dst] += cnt;
+            }
+            let max_bin = merged[..n_bins].iter().copied().max().unwrap_or(1).max(1);
+            let mut sp = String::with_capacity(n_bins * 3);
+            for &cnt in &merged[..n_bins] {
+                if cnt == 0 {
+                    sp.push('·');
+                } else {
+                    let idx = ((cnt as f64 / max_bin as f64) * 7.0).round() as usize;
+                    sp.push_str(SPARK[idx.min(7)]);
+                }
+            }
+            let sw = width(&sp) as u16;
+            if sw <= w {
+                let sx = x + w - sw;
+                put(b, sx, r.y + 1, sw, &sp, t.s(t.accent2).bg(t.panel));
+            }
+        }
         // Cells
         for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
             let i = s.top + row;
             let src = s.rows[i] as usize;
-            let y = r.y + 1 + row as u16;
+            let y = r.y + header_h + row as u16;
             let on_row = i == s.row;
-            let bg = if on_row && on_col && focused {
+            let mut bg = if on_row && on_col && focused {
                 t.accent
             } else if s.selected.contains(&s.rows[i]) {
                 t.sel
@@ -847,6 +905,22 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             } else {
                 t.panel
             };
+            // Subtle 24-bit numeric heatmap tinting (never overrides active cursor cell).
+            if !(on_row && on_col && focused)
+                && t.blends()
+                && let Some(ch) = col_heat
+                && let Some(v) = col.num(src)
+                && v.is_finite()
+                && (ch.max - ch.min).abs() > 0.0
+            {
+                let norm = ((v - ch.min) / (ch.max - ch.min)).clamp(0.0, 1.0) as f32;
+                let heat_col = if norm < 0.5 {
+                    fx::mix(t.accent, t.good, norm * 2.0)
+                } else {
+                    fx::mix(t.good, t.warn, (norm - 0.5) * 2.0)
+                };
+                bg = fx::mix(bg, heat_col, 0.08 + norm * 0.24);
+            }
             let cell = Rect { x: x.saturating_sub(1), y, width: (w + 2).min(right + 1 - x), height: 1 };
             if bg != t.panel {
                 tint(b, cell, bg);
@@ -947,7 +1021,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     // Row numbers (reuse scratch buffer so zero per-row String allocations occur)
     for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
         let i = s.top + row;
-        let y = r.y + 1 + row as u16;
+        let y = r.y + header_h + row as u16;
         let row_bg = if i == s.row { t.line } else if i % 2 == 1 { zebra } else { t.panel };
         if row_bg != t.panel {
             tint(b, Rect { x: r.x, y, width: gutter.saturating_sub(1), height: 1 }, row_bg);
@@ -968,14 +1042,14 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     }
     if s.rows.is_empty() {
         let m = if s.diff.is_some() && s.filters.is_empty() { "No differences" } else if s.filters.is_empty() { "No rows" } else { "No rows match. Press u to remove the last filter" };
-        put(b, r.x + gutter, r.y + 2, r.width.saturating_sub(gutter), m, t.s(t.dim));
+        put(b, r.x + gutter, r.y + header_h + 1, r.width.saturating_sub(gutter), m, t.s(t.dim));
     }
     if arriving > 0.0 {
-        fx::arrive(b, Rect { y: r.y + 1, height: h as u16, ..r }, arriving);
+        fx::arrive(b, Rect { y: r.y + header_h, height: h as u16, ..r }, arriving);
     }
-    scrollbar(b, Rect { y: r.y + 1, height: h as u16, ..r }, &t, s.top, s.rows.len());
+    scrollbar(b, Rect { y: r.y + header_h, height: h as u16, ..r }, &t, s.top, s.rows.len());
     if s.rows.len() > h {
-        hits.push((Rect { x: r.right() - 1, y: r.y + 1, width: 1, height: h as u16 }, Hit::Bar(Pane::Grid)));
+        hits.push((Rect { x: r.right() - 1, y: r.y + header_h, width: 1, height: h as u16 }, Hit::Bar(Pane::Grid)));
     }
     app.pointer.hits.extend(hits);
 }

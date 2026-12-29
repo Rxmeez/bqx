@@ -534,6 +534,32 @@ impl App {
             Hit::TutNext => return self.tutorial_next(),
             Hit::TutSkip => return self.finish_tutorial(false),
             Hit::AiBadge => return self.open_ai_provider_picker(),
+            Hit::AskSelection => {
+                let selected = self.q().and_then(|q| {
+                    let sel = q.ed.selection()?;
+                    let text = q.ed.text().get(sel)?.trim().to_string();
+                    (!text.is_empty()).then_some(text)
+                });
+                if let Some(sel_sql) = selected {
+                    if let Some(q) = self.q() {
+                        q.ed.anchor = None;
+                        if q.ed.vim.on {
+                            q.ed.vim.mode = crate::editor::vim::Mode::Normal;
+                        }
+                    }
+                    if !self.need_ai(Action::Ask) {
+                        return;
+                    }
+                    self.open_ai_pane();
+                    if let Some(q) = self.q() {
+                        q.ai_thread.input = super::overlay::Input::default();
+                        q.ai_thread.input.paste(&sel_sql);
+                        q.ai_thread.input.key(KeyEvent::from(K::Char(' ')));
+                        q.ai_thread.typing = true;
+                    }
+                }
+                return;
+            }
             Hit::ToggleThinking => {
                 let tab = self.tab().id;
                 if let Some(w) = self.ai.work.as_mut().filter(|w| w.tab == tab) {

@@ -114,7 +114,8 @@ impl App {
             K::Char('w') => s.move_col(1),
             K::Char('b') => s.move_col(-1),
             K::Char('^') => s.col = 0,
-            K::Char('H') => s.row = s.top,
+            K::Char('H') => self.act(Action::ToggleHeatmap),
+            K::Char('Q') => self.act(Action::RecipeSql),
             K::Char('M') => s.row = (s.top + s.page / 2).min(s.rows.len().saturating_sub(1)),
             K::Char('*') => {
                 s.search = s.cell().unwrap_or_default();

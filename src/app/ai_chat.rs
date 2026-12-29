@@ -638,6 +638,16 @@ impl App {
                     q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
                     q.ai_thread.scroll_up = 0;
                 }
+                let saved_bytes = match (done.prev_bytes, done.new_bytes) {
+                    (Some(was), Some(now)) if !bad && was >= (20 << 20) && now < was && (was - now) >= (10 << 20) && now.saturating_mul(10) <= was.saturating_mul(6) => Some(was - now),
+                    _ => None,
+                };
+                if let Some(saved) = saved_bytes {
+                    let _ = self.store.record_saving(saved);
+                    if self.cfg.animations {
+                        self.fx.start(crate::ui::fx::What::Shimmer(tab));
+                    }
+                }
                 if applied_now {
                     self.after_input();
                 }

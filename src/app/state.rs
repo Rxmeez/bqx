@@ -445,6 +445,9 @@ pub struct QueryTab {
     pub ghost: Option<(String, bool)>,
     /// Last AI thinking trace on this tab: `(elapsed_ms, provider_badge, full_thinking)`.
     pub last_thought: Option<(u64, String, String)>,
+    /// Previous successful dry-run scan bytes on this tab (survives `Dry::Pending` during edits
+    /// so Emerald Shimmer & Savings Vault detect real scan reductions).
+    pub last_dry_bytes: Option<u64>,
     pub seen: (u64, usize),
 }
 
@@ -707,6 +710,8 @@ pub enum Hit {
     CellSearch,
     /// Pasted SQL/text placeholder pill (e.g. `[[ query1 ]]`) inside an AI prompt box.
     PasteChip(usize),
+    /// Floating selection quick-action: opens bottom AI pane with selected SQL pre-attached.
+    AskSelection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

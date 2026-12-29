@@ -573,6 +573,27 @@ impl App {
                 self.overlay = Some(o);
                 return self.ai_setup_key(k);
             }
+            Overlay::Vault(v) => match k.code {
+                K::Esc | K::Enter | K::Char('q') => return,
+                K::Char('y') => {
+                    let usd = crate::util::cost(v.saved_bytes, self.cfg.usd_per_tib);
+                    let pct = if v.total_runs == 0 { 100.0 } else { v.ok_runs as f64 / v.total_runs as f64 * 100.0 };
+                    let md = format!(
+                        "## bqx Savings Vault\n- **Saved**: {} ({}) across {} optimization{}\n- **Writes guarded**: {}\n- **Queries run**: {} ({pct:.0}% success · {} streak)\n- **Total scanned**: {}\n",
+                        crate::util::bytes(v.saved_bytes),
+                        crate::util::usd(usd),
+                        v.saved_events,
+                        if v.saved_events == 1 { "" } else { "s" },
+                        v.blocked_writes,
+                        crate::util::count(v.total_runs),
+                        v.zero_error_streak,
+                        crate::util::bytes(v.scanned_bytes),
+                    );
+                    crate::util::copy(&md);
+                    self.toast(Tone::Good, "Copied Savings Vault summary as Markdown");
+                }
+                _ => {}
+            },
         }
         // A command above may have opened its own overlay; keep the newer one.
         if self.overlay.is_none() {

@@ -266,6 +266,7 @@ impl App {
                     } else {
                         format!("Estimated scan: {} (~{}).", util::bytes(d.bytes), util::usd(cost))
                     };
+                    self.store.record_blocked_write();
                     self.overlay = Some(Overlay::ApproveWrite {
                         ops,
                         sql: exec_sql,
@@ -299,6 +300,7 @@ impl App {
                         && guard
                         && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&exec_sql, "")
                     {
+                        self.store.record_blocked_write();
                         self.overlay = Some(Overlay::ApproveWrite {
                             ops,
                             sql: exec_sql,

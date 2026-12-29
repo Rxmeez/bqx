@@ -736,6 +736,35 @@ impl App {
             }
             A::CopyAs => self.open_copy_as(),
             A::FacetFilter => self.open_facet_filter(),
+            A::ToggleHeatmap => {
+                if let Some(g) = self.grid() {
+                    let s = g.top();
+                    s.heatmap = !s.heatmap;
+                    let on = s.heatmap;
+                    self.toast(Tone::Info, if on { "Heatmap & distribution sparklines ON" } else { "Heatmap OFF" });
+                } else {
+                    self.toast(Tone::Info, "Run a query first to enable Results heatmap");
+                }
+            }
+            A::RecipeSql => {
+                let base_sql = self.q().map(|q| q.sql.clone()).filter(|s| !s.trim().is_empty());
+                let compiled = self.grid().and_then(|g| g.top().recipe_sql(base_sql.as_deref()));
+                match compiled {
+                    Some(sql) => {
+                        let formatted = crate::sql::format::format(&sql);
+                        self.new_query(&formatted, Some("recipe".into()));
+                        self.toast(Tone::Good, "Compiled Results actions into runnable BigQuery SQL");
+                    }
+                    None => self.toast(Tone::Info, "Apply a filter, sort, or hide a column in Results first"),
+                }
+            }
+            A::SavingsVault => {
+                let stats = self.store.vault_stats(&self.history, &self.cat.usage);
+                self.overlay = Some(Overlay::Vault(Box::new(stats)));
+                if self.cfg.animations {
+                    self.fx.start(What::Shimmer(0));
+                }
+            }
             A::CopyTsv => self.copy_rows("tsv"),
             A::CopyMarkdown => self.copy_rows("markdown"),
             A::CopyJson => self.copy_rows("json"),

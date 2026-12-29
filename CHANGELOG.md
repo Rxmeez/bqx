@@ -2,6 +2,14 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.21.0 — Inline Cost X-Ray, Selection Actions, Results Heatmaps & Sparklines, Actions→SQL, OSC 9;4, Savings Vault & Emerald Shimmer
+- **Inline SQL "Cost X-Ray" Ghost Tags**: Displays `$0` cached table size and partition-filter awareness directly beside `FROM` / `JOIN` lines in the SQL editor (`420 GB · ! unpartitioned (event_date)` → `420 GB · ✓ event_date`, `1.4 GB · clustered`) whenever trailing columns are free.
+- **Selection-First Floating Action Pill**: Highlighting SQL in Visual mode or via mouse drag floats a compact 1-row quick-action bar (`▶ Run · ✦ Ask AI · = Format · y Copy`) right beside the selection; clicking `✦ Ask AI` opens the bottom AI chat pane with the selected SQL pre-attached as a collapsible `[[ query1 ]]` chip.
+- **Results Numeric Heatmap (`H`) & Header Distribution Sparklines**: Press `H` (or click `Heat H`) in Results to toggle subtle 24-bit TrueColor heatmap shading across numeric cells plus a 1-row inline distribution sparkline (`▁▂▃▄▅▆▇█`) right under every numeric column header (cached per sheet version for 60 FPS).
+- **Visual "Actions → SQL" Recipe Compiler (`Q` / `↳ SQL (N) Q`)**: Compiles active Results filters, sorts, and hidden columns into a runnable `WITH base AS (…) SELECT … WHERE … ORDER BY …` BigQuery SQL tab in one click.
+- **BigQuery Savings Vault & 12-Week Activity Heatmap (`Space u $`)**: Local SQLite analytics card tracking cumulative scan bytes & USD saved, guarded write blocks, zero-error query streaks, a 12-week GitHub-style emerald activity heatmap, and top queried tables — with `y` Markdown export.
+- **Ambient Terminal Progress (`OSC 9;4`) & Emerald Shimmer**: Emits native tab/taskbar progress rings on Ghostty, WezTerm, iTerm2, Kitty, Windows Terminal, and Konsole (normal progress for running BigQuery stages/exports/dashboards, amber warning on approval modals, red on error, clear on exit), and sweeps a crisp Emerald Shimmer wave across cost chips, AI cost-delta badges, and the Savings Vault hero banner on ≥40% scan reductions.
+
 ## v0.20.0 — Floating Rounded AI Composer & Full-App UI Breathing Polish
 - **Floating Rounded AI Chat Composer**: Redesigned the bottom AI prompt input as an inset rounded card (`╭─…─╮` / `╰─…─╯`) on a recessed surface with a 1-row breathing gap above the global status bar and 1-row top margin below the `RESULTS | ✦ AI` header, eliminating the visual collision between the composer rail/`Send ↵` button and the status bar badges below. Scroll/paste hints now embed cleanly into the top border, and typing-mode status bar hints are trimmed to the 4 essentials.
 - **Results Formula Bar Separation**: Added a quiet hairline divider above the inline cell preview bar and shifted it onto the pane surface (`t.panel` + `▎` accent bar) so it reads as part of the table rather than stacking as a competing status bar.

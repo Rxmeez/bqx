@@ -531,6 +531,98 @@ impl Store {
             let _ = st.execute(params![k, s, crate::util::now_ms()]);
         }
     }
+
+    /// Accumulates saved scan bytes (from partition filters, AI optimizations, etc.) into `kv`.
+    pub fn record_saving(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let cur_b: u64 = self.get("vault_saved_bytes").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let cur_n: u64 = self.get("vault_saved_events").and_then(|s| s.parse().ok()).unwrap_or(0);
+        self.set("vault_saved_bytes", &cur_b.saturating_add(bytes).to_string());
+        self.set("vault_saved_events", &cur_n.saturating_add(1).to_string());
+        Ok(())
+    }
+
+    /// Increments the count of non-SELECT write operations caught by the read-only guardrail.
+    pub fn record_blocked_write(&self) {
+        let cur: u64 = self.get("vault_blocked_writes").and_then(|s| s.parse().ok()).unwrap_or(0);
+        self.set("vault_blocked_writes", &cur.saturating_add(1).to_string());
+    }
+
+    /// Computes local BigQuery Savings Vault & 12-week activity heatmap metrics (`$0` API calls).
+    pub fn vault_stats(&self, history: &[HistoryItem], usage: &std::collections::HashMap<crate::bq::types::TableRef, u32>) -> VaultStats {
+        let saved_bytes = self.get("vault_saved_bytes").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let saved_events = self.get("vault_saved_events").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let blocked_writes = self.get("vault_blocked_writes").and_then(|s| s.parse().ok()).unwrap_or(0);
+
+        let mut total_runs = 0u64;
+        let mut ok_runs = 0u64;
+        let mut scanned_bytes = 0u64;
+        let mut streak = 0u64;
+        let mut cur_streak = 0u64;
+        let mut by_day: std::collections::HashMap<chrono::NaiveDate, u32> = std::collections::HashMap::new();
+
+        // History is newest-first; walk oldest-first for zero-error streak accuracy.
+        for h in history.iter().rev() {
+            let runs = h.runs.max(1) as u64;
+            total_runs += runs;
+            if h.error.is_none() {
+                ok_runs += runs;
+                cur_streak += 1;
+                streak = streak.max(cur_streak);
+            } else {
+                cur_streak = 0;
+            }
+            if h.bytes > 0 {
+                scanned_bytes = scanned_bytes.saturating_add(h.bytes as u64);
+            }
+            if let Some(dt) = chrono::DateTime::from_timestamp_millis(h.at) {
+                let d = dt.with_timezone(&chrono::Local).date_naive();
+                *by_day.entry(d).or_insert(0) += runs as u32;
+            }
+        }
+
+        // Build 12-week (84-day) daily counts ending today.
+        let today = chrono::Local::now().date_naive();
+        let mut days = Vec::with_capacity(84);
+        for offset in (0..84i64).rev() {
+            let d = today - chrono::Duration::days(offset);
+            days.push(*by_day.get(&d).unwrap_or(&0));
+        }
+
+        let mut top_tables: Vec<(String, usize)> = usage.iter().map(|(k, &v)| (k.full(), v as usize)).collect();
+        top_tables.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_tables.truncate(4);
+
+        VaultStats {
+            saved_bytes,
+            saved_events,
+            blocked_writes,
+            total_runs,
+            ok_runs,
+            scanned_bytes,
+            zero_error_streak: streak,
+            days,
+            top_tables,
+        }
+    }
+}
+
+/// Local SQLite summary rendered in the BigQuery Savings Vault (`Space u $`).
+#[derive(Clone, Debug, Default)]
+pub struct VaultStats {
+    pub saved_bytes: u64,
+    pub saved_events: u64,
+    pub blocked_writes: u64,
+    pub total_runs: u64,
+    pub ok_runs: u64,
+    pub scanned_bytes: u64,
+    pub zero_error_streak: u64,
+    /// Daily query counts for the last 84 days (oldest -> today).
+    pub days: Vec<u32>,
+    /// Most-queried tables `(table_name, count)`.
+    pub top_tables: Vec<(String, usize)>,
 }
 
 #[cfg(test)]
