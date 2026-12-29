@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryItem {
@@ -18,6 +18,8 @@ pub struct HistoryItem {
     pub runs: i64,
     pub starred: bool,
     pub name: Option<String>,
+    /// True when executed from `bqx` (locally or imported with `labels.client/app == "bqx"`).
+    pub from_bqx: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,6 +147,7 @@ impl Store {
                         runs: r.get(8)?,
                         starred: r.get(9)?,
                         name: r.get(10)?,
+                        from_bqx: false,
                     })
                 })?;
                 mapped.collect::<Result<_, _>>()?
@@ -247,6 +250,26 @@ impl Store {
             if !has_col {
                 tx.execute("ALTER TABLE workspace_tabs ADD COLUMN ai_thread TEXT NOT NULL DEFAULT ''", [])?;
             }
+            tx.execute("PRAGMA user_version = 3", [])?;
+            tx.commit()?;
+            ver = 3;
+        }
+        if ver < 4 {
+            let tx = self.db.transaction()?;
+            // Track whether each history entry originated from `bqx` vs external
+            // sources (Google Sheets, scheduled queries, BigQuery web console).
+            let has_col: bool = tx
+                .prepare("PRAGMA table_info(history)")
+                .and_then(|mut st| {
+                    let cols = st.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+                    Ok(cols.iter().any(|c| c == "from_bqx"))
+                })
+                .unwrap_or(false);
+            if !has_col {
+                tx.execute("ALTER TABLE history ADD COLUMN from_bqx INTEGER NOT NULL DEFAULT 0", [])?;
+                // Existing locally run entries with rows >= 0 or starred/named came from bqx.
+                tx.execute("UPDATE history SET from_bqx = 1 WHERE rows >= 0 OR starred = 1 OR name IS NOT NULL", [])?;
+            }
             tx.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), [])?;
             tx.commit()?;
             ver = SCHEMA_VERSION;
@@ -259,18 +282,23 @@ impl Store {
     /// BigQuery's own job list: they must not overwrite a newer local entry or
     /// inflate its run count.
     pub fn record(&self, h: &HistoryItem, imported: bool) -> Result<i64> {
+        let from_bqx = if imported { i64::from(h.from_bqx) } else { 1 };
         let sql = if imported {
-            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(fp,project) DO UPDATE SET at=excluded.at, ms=excluded.ms, bytes=excluded.bytes, error=excluded.error
-             WHERE excluded.at > history.at"
+            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,from_bqx) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(fp,project) DO UPDATE SET
+               at=CASE WHEN excluded.at > history.at THEN excluded.at ELSE history.at END,
+               ms=CASE WHEN excluded.at > history.at THEN excluded.ms ELSE history.ms END,
+               bytes=CASE WHEN excluded.at > history.at THEN excluded.bytes ELSE history.bytes END,
+               error=CASE WHEN excluded.at > history.at THEN excluded.error ELSE history.error END,
+               from_bqx=MAX(history.from_bqx, excluded.from_bqx)"
         } else {
-            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,from_bqx) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(fp,project) DO UPDATE SET sql=excluded.sql, at=excluded.at, ms=excluded.ms, bytes=excluded.bytes,
-             rows=excluded.rows, error=excluded.error, runs=history.runs+1"
+             rows=excluded.rows, error=excluded.error, runs=history.runs+1, from_bqx=1"
         };
         let fp = fingerprint(&h.sql);
         self.db.prepare_cached(sql)?.execute(params![
-            fp, h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error
+            fp, h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error, from_bqx
         ])?;
         if imported {
             return Ok(0);
@@ -294,7 +322,7 @@ impl Store {
 
     pub fn history(&self) -> Result<Vec<HistoryItem>> {
         let mut st = self.db.prepare_cached(
-            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name FROM history
+            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name,from_bqx FROM history
              WHERE starred=1 OR at >= ifnull((SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET 99999), 0) ORDER BY at DESC",
         )?;
         let rows = st.query_map([], |r| {
@@ -310,6 +338,7 @@ impl Store {
                 runs: r.get(8)?,
                 starred: r.get(9)?,
                 name: r.get(10)?,
+                from_bqx: r.get::<_, i64>(11).unwrap_or(0) != 0,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -329,8 +358,8 @@ impl Store {
     pub fn save_named(&self, project: &str, sql: &str, name: &str) -> Result<()> {
         self.db
             .prepare_cached(
-                "INSERT INTO history(fp,project,sql,at,runs,starred,name) VALUES(?1,?2,?3,?4,0,1,?5)
-                 ON CONFLICT(fp,project) DO UPDATE SET name=excluded.name, starred=1",
+                "INSERT INTO history(fp,project,sql,at,runs,starred,name,from_bqx) VALUES(?1,?2,?3,?4,0,1,?5,1)
+                 ON CONFLICT(fp,project) DO UPDATE SET name=excluded.name, starred=1, from_bqx=1",
             )?
             .execute(params![fingerprint(sql), project, sql.trim(), crate::util::now_ms(), name])?;
         Ok(())

@@ -314,6 +314,8 @@ pub struct Job {
     pub dest: Option<TableRef>,
     /// Run by bqx to filter or summarise a grid, so not worth remembering.
     pub slice: bool,
+    /// True when BigQuery job labels show it was executed by `bqx` (`client=bqx` or `app=bqx`).
+    pub from_bqx: bool,
     /// Number of child jobs spawned by a multi-statement SCRIPT.
     pub num_child_jobs: i64,
     pub stages: Vec<Stage>,
@@ -352,6 +354,7 @@ impl Job {
             dest: c["query"]["destinationTable"].is_object().then(|| TableRef::from_api(&c["query"]["destinationTable"])),
             // `model_check` allows its queries one byte, which nobody else does.
             slice: c["labels"]["bqx"] == "slice" || c["query"]["maximumBytesBilled"] == "1",
+            from_bqx: c["labels"]["client"] == "bqx" || c["labels"]["app"] == "bqx" || c["labels"]["bqx"] == "slice",
             num_child_jobs: num(&s["numChildJobs"]),
             stages: q["queryPlan"].as_array().map_or(vec![], |a| a.iter().map(Stage::from_api).collect()),
         }

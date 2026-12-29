@@ -127,6 +127,12 @@ impl App {
                         let q = p.input.text.clone();
                         return self.history_picker(&q);
                     }
+                    K::Char('b') if ctrl && p.kind == PickKind::History => {
+                        self.hist_bqx_only = !self.hist_bqx_only;
+                        self.store.set("hist_bqx_only", if self.hist_bqx_only { "1" } else { "0" });
+                        let q = p.input.text.clone();
+                        return self.history_picker(&q);
+                    }
                     K::Char('s') if ctrl && p.kind == PickKind::History => {
                         if let Some(id) = p.current().map(|i| i.id) {
                             let h = &mut self.history[id];
