@@ -449,10 +449,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// Lights up whatever a click would act on.
 fn hover(b: &mut Buffer, app: &App) {
     let Some((x, y)) = app.pointer.hover else { return };
-    let Some((r, h)) = app.pointer.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())) else { return };
+    let Some((raw_r, h)) = app.pointer.hits.iter().rev().find(|(r, _)| r.contains((x, y).into())) else { return };
+    let r = raw_r.intersection(b.area);
+    if r.is_empty() {
+        return;
+    }
     let t = &app.theme;
     match h {
-        Hit::EditorPane | Hit::ResultsPane | Hit::ExplorerPane | Hit::Card | Hit::GridCell(..) | Hit::Bar(_) | Hit::DashWidget(_) => {}
+        Hit::EditorPane | Hit::ResultsPane | Hit::ExplorerPane | Hit::Card | Hit::GridCell(..) | Hit::Bar(_) | Hit::DashWidget(_) | Hit::Point(_) => {}
         Hit::Splitter | Hit::ExplorerEdge | Hit::HeadEdge(_) => {
             for y in r.top()..r.bottom() {
                 for x in r.left()..r.right() {
@@ -476,7 +480,7 @@ fn hover(b: &mut Buffer, app: &App) {
                 }
             }
             if let Some(att) = app.active_paste_attachment(*idx) {
-                draw_paste_preview(b, *r, t, att);
+                draw_paste_preview(b, r, t, att);
             }
         }
         _ => {
@@ -623,15 +627,15 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         caret = editor::draw(b, top, app);
     }
     if bottom.height > 0 {
-        if top.height > 0 {
+        if top.height > 0 && bottom.y < b.area.bottom() {
             // A thin seam separates the panes and is the drag handle.
-            for x in bottom.x..bottom.right() {
+            for x in bottom.x..bottom.right().min(b.area.right()) {
                 b[(x, bottom.y)].set_symbol("▔").set_fg(t.bg).set_bg(t.panel);
             }
         }
         fill(b, bottom, t.panel);
-        if top.height > 0 {
-            for x in bottom.x..bottom.right() {
+        if top.height > 0 && bottom.y < b.area.bottom() {
+            for x in bottom.x..bottom.right().min(b.area.right()) {
                 b[(x, bottom.y)].set_symbol("▀").set_fg(t.bg).set_bg(t.panel);
             }
             app.pointer.hits.push((Rect { height: 1, ..bottom }, Hit::Splitter));

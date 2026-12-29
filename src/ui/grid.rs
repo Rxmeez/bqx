@@ -804,8 +804,14 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             let e = put(b, x, r.y, w, &nm, hst);
             put(b, e + 1, r.y, (x + w).saturating_sub(e + 1), &tail, tst);
         }
-        hits.push((Rect { x, y: r.y, width: w + 1, height: 1 }, Hit::GridHead(ci)));
-        hits.push((Rect { x: x + w, y: r.y, width: 2, height: 1 }, Hit::HeadEdge(ci)));
+        let head_r = Rect { x, y: r.y, width: w + 1, height: 1 }.intersection(b.area);
+        if !head_r.is_empty() {
+            hits.push((head_r, Hit::GridHead(ci)));
+        }
+        let edge_r = Rect { x: x + w, y: r.y, width: 2, height: 1 }.intersection(b.area);
+        if !edge_r.is_empty() {
+            hits.push((edge_r, Hit::HeadEdge(ci)));
+        }
         // Cells
         for row in 0..h.min(s.rows.len().saturating_sub(s.top)) {
             let i = s.top + row;

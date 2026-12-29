@@ -131,7 +131,7 @@ pub fn draw_sheet(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, hover: Opti
     let pad = if compact { 1 } else { 2 };
     let body = Rect { x: r.x + pad, y: r.y + 1, width: r.width.saturating_sub(pad + 1), height: r.height - 1 - foot };
     let at = if c.times.is_empty() {
-        across(b, body, t, s, c.log_scale, n, &color, hover, hits)
+        across(b, body, t, s, &c, n, &color, hover, hits)
     } else {
         over_time(b, body, t, s, &mut c, n, &color, hover, hits)
     };
@@ -415,6 +415,32 @@ fn over_time(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &mut Chart, n
     for x in plot.x..plot.right() {
         hits.push((Rect { x, y: plot.y, width: 1, height: plot.height }, Hit::Point(near(x))));
     }
+    if let Some((hx, hy)) = hover.filter(|&(x, y)| plot.contains((x, y).into())) {
+        let anchor_y = if n == 1 {
+            value(s, 0, at).map_or(hy, |v| plot.y + (level(v) / 4) as u16)
+        } else {
+            hy
+        };
+        let nearest_series = if n > 1 {
+            (0..n)
+                .filter_map(|i| {
+                    let v = value(s, i, at)?;
+                    let py = plot.y + (level(v) / 4) as u16;
+                    Some((i, py.abs_diff(hy)))
+                })
+                .min_by_key(|&(_, d)| d)
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+        let anchor_x = if c.bars {
+            column(at) + (wide as u16) / 2
+        } else {
+            column(at)
+        };
+        let _ = hx;
+        draw_hover_tooltip(b, plot, t, s, c, n, color, at, anchor_x, anchor_y, nearest_series, true);
+    }
     time_axis(b, Rect { y: r.bottom() - 1, height: 1, ..plot }, t, c, &column);
     at
 }
@@ -461,7 +487,8 @@ fn line(a: (i64, i64), z: (i64, i64), mut f: impl FnMut(i64, i64)) {
 
 /// Categories, one below the other.
 #[allow(clippy::too_many_arguments)]
-fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, log_scale: bool, n: usize, color: &dyn Fn(usize) -> Color, hover: Option<(u16, u16)>, hits: &mut Vec<(Rect, Hit)>) -> usize {
+fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &Chart, n: usize, color: &dyn Fn(usize) -> Color, hover: Option<(u16, u16)>, hits: &mut Vec<(Rect, Hit)>) -> usize {
+    let log_scale = c.log_scale;
     let len = s.rows.len();
     let step = if len * 2 <= r.height as usize { 2 } else { 1 };
     // Air below the reading, when there is enough of it.
@@ -483,7 +510,13 @@ fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, log_scale: bool, n:
     let map_x = |v: f64| if log_scale { log_map(v) } else { v };
     let (mlo, mhi) = (map_x(lo), map_x(hi));
     let x8 = |v: f64| if mhi > mlo { ((map_x(v) - mlo) / (mhi - mlo) * f64::from(room) * 8.0).round() as i64 } else { 0 };
-    let at = hover.filter(|&(x, y)| r.contains((x, y).into())).map(|(_, y)| s.top + (y - r.y) as usize / step).filter(|p| *p < shown.end).unwrap_or(s.row);
+    let hovered_pt = hover
+        .filter(|&(x, y)| r.contains((x, y).into()))
+        .and_then(|(x, y)| {
+            let p = s.top + (y - r.y) as usize / step;
+            (p < shown.end).then_some((p, x, y))
+        });
+    let at = hovered_pt.map_or(s.row, |(p, _, _)| p);
     for (k, p) in shown.enumerate() {
         let y = r.y + (k * step) as u16;
         let here = p == at;
@@ -515,7 +548,187 @@ fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, log_scale: bool, n:
     if len > page {
         scrollbar(b, Rect { x: r.x, width: r.width + 1, ..r }, t, s.top, len);
     }
+    if let Some((p, hx, hy)) = hovered_pt {
+        draw_hover_tooltip(b, r, t, s, c, n, color, p, hx, hy, None, false);
+    }
     at
+}
+
+/// Floating tooltip card anchored next to the hovered data point, showing exact
+/// formatted value(s), period-over-period delta or share of total, and series
+/// breakdown without clipping out of the plot area.
+#[allow(clippy::too_many_arguments)]
+fn draw_hover_tooltip(
+    b: &mut Buffer,
+    bounds: Rect,
+    t: &Theme,
+    s: &Sheet,
+    c: &Chart,
+    n: usize,
+    color: &dyn Fn(usize) -> Color,
+    at: usize,
+    anchor_x: u16,
+    anchor_y: u16,
+    nearest_series: Option<usize>,
+    time_chart: bool,
+) {
+    if bounds.width < 24 || bounds.height < 4 {
+        return;
+    }
+
+    let x_label = match c.times.get(at) {
+        Some(&x) => label(x, c.grain, true),
+        None if s.frame.cols[0].is_null(s.rows.get(at).map_or(0, |r| *r as usize)) => "null".into(),
+        None => util::one_line(&s.frame.text(0, s.rows.get(at).map_or(0, |r| *r as usize)), 28),
+    };
+
+    // Build tooltip lines: `(dot_color_opt, left_label, right_value, highlight, extra_note_opt)`.
+    struct TipRow {
+        dot: Option<Color>,
+        label: String,
+        val: String,
+        note: Option<(String, Color)>,
+        bold: bool,
+    }
+
+    let mut rows: Vec<TipRow> = Vec::new();
+    if n == 1 {
+        let v = value(s, 0, at);
+        let val_s = v.map_or_else(|| "–".into(), |v| write(s, v));
+        let metric_name = if c.spec.y.is_none() { "rows".into() } else { util::fit(&c.names.1, 18) };
+        let note = if time_chart {
+            let last = at + 1 == c.times.len();
+            let part = c.partial.0 && at == 0 || c.partial.1 && last;
+            if part {
+                Some(("partial".into(), t.warn))
+            } else if let (Some(cur), Some(prev)) = (v, (at > 0).then(|| value(s, 0, at - 1)).flatten().filter(|p| *p > 0.0)) {
+                let d = (cur - prev) / prev * 100.0;
+                let sign = if d < 0.0 { "−" } else { "+" };
+                let col = if d < 0.0 { t.bad } else { t.good };
+                Some((format!("{sign}{}%", trim(format!("{:.1}", d.abs()))), col))
+            } else {
+                None
+            }
+        } else if c.spec.agg.adds() {
+            let all: f64 = (0..s.rows.len()).filter_map(|i| value(s, 0, i)).sum();
+            v.filter(|_| all > 0.0)
+                .map(|cur| (format!("{}% of total", trim(format!("{:.1}", cur / all * 100.0))), t.dim))
+        } else {
+            None
+        };
+        rows.push(TipRow { dot: Some(color(0)), label: metric_name, val: val_s, note, bold: true });
+    } else {
+        let max_rows = (bounds.height.saturating_sub(3) as usize).clamp(2, 6);
+        for i in 0..n.min(max_rows) {
+            let sname = util::fit(&s.frame.fields[1 + i].name, 16);
+            let val_s = value(s, i, at).map_or_else(|| "–".into(), |v| write(s, v));
+            rows.push(TipRow {
+                dot: Some(color(i)),
+                label: sname,
+                val: val_s,
+                note: None,
+                bold: nearest_series == Some(i),
+            });
+        }
+        if n > max_rows {
+            rows.push(TipRow {
+                dot: None,
+                label: format!("+{} more", n - max_rows),
+                val: String::new(),
+                note: None,
+                bold: false,
+            });
+        }
+        if c.spec.agg.adds() && (c.bars || !time_chart) {
+            let sum: f64 = (0..n).filter_map(|i| value(s, i, at)).sum();
+            rows.push(TipRow {
+                dot: None,
+                label: "Total".into(),
+                val: write(s, sum),
+                note: None,
+                bold: true,
+            });
+        }
+    }
+
+    let hdr_w = width(&x_label);
+    let body_w = rows
+        .iter()
+        .map(|row| {
+            let dot_w = if row.dot.is_some() { 2 } else { 0 };
+            let note_w = row.note.as_ref().map_or(0, |(s, _)| width(s) + 2);
+            let gap = if row.val.is_empty() { 0 } else { 2 };
+            dot_w + width(&row.label) + gap + width(&row.val) + note_w
+        })
+        .max()
+        .unwrap_or(10);
+    let card_w = ((hdr_w.max(body_w) + 5) as u16).clamp(16, bounds.width.saturating_sub(2).min(46));
+    let card_h = (rows.len() as u16 + 1).min(bounds.height);
+    if card_h < 2 || card_w < 12 {
+        return;
+    }
+
+    // Place horizontally: prefer right of the hovered point, flip left if near right edge.
+    let x = if anchor_x + 2 + card_w <= bounds.right() {
+        anchor_x + 2
+    } else if anchor_x.saturating_sub(1) >= bounds.x + card_w {
+        anchor_x.saturating_sub(1 + card_w)
+    } else {
+        bounds.right().saturating_sub(card_w).max(bounds.x)
+    };
+
+    // Place vertically: on horizontal bars avoid covering the hovered row; on time charts align with the dot.
+    let y = if !time_chart {
+        if anchor_y + 1 + card_h <= bounds.bottom() {
+            anchor_y + 1
+        } else if anchor_y >= bounds.y + card_h {
+            anchor_y - card_h
+        } else {
+            bounds.y
+        }
+    } else {
+        anchor_y
+            .saturating_sub(card_h / 2)
+            .clamp(bounds.y, bounds.bottom().saturating_sub(card_h))
+    };
+
+    let card = Rect { x, y, width: card_w, height: card_h };
+    fill(b, card, t.raised);
+    for row_i in 0..card.height {
+        put(b, card.x, card.y + row_i, 1, "▎", t.s(t.accent).bg(t.raised));
+    }
+
+    let inner_x = card.x + 2;
+    let inner_right = card.right().saturating_sub(1);
+    let inner_w = inner_right.saturating_sub(inner_x);
+
+    // Header: date / category label
+    put(b, inner_x, card.y, inner_w, &util::fit(&x_label, inner_w as usize), t.bold(t.text).bg(t.raised));
+
+    // Value rows
+    for (idx, row) in rows.iter().take((card.height - 1) as usize).enumerate() {
+        let ry = card.y + 1 + idx as u16;
+        let mut cx = inner_x;
+        if let Some(dc) = row.dot {
+            cx = put(b, cx, ry, 2, "● ", t.s(dc).bg(t.raised));
+        }
+        let mut right_edge = inner_right;
+        if let Some((note_s, note_col)) = &row.note {
+            let nw = width(note_s) as u16;
+            if right_edge > cx + nw + 4 {
+                right_edge = put_right(b, cx, right_edge, ry, note_s, t.s(*note_col).bg(t.raised)).saturating_sub(1);
+            }
+        }
+        if !row.val.is_empty() {
+            let vst = if row.bold { t.bold(t.accent).bg(t.raised) } else { t.s(t.text).bg(t.raised) };
+            right_edge = put_right(b, cx, right_edge, ry, &row.val, vst).saturating_sub(1);
+        }
+        let room = right_edge.saturating_sub(cx);
+        if room > 0 {
+            let lst = if row.bold && n > 1 { t.bold(t.text).bg(t.raised) } else { t.s(t.dim).bg(t.raised) };
+            put(b, cx, ry, room, &util::fit(&row.label, room as usize), lst);
+        }
+    }
 }
 
 impl Chart {

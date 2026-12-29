@@ -31,10 +31,14 @@ impl App {
         let (x, y) = (m.column, m.row);
         match m.kind {
             E::Moved => {
-                let old = self.pointer.hover.and_then(|(x, y)| self.hit(x, y));
+                let prev = self.pointer.hover;
+                let old = prev.and_then(|(x, y)| self.hit(x, y));
                 self.pointer.hover = Some((x, y));
-                // Repaint only when the pointer reaches something else.
-                self.redraw = old != self.hit(x, y);
+                let cur = self.hit(x, y);
+                // Repaint when the pointer reaches another target, or tracks across a chart point
+                // so the floating hover tooltip follows cursor X/Y smoothly.
+                let tracking_point = matches!(cur.as_ref().map(|h| &h.1), Some(Hit::Point(_))) && prev != Some((x, y));
+                self.redraw = old != cur || tracking_point;
             }
             E::ScrollDown | E::ScrollUp if m.modifiers.contains(M::SHIFT) => self.wheel_x(if m.kind == E::ScrollDown { 1 } else { -1 }),
             E::ScrollRight => self.wheel_x(1),

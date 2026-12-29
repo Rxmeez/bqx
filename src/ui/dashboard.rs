@@ -624,7 +624,8 @@ pub fn draw_studio(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut
                     && sel_r.end >= l.start
                 {
                     let (x0, x1) = (xs(sel_r.start.max(l.start)), xs(sel_r.end.min(l.end)));
-                    b.set_style(Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }, Style::new().bg(t.sel));
+                    let seg = Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }.intersection(b.area);
+                    b.set_style(seg, Style::new().bg(t.sel));
                 }
                 if on && sql_on {
                     caret = Some((xs(s.ed.cur).min(body.right().saturating_sub(1)), y));

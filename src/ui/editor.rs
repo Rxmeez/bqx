@@ -148,7 +148,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let xs = |p: usize| (body.x as usize + width(&ed.text()[l.start..p.max(l.start)])).min(body.right() as usize) as u16;
         let mark = |b: &mut Buffer, a: usize, z: usize, st: Style| {
             let (x0, x1) = (xs(a.max(l.start)), xs(z.min(l.end)));
-            b.set_style(Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }, st);
+            let seg = Rect { x: x0, y, width: x1.saturating_sub(x0), height: 1 }.intersection(b.area);
+            b.set_style(seg, st);
         };
         if let Some(s) = &search {
             let low = ed.text()[l.clone()].to_ascii_lowercase();

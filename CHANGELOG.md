@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.16.0 — Floating Chart Hover Tooltips & Buffer Bounds Hardening
+- **Floating Chart Hover Tooltip**: Hovering the mouse over any data point in Results charts (time-series line/bar charts and horizontal category bar charts) now displays a floating elevated tooltip card beside the hovered point with the exact formatted value(s), period-over-period delta (`+X%` / `−X%`) or `% of total`, and per-series breakdown (highlighting the series vertically closest to the cursor). Automatically flips left near the right edge and disappears immediately on keyboard navigation.
+- **Buffer Bounds Hardening (Rightmost Column Hover Panic Fix)**: Fixed an out-of-bounds buffer panic (`index outside of buffer` at `x == width`) when hovering over a rightmost column resize edge (`Hit::HeadEdge`), and intersected all hover, splitter, and inline highlight rects with `b.area` across `src/ui/` plus added a `173×69` regression test.
+- **Repository Governance**: Added `.github/CODEOWNERS` (`* @Rxmeez`) for protected `main` branch PR review enforcement.
+
 ## v0.15.0 — Performance, Smaller Binary, Default Storage Read API, CI Perf Guard & ARM64 Linux Releases
 - **Large SQL Editor Performance (3,000+ lines)**: Added incremental line-table updates and single-line incremental re-lexing in `Editor::replace` (verified bit-identical to full `sql::lex` via deterministic 2,000-edit fuzz parity tests), plus per-`(version, cursor)` caching for statement bounds, zero-copy CTE header lookup, zero-relex `@param` detection, and cached scope table resolution.
 - **Smaller Release Binary & `crates.io` Readiness**: Enabled `panic = "abort"` and `opt-level = "s"` for third-party dependency crates while keeping `bqx` hot loops at `opt-level = 3`, plus added `crates.io` package metadata (`readme`, `keywords`, `categories`).

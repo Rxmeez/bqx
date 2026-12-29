@@ -4373,3 +4373,93 @@ fn ui_polish_context_badges_formula_bar_overflow_dry_err_jump_and_splitter_hover
     let toast_r = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Toast).unwrap().0;
     assert_eq!(toast_r.y, 2, "expected non-blocking top-right toast at y=2, got {:?}", toast_r);
 }
+
+#[test]
+fn chart_hover_tooltip_shows_exact_values_and_hides_on_keyboard() {
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Ok(dir) = std::env::var("BQX_SHOT_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let buf = r.term.backend().buffer();
+        let mut out = format!("{}x{}\n", buf.area.width, buf.area.height);
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let fmt_c = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                    _ => "none".into(),
+                };
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", c.symbol().replace('\t', " "), fmt_c(c.fg), fmt_c(c.bg), c.modifier.bits()));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::with_sales(124, 30).in_colour();
+    r.typed("t"); // open time-series chart view
+    let _ = r.screen();
+
+    // 1. Hover over a mid-series data point on single-series line chart.
+    let pt = r.app.pointer.hits.iter().find(|(_, h)| *h == Hit::Point(40)).expect("point 40 hit").0;
+    r.mouse(MouseEventKind::Moved, pt.x, pt.y + pt.height / 2);
+    let s1 = r.screen();
+    assert!(s1.contains("▎") && s1.contains("revenue"), "expected single-series hover tooltip:\n{s1}");
+    dump_buf(&mut r, "01_chart_hover_single");
+
+    // 2. Split by `channel` (`s`) -> multi-series hover tooltip shows each series' exact value.
+    r.typed("s");
+    let _ = r.screen();
+    let pt_m = r.app.pointer.hits.iter().find(|(_, h)| *h == Hit::Point(40)).expect("point 40 multi hit").0;
+    r.mouse(MouseEventKind::Moved, pt_m.x, pt_m.y + 3);
+    let s2 = r.screen();
+    assert!(s2.contains("▎") && s2.contains("web") && s2.contains("app"), "expected multi-series hover tooltip:\n{s2}");
+    dump_buf(&mut r, "02_chart_hover_multi");
+
+    // 3. Switch X axis to category (`x`) -> horizontal bar chart hover tooltip shows share of total.
+    r.typed("x");
+    let _ = r.screen();
+    let bar = r.app.pointer.hits.iter().find(|(_, h)| *h == Hit::Point(0)).expect("bar 0 hit").0;
+    r.mouse(MouseEventKind::Moved, bar.x + 18, bar.y);
+    let s3 = r.screen();
+    assert!(s3.contains("▎") && s3.contains("% of total"), "expected category bar hover tooltip:\n{s3}");
+    dump_buf(&mut r, "03_chart_hover_category");
+
+    // 4. Keyboard navigation clears pointer hover and hides the floating tooltip cleanly.
+    r.typed("j");
+    let _ = r.screen();
+    assert!(r.app.pointer.hover.is_none());
+}
+
+#[test]
+fn hovering_rightmost_edge_never_panics_out_of_bounds() {
+    // Reproduces the `width: 173, height: 69` rightmost `HeadEdge` hover bug where
+    // a 2-cell hit rect starting at x = 172 extended to x = 173 (out of buffer bounds).
+    let mut f = Frame::new((0..16).map(|i| Field::new(&format!("column_{i:02}"), Ty::String)).collect());
+    for row in 0..5 {
+        for (col, c) in f.cols.iter_mut().enumerate() {
+            c.push_str(&format!("val_{row}_{col:02}_abcdef"));
+        }
+        f.len += 1;
+    }
+    let mut r = Rig::new(173, 69);
+    if let Some(q) = r.app.q() {
+        q.state = RunState::Done;
+        q.grid = Some(Grid::new(Sheet::new("wide", crate::grid::sheet::Kind::Data, Arc::new(f)), None, 5, 1));
+    }
+    let _ = r.screen();
+    // Sweep every single hit rect's rightmost pixel — including every HeadEdge & GridHead.
+    let hits: Vec<(ratatui::layout::Rect, Hit)> = r.app.pointer.hits.clone();
+    assert!(!hits.is_empty());
+    for (rect, _) in hits {
+        let rx = rect.right().saturating_sub(1).min(172);
+        let ry = rect.bottom().saturating_sub(1).min(68);
+        r.mouse(MouseEventKind::Moved, rx, ry);
+        let _ = r.screen();
+    }
+    // Also test hovering the exact screen border at (172, y) across all rows.
+    for y in 0..69 {
+        r.mouse(MouseEventKind::Moved, 172, y);
+        let _ = r.screen();
+    }
+}
