@@ -49,18 +49,3 @@ jobs:
         run: cargo test --locked --release perf_regression -- --nocapture --test-threads=1
       - name: Release build
         run: cargo build --locked --release
-
-  # 1-second aggregator job keeping the exact required status check name
-  # configured on `main` branch protection.
-  check:
-    name: Test & Clippy (ubuntu-latest)
-    needs: [dev, release]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify dev and release jobs succeeded
-        run: |
-          if [ "${{ needs.dev.result }}" != "success" ] || [ "${{ needs.release.result }}" != "success" ]; then
-            echo "dev=${{ needs.dev.result }} release=${{ needs.release.result }}"
-            exit 1
-          fi
