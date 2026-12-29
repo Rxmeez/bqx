@@ -17,6 +17,9 @@ pub struct Config {
     pub usd_per_tib: f64,
     /// Ask before running anything estimated above this many dollars.
     pub confirm_above_usd: f64,
+    /// Only SELECT runs automatically; DELETE, TRUNCATE, ALTER, INSERT, and other
+    /// non-SELECT operations require explicit approval with the full query.
+    pub read_only_guard: bool,
     /// Hard server-side limit (`maximumBytesBilled`) in GB. 0 turns it off.
     pub max_gb_billed: f64,
     /// Rows fetched automatically; scrolling or `L` loads more.
@@ -87,6 +90,7 @@ impl Default for Config {
             location: None,
             usd_per_tib: 6.25,
             confirm_above_usd: 0.50,
+            read_only_guard: true,
             max_gb_billed: 0.0,
             autoload_rows: 20_000,
             theme: "midnight".into(),
@@ -157,6 +161,7 @@ pub const SETTINGS: &[Setting] = &[
     s("animations", "Animations", "Appearance & Editor", Kind::Bool, "Short fades that point at what changed. Off suits slow connections"),
     s("tutorial", "Show walkthrough", "Appearance & Editor", Kind::Bool, "Interactive first-run walkthrough; turns off automatically once finished or skipped"),
     s("confirm_above_usd", "Ask before runs above", "BigQuery & Cost Guard", Kind::Number("$", ""), "Queries estimated to cost more than this need a confirmation"),
+    s("read_only_guard", "Read-only SQL guard", "BigQuery & Cost Guard", Kind::Bool, "Only SELECT runs automatically; DELETE, TRUNCATE, ALTER, INSERT and other writes need approval with the full query"),
     s("max_gb_billed", "Hard limit per query", "BigQuery & Cost Guard", Kind::Number("", " GB"), "BigQuery refuses anything that would bill more. 0 means no limit"),
     s("usd_per_tib", "Price per TiB", "BigQuery & Cost Guard", Kind::Number("$", ""), "Used for every estimate. On-demand price of your region"),
     s("location", "Job location", "BigQuery & Cost Guard", Kind::Text, "Such as EU. Empty lets BigQuery take it from the tables"),

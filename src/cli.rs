@@ -20,7 +20,7 @@ use futures::stream::StreamExt;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,6 +59,7 @@ pub struct ExecOpts {
     pub dry_run: bool,
     pub audit: bool,
     pub yes: bool,
+    pub allow_write: bool,
     pub max_gb: Option<f64>,
     pub max_usd: Option<f64>,
     pub limit: Option<u64>,
@@ -331,6 +332,54 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 }
             }
             return Ok(());
+        }
+
+        // Read-only SQL guardrail (on by default): only pure SELECT runs automatically.
+        // Any DELETE, TRUNCATE, ALTER, INSERT, UPDATE, MERGE, DROP, CREATE, script, or
+        // `--dest` table write requires explicit user approval with the full query
+        // (interactive confirmation on TTY, or `--allow-write` after user approval).
+        let as_json = exec.json || exec.format == OutFormat::Json;
+        if let Some((ops, reason)) = write_guard_violation(cfg, &exec.sql, &dry.statement, exec.dest.as_deref(), exec.allow_write) {
+            let interactive = !as_json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            if interactive {
+                let mut err_out = std::io::stderr();
+                let _ = writeln!(err_out, "\n⚠  READ-ONLY GUARDRAIL — Approval Required ({})", ops.join(", "));
+                let _ = writeln!(err_out, "   {reason}");
+                if let Some(dest) = &exec.dest {
+                    let _ = writeln!(err_out, "   Destination: {dest} [{}]", exec.write_disp.label());
+                }
+                let price = if dry.unknown { "unknown cost".into() } else { format!("{} (~{})", util::bytes(dry.bytes), util::usd(cost)) };
+                let _ = writeln!(err_out, "   Estimated scan: {price}\n");
+                let _ = writeln!(err_out, "--- FULL QUERY ---");
+                let _ = writeln!(err_out, "{}", exec.sql.trim());
+                let _ = writeln!(err_out, "------------------");
+                let _ = write!(err_out, "Approve and execute this non-SELECT operation? Type 'yes' to continue [N]: ");
+                let _ = err_out.flush();
+                let mut reply = String::new();
+                let _ = std::io::stdin().read_line(&mut reply);
+                if reply.trim() != "yes" {
+                    bail!("Aborted: non-SELECT query was not approved");
+                }
+            } else {
+                if as_json {
+                    let payload = json!({
+                        "ok": false,
+                        "write_guard_blocked": true,
+                        "operations": ops,
+                        "destination": exec.dest,
+                        "statement_type": dry.statement,
+                        "sql": exec.sql,
+                        "error": format!("{reason}. Present the full query to the user for explicit approval, then re-run with --allow-write."),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    bail!("Blocked by read-only SQL guardrail");
+                }
+                bail!(
+                    "Blocked by read-only SQL guardrail ({}): {reason}.\n\n--- FULL QUERY ---\n{}\n------------------\nOnly SELECT runs automatically. Review the full query and re-run with --allow-write to approve.",
+                    ops.join(", "),
+                    exec.sql.trim()
+                );
+            }
         }
 
         // Hard cost guard: `--max-usd` ALWAYS blocks above the cap; otherwise `confirm_above_usd`
@@ -1066,6 +1115,7 @@ bqx wait <job_id> --json
 bqx cancel <job_id> --json
 ```
 - Always set `--max-usd` (e.g. `0.25`) so an accidental full-table scan is blocked before execution.
+- **Read-only guardrail (on by default)**: Only pure `SELECT` queries run automatically. `DELETE`, `TRUNCATE`, `ALTER`, `INSERT`, `UPDATE`, `MERGE`, `DROP`, `CREATE`, procedural scripts, and `--dest` writes are **blocked by default** (even with `--yes`). NEVER pass `--allow-write` without first showing the user the **full SQL query** and receiving their explicit approval.
 - Use `--param name=value` or `--param day:DATE=2026-01-01` for parameterized SQL.
 
 ## 4. Data Quality & Freshness Checks (`bqx check`)
@@ -1304,6 +1354,33 @@ pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Resu
     Ok(())
 }
 
+/// Returns `Some((ops, reason))` when `cfg.read_only_guard` blocks a non-SELECT
+/// query or `--dest` write without `--allow-write`.
+pub fn write_guard_violation(
+    cfg: &Config,
+    sql: &str,
+    dry_statement: &str,
+    dest: Option<&str>,
+    allow_write: bool,
+) -> Option<(Vec<String>, String)> {
+    if !cfg.read_only_guard || allow_write {
+        return None;
+    }
+    let mut ops = crate::sql::classify_write(sql, dry_statement).ops().to_vec();
+    if dest.is_some() && !ops.iter().any(|o| o == "MATERIALIZE") {
+        ops.push("MATERIALIZE".into());
+    }
+    if ops.is_empty() {
+        return None;
+    }
+    let reason = if let Some(d) = dest {
+        format!("Writing query results to `{d}` requires explicit approval")
+    } else {
+        format!("Non-SELECT operation ({}) requires explicit approval", ops.join(", "))
+    };
+    Some((ops, reason))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,6 +1410,41 @@ mod tests {
         let tr2 = parse_table_ref("shop.orders", Some("my-proj")).unwrap();
         assert_eq!(tr2.full(), "my-proj.shop.orders");
         assert!(parse_table_ref("shop.orders", None).is_err());
+    }
+
+    #[test]
+    fn write_guard_blocks_non_select_and_dest_until_allowed() {
+        let mut cfg = Config::default();
+        assert!(cfg.read_only_guard, "read_only_guard should be enabled by default");
+
+        // Pure SELECT is allowed automatically.
+        assert!(write_guard_violation(&cfg, "SELECT 1", "SELECT", None, false).is_none());
+
+        // Non-SELECT writes are blocked by default.
+        for (sql, stmt, want_op) in [
+            ("DELETE FROM `p.d.t` WHERE id = 1", "DELETE", "DELETE"),
+            ("TRUNCATE TABLE `p.d.t`", "TRUNCATE_TABLE", "TRUNCATE"),
+            ("ALTER TABLE `p.d.t` ADD COLUMN x STRING", "ALTER_TABLE", "ALTER"),
+            ("INSERT INTO `p.d.t` SELECT 1", "INSERT", "INSERT"),
+            ("UPDATE `p.d.t` SET x = 1 WHERE true", "UPDATE", "UPDATE"),
+            ("DROP TABLE `p.d.t`", "DROP_TABLE", "DROP"),
+            ("CREATE TABLE `p.d.t2` AS SELECT 1", "CREATE_TABLE_AS_SELECT", "CREATE"),
+        ] {
+            let (ops, _) = write_guard_violation(&cfg, sql, stmt, None, false).expect(sql);
+            assert!(ops.iter().any(|o| o == want_op), "{sql} -> {ops:?}");
+            // Passing `--allow-write` explicitly permits it.
+            assert!(write_guard_violation(&cfg, sql, stmt, None, true).is_none());
+        }
+
+        // `--dest` materialization of a SELECT also requires explicit approval.
+        let (ops, reason) = write_guard_violation(&cfg, "SELECT 1", "SELECT", Some("p.d.out"), false).unwrap();
+        assert_eq!(ops, vec!["MATERIALIZE"]);
+        assert!(reason.contains("p.d.out"));
+        assert!(write_guard_violation(&cfg, "SELECT 1", "SELECT", Some("p.d.out"), true).is_none());
+
+        // Turning `read_only_guard = false` disables the guard.
+        cfg.read_only_guard = false;
+        assert!(write_guard_violation(&cfg, "DELETE FROM `p.d.t` WHERE true", "DELETE", None, false).is_none());
     }
 
     #[test]

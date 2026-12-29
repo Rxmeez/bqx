@@ -1265,7 +1265,7 @@ fn work_without_a_price_asks_first() {
     let s = r.screen();
     assert!(s.contains("$ ?") && s.contains("cannot price"), "{s}");
     r.app.act(Action::Run);
-    assert!(matches!(r.app.overlay, Some(Overlay::Confirm { .. })));
+    assert!(matches!(r.app.overlay, Some(Overlay::ApproveWrite { .. } | Overlay::Confirm { .. })));
     assert!(!matches!(r.app.q().unwrap().state, RunState::Running { .. }));
 }
 
@@ -2500,6 +2500,8 @@ fn script_child_jobs_browse_and_load_results() {
     r.typed("declare x int64 default 1;\nselect id, city from shop.orders;");
     r.dry(1000, vec![]);
     r.key(KeyCode::F(5), KeyModifiers::NONE);
+    assert!(matches!(r.app.overlay, Some(Overlay::ApproveWrite { .. })), "scripts require explicit full-query approval");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
     let tab = r.app.tab().id;
     let run = r.app.q().unwrap().run_id;
     r.answer(2, 2);
@@ -4487,4 +4489,100 @@ fn hovering_rightmost_edge_never_panics_out_of_bounds() {
         r.mouse(MouseEventKind::Moved, 172, y);
         let _ = r.screen();
     }
+}
+
+#[test]
+fn read_only_guard_requires_full_query_approval_for_non_select() {
+    let dump_dir = std::env::var("BQX_DUMP_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(124, 34).in_colour();
+    assert!(r.app.cfg.read_only_guard, "read_only_guard should be on by default");
+
+    // 1. Multi-line DELETE query triggers `Overlay::ApproveWrite` showing the FULL query.
+    let del_sql = "DELETE FROM `acme-prod.analytics.clickouts`\nWHERE event_date < DATE_SUB(CURRENT_DATE(), INTERVAL 90 DAY)\n  AND status = 'archived'\n  AND user_id IS NOT NULL";
+    r.typed(del_sql);
+    if let Some(q) = r.app.q() {
+        q.dry = Dry::Ok(Arc::new(DryRun {
+            bytes: 42 << 20,
+            statement: "DELETE".into(),
+            precise: true,
+            ..Default::default()
+        }));
+    }
+    r.app.run(false);
+    assert!(matches!(&r.app.overlay, Some(Overlay::ApproveWrite { ops, .. }) if ops == &vec!["DELETE".to_string()]));
+    let s = r.screen();
+    dump_buf(&mut r, "01_approve_write_delete");
+    assert!(s.contains("Approval Required") && s.contains("DELETE"), "{s}");
+    assert!(s.contains("Read-only guardrail"), "{s}");
+    assert!(s.contains("DELETE FROM `acme-prod.analytics.clickouts`") && s.contains("AND user_id IS NOT NULL"), "expected FULL SQL in modal:\n{s}");
+
+    // Pressing `y` copies the query and does NOT approve/execute it!
+    r.key(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(matches!(&r.app.overlay, Some(Overlay::ApproveWrite { .. })), "pressing `y` must NOT approve a write");
+    assert!(!matches!(r.app.q().unwrap().state, RunState::Running { .. }));
+
+    // Pressing `Esc` cancels cleanly without executing.
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_none());
+    assert!(!matches!(r.app.q().unwrap().state, RunState::Running { .. }));
+
+    // 2. TRUNCATE, ALTER, and INSERT are all gated even at $0 scan cost.
+    for (stmt_sql, stmt_ty, want_op) in [
+        ("TRUNCATE TABLE `acme-prod.analytics.staging_events`", "TRUNCATE_TABLE", "TRUNCATE"),
+        ("ALTER TABLE `acme-prod.analytics.clickouts` ADD COLUMN campaign_id STRING", "ALTER_TABLE", "ALTER"),
+        ("INSERT INTO `acme-prod.analytics.clickouts` (click_id) VALUES ('abc')", "INSERT", "INSERT"),
+    ] {
+        if let Some(q) = r.app.q() {
+            let len = q.ed.text().len();
+            q.ed.replace(0..len, stmt_sql);
+        }
+        r.app.after_input();
+        if let Some(q) = r.app.q() {
+            q.dry = Dry::Ok(Arc::new(DryRun { bytes: 0, statement: stmt_ty.into(), precise: true, ..Default::default() }));
+        }
+        r.app.run(false);
+        assert!(
+            matches!(&r.app.overlay, Some(Overlay::ApproveWrite { ops, sql, .. }) if ops.iter().any(|o| o == want_op) && sql == stmt_sql),
+            "expected ApproveWrite({want_op}) for: {stmt_sql}"
+        );
+        r.key(KeyCode::Esc, KeyModifiers::NONE);
+    }
+
+    // 3. Pressing `Enter` on ApproveWrite explicitly approves and launches the query.
+    r.app.run(false);
+    assert!(matches!(&r.app.overlay, Some(Overlay::ApproveWrite { .. })));
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_none());
+    assert!(matches!(r.app.q().unwrap().state, RunState::Running { .. }), "Enter on ApproveWrite should launch");
+
+    // 4. A normal SELECT runs directly without any approval modal.
+    r.app.new_query("SELECT COUNT(*) FROM `acme-prod.analytics.clickouts`", None);
+    if let Some(q) = r.app.q() {
+        q.dry = Dry::Ok(Arc::new(DryRun { bytes: 1 << 20, statement: "SELECT".into(), precise: true, ..Default::default() }));
+    }
+    r.app.run(false);
+    assert!(r.app.overlay.is_none(), "SELECT under cost limit should run without approval modal");
+    assert!(matches!(r.app.q().unwrap().state, RunState::Running { .. }));
 }

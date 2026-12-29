@@ -377,6 +377,210 @@ pub fn dynamic(s: &str) -> bool {
     })
 }
 
+/// Whether a SQL query is a pure read-only `SELECT` or performs a non-SELECT /
+/// mutating operation (`DELETE`, `TRUNCATE`, `ALTER`, `INSERT`, `UPDATE`,
+/// `MERGE`, `DROP`, `CREATE`, `EXPORT`, `LOAD`, scripts, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteKind {
+    ReadOnly,
+    Mutating(Vec<String>),
+}
+
+impl WriteKind {
+    pub fn is_mutating(&self) -> bool {
+        matches!(self, Self::Mutating(_))
+    }
+
+    pub fn ops(&self) -> &[String] {
+        match self {
+            Self::ReadOnly => &[],
+            Self::Mutating(v) => v,
+        }
+    }
+}
+
+/// Classifies whether `sql` (optionally combined with BigQuery's dry-run
+/// `statement_type`) is a pure read-only `SELECT` or a non-SELECT / mutating
+/// operation that requires explicit user approval under `read_only_guard`.
+pub fn classify_write(sql: &str, dry_statement: &str) -> WriteKind {
+    let toks: Vec<Token> = lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let mut ops: Vec<String> = Vec::new();
+    let mut push_op = |op: &str| {
+        let up = op.to_ascii_uppercase();
+        if !ops.iter().any(|x| x == &up) {
+            ops.push(up);
+        }
+    };
+
+    let mut paren: i32 = 0;
+    let mut case_depth: i32 = 0;
+    let mut at_start = true;
+    let mut i = 0usize;
+
+    while i < toks.len() {
+        let t = toks[i];
+        let txt = t.text(sql);
+
+        // Track balanced parentheses and CASE..END blocks so THEN/ELSE inside
+        // SELECT CASE expressions are never confused with procedural IF..THEN.
+        if t.kind == Kind::Punct {
+            match txt {
+                "(" | "[" => {
+                    if at_start && txt == "(" {
+                        // Parenthesized query, e.g. `(SELECT 1) UNION ALL (SELECT 2)`.
+                        at_start = false;
+                    }
+                    paren += 1;
+                    i += 1;
+                    continue;
+                }
+                ")" | "]" => {
+                    paren = (paren - 1).max(0);
+                    i += 1;
+                    continue;
+                }
+                ";" if paren == 0 => {
+                    at_start = true;
+                    case_depth = 0;
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        if paren > 0 {
+            if txt.eq_ignore_ascii_case("CASE") {
+                case_depth += 1;
+            } else if txt.eq_ignore_ascii_case("END") {
+                case_depth = (case_depth - 1).max(0);
+            }
+            i += 1;
+            continue;
+        }
+
+        if txt.eq_ignore_ascii_case("CASE") {
+            case_depth += 1;
+            if at_start {
+                push_op("CASE");
+                at_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        if txt.eq_ignore_ascii_case("END") {
+            if case_depth > 0 {
+                case_depth -= 1;
+            } else {
+                at_start = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if at_start {
+            // Skip statement labels like `lbl: BEGIN ...`
+            if i + 1 < toks.len() && toks[i + 1].text(sql) == ":" {
+                i += 2;
+                continue;
+            }
+            if txt.eq_ignore_ascii_case("SELECT") || txt.eq_ignore_ascii_case("FROM") {
+                at_start = false;
+                i += 1;
+                continue;
+            }
+            if txt.eq_ignore_ascii_case("WITH") {
+                // Skip CTE definitions `WITH [RECURSIVE] name AS (...), ...` and inspect
+                // the actual statement verb that follows the CTE list.
+                let mut k = i + 1;
+                if toks.get(k).is_some_and(|x| x.is(sql, "RECURSIVE")) {
+                    k += 1;
+                }
+                loop {
+                    if k + 2 >= toks.len() || !toks[k + 1].is(sql, "AS") || toks[k + 2].text(sql) != "(" {
+                        break;
+                    }
+                    let mut d = 0i32;
+                    k += 2;
+                    while k < toks.len() {
+                        match toks[k].text(sql) {
+                            "(" | "[" => d += 1,
+                            ")" | "]" => {
+                                d -= 1;
+                                if d == 0 {
+                                    k += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if toks.get(k).is_some_and(|x| x.text(sql) == ",") {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                i = k;
+                // Keep `at_start = true` so the main verb after the CTE list is checked!
+                continue;
+            }
+            if txt.eq_ignore_ascii_case("BEGIN") {
+                // Procedural block start: keep scanning inside the block for inner ops.
+                push_op("BEGIN");
+                at_start = true;
+                i += 1;
+                continue;
+            }
+            if txt.eq_ignore_ascii_case("EXECUTE") && toks.get(i + 1).is_some_and(|x| x.is(sql, "IMMEDIATE")) {
+                push_op("EXECUTE IMMEDIATE");
+                at_start = false;
+                i += 2;
+                continue;
+            }
+            if !matches!(
+                txt.to_ascii_uppercase().as_str(),
+                "ELSE" | "ELSEIF" | "WHEN" | "EXCEPTION" | "ENDIF" | "END" | "UNTIL"
+            ) {
+                push_op(txt);
+            }
+            at_start = false;
+            i += 1;
+            continue;
+        }
+
+        // Inside a procedural block (outside `CASE ... END`), keywords like
+        // `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT` introduce a nested statement.
+        if case_depth == 0
+            && (txt.eq_ignore_ascii_case("THEN")
+                || txt.eq_ignore_ascii_case("ELSE")
+                || txt.eq_ignore_ascii_case("DO")
+                || txt.eq_ignore_ascii_case("LOOP")
+                || txt.eq_ignore_ascii_case("REPEAT"))
+        {
+            at_start = true;
+        }
+        i += 1;
+    }
+
+    // If concrete mutating ops were found inside a `BEGIN ... END` block, drop
+    // generic `BEGIN` so the badge highlights the real mutation (`DELETE`, etc.).
+    drop(push_op);
+    if ops.len() > 1 {
+        ops.retain(|o| o != "BEGIN");
+    }
+
+    if !dry_statement.is_empty() && !dry_statement.eq_ignore_ascii_case("SELECT") && ops.is_empty() {
+        ops.push(dry_statement.replace('_', " ").to_ascii_uppercase());
+    }
+
+    if ops.is_empty() { WriteKind::ReadOnly } else { WriteKind::Mutating(ops) }
+}
+
 /// Quotes a dotted path only when GoogleSQL requires it.
 pub fn quote_path(p: &str) -> String {
     let plain = p.split('.').all(|s| {
@@ -442,5 +646,37 @@ mod tests {
         assert_eq!(quote_path("a.b_c"), "a.b_c");
         assert_eq!(quote_path("my-proj.a.b"), "`my-proj.a.b`");
         assert_eq!(quote_path("a.order"), "`a.order`");
+    }
+
+    #[test]
+    fn classifies_read_only_vs_mutating_statements() {
+        // Pure SELECT / WITH / pipe queries (including tricky column names & CASE..THEN..ELSE)
+        for q in [
+            "SELECT 1",
+            "  -- comment\n  SELECT id, delete_flag, update_time, REPLACE(name, 'a', 'b'), CASE WHEN x > 1 THEN created_at ELSE dropped_at END FROM `p.d.orders`",
+            "WITH a AS (SELECT * FROM t), b AS (SELECT id FROM a) SELECT * FROM b",
+            "(SELECT 1) UNION ALL (SELECT 2)",
+            "FROM `p.d.orders` |> WHERE status = 'ok' |> SELECT COUNT(*)",
+        ] {
+            assert_eq!(classify_write(q, "SELECT"), WriteKind::ReadOnly, "expected ReadOnly for: {q}");
+            assert_eq!(classify_write(q, ""), WriteKind::ReadOnly, "expected ReadOnly (no dry) for: {q}");
+        }
+
+        // Non-SELECT / destructive / write statements
+        assert_eq!(classify_write("DELETE FROM `p.d.orders` WHERE id = 1", "DELETE"), WriteKind::Mutating(vec!["DELETE".into()]));
+        assert_eq!(classify_write("TRUNCATE TABLE `p.d.orders`", "TRUNCATE_TABLE"), WriteKind::Mutating(vec!["TRUNCATE".into()]));
+        assert_eq!(classify_write("ALTER TABLE `p.d.orders` ADD COLUMN note STRING", "ALTER_TABLE"), WriteKind::Mutating(vec!["ALTER".into()]));
+        assert_eq!(classify_write("INSERT INTO `p.d.orders` SELECT * FROM staging", "INSERT"), WriteKind::Mutating(vec!["INSERT".into()]));
+        assert_eq!(classify_write("UPDATE `p.d.orders` SET status = 'done' WHERE id = 1", "UPDATE"), WriteKind::Mutating(vec!["UPDATE".into()]));
+        assert_eq!(classify_write("DROP TABLE `p.d.orders`", "DROP_TABLE"), WriteKind::Mutating(vec!["DROP".into()]));
+        assert_eq!(classify_write("CREATE TABLE `p.d.copy` AS SELECT 1", "CREATE_TABLE_AS_SELECT"), WriteKind::Mutating(vec!["CREATE".into()]));
+        assert_eq!(classify_write("MERGE `p.d.t` T USING s S ON T.id = S.id WHEN MATCHED THEN DELETE", "MERGE"), WriteKind::Mutating(vec!["MERGE".into(), "DELETE".into()]));
+        assert_eq!(classify_write("EXPORT DATA OPTIONS(uri='gs://b/*.parquet', format='PARQUET') AS SELECT 1", "EXPORT_DATA"), WriteKind::Mutating(vec!["EXPORT".into()]));
+        assert_eq!(classify_write("SELECT 1; DELETE FROM `p.d.orders` WHERE true;", "SCRIPT"), WriteKind::Mutating(vec!["DELETE".into()]));
+        assert_eq!(classify_write("BEGIN TRUNCATE TABLE `p.d.orders`; END;", "SCRIPT"), WriteKind::Mutating(vec!["TRUNCATE".into()]));
+        assert_eq!(classify_write("EXECUTE IMMEDIATE 'DROP TABLE p.d.t'", "SCRIPT"), WriteKind::Mutating(vec!["EXECUTE IMMEDIATE".into()]));
+        assert_eq!(classify_write("DECLARE x INT64 DEFAULT 1; SELECT x;", "SCRIPT"), WriteKind::Mutating(vec!["DECLARE".into()]));
+        // Even if tokens look like SELECT, a non-SELECT dry-run statement type triggers guardrail.
+        assert_eq!(classify_write("SELECT 1", "CREATE_TABLE"), WriteKind::Mutating(vec!["CREATE TABLE".into()]));
     }
 }

@@ -200,13 +200,15 @@ impl App {
                     }
                 };
                 let cost = util::cost(bytes, self.cfg.usd_per_tib);
-                let risky = cost > self.cfg.confirm_above_usd || s.disp == WriteDisposition::Truncate;
+                let risky = self.cfg.read_only_guard || cost > self.cfg.confirm_above_usd || s.disp == WriteDisposition::Truncate;
                 if risky && !s.armed {
                     s.armed = true;
                     s.note = Some(if s.disp == WriteDisposition::Truncate {
-                        format!("This will overwrite {}. Press Enter again to confirm", dest.full())
+                        format!("This will overwrite {}. Press Enter again to approve", dest.full())
+                    } else if cost > self.cfg.confirm_above_usd {
+                        format!("Estimated {} exceeds your limit. Press Enter again to approve write to {}", util::usd(cost), dest.full())
                     } else {
-                        format!("Estimated {} exceeds your limit. Press Enter again to write", util::usd(cost))
+                        format!("Read-only guard: press Enter again to approve writing ({}) to {}", s.disp.label(), dest.full())
                     });
                     self.overlay = Some(Overlay::SaveTable(s));
                     return;

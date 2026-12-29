@@ -300,6 +300,27 @@ impl App {
                 K::Char('c') if *yes == Action::ForceRun && self.best_saving().is_some() => return self.cheaper(),
                 _ => {}
             },
+            Overlay::ApproveWrite { sql, scroll, yes, .. } => {
+                let max_line = sql.lines().count().saturating_sub(1);
+                match k.code {
+                    K::Enter => {
+                        let a = *yes;
+                        return self.act(a);
+                    }
+                    K::Char('n' | 'q') => return,
+                    K::Char('y') => {
+                        crate::util::copy(sql);
+                        self.toast(Tone::Good, "Copied full query");
+                    }
+                    K::Down | K::Char('j') => *scroll = scroll.saturating_add(1).min(max_line),
+                    K::Up | K::Char('k') => *scroll = scroll.saturating_sub(1),
+                    K::PageDown => *scroll = scroll.saturating_add(10).min(max_line),
+                    K::PageUp => *scroll = scroll.saturating_sub(10),
+                    K::Home | K::Char('g') => *scroll = 0,
+                    K::End | K::Char('G') => *scroll = max_line,
+                    _ => {}
+                }
+            }
             Overlay::Settings(d) if d.edit.is_none() && k.code == K::Char('q') => return,
             Overlay::Settings(d) => self.settings_key(k, d),
             Overlay::Cheaper { sel } => {

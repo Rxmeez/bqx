@@ -451,6 +451,10 @@ pub enum Overlay {
     Params { items: Vec<(Param, Input)>, sel: usize },
     Export { format: usize, all: bool, can_all: bool, path: Input, view_rows: usize, total: u64 },
     Confirm { title: String, body: Vec<String>, yes: Action },
+    /// Explicit approval modal for non-SELECT queries (DELETE, TRUNCATE, ALTER,
+    /// INSERT, UPDATE, MERGE, DROP, CREATE, scripts, etc.), displaying the FULL
+    /// syntax-highlighted SQL before execution.
+    ApproveWrite { ops: Vec<String>, sql: String, cost_note: Option<String>, scroll: usize, yes: Action },
     Cell(Box<super::cell_view::CellView>),
     /// Copy results grid as Markdown, SQL IN, UNNEST CTE, CSV, JSON, or TSV.
     CopyAs { sel: usize },
