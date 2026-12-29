@@ -84,6 +84,10 @@ impl App {
                 }
                 Overlay::Settings(s) if s.edit.is_none() => s.sel = s.sel.saturating_add_signed(d.signum()).min(crate::config::SETTINGS.len() - 1),
                 Overlay::Help { top, .. } => *top = top.saturating_add_signed(d),
+                Overlay::ApproveWrite { scroll, sql, .. } => {
+                    let max_line = sql.lines().count().saturating_sub(1);
+                    *scroll = scroll.saturating_add_signed(d).min(max_line);
+                }
                 Overlay::Cell(cv) => cv.step(d),
                 Overlay::CopyAs { sel } => {
                     let n = super::facet::COPY_AS_FORMATS.len();

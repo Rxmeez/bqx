@@ -37,7 +37,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "bqx: a BigQuery terminal client & agent-first CLI
 
 Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
-       bqx query       -e \"SELECT ...\" [--dest=p.d.t --replace|--append] [--no-cache] [--max-usd=0.25] [--json]
+       bqx query       -e \"SELECT ...\" [--dest=p.d.t --replace|--append] [--allow-write] [--no-cache] [--max-usd=0.25] [--json]
        bqx dry-run     -e \"SELECT ...\" [--audit] [--max-usd=0.25] [--json]
        bqx diff        <a.sql|tableA> <b.sql|tableB> [--by=col1,col2] [--max-usd=0.50] [--fail-on-diff] [--json]
        bqx schema-diff <tableA> <tableB> [--fail-on-diff] [--json]
@@ -101,6 +101,7 @@ struct Args {
     dry_run: bool,
     audit: bool,
     yes: bool,
+    allow_write: bool,
     json: bool,
     profile: bool,
     check: bool,
@@ -145,6 +146,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
         dry_run: false,
         audit: false,
         yes: false,
+        allow_write: false,
         json: false,
         profile: false,
         check: false,
@@ -204,6 +206,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             "--dry-run" => a.dry_run = true,
             "--audit" => a.audit = true,
             "-y" | "--yes" => a.yes = true,
+            "--allow-write" => a.allow_write = true,
             "--json" => a.json = true,
             "--profile" => a.profile = true,
             "--check" => a.check = true,
@@ -520,6 +523,7 @@ fn main() -> Result<()> {
                 dry_run: args.dry_run,
                 audit: args.audit,
                 yes: args.yes,
+                allow_write: args.allow_write,
                 max_gb: args.max_gb,
                 max_usd: args.max_usd,
                 limit: args.limit,

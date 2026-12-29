@@ -521,6 +521,81 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             runs(b, r.x + 2, r.bottom() - 2, r.right(), &[(" Enter ", t.bold(t.bg).bg(t.warn)), (verb, t.s(t.dim)), (" Esc ", t.s(t.text).bg(t.panel)), (" cancel", t.s(t.dim))]);
             None
         }
+        Overlay::ApproveWrite { ops, sql, cost_note, scroll, .. } => {
+            let line_count = sql.lines().count().max(1);
+            let w = (area.width * 80 / 100).clamp(66, 114).min(area.width.saturating_sub(2));
+            let chrome_h: u16 = if cost_note.is_some() { 9 } else { 8 };
+            let max_sql_h = area.height.saturating_sub(chrome_h + 4).clamp(4, 24);
+            let sql_h = (line_count as u16).clamp(3, max_sql_h);
+            let h = (sql_h + chrome_h).min(area.height.saturating_sub(2));
+            let r = card(b, area, &t, w, h);
+            for cx in r.left()..r.right() {
+                if r.y < b.area.bottom() && cx < b.area.right() {
+                    b[(cx, r.y)].set_fg(t.bad);
+                }
+            }
+            app.pointer.hits.push((r, Hit::Card));
+
+            let op_label = if ops.is_empty() { "NON-SELECT".into() } else { ops.join(", ") };
+            let hdr = format!("⚠ Approval Required — {op_label}");
+            let lines_tag = format!("{line_count} line{}", if line_count == 1 { "" } else { "s" });
+            let rx = put_right(b, r.x + 20, r.right() - 2, r.y + 1, &lines_tag, t.s(t.dim));
+            put(b, r.x + 2, r.y + 1, rx.saturating_sub(r.x + 4), &hdr, t.bold(t.bad));
+
+            let mut cy = r.y + 2;
+            put(
+                b,
+                r.x + 2,
+                cy,
+                r.width.saturating_sub(4),
+                "Read-only guardrail: only SELECT runs automatically. Review the FULL query below:",
+                t.s(t.warn),
+            );
+            cy += 1;
+            if let Some(note) = cost_note {
+                put(b, r.x + 2, cy, r.width.saturating_sub(4), &util::fit(note, r.width.saturating_sub(4) as usize), t.s(t.dim));
+                cy += 1;
+            }
+            cy += 1;
+
+            let inner_h = r.bottom().saturating_sub(cy + 3).max(1);
+            let max_scroll = line_count.saturating_sub(inner_h as usize);
+            *scroll = (*scroll).min(max_scroll);
+            let sql_box = Rect { x: r.x + 2, y: cy, width: r.width.saturating_sub(4), height: inner_h };
+            fill(b, sql_box, t.panel);
+            let sql_inner = Rect { x: sql_box.x + 1, y: sql_box.y, width: sql_box.width.saturating_sub(2), height: sql_box.height };
+            sql_block(b, sql_inner, &t, sql, *scroll);
+            scrollbar(b, Rect { x: r.x, width: r.width, ..sql_box }, &t, *scroll, line_count);
+
+            let fy = r.bottom().saturating_sub(2);
+            let approve_lbl = " Enter · Approve & run ";
+            let aw = width(approve_lbl) as u16;
+            put(b, r.x + 2, fy, aw, approve_lbl, t.bold(t.bg).bg(t.bad));
+            app.pointer.hits.push((Rect { x: r.x + 2, y: fy, width: aw, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
+
+            let mut bx = r.x + 2 + aw + 2;
+            let cancel_lbl = " Esc · Cancel ";
+            let cw = width(cancel_lbl) as u16;
+            if bx + cw < r.right().saturating_sub(2) {
+                put(b, bx, fy, cw, cancel_lbl, t.s(t.text).bg(t.panel));
+                app.pointer.hits.push((Rect { x: bx, y: fy, width: cw, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
+                bx += cw + 2;
+            }
+            let copy_lbl = " y · Copy SQL ";
+            let yw = width(copy_lbl) as u16;
+            if bx + yw < r.right().saturating_sub(2) {
+                put(b, bx, fy, yw, copy_lbl, t.s(t.dim).bg(t.panel));
+                app.pointer.hits.push((Rect { x: bx, y: fy, width: yw, height: 1 }, Hit::CopyText(sql.clone())));
+                bx += yw + 2;
+            }
+            if max_scroll > 0 && bx + 12 < r.right().saturating_sub(2) {
+                let first = *scroll + 1;
+                let last = (*scroll + inner_h as usize).min(line_count);
+                let scroll_hint = format!("lines {first}-{last}/{line_count} · j/k scroll");
+                put_right(b, bx, r.right() - 2, fy, &scroll_hint, t.s(t.faint));
+            }
+            None
+        }
         Overlay::Cell(cv) => {
             if cv.has_tree() {
                 let w = (area.width * 76 / 100).clamp(64, 118);

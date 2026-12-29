@@ -617,6 +617,7 @@ Reply with one SQL query in a ```sql block and nothing else.
 How bqx works with your reply:
 - bqx automatically fetches real table schemas and sampled column values via free BigQuery metadata APIs, and validates your SQL with a $0 BigQuery dry-run before showing it to the user.
 - NEVER write INFORMATION_SCHEMA, SHOW, or DESCRIBE queries to explore tables or columns unless the user explicitly asks for schema/table metadata — always write the final analytical query directly from the schemas provided.
+- Read-only SELECT guardrail: NEVER write DELETE, TRUNCATE, DROP, ALTER, INSERT, UPDATE, MERGE, or CREATE statements unless the user explicitly asks for a write or DDL operation — default strictly to read-only SELECT queries.
 - Work in steps: one CTE per step in a `with` clause, each selecting from the one before by the names it gave (bqx users can preview any individual CTE under the cursor with Ctrl+Shift+Enter).
 - When the user asks for a reusable/parameterized query or mentions @parameters, use BigQuery `@param` syntax (bqx detects @params automatically in its interactive parameter bar).
 Rules that are easy to get wrong in BigQuery:
@@ -764,6 +765,44 @@ pub fn is_unrequested_metadata_query(asked: &str, sql: &str) -> bool {
     toks.iter().any(|t| t.text(sql).to_ascii_uppercase().contains("INFORMATION_SCHEMA"))
 }
 
+/// True when the AI drafted a mutating / non-SELECT statement (DELETE, TRUNCATE,
+/// ALTER, INSERT, UPDATE, MERGE, DROP, CREATE, etc.) even though the user did
+/// not explicitly ask for a write/DDL operation.
+pub fn is_unrequested_write_query(asked: &str, sql: &str) -> bool {
+    if !crate::sql::classify_write(sql, "").is_mutating() {
+        return false;
+    }
+    let low = asked.to_ascii_lowercase();
+    let wants_write = [
+        "delete ",
+        "delete from",
+        "truncate ",
+        "drop ",
+        "alter ",
+        "insert ",
+        "insert into",
+        "update ",
+        "merge ",
+        "create table",
+        "create view",
+        "create or replace",
+        "create temp",
+        "create function",
+        "create procedure",
+        "materialize",
+        "export data",
+        "load data",
+        "grant ",
+        "revoke ",
+        "ddl",
+        "dml",
+        "write a script",
+    ]
+    .iter()
+    .any(|k| low.contains(k));
+    !wants_write
+}
+
 /// Writes a query and corrects it until `check` accepts it. Returns what is
 /// still wrong when it never does. `asked` is all that the user said.
 /// `lookup` resolves extra `$0` BigQuery metadata whenever a draft probes
@@ -807,6 +846,22 @@ pub async fn draft(
             let feedback = "You returned an INFORMATION_SCHEMA / metadata inspection query instead of answering the user's request. \
 Do NOT query INFORMATION_SCHEMA — use the real table schemas provided above and write the actual analytical SQL query.";
             step(&format!("writing query, attempt {}", repair_hops + meta_hops + 1), Some(feedback.into()));
+            let ask = repair(&prompt, &sql, feedback);
+            sql = extract_sql(&ai.chat_stream(m, SYSTEM, &ask, 0.1, &write, &think).await?);
+            continue;
+        }
+
+        if is_unrequested_write_query(asked, &sql) {
+            if meta_hops >= 2 {
+                wrong = Some(anyhow::anyhow!(
+                    "Blocked by read-only guardrail: draft attempted a non-SELECT write operation without an explicit request"
+                ));
+                break;
+            }
+            meta_hops += 1;
+            let feedback = "Read-only guardrail: do NOT write DELETE, TRUNCATE, ALTER, INSERT, UPDATE, MERGE, DROP, or CREATE statements. \
+Write a read-only SELECT query that answers the user's request.";
+            step(&format!("rewriting as SELECT, attempt {}", repair_hops + meta_hops + 1), Some(feedback.into()));
             let ask = repair(&prompt, &sql, feedback);
             sql = extract_sql(&ai.chat_stream(m, SYSTEM, &ask, 0.1, &write, &think).await?);
             continue;
@@ -1146,6 +1201,19 @@ mod tests {
             "last 7 days of clicks",
             "-- no INFORMATION_SCHEMA needed\nSELECT DATE(ts) AS day, COUNT(*) AS clicks FROM `acme.events.clickouts` GROUP BY 1"
         ));
+    }
+
+    #[test]
+    fn is_unrequested_write_query_blocks_mutations_unless_asked() {
+        assert!(is_unrequested_write_query("clean up old orders", "DELETE FROM `acme.shop.orders` WHERE created_at < '2025-01-01'"));
+        assert!(is_unrequested_write_query("reset staging orders", "TRUNCATE TABLE `acme.shop.orders`"));
+        assert!(is_unrequested_write_query("add a column", "ALTER TABLE `acme.shop.orders` ADD COLUMN note STRING"));
+        assert!(is_unrequested_write_query("copy rows to archive", "INSERT INTO `acme.shop.archive` SELECT * FROM `acme.shop.orders`"));
+
+        // Pure SELECT is always allowed.
+        assert!(!is_unrequested_write_query("show deleted orders", "SELECT * FROM `acme.shop.orders` WHERE deleted_at IS NOT NULL"));
+        // Explicit user request for DDL/DML is allowed in the draft (still gated by ApproveWrite on execution!).
+        assert!(!is_unrequested_write_query("create view acme.shop.recent_orders for last 7 days", "CREATE VIEW `acme.shop.recent_orders` AS SELECT * FROM `acme.shop.orders`"));
     }
 
     #[test]

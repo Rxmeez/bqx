@@ -219,15 +219,17 @@ impl App {
     }
 
     /// Runs the current statement once its dry run has passed: parameters are
-    /// filled in and expensive queries are confirmed first.
+    /// filled in, non-SELECT mutations require explicit approval with the full
+    /// query under `read_only_guard`, and expensive queries are confirmed first.
     pub fn run(&mut self, forced: bool) {
-        let (usd, limit, cap) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd, self.cfg.max_gb_billed);
+        let (usd, limit, cap, guard) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd, self.cfg.max_gb_billed, self.cfg.read_only_guard);
         let remembered = |s: &crate::store::Store, n: &str| s.get(&format!("param/{n}")).unwrap_or_default();
         let Some(q) = self.q() else { return };
         if matches!(q.state, RunState::Running { .. }) {
             return self.toast(Tone::Info, "Already running. Ctrl+X in results cancels it");
         }
-        if q.exec_sql().trim().trim_end_matches(';').is_empty() {
+        let exec_sql = q.exec_sql().to_string();
+        if exec_sql.trim().trim_end_matches(';').is_empty() {
             return self.toast(Tone::Info, "Nothing to run");
         }
         q.popup = None;
@@ -249,6 +251,30 @@ impl App {
                     return;
                 }
                 let cost = util::cost(d.bytes, usd);
+                if !forced
+                    && guard
+                    && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&exec_sql, &d.statement)
+                {
+                    let cost_note = if d.unknown {
+                        if d.bytes > 0 {
+                            format!("Cost unknown (at least {} · ~{}).", util::bytes(d.bytes), util::usd(cost))
+                        } else {
+                            "Cost unknown (script / dynamic SQL).".into()
+                        }
+                    } else if cost > limit {
+                        format!("Scans {} (~{} — exceeds your {} cost limit).", util::bytes(d.bytes), util::usd(cost), util::usd(limit))
+                    } else {
+                        format!("Estimated scan: {} (~{}).", util::bytes(d.bytes), util::usd(cost))
+                    };
+                    self.overlay = Some(Overlay::ApproveWrite {
+                        ops,
+                        sql: exec_sql,
+                        cost_note: Some(cost_note),
+                        scroll: 0,
+                        yes: super::Action::ForceRun,
+                    });
+                    return;
+                }
                 if !forced && (d.unknown || cost > limit) {
                     let mut body = vec![];
                     if d.unknown {
@@ -266,9 +292,24 @@ impl App {
                 }
                 self.launch();
             }
-            // Show the problem; a second press runs it regardless.
+            // Show the problem; a second press runs it regardless (still gated by read_only_guard).
             Dry::Err(m, _) => match &q.state {
-                RunState::Failed(p) if *p == m => self.launch(),
+                RunState::Failed(p) if *p == m => {
+                    if !forced
+                        && guard
+                        && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&exec_sql, "")
+                    {
+                        self.overlay = Some(Overlay::ApproveWrite {
+                            ops,
+                            sql: exec_sql,
+                            cost_note: Some(format!("Dry-run failed: {}", util::one_line(&m, 88))),
+                            scroll: 0,
+                            yes: super::Action::ForceRun,
+                        });
+                        return;
+                    }
+                    self.launch();
+                }
                 _ => {
                     q.state = RunState::Failed(m);
                     q.retire();

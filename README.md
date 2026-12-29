@@ -83,6 +83,7 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 ![SQL Workbench with Color-Coded Vim Modes](docs/screenshots/editor-vim.png)
 
 - **Live Dry-Run Cost Bar**: every edit runs a `$0` dry run showing bytes scanned and estimated USD. Queries above `confirm_above_usd` or dynamic SQL prompt before execution.
+- **Default Read-Only SQL Guardrail (`read_only_guard = true`)**: only pure `SELECT` queries run automatically. `DELETE`, `TRUNCATE`, `ALTER`, `INSERT`, `UPDATE`, `MERGE`, `DROP`, `CREATE`, scripts, and `--dest` writes are blocked by default until you explicitly approve the **full SQL query** (scrollable syntax-highlighted modal in TUI; interactive full-query prompt or `--allow-write` in CLI).
 - **Partition Warning + 1-Click `+ Filter` (`Alt+P`)**: detects unfiltered partitioned tables and injects a type-aware 7-day partition filter in one click.
 - **Live `@param` Bar**: parameterized queries render clickable `@param` pills directly under the editor header.
 - **CTE Step-Through (`Ctrl+Shift+Enter` / `Space q C` / `↳ CTE` pill)**: place your cursor inside any `WITH` CTE to preview `SELECT * FROM <cte> LIMIT 1000` through the normal cost guard without mutating your query.
