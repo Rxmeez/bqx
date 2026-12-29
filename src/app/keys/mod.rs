@@ -114,6 +114,11 @@ impl App {
                     q.ed.insert(s);
                     q.popup = None;
                     q.ghost = None;
+                } else if let (Focus::Results, Some(q)) = (self.focus, self.q())
+                    && q.bottom == BottomView::Ai
+                {
+                    q.ai_thread.input.paste_multiline(s);
+                    q.ai_thread.typing = true;
                 }
             }
         }
@@ -123,6 +128,9 @@ impl App {
     pub(super) fn typing(&mut self) -> bool {
         match self.focus {
             Focus::Editor => self.q().is_some_and(|q| q.ed.vim.typing()),
+            Focus::Results => {
+                self.is_filtering() || self.q().is_some_and(|q| q.bottom == BottomView::Ai && q.ai_thread.typing)
+            }
             _ => self.is_filtering(),
         }
     }
@@ -141,7 +149,8 @@ impl App {
                         self.table_key(k)
                     }
                 }
-                TabKind::Query(q) if q.show_plan => self.plan_key(k),
+                TabKind::Query(q) if q.bottom == BottomView::Ai => self.ai_chat_key(k),
+                TabKind::Query(q) if q.bottom == BottomView::Plan => self.plan_key(k),
                 TabKind::Dashboard(_) => self.dashboard_key(k),
                 _ => self.grid_key(k),
             },

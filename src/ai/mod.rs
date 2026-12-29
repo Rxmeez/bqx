@@ -15,6 +15,43 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
+/// One message in a multi-turn AI conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatMsg {
+    pub role: &'static str,
+    pub content: String,
+}
+
+impl ChatMsg {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self { role: "user", content: content.into() }
+    }
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self { role: "assistant", content: content.into() }
+    }
+}
+
+/// Formats multi-turn messages as a clean transcript for CLI providers that take a single stdin prompt.
+fn format_cli_transcript(messages: &[ChatMsg]) -> String {
+    if messages.len() == 1 && messages[0].role == "user" {
+        return messages[0].content.clone();
+    }
+    let mut out = String::new();
+    let last_idx = messages.len().saturating_sub(1);
+    if last_idx > 0 {
+        out.push_str("Previous conversation turns (oldest to newest):\n");
+        for m in &messages[..last_idx] {
+            let tag = if m.role == "assistant" { "Assistant" } else { "User" };
+            out.push_str(&format!("\n[{tag}]\n{}\n", m.content.trim()));
+        }
+        out.push_str("\n---\nCurrent turn:\n");
+    }
+    if let Some(last) = messages.last() {
+        out.push_str(&last.content);
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct Ai {
     http: reqwest::Client,
@@ -247,12 +284,27 @@ impl Ai {
         self.chat_stream(model, system, user, temperature, on, |_| {}).await
     }
 
-    /// Streams a chat answer, emitting answer tokens to `on` and live thinking/reasoning deltas to `on_think`.
+    /// Streams a single-turn chat answer, emitting answer tokens to `on` and live thinking deltas to `on_think`.
     pub async fn chat_stream(
         &self,
         model: &str,
         system: &str,
         user: &str,
+        temperature: f32,
+        on: impl FnMut(&str),
+        on_think: impl FnMut(&str),
+    ) -> Result<String> {
+        self.chat_messages_stream(model, system, &[ChatMsg::user(user)], temperature, on, on_think).await
+    }
+
+    /// Streams a multi-turn conversation across all 6 providers: sends native
+    /// `messages[]` arrays to Ollama/OpenAI/Anthropic and a clean compacted
+    /// transcript to CLI providers (`claude`, `codex`, `agy`).
+    pub async fn chat_messages_stream(
+        &self,
+        model: &str,
+        system: &str,
+        messages: &[ChatMsg],
         temperature: f32,
         mut on: impl FnMut(&str),
         mut on_think: impl FnMut(&str),
@@ -260,10 +312,14 @@ impl Ai {
         match self.provider {
             Provider::Ollama => {
                 let think = matches!(self.effort, Effort::High | Effort::Max);
+                let mut msgs = vec![json!({"role": "system", "content": system})];
+                for m in messages {
+                    msgs.push(json!({"role": m.role, "content": m.content}));
+                }
                 let body = json!({
                     "model": model, "keep_alive": "20m", "stream": true, "think": think,
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                    "options": {"temperature": temperature, "num_ctx": 8192},
+                    "messages": msgs,
+                    "options": {"temperature": temperature, "num_ctx": 12288},
                 });
                 let mut r = self.http.post(format!("{}/api/chat", self.url)).timeout(Duration::from_secs(180)).json(&body).send().await?;
                 let (mut out, mut buf) = (String::new(), Vec::new());
@@ -292,11 +348,15 @@ impl Ai {
             }
             Provider::OpenAi => {
                 let m = if model.is_empty() || model == "default" { self.provider.default_ask_model() } else { model };
+                let mut msgs = vec![json!({"role": "system", "content": system})];
+                for msg in messages {
+                    msgs.push(json!({"role": msg.role, "content": msg.content}));
+                }
                 let mut body = json!({
                     "model": m,
                     "stream": true,
                     "temperature": temperature,
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    "messages": msgs,
                 });
                 let ml = m.to_ascii_lowercase();
                 if ml.starts_with("o1") || ml.starts_with("o3") || ml.starts_with("o4") || ml.starts_with("gpt-5") {
@@ -336,12 +396,13 @@ impl Ai {
             Provider::Anthropic => {
                 let key = self.resolve_key("ANTHROPIC_API_KEY").context("Missing ANTHROPIC_API_KEY environment variable")?;
                 let m = if model.is_empty() || model == "default" { self.provider.default_ask_model() } else { model };
+                let msgs: Vec<Value> = messages.iter().map(|msg| json!({"role": msg.role, "content": msg.content})).collect();
                 let mut body = json!({
                     "model": m,
                     "max_tokens": if matches!(self.effort, Effort::High | Effort::Max) { 12000 } else { 4096 },
                     "stream": true,
                     "system": system,
-                    "messages": [{"role": "user", "content": user}],
+                    "messages": msgs,
                 });
                 match self.effort {
                     Effort::High => body["thinking"] = json!({"type": "enabled", "budget_tokens": 4096}),
@@ -385,9 +446,18 @@ impl Ai {
                 }
                 Ok(out)
             }
-            Provider::ClaudeCli => self.cli_chat(Provider::ClaudeCli, model, system, user, on, on_think).await,
-            Provider::CodexCli => self.cli_chat(Provider::CodexCli, model, system, user, on, on_think).await,
-            Provider::Antigravity => self.cli_chat(Provider::Antigravity, model, system, user, on, on_think).await,
+            Provider::ClaudeCli => {
+                let prompt = format_cli_transcript(messages);
+                self.cli_chat(Provider::ClaudeCli, model, system, &prompt, on, on_think).await
+            }
+            Provider::CodexCli => {
+                let prompt = format_cli_transcript(messages);
+                self.cli_chat(Provider::CodexCli, model, system, &prompt, on, on_think).await
+            }
+            Provider::Antigravity => {
+                let prompt = format_cli_transcript(messages);
+                self.cli_chat(Provider::Antigravity, model, system, &prompt, on, on_think).await
+            }
         }
     }
 
@@ -801,6 +871,221 @@ pub fn is_unrequested_write_query(asked: &str, sql: &str) -> bool {
     .iter()
     .any(|k| low.contains(k));
     !wants_write
+}
+
+/// Splits a conversational AI reply into `(prose_summary, optional_sql)`.
+/// - If the reply contains a fenced ```sql block, returns the trimmed prose outside
+///   the fence plus the extracted SQL.
+/// - If the entire reply is bare runnable SQL with no prose, returns `("", Some(sql))`.
+/// - Otherwise returns `(reply.trim(), None)` for pure Q&A answers.
+pub fn split_reply_and_sql(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    if let Some((before, after)) = trimmed.split_once("```") {
+        let (inside, rest) = after.split_once("```").map_or((after, ""), |(a, b)| (a, b));
+        let (lang, body) = inside
+            .split_once('\n')
+            .filter(|(l, _)| l.trim().chars().all(char::is_alphanumeric))
+            .map_or(("", inside), |(l, b)| (l.trim(), b));
+        let sql = body.trim();
+        let looks_sql = lang.is_empty() || lang.eq_ignore_ascii_case("sql") || lang.eq_ignore_ascii_case("googlesql") || lang.eq_ignore_ascii_case("bigquery");
+        if looks_sql && !sql.is_empty() && !is_prose(sql) {
+            let mut prose = before.trim().to_string();
+            let tail = rest.trim();
+            if !tail.is_empty() {
+                if !prose.is_empty() {
+                    prose.push(' ');
+                }
+                prose.push_str(tail);
+            }
+            return (prose, Some(sql.to_string()));
+        }
+    }
+    if crate::sql::runnable(trimmed) && !is_prose(trimmed) {
+        return (String::new(), Some(trimmed.to_string()));
+    }
+    (trimmed.to_string(), None)
+}
+
+/// System prompt for multi-turn conversational SQL + Q&A inside `bqx`'s bottom AI pane.
+pub const CHAT_SYSTEM: &str = "You are the multi-turn BigQuery SQL assistant inside bqx, an interactive BigQuery TUI.
+You support BOTH iterative SQL editing AND concise BigQuery/schema Q&A:
+- When the user asks to write, modify, optimize, or fix SQL: write a crisp 1-2 sentence summary of what you did, followed by ONE GoogleSQL query inside a ```sql block.
+- When the user asks a question (e.g. explaining the query, why it scans so much, what columns a table has, or how to join tables) without asking for SQL changes: answer concisely in 2-6 plain short lines with NO ```sql block so the user's editor is left untouched.
+How bqx works with your reply:
+- bqx automatically fetches real table schemas and sampled column values via free BigQuery metadata APIs, and validates any ```sql block with a $0 BigQuery dry-run before applying it.
+- NEVER write INFORMATION_SCHEMA, SHOW, or DESCRIBE queries to explore tables or columns unless the user explicitly asks for schema metadata.
+- Read-only SELECT guardrail: NEVER write DELETE, TRUNCATE, DROP, ALTER, INSERT, UPDATE, MERGE, or CREATE statements unless the user explicitly asks for a write/DDL operation.
+- Use only the tables and columns given. Quote table names with backticks exactly as given. Filter on the partition column when present.
+- Work in steps: one CTE per step in a `with` clause (bqx users can preview any CTE under the cursor with Ctrl+Shift+Enter). Use `@param` for reusable parameters.
+- BigQuery rules: never nest window functions or put them inside aggregates (use CTEs); every selected column is aggregated or in group by; use approx_quantiles(x, 100)[offset(50)] for median, qualify for window filters, date_diff(later, earlier, day), safe_divide(a, b), and never name a CTE after one of its columns.";
+
+/// Result of one multi-turn AI chat exchange.
+#[derive(Debug)]
+pub struct ChatTurnResult {
+    pub reply: String,
+    pub sql: Option<String>,
+    pub bytes: Option<u64>,
+    pub wrong: Option<anyhow::Error>,
+}
+
+/// Runs one multi-turn conversation turn: handles both pure Q&A (no SQL block)
+/// and dry-run validated SQL generation/editing with `$0` schema lookup,
+/// `INFORMATION_SCHEMA` interception, and read-only write guardrails.
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_turn(
+    ai: &Ai,
+    m: &str,
+    history: &[ChatMsg],
+    current_prompt: &str,
+    asked: &str,
+    values: &[Column],
+    check: impl Fn(String) -> BoxFuture<'static, Result<u64>>,
+    lookup: impl Fn(String) -> BoxFuture<'static, Option<String>>,
+    step: impl Fn(&str, Option<String>),
+    write: impl Fn(&str),
+    think: impl Fn(&str),
+) -> Result<ChatTurnResult> {
+    let mut prompt = current_prompt.to_string();
+    let mut msgs: Vec<ChatMsg> = history.to_vec();
+    msgs.push(ChatMsg::user(prompt.clone()));
+
+    step("writing", None);
+    let raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &msgs, 0.15, &write, &think).await?;
+    let (mut reply, maybe_sql) = split_reply_and_sql(&raw);
+    let Some(mut sql) = maybe_sql else {
+        // Pure conversational Q&A answer — no SQL to validate or apply.
+        return Ok(ChatTurnResult { reply, sql: None, bytes: None, wrong: None });
+    };
+
+    let mut wrong: Option<anyhow::Error>;
+    let mut bytes: Option<u64> = None;
+    let mut meta_hops: u8 = 0;
+    let mut repair_hops: u8 = 0;
+    loop {
+        if is_unrequested_metadata_query(asked, &sql) {
+            if meta_hops >= 2 {
+                wrong = Some(anyhow::anyhow!(
+                    "Draft is an INFORMATION_SCHEMA / metadata query rather than the requested analytical query"
+                ));
+                break;
+            }
+            meta_hops += 1;
+            step("fetching table schemas", Some("Model probed INFORMATION_SCHEMA — resolving schemas via $0 API".into()));
+            if let Some(extra) = lookup(sql.clone()).await
+                && !extra.trim().is_empty()
+            {
+                prompt.push_str("\n\nAdditional grounded BigQuery schemas:\n");
+                prompt.push_str(&extra);
+            }
+            let feedback = "You returned an INFORMATION_SCHEMA / metadata inspection query instead of answering the user's request. \
+Do NOT query INFORMATION_SCHEMA — use the real table schemas provided above and write the actual analytical SQL query.";
+            step(&format!("writing query, attempt {}", repair_hops + meta_hops + 1), Some(feedback.into()));
+            let ask = repair(&prompt, &sql, feedback);
+            let mut retry_msgs = history.to_vec();
+            retry_msgs.push(ChatMsg::user(ask));
+            let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, 0.1, &write, &think).await?;
+            let (next_prose, next_sql) = split_reply_and_sql(&next_raw);
+            if !next_prose.is_empty() {
+                reply = next_prose;
+            }
+            sql = next_sql.unwrap_or_else(|| extract_sql(&next_raw));
+            continue;
+        }
+
+        if is_unrequested_write_query(asked, &sql) {
+            if meta_hops >= 2 {
+                wrong = Some(anyhow::anyhow!(
+                    "Blocked by read-only guardrail: draft attempted a non-SELECT write operation without an explicit request"
+                ));
+                break;
+            }
+            meta_hops += 1;
+            let feedback = "Read-only guardrail: do NOT write DELETE, TRUNCATE, ALTER, INSERT, UPDATE, MERGE, DROP, or CREATE statements. \
+Write a read-only SELECT query that answers the user's request.";
+            step(&format!("rewriting as SELECT, attempt {}", repair_hops + meta_hops + 1), Some(feedback.into()));
+            let ask = repair(&prompt, &sql, feedback);
+            let mut retry_msgs = history.to_vec();
+            retry_msgs.push(ChatMsg::user(ask));
+            let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, 0.1, &write, &think).await?;
+            let (next_prose, next_sql) = split_reply_and_sql(&next_raw);
+            if !next_prose.is_empty() {
+                reply = next_prose;
+            }
+            sql = next_sql.unwrap_or_else(|| extract_sql(&next_raw));
+            continue;
+        }
+
+        step("checking", None);
+        match check(sql.clone()).await {
+            Ok(b) => {
+                bytes = Some(b);
+                wrong = None;
+                break;
+            }
+            Err(e) => {
+                if e.to_string().contains("STRUCT<") {
+                    let other = rename_ctes(&sql);
+                    if let Ok(b) = check(other.clone()).await {
+                        sql = other;
+                        bytes = Some(b);
+                        wrong = None;
+                        break;
+                    }
+                }
+                wrong = Some(e);
+            }
+        }
+        let Some(e) = &wrong else { break };
+        if repair_hops >= 3 {
+            break;
+        }
+        if let Some(extra) = lookup(format!("{sql}\n{e}")).await
+            && !extra.trim().is_empty()
+        {
+            prompt.push_str("\n\nAdditional grounded BigQuery schemas:\n");
+            prompt.push_str(&extra);
+        }
+        let (ask, heat) = if repair_hops == 1 { (prompt.clone(), 0.7) } else { (repair(&prompt, &sql, &e.to_string()), 0.1) };
+        repair_hops += 1;
+        step(
+            &format!("{}, attempt {}", if repair_hops == 2 { "starting over" } else { "repairing" }, repair_hops + 1),
+            Some(e.to_string()),
+        );
+        let mut retry_msgs = history.to_vec();
+        retry_msgs.push(ChatMsg::user(ask));
+        let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, heat, &write, &think).await?;
+        let (next_prose, next_sql) = split_reply_and_sql(&next_raw);
+        if !next_prose.is_empty() {
+            reply = next_prose;
+        }
+        sql = next_sql.unwrap_or_else(|| extract_sql(&next_raw));
+    }
+
+    if wrong.is_none() {
+        sql = values::correct(&sql, values);
+        if let Some(e) = values::complaint(asked, &sql, values) {
+            step("correcting a condition", Some(e.clone()));
+            let mut retry_msgs = history.to_vec();
+            retry_msgs.push(ChatMsg::user(revise(&prompt, &sql, &e)));
+            let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, 0.1, &write, &think).await?;
+            let other = extract_sql(&next_raw);
+            step("checking", None);
+            let other = values::correct(&other, values);
+            if !is_unrequested_metadata_query(asked, &other)
+                && !is_unrequested_write_query(asked, &other)
+                && values::faithful(asked, &sql, &other)
+                && let Ok(b) = check(other.clone()).await
+            {
+                sql = other;
+                bytes = Some(b);
+            }
+        }
+    }
+
+    Ok(ChatTurnResult { reply, sql: Some(sql), bytes, wrong })
 }
 
 /// Writes a query and corrects it until `check` accepts it. Returns what is
@@ -1217,6 +1502,23 @@ mod tests {
     }
 
     #[test]
+    fn splits_conversational_reply_and_sql_cleanly() {
+        let (prose, sql) = split_reply_and_sql("Added a 7-day rolling average and filtered test emails.\n```sql\nSELECT day, clicks FROM t\n```");
+        assert_eq!(prose, "Added a 7-day rolling average and filtered test emails.");
+        assert_eq!(sql.as_deref(), Some("SELECT day, clicks FROM t"));
+
+        // Pure Q&A without SQL fence leaves editor untouched (`sql == None`).
+        let (qa, no_sql) = split_reply_and_sql("This query scans 40 GB because `event_ts` is not filtered on its partition key.");
+        assert!(qa.contains("40 GB"));
+        assert!(no_sql.is_none());
+
+        // Bare SQL without fence still extracts cleanly.
+        let (empty, bare) = split_reply_and_sql("SELECT COUNT(*) FROM `p.d.orders`");
+        assert!(empty.is_empty());
+        assert_eq!(bare.as_deref(), Some("SELECT COUNT(*) FROM `p.d.orders`"));
+    }
+
+    #[test]
     fn draft_intercepts_information_schema_and_resolves_schemas_via_lookup() {
         use futures::FutureExt;
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -1281,6 +1583,94 @@ mod tests {
             assert!(!sql.contains("INFORMATION_SCHEMA"), "should never return INFORMATION_SCHEMA: {sql}");
             assert!(sql.contains("COUNT(c.click_id)"), "expected final analytical query: {sql}");
             assert_eq!(calls.load(Ordering::SeqCst), 2, "expected 1 probe interception + 1 final generation");
+        });
+    }
+
+    #[test]
+    fn chat_turn_supports_qa_and_validated_multi_turn_sql_edits() {
+        use futures::FutureExt;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_srv = calls.clone();
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 32_768];
+                    let read = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                    let reply: &str = match n {
+                        0 => "This query scans 312 MB because `event_ts` is not the partition column.",
+                        1 => {
+                            // Verify prior conversation turn was passed in native Ollama `messages[]`!
+                            assert!(req.contains("why is this scanning 312 MB?"), "missing prior user turn in request:\n{req}");
+                            "Switched to `event_date` partition pruning.\n```sql\nSELECT DATE(event_ts) AS day, COUNT(*) AS clicks FROM `acme.events.clickouts` WHERE event_date >= CURRENT_DATE() - 7 GROUP BY 1\n```"
+                        }
+                        _ => unreachable!(),
+                    };
+                    let body = format!("{}\n", serde_json::json!({"message": {"content": reply}, "done": true}));
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let ai = Ai::new(&format!("http://{addr}"));
+            let check = |_sql: String| async { Ok(18u64 << 20) }.boxed();
+            let lookup = |_sql: String| async { None }.boxed();
+
+            // Turn 1: pure Q&A (no SQL fence) -> leaves editor untouched (`sql == None`).
+            let t1 = chat_turn(
+                &ai,
+                "mock",
+                &[],
+                "why is this scanning 312 MB?",
+                "why is this scanning 312 MB?",
+                &[],
+                check,
+                lookup,
+                |_, _| {},
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert!(t1.sql.is_none(), "Q&A should not emit SQL: {t1:?}");
+            assert!(t1.reply.contains("partition column"));
+            assert!(t1.wrong.is_none());
+
+            // Turn 2: follow-up SQL edit with prior history -> returns prose + dry-run validated SQL + scanned bytes.
+            let history = vec![
+                ChatMsg::user("why is this scanning 312 MB?"),
+                ChatMsg::assistant(&t1.reply),
+            ];
+            let t2 = chat_turn(
+                &ai,
+                "mock",
+                &history,
+                "switch to event_date partition filter",
+                "switch to event_date partition filter",
+                &[],
+                check,
+                lookup,
+                |_, _| {},
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+            srv.abort();
+            assert!(t2.wrong.is_none());
+            assert_eq!(t2.bytes, Some(18u64 << 20));
+            assert!(t2.reply.contains("partition pruning"));
+            assert!(t2.sql.as_deref().unwrap().contains("event_date >= CURRENT_DATE() - 7"));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         });
     }
 }

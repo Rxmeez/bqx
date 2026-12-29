@@ -245,15 +245,21 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let prov = app.ai.client.provider();
     let effort = app.ai.client.effort();
     let ask_model = app.cfg.ai.ask_model.clone();
-    let work = app.ai.work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| {
-        let thinking_now = !w.thinking.is_empty() && w.thought_ms.is_none() && w.chars == 0;
-        let has_thought = !w.thinking.trim().is_empty() || w.thought_ms.is_some();
-        (w.step.clone(), w.since.elapsed().as_secs_f64(), w.chars, thinking_now, has_thought, w.show_thinking)
-    });
+    let ai_pane_visible = app.q().is_some_and(|q| q.bottom == super::BottomView::Ai)
+        && !(app.layout.zoom && app.focus == Focus::Editor);
+    let work = (!ai_pane_visible)
+        .then(|| {
+            app.ai.work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| {
+                let thinking_now = !w.thinking.is_empty() && w.thought_ms.is_none() && w.chars == 0;
+                let has_thought = !w.thinking.trim().is_empty() || w.thought_ms.is_some();
+                (w.step.clone(), w.since.elapsed().as_secs_f64(), w.chars, thinking_now, has_thought, w.show_thinking)
+            })
+        })
+        .flatten();
     let ai_busy = work.is_some();
     let mut right = r.right() - 1;
     let mut lint = lint;
-    let last_thought_ms = (!ai_busy).then(|| app.q().and_then(|q| q.last_thought.as_ref().map(|t| t.0))).flatten();
+    let last_thought_ms = (!ai_busy && !ai_pane_visible).then(|| app.q().and_then(|q| q.last_thought.as_ref().map(|t| t.0))).flatten();
     if let Some(ms) = last_thought_ms {
         let lbl = format!(" ▸ ◈ Thought {:.1}s ", ms as f64 / 1000.0);
         let lw = width(&lbl) as u16;

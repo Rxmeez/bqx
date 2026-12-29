@@ -1,6 +1,7 @@
 //! Application state and the single-threaded update loop. Background tasks run
 //! on tokio and report back through `Msg`; nothing here ever blocks on I/O.
 pub mod action;
+pub mod ai_chat;
 pub mod ai_dash;
 pub mod cell_view;
 pub mod chart;
@@ -89,6 +90,8 @@ pub enum Msg {
     Compared { tab: u64, id: u64, res: Result<Box<crate::grid::sheet::Sheet>, String>, failed: bool },
     /// `note` says what a draft assumes about the data.
     AiDone { id: u64, res: Result<String>, sql: bool, bad: bool, note: (String, bool) },
+    /// Completed turn in a query tab's multi-turn AI bottom pane.
+    AiChatDone { id: u64, res: Result<Box<ai_chat::AiChatResult>> },
     /// Values that short text columns hold, from the free preview.
     Samples(TableRef, Vec<crate::values::Column>),
     Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
@@ -403,7 +406,7 @@ impl App {
     /// The grid on screen, whichever kind of tab holds it.
     pub fn grid(&mut self) -> Option<&mut Grid> {
         match &mut self.tabs[self.active].kind {
-            TabKind::Query(q) if !q.show_plan => q.grid.as_mut(),
+            TabKind::Query(q) if q.bottom == BottomView::Results => q.grid.as_mut(),
             TabKind::Table(t) if t.page == TablePage::Preview => t.grid.as_mut(),
             TabKind::File(g) | TabKind::Catalog(g) => Some(g),
             TabKind::Dashboard(d) => d.zoom_grid.as_mut(),
@@ -423,7 +426,8 @@ impl App {
         ed.vim.mode = if self.cfg.vim && !t.sql.trim().is_empty() { vim::Mode::Normal } else { vim::Mode::Insert };
         let named = !t.title.starts_with("query ");
         let project = if t.project.is_empty() { self.project.clone() } else { t.project };
-        let q = QueryTab { ed, project, named, ..Default::default() };
+        let ai_thread = ai_chat::AiThread::from_store_json(&t.ai_thread);
+        let q = QueryTab { ed, project, named, ai_thread, ..Default::default() };
         self.tabs.push(Tab { id, title: t.title, kind: TabKind::Query(Box::new(q)) });
     }
 
@@ -621,13 +625,17 @@ impl App {
         self.toast = Some(Toast { text, tone, until: Instant::now() + Duration::from_secs(secs) });
     }
 
-    /// Returns the `PasteAttachment` corresponding to `Hit::PasteChip(idx)` in the active AI prompt overlay.
+    /// Returns the `PasteAttachment` corresponding to `Hit::PasteChip(idx)` in the active AI prompt overlay or bottom AI pane.
     pub fn active_paste_attachment(&self, idx: usize) -> Option<&overlay::PasteAttachment> {
         match &self.overlay {
             Some(Overlay::Prompt { input, .. }) => input.pastes.get(idx),
             Some(Overlay::AiDash(st)) => match st.phase {
                 ai_dash::AiDashPhase::Prompt => st.prompt.pastes.get(idx),
                 ai_dash::AiDashPhase::Revising => st.revise.pastes.get(idx),
+                _ => None,
+            },
+            None => match &self.tabs[self.active].kind {
+                TabKind::Query(q) if q.bottom == BottomView::Ai => q.ai_thread.input.pastes.get(idx),
                 _ => None,
             },
             _ => None,
@@ -1297,6 +1305,7 @@ impl App {
                     Err(e) => self.toast(Tone::Bad, format!("{} error: {e}", self.ai.client.provider().badge())),
                 }
             }
+            Msg::AiChatDone { id, res } => self.finish_ai_chat_turn(id, res),
             Msg::ExportProgress(a, b) => self.exporting = Some((a, b)),
             Msg::ExportDone(res) => {
                 self.exporting = None;

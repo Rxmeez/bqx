@@ -199,6 +199,34 @@ impl App {
         }
     }
 
+    /// Directly launches a cost-guarded Verify Refactor comparing two explicit SQL strings
+    /// (used by 1-click `Verify` inside the multi-turn AI bottom pane).
+    pub(super) fn verify_refactor_pair(&mut self, name_a: String, sql_a: String, name_b: String, sql_b: String) {
+        let a = Operand { name: name_a, sql: clean(&sql_a).into() };
+        let b = Operand { name: name_b, sql: clean(&sql_b).into() };
+        self.pending_refactor = Some((a, b));
+        let usd = self.cfg.usd_per_tib;
+        let limit = self.cfg.confirm_above_usd;
+        let cur_bytes = self.q().and_then(|q| match &q.dry {
+            Dry::Ok(d) => Some(d.bytes),
+            _ => None,
+        });
+        if let Some(nb) = cur_bytes
+            && util::cost(nb * 2, usd) > limit
+        {
+            self.overlay = Some(Overlay::Confirm {
+                title: "Verify refactor in parallel?".into(),
+                body: vec![
+                    "Runs both queries in parallel with BigQuery query cache disabled to measure exact cost, latency, and row-level equivalence.".into(),
+                    format!("Estimated new query scan: {} (~{}).", util::bytes(nb), util::usd(util::cost(nb, usd))),
+                ],
+                yes: super::Action::ForceVerifyRefactor,
+            });
+            return;
+        }
+        self.launch_verify_refactor();
+    }
+
     /// Runs a free parallel dry-run on Before and After, asks for confirmation if combined cost
     /// exceeds `confirm_above_usd`, and otherwise launches the parallel execution immediately.
     pub(super) fn verify_refactor_with(&mut self, i: usize) {

@@ -43,6 +43,7 @@ impl App {
                         project: q.project.clone(),
                         kind: "query".into(),
                         path: q.file_path.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+                        ai_thread: q.ai_thread.to_store_json(),
                     });
                 }
                 TabKind::Dashboard(d) => {
@@ -56,6 +57,7 @@ impl App {
                         project: d.def.project.clone(),
                         kind: "dashboard".into(),
                         path: d.path.to_string_lossy().into_owned(),
+                        ai_thread: String::new(),
                     });
                 }
                 _ => {}

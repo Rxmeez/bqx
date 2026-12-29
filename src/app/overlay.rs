@@ -16,7 +16,7 @@ pub struct PasteAttachment {
 
 /// Text field (single-line by default, with word-wrapped multi-line & collapsed
 /// paste-attachment support for AI prompts).
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Input {
     pub text: String,
     pub cur: usize,

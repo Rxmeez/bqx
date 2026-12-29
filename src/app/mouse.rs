@@ -141,6 +141,16 @@ impl App {
                 }
             }
             Some(_) => {
+                if let Some(q) = self.q()
+                    && q.bottom == BottomView::Ai
+                {
+                    if d < 0 {
+                        q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add((-d) as usize);
+                    } else {
+                        q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(d as usize);
+                    }
+                    return;
+                }
                 if let Some(g) = self.grid() {
                     let s = g.top();
                     let n = s.rows.len();
@@ -533,6 +543,82 @@ impl App {
                 }
                 return;
             }
+            Hit::BottomTab(view) => {
+                if view == BottomView::Ai && !self.need_ai(Action::Ask) {
+                    return;
+                }
+                self.set_bottom_view(view);
+                return;
+            }
+            Hit::AiChatInput => {
+                self.focus = Focus::Results;
+                if let Some(q) = self.q() {
+                    q.bottom = BottomView::Ai;
+                    q.ai_thread.typing = true;
+                    q.ai_thread.scroll_up = 0;
+                }
+                return;
+            }
+            Hit::AiThreadClear => {
+                self.clear_ai_thread();
+                return;
+            }
+            Hit::AiAutoApply => {
+                if let Some(q) = self.q() {
+                    q.ai_thread.auto_apply = !q.ai_thread.auto_apply;
+                    let on = q.ai_thread.auto_apply;
+                    self.queue_save();
+                    self.toast(Tone::Info, if on { "Auto-apply SQL: ON (1-click Revert always available)" } else { "Preview mode: click Apply or press a to apply SQL" });
+                }
+                return;
+            }
+            Hit::AiChatSend => {
+                self.focus = Focus::Results;
+                self.ai_chat_key(KeyEvent::from(K::Enter));
+                return;
+            }
+            Hit::AiStarter(prompt) => {
+                self.ask_thread(prompt, prompt);
+                return;
+            }
+            Hit::AiTurnThought(idx) => {
+                if let Some(q) = self.q()
+                    && let Some(t) = q.ai_thread.turns.get_mut(idx)
+                {
+                    t.show_thought = !t.show_thought;
+                    q.ai_thread.sel = Some(idx);
+                }
+                return;
+            }
+            Hit::AiTurnSql(idx) => {
+                if let Some(q) = self.q()
+                    && let Some(t) = q.ai_thread.turns.get_mut(idx)
+                {
+                    t.show_sql = !t.show_sql;
+                    q.ai_thread.sel = Some(idx);
+                }
+                return;
+            }
+            Hit::AiTurnApply(idx) => {
+                self.apply_turn_sql(idx);
+                return;
+            }
+            Hit::AiTurnRevert(idx) => {
+                self.revert_turn_sql(idx);
+                return;
+            }
+            Hit::AiTurnVerify(idx) => {
+                self.verify_turn_sql(idx);
+                return;
+            }
+            Hit::PasteChip(idx) => {
+                if let Some(att) = self.active_paste_attachment(idx).cloned() {
+                    let text = if att.is_sql { crate::sql::format::format(&att.content) } else { att.content.clone() };
+                    crate::util::copy(&text);
+                    self.toast(Tone::Good, format!("Copied {} ({} lines)", att.token, att.lines));
+                }
+                return;
+            }
             Hit::Do(a) => return self.act(a),
             Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),
@@ -709,8 +795,7 @@ impl App {
             | Hit::CellCopySql
             | Hit::CellCopyVal
             | Hit::CellCopyAll
-            | Hit::CellSearch
-            | Hit::PasteChip(_) => {}
+            | Hit::CellSearch => {}
         }
         if right {
             self.open_menu(Some((m.column, m.row)));

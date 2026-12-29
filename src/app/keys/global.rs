@@ -49,13 +49,20 @@ impl App {
             self.prefix = Some("^x".into());
             return;
         }
-        if ctrl && k.code == K::Char('w') && self.cfg.vim {
-            // Vim: delete a word while typing, otherwise the window prefix.
+        let ai_typing = self.focus == Focus::Results && self.q().is_some_and(|q| q.bottom == BottomView::Ai && q.ai_thread.typing);
+        if ctrl && k.code == K::Char('w') && (self.cfg.vim || ai_typing) {
+            // Vim / AI chat: delete a word while typing, otherwise the window prefix.
+            if ai_typing {
+                return self.ai_chat_key(k);
+            }
             if self.typing() && self.focus == Focus::Editor {
                 return self.editor_key(KeyEvent::new(K::Backspace, M::CONTROL));
             }
             self.prefix = Some("^w".into());
             return;
+        }
+        if ai_typing && ((ctrl && k.code == K::Char('j')) || (alt && k.code == K::Enter)) {
+            return self.ai_chat_key(k);
         }
         let global = match k.code {
             K::Char('p' | 'P') if (ctrl || cmd) && shift => Some(Action::Palette),
@@ -103,14 +110,15 @@ impl App {
         if let Some(a) = global {
             return self.act(a);
         }
-        if self.focus != Focus::Editor && !self.is_filtering() && !ctrl && !alt {
+        if self.focus != Focus::Editor && !self.typing() && !ctrl && !alt {
+            let in_ai = self.q().is_some_and(|q| q.bottom == BottomView::Ai);
             match k.code {
                 K::Char(']') => return self.act(Action::NextTab),
                 K::Char('[') => return self.act(Action::PrevTab),
                 K::Char('?') => return self.act(Action::Help),
                 K::Char('z') => return self.act(Action::Zoom),
                 K::Tab | K::BackTab if !matches!(self.tab().kind, TabKind::Table(_)) || self.focus == Focus::Explorer => return self.act(Action::CycleFocus),
-                K::Char(c @ '1'..='9') if !matches!(self.tab().kind, TabKind::Table(_)) => return self.switch(c as usize - '1' as usize),
+                K::Char(c @ '1'..='9') if !matches!(self.tab().kind, TabKind::Table(_)) && !in_ai => return self.switch(c as usize - '1' as usize),
                 _ => {}
             }
         }
@@ -264,7 +272,7 @@ impl App {
             TabKind::Jobs(_) => "Jobs",
             TabKind::Dashboard(_) if matches!(&self.tabs[self.active].kind, TabKind::Dashboard(d) if d.zoomed.is_none()) => "Dashboard",
             TabKind::Table(t) if t.page != TablePage::Preview => "Table",
-            TabKind::Query(q) if q.grid.is_none() || q.show_plan => "",
+            TabKind::Query(q) if q.grid.is_none() || q.bottom != BottomView::Results => "",
             k if k.grid().is_some_and(|g| g.sheets.last().is_some_and(|s| s.chart.is_some())) => "Chart",
             _ => "Grid",
         };
@@ -662,17 +670,7 @@ impl App {
             A::ForceDashRefresh => self.dash_refresh_all(true),
             // Before anything is typed, as it would be lost.
             A::Ask | A::Fix if !self.need_ai(a) => {}
-            A::Ask => {
-                if self.q().is_none() {
-                    self.new_query("", None);
-                }
-                let hint = if self.ai.client.provider().is_local(&self.cfg.ai.url) {
-                    "Describe the query, or a change to this one. Runs locally"
-                } else {
-                    "Describe the query, or a change to this one (schemas sent to connected AI)"
-                };
-                self.prompt(PromptKind::Ask, &format!("Ask {}", self.ai.client.provider().badge()), hint, "");
-            }
+            A::Ask => self.open_ai_pane(),
             A::Fix => {
                 let e = self.q().and_then(|q| match (&q.state, &q.dry) {
                     (RunState::Failed(m), _) => Some(m.clone()),
@@ -687,8 +685,8 @@ impl App {
                         } else {
                             format!(" (Likely column match: {})", sugg.join(", "))
                         };
-                        self.focus = Focus::Editor;
-                        self.ask(&format!("Fix this BigQuery error without changing what the query does: {e}{hint}"));
+                        let prompt = format!("Fix this BigQuery error without changing what the query does: {e}{hint}");
+                        self.ask_thread("Fix BigQuery error", &prompt);
                     }
                     None => self.toast(Tone::Info, "No error to fix"),
                 }
@@ -768,7 +766,7 @@ impl App {
             },
             A::Plan => {
                 if let Some(q) = self.q() {
-                    q.show_plan = !q.show_plan;
+                    q.bottom = if q.bottom == BottomView::Plan { BottomView::Results } else { BottomView::Plan };
                     q.plan_top = 0;
                     self.focus = Focus::Results;
                 }
