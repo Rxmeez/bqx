@@ -18,6 +18,8 @@ pub enum Drag {
     Text(Rect),
     /// Text selection drag inside any single-line or multi-line `Input` box.
     Input(Rect, TextInputGeo),
+    /// Text selection drag inside the AI conversation transcript.
+    Transcript(Rect, usize),
     /// Scrollbar track.
     Bar(Rect, Pane),
 }
@@ -596,6 +598,28 @@ impl App {
                     q.ai_thread.typing = true;
                     q.ai_thread.scroll_up = 0;
                     q.ai_thread.input.clear_selection();
+                    q.ai_thread.transcript_sel = None;
+                }
+                return;
+            }
+            Hit::AiTranscript { top } => {
+                self.focus = Focus::Results;
+                if !right && let Some(q) = self.q() {
+                    q.bottom = BottomView::Ai;
+                    q.ai_thread.input.clear_selection();
+                    let row = top + m.row.saturating_sub(r.y) as usize;
+                    let col = m.column.saturating_sub(r.x) as usize;
+                    if twice {
+                        let end_col = q.ai_thread.transcript_lines.get(row).map_or(col, |s| s.trim_end().chars().count());
+                        q.ai_thread.transcript_sel = Some(((row, 0), (row, end_col)));
+                    } else if m.modifiers.contains(M::SHIFT)
+                        && let Some((anc, _)) = q.ai_thread.transcript_sel
+                    {
+                        q.ai_thread.transcript_sel = Some((anc, (row, col)));
+                    } else {
+                        q.ai_thread.transcript_sel = Some(((row, col), (row, col)));
+                    }
+                    self.pointer.drag = Some(Drag::Transcript(r, top));
                 }
                 return;
             }
@@ -890,6 +914,15 @@ impl App {
                     ..m
                 };
                 self.place_input_cursor(r, geo, m, true);
+            }
+            Some(Drag::Transcript(r, top)) => {
+                if let Some(q) = self.q()
+                    && let Some((anc, _)) = q.ai_thread.transcript_sel
+                {
+                    let row = top + m.row.clamp(r.y, r.bottom().saturating_sub(1)).saturating_sub(r.y) as usize;
+                    let col = m.column.clamp(r.x, r.right()).saturating_sub(r.x) as usize;
+                    q.ai_thread.transcript_sel = Some((anc, (row, col)));
+                }
             }
             Some(Drag::Bar(r, p)) => {
                 let at = |n: usize| (m.row.saturating_sub(r.y) as usize).min(r.height as usize - 1) * n.saturating_sub(1) / (r.height as usize - 1).max(1);

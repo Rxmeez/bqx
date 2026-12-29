@@ -199,7 +199,7 @@ fn header(b: &mut Buffer, r: Rect, t: &Theme, d: &DashboardTab, usd: f64, limit:
                 rx = wx.saturating_sub(1);
             }
             if r.width >= 122 && !d.def.widgets.is_empty() {
-                let md_lbl = " ⎘ MD ";
+                let md_lbl = " ≡ MD ";
                 let mw = width(md_lbl) as u16;
                 if rx > r.x + mw + 18 {
                     let mx = put_right(b, r.x + 10, rx, y0, md_lbl, t.s(t.dim).bg(t.raised));
@@ -308,7 +308,7 @@ fn draw_card(
     // Quick-action toolbar on focused or hovered cards so mouse users never need to memorize keys.
     if (focused || hovered_card) && r.width >= 34 {
         let mut acts: Vec<(&str, DashCardAct)> = vec![
-            (" ⤢ ", DashCardAct::Zoom),
+            (" ↗ ", DashCardAct::Zoom),
             (" ✎ ", DashCardAct::Edit),
             (" ↻ ", DashCardAct::Refresh),
         ];

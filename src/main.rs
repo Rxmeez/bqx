@@ -563,6 +563,11 @@ fn main() -> Result<()> {
         app.maybe_start_tutorial();
     }
     let mut term = ratatui::init();
+    if app.cfg.theme == "auto"
+        && let Some(light) = ui::theme::probe_terminal_theme()
+    {
+        app.theme = ui::theme::Theme::named(if light { "daylight" } else { "midnight" });
+    }
     enter(app.cfg.mouse)?;
     let res = run(&mut term, &mut app, rx, tx);
     leave();

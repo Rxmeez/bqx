@@ -132,7 +132,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     }
 
     // Full / Split zoom pill
-    let zlbl = if zoomed { " ⤡ Split " } else { " ⤢ Full " };
+    let zlbl = if zoomed { " ↙ Split " } else { " ↗ Full " };
     let zw = width(zlbl) as u16;
     if right > x0 + zw + 6 {
         let zx = right - zw;
@@ -425,6 +425,56 @@ fn wrap_first(text: &str, first_w: usize, rest_w: usize) -> Vec<String> {
     out
 }
 
+/// Renders a single line of AI prose with lightweight inline Markdown styling:
+/// - Leading `- ` / `* ` lists render as a crisp `• ` bullet
+/// - `` `code` `` renders as an accented inline code pill on `t.raised`
+/// - `**bold**` renders in bold `t.text`
+fn draw_md_line(b: &mut Buffer, mut x: u16, y: u16, right: u16, text: &str, base: Style, t: &Theme) -> u16 {
+    let rest = if let Some(after) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
+        x = put(b, x, y, right.saturating_sub(x), "• ", t.bold(t.accent2));
+        after
+    } else {
+        text
+    };
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    let mut plain_start = 0usize;
+    let flush_plain = |b: &mut Buffer, x: &mut u16, from: usize, to: usize| {
+        if to > from && *x < right {
+            *x = put(b, *x, y, right.saturating_sub(*x), &rest[from..to], base);
+        }
+    };
+    while i < bytes.len() && x < right {
+        if bytes[i] == b'`'
+            && let Some(rel_end) = rest[i + 1..].find('`')
+            && rel_end > 0
+        {
+            flush_plain(b, &mut x, plain_start, i);
+            let code = &rest[i + 1..i + 1 + rel_end];
+            let code_st = t.s(t.accent2).bg(t.raised);
+            x = put(b, x, y, right.saturating_sub(x), code, code_st);
+            i = i + 2 + rel_end;
+            plain_start = i;
+            continue;
+        }
+        if rest[i..].starts_with("**")
+            && let Some(rel_end) = rest[i + 2..].find("**")
+            && rel_end > 0
+        {
+            flush_plain(b, &mut x, plain_start, i);
+            let bold_txt = &rest[i + 2..i + 2 + rel_end];
+            x = put(b, x, y, right.saturating_sub(x), bold_txt, base.add_modifier(Modifier::BOLD));
+            i = i + 4 + rel_end;
+            plain_start = i;
+            continue;
+        }
+        let ch_len = rest[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    flush_plain(b, &mut x, plain_start, rest.len());
+    x
+}
+
 /// One pre-laid-out visual row in the scrollable AI conversation transcript.
 enum ChatRow {
     Blank,
@@ -674,7 +724,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     });
     let top = total_rows.saturating_sub(vis + scroll_up);
 
-    let mut hits = vec![];
+    let mut hits = vec![(r, Hit::AiTranscript { top })];
     let x = r.x + 1;
     let w = r.width.saturating_sub(2);
     let right = x + w;
@@ -699,9 +749,10 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                 }
                 if *first {
                     let tag = format!("✦ {}: ", if prov.is_empty() { "AI" } else { prov.as_str() });
-                    runs(b, x, y, right, &[(&tag, t.bold(brand)), (text.as_str(), t.s(t.text))]);
+                    let tx = put(b, x, y, right.saturating_sub(x), &tag, t.bold(brand));
+                    draw_md_line(b, tx, y, right, text, t.s(t.text), t);
                 } else {
-                    put(b, x + 2, y, w.saturating_sub(2), text, t.s(t.text));
+                    draw_md_line(b, x + 2, y, right, text, t.s(t.text), t);
                 }
             }
             ChatRow::TurnActions { idx } => {
@@ -767,7 +818,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                     sql_line(b, x + 4, y, avail, t, &shown, &toks, 0, shown.len(), 0);
                     (x + 4 + width(&shown) as u16).min(right)
                 } else {
-                    put(b, x + 4, y, avail, &shown, t.s(t.text))
+                    draw_md_line(b, x + 4, y, right, &shown, t.s(t.text), t)
                 };
                 if *caret && end_x < right {
                     put(b, end_x, y, 1, "▍", t.bold(brand));
@@ -786,6 +837,48 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                 let tx = put(b, x + 2, y, lim.saturating_sub(x + 2), text, t.s(t.dim));
                 if *pulse && tx + 10 < lim {
                     pulse_bar(b, tx + 2, y, lim.saturating_sub(tx + 2).min(24), t, brand, moving);
+                }
+            }
+        }
+    }
+
+    // Record rendered row text for exact drag-to-copy and paint any active transcript selection.
+    let sel_range = app.q().and_then(|q| q.ai_thread.normalized_transcript_sel());
+    let visible_n = total_rows.saturating_sub(top).min(vis);
+    if let Some(q) = app.q() {
+        if q.ai_thread.transcript_lines.len() < total_rows {
+            q.ai_thread.transcript_lines.resize(total_rows, String::new());
+        } else {
+            q.ai_thread.transcript_lines.truncate(total_rows);
+        }
+        for vi in 0..visible_n {
+            let y = r.y + vi as u16;
+            if y >= b.area.bottom() {
+                break;
+            }
+            let mut s = String::with_capacity(r.width as usize);
+            for cx in r.x..r.right().min(b.area.right()) {
+                s.push_str(b[(cx, y)].symbol());
+            }
+            q.ai_thread.transcript_lines[top + vi] = s;
+        }
+    }
+    if let Some(((r0, c0), (r1, c1))) = sel_range {
+        for vi in 0..visible_n {
+            let row_idx = top + vi;
+            if row_idx < r0 || row_idx > r1 {
+                continue;
+            }
+            let y = r.y + vi as u16;
+            if y >= b.area.bottom() {
+                break;
+            }
+            let col_lo = if row_idx == r0 { c0 } else { 0 };
+            let col_hi = if row_idx == r1 { c1 } else { r.width as usize };
+            for col in col_lo..col_hi.min(r.width as usize) {
+                let cx = r.x + col as u16;
+                if cx < b.area.right() {
+                    b[(cx, y)].set_bg(t.sel);
                 }
             }
         }

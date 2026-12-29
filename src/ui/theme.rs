@@ -36,13 +36,101 @@ const LIGHT: [u32; 6] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008
 
 pub const NAMES: &[&str] = &["auto", "midnight", "mocha", "tokyo", "ember", "forest", "daylight"];
 
-/// Detects light vs. dark terminal background via `COLORFGBG` (standard across
-/// iTerm2, Ghostty, WezTerm, Kitty, xterm, rxvt). Defaults to `"midnight"`.
+static DETECTED_LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Parses an OSC 11 background-color reply (`\x1b]11;rgb:RRRR/GGGG/BBBB\x07` or ST)
+/// and returns `Some(true)` for a light terminal background (`luminance > 0.5`),
+/// `Some(false)` for dark, or `None` if malformed.
+pub fn parse_osc11_light(resp: &str) -> Option<bool> {
+    let rgb = resp.split("rgb:").nth(1)?;
+    let mut parts = rgb.split('/');
+    let parse_chan = |raw: &str| -> Option<f64> {
+        let hex: String = raw.chars().take_while(|c| c.is_ascii_hexdigit()).take(4).collect();
+        if hex.is_empty() {
+            return None;
+        }
+        let max = ((1u32 << (hex.len() * 4)) - 1) as f64;
+        let val = u32::from_str_radix(&hex, 16).ok()? as f64;
+        Some(val / max)
+    };
+    let r = parse_chan(parts.next()?)?;
+    let g = parse_chan(parts.next()?)?;
+    let b = parse_chan(parts.next()?)?;
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    Some(lum > 0.5)
+}
+
+/// Probes the terminal background luminance once via OSC 11 (`\x1b]11;?\x1b\\`)
+/// with a strict 40 ms timeout. Call only while raw mode is active at startup.
+/// Returns `Some(true)` for light terminals, `Some(false)` for dark, `None` if unsupported.
+pub fn probe_terminal_theme() -> Option<bool> {
+    if let Some(&v) = DETECTED_LIGHT.get() {
+        return Some(v);
+    }
+    if std::env::var("COLORFGBG").is_ok() || std::env::var("TERM").is_ok_and(|t| t == "dumb") {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::{IsTerminal, Read, Write};
+        use std::os::fd::AsRawFd;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return None;
+        }
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        }
+        let mut out = std::io::stdout();
+        if out.write_all(b"\x1b]11;?\x1b\\").is_err() || out.flush().is_err() {
+            return None;
+        }
+        let mut stdin = std::io::stdin();
+        let fd = stdin.as_raw_fd();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
+        let mut buf = Vec::with_capacity(64);
+        let mut chunk = [0u8; 64];
+        while std::time::Instant::now() < deadline && buf.len() < 128 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(1) as i32;
+            let mut pfd = PollFd { fd, events: 0x0001 /* POLLIN */, revents: 0 };
+            let ready = unsafe { poll(&mut pfd, 1, rem) };
+            if ready <= 0 {
+                break;
+            }
+            let Ok(n) = stdin.read(&mut chunk) else { break };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.contains(&0x07) || buf.windows(2).any(|w| w == b"\x1b\\") {
+                break;
+            }
+        }
+        let s = String::from_utf8_lossy(&buf);
+        if let Some(light) = parse_osc11_light(&s) {
+            let _ = DETECTED_LIGHT.set(light);
+            return Some(light);
+        }
+    }
+    None
+}
+
+/// Detects light vs. dark terminal background via `COLORFGBG` or cached OSC 11
+/// startup probe (supported by macOS Terminal, iTerm2, Ghostty, WezTerm, Kitty,
+/// Alacritty, xterm). Defaults to `"midnight"`.
 pub fn detect_auto() -> &'static str {
     if let Ok(v) = std::env::var("COLORFGBG")
         && let Some(bg) = v.rsplit(';').next().and_then(|s| s.trim().parse::<u8>().ok())
         && (bg == 7 || bg == 15)
     {
+        return "daylight";
+    }
+    if DETECTED_LIGHT.get().copied() == Some(true) {
         return "daylight";
     }
     "midnight"

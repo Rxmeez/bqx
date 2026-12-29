@@ -2,6 +2,14 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.25.0 — UI/UX Polish Pack (Zero-Tofu Icons, AI Markdown & Transcript Selection, Profile Histograms, Grouped Results Bar, Sticky CTE, OSC 11 Auto-Theme)
+- **Zero-Tofu Menlo-Verified Iconography**: Replaced all standard-font missing glyphs (`☰`, `⤢`, `⤡`, `⎘`, `⋈`, `⎙`, and Braille spinner frames) with universally supported geometric/arrow/box glyphs (`≡`, `⊞`, `↗`, `↙`, `↔`, `◐◓◑◒`) verified 100% present in macOS Menlo.
+- **AI Inline Markdown & Transcript Drag-to-Select**: AI chat prose now renders `` `inline code` `` pills, `**bold**` text, and `• ` list bullets cleanly, and supports mouse drag / double-click text selection + `Ctrl/Cmd+C` (or `y`) copy directly inside the scrollable AI transcript.
+- **Binned Numeric Histograms in Results Profile**: High-cardinality continuous numeric columns (`>= 5` distinct values with `>= 80%` uniqueness) now render 6-bucket range histograms (`24k–41k`, …) instead of flat count=`1` bars.
+- **Decluttered Results Toolbar**: Moved `↗ Full z` up onto the Results header row, removed duplicate `Pin`, separated Explore and Output actions with a clean `│` divider, and added a `⋯ +N m` overflow count on narrow terminals.
+- **Snap-Green Cost Drops & Sticky CTE Context Bar**: Cost reductions into the cheap/green zone now snap immediately to emerald green + shimmer instead of blending through red; scrolling deep inside a long CTE pins a clickable 1-row `↳ WITH <cte> AS (` breadcrumb at the top of the editor.
+- **OSC 11 Terminal Light/Dark Auto-Detection**: When `theme = "auto"` and `COLORFGBG` is unset, `bqx` probes terminal background luminance via OSC 11 (40 ms timeout) at startup to pick `daylight` on light terminals and `midnight` on dark terminals automatically.
+
 ## v0.24.0 — Consistent Text Selection, Hover Polish & Reliable `[[ query1 ]]` SQL Paste Chips
 - **No Full-Box Hover Highlight**: Excluded `Hit::AiChatInput` and `Hit::TextInput` from the generic hover background paint so hovering over the AI composer or any input box never lights up the entire box as selected.
 - **Consistent Partial Text Selection Everywhere**: Unified all single-line and multi-line `Input` boxes across the entire app (AI multi-turn chat, AI Dashboard prompt/revise, Ask overlay, Command Palette, History, Find/Filter, Export, Save Table, Params, Settings, Widget Studio, Dashboard Filters, AI Connection Studio) on two shared renderers (`single_field` / `multiline_field_on`) with click-to-place caret, mouse drag & double-click word/pill selection, `Shift+Arrows/Home/End`, `Ctrl/Cmd+A`, `Ctrl/Cmd+C` (copies selection without dismissing overlays), `Ctrl/Cmd+X`, `Ctrl/Cmd+V`, and selection-aware typing/Backspace/Delete.

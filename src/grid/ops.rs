@@ -520,20 +520,32 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
                 };
                 p.median = Some((m1 + m2) / 2.0);
             }
-            // A handful of distinct values reads better as a list than as bins.
-            if p.distinct > 12 {
-                let step = (b - a) / 12.0;
-                let mut bins = [0usize; 12];
+            // High-cardinality / continuous numbers (e.g. >12 distinct, or >=5 values
+            // where >=80% are unique) read much better as a binned histogram than flat
+            // count=1 rows.
+            let high_card_continuous = !is_ts && p.distinct >= 5 && p.distinct * 5 >= live * 4;
+            if (p.distinct > 12 || high_card_continuous) && (b - a) > f64::EPSILON {
+                let nb = if p.distinct > 12 { 12 } else { 6 };
+                let step = (b - a) / nb as f64;
+                let mut bins = vec![0usize; nb];
                 for x in &v {
-                    bins[(((x - a) / step) as usize).min(11)] += 1;
+                    bins[(((x - a) / step) as usize).min(nb - 1)] += 1;
                 }
                 p.histogram = true;
                 p.bins = bins
                     .iter()
                     .enumerate()
                     .map(|(i, &n)| {
-                        let x = a + step * i as f64;
-                        (if is_ts { fmt_ts(x as i64).chars().take(16).collect() } else { compact(x) }, n)
+                        let x0 = a + step * i as f64;
+                        let lbl = if is_ts {
+                            fmt_ts(x0 as i64).chars().take(16).collect()
+                        } else if nb <= 6 {
+                            let x1 = a + step * (i + 1) as f64;
+                            format!("{}–{}", compact(x0), compact(x1))
+                        } else {
+                            compact(x0)
+                        };
+                        (lbl, n)
                     })
                     .collect();
                 return p;

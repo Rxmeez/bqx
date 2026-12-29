@@ -3,6 +3,23 @@ use crate::app::Action;
 use crate::app::overlay::{Overlay, PromptKind};
 use crate::sql::complete::{ItemKind, signature_at};
 
+/// Finds the `(line_idx, byte_offset)` where `WITH <name> AS (` or `, <name> AS (`
+/// is defined in `sql`, for rendering a sticky CTE context header when scrolled deep.
+fn cte_def_location(sql: &str, name: &str) -> Option<(usize, usize)> {
+    let toks = crate::sql::lex(sql);
+    let code: Vec<_> = toks.into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    for (i, tok) in code.iter().enumerate() {
+        if tok.text(sql).eq_ignore_ascii_case(name)
+            && code.get(i + 1).is_some_and(|n| n.text(sql).eq_ignore_ascii_case("as"))
+            && code.get(i + 2).is_some_and(|n| n.text(sql) == "(")
+        {
+            let line = sql[..tok.start].bytes().filter(|&b| b == b'\n').count();
+            return Some((line, tok.start));
+        }
+    }
+    None
+}
+
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme;
     let focused = app.focus == Focus::Editor;
@@ -18,8 +35,17 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let gw = ln.to_string().len().max(2) as u16 + 3;
     let detected_params = app.q().map_or_else(Vec::new, |q| q.detected_params());
     let show_param_bar = !detected_params.is_empty() && r.height >= 6;
-    let body_top = r.y + 1 + u16::from(show_param_bar);
-    let body = Rect { x: r.x + gw, y: body_top, width: r.width.saturating_sub(gw + 1), height: r.height.saturating_sub(2 + u16::from(show_param_bar)) };
+    let sticky_cte: Option<(String, usize, usize)> = app.q().and_then(|q| {
+        if q.ed.top == 0 || r.height < 8 {
+            return None;
+        }
+        let name = q.ed.cached_cte_name()?;
+        let (def_line, def_off) = cte_def_location(q.ed.text(), &name)?;
+        (def_line < q.ed.top).then_some((name, def_line, def_off))
+    });
+    let extra_top = u16::from(show_param_bar) + u16::from(sticky_cte.is_some());
+    let body_top = r.y + 1 + extra_top;
+    let body = Rect { x: r.x + gw, y: body_top, width: r.width.saturating_sub(gw + 1), height: r.height.saturating_sub(2 + extra_top) };
     app.pointer.hits.push((body, Hit::EditorPane));
     let hint = "Type SQL, paste a query, or press Ctrl+R to search your past queries";
     let finding = matches!(app.overlay, Some(Overlay::Prompt { kind: PromptKind::Find, .. }));
@@ -44,6 +70,26 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             header_hits.push((Rect { x: px, y: py, width: pw, height: 1 }, Hit::QueryParam(p.name.clone())));
             px += pw + 1;
         }
+    }
+    if let Some((cte_name, def_line, def_off)) = &sticky_cte {
+        let sy = r.y + 1 + u16::from(show_param_bar);
+        let sr = Rect { x: r.x, y: sy, width: r.width, height: 1 };
+        fill(b, sr, t.raised);
+        let meta = format!("line {} · click to jump", def_line + 1);
+        let rx = put_right(b, r.x + 20, r.right().saturating_sub(2), sy, &meta, t.s(t.faint).bg(t.raised)).saturating_sub(2);
+        runs(
+            b,
+            r.x + 2,
+            sy,
+            rx,
+            &[
+                ("↳ ", t.s(t.accent2).bg(t.raised)),
+                ("WITH ", t.s(t.kw).bg(t.raised)),
+                (cte_name.as_str(), t.bold(t.text).bg(t.raised)),
+                (" AS (", t.s(t.dim).bg(t.raised)),
+            ],
+        );
+        header_hits.push((sr, Hit::JumpToOffset(*def_off)));
     }
     let (copied, flash) = app.q().map(|q| q.ed.version).map_or((vec![], 0.0), |v| app.fx.copied(v));
     // Inline SQL "Cost X-Ray" ($0 cached table sizes + partition-filter awareness per line).
@@ -117,7 +163,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
         }
         if r.width >= 60 {
-            let zlbl = if zoomed { " ⤡ Split " } else { " ⤢ Full " };
+            let zlbl = if zoomed { " ↙ Split " } else { " ↗ Full " };
             let zw = width(zlbl) as u16;
             if rx >= x + zw + 6 {
                 let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
@@ -129,7 +175,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         if r.width >= 94 {
             let pills: &[(&str, Hit)] = &[
                 (" ⋯ ", Hit::PaneMenu(Focus::Editor)),
-                (" ◫ Pin ", Hit::Do(Action::PinToDashboard)),
+                (" ⊞ Pin ", Hit::Do(Action::PinToDashboard)),
                 (" Save ", Hit::Do(Action::Save)),
                 (" Format ", Hit::Do(Action::Format)),
             ];
@@ -413,8 +459,11 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
         lint = None;
     }
     let on = app.cfg.animations && t.blends();
-    let chip = scanned.map(|n| app.fx.chip(tab, t.cost(util::cost(n, usd)), on));
     let shimmer = app.fx.left(|w| *w == crate::ui::fx::What::Shimmer(tab));
+    let chip = scanned.map(|n| {
+        let target = t.cost(util::cost(n, usd));
+        app.fx.chip(tab, target, on, target == t.good || shimmer > 0.0)
+    });
     let Some(q) = app.q() else { return };
     let x = r.x + 2;
     if let Some((step, secs, chars, thinking_now, has_thought, show_thinking)) = work {
@@ -619,7 +668,7 @@ pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
             ItemKind::Cte => ("◇", t.kw),
             ItemKind::Function => ("ƒ", t.func),
             ItemKind::Keyword => ("·", t.kw),
-            ItemKind::Join => ("⋈", t.good),
+            ItemKind::Join => ("↔", t.good),
         };
         put(b, r.x + 1, yy, 1, icon, t.s(c));
         let st = if i == p.sel { t.bold(t.text) } else { t.s(t.text) };
