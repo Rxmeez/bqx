@@ -2150,14 +2150,14 @@ fn v04_features_blueprint_edit_log_chart_cross_filter_plan_diag_regex_compute_th
     assert!(issues.iter().any(|i| i.severity == "explosion"));
     if let Some(q) = r.app.q() {
         q.job = Some(job);
-        q.show_plan = true;
+        q.bottom = BottomView::Plan;
     }
     let ps = r.screen();
     assert!(ps.contains("SPILL") && ps.contains("SKEW") && ps.contains("Optimize slow stage with AI"), "{ps}");
 
     // 4. Expandable AI thinking drawer (`Action::ShowThought`) preserves full reasoning after AiDone.
     if let Some(q) = r.app.q() {
-        q.show_plan = false;
+        q.bottom = BottomView::Results;
         q.last_thought = Some((2_300, "Claude".into(), "Full reasoning trace: filtered partition column first.".into()));
     }
     assert!(r.screen().contains("Thought 2.3s"));
@@ -3222,7 +3222,8 @@ fn ai_provider_switcher_and_privacy_guard() {
     assert!(s3.contains("Send schemas & prompt to Claude?"), "{s3}");
     r.key(KeyCode::Enter, KeyModifiers::NONE);
     assert_eq!(r.app.ai.confirmed_remote.as_deref(), Some("claude:http://localhost:11434"));
-    assert!(matches!(r.app.overlay, Some(Overlay::Prompt { kind: overlay::PromptKind::Ask, .. })));
+    assert_eq!(r.app.q().unwrap().bottom, BottomView::Ai);
+    assert_eq!(r.app.focus, Focus::Results);
     r.key(KeyCode::Esc, KeyModifiers::NONE);
 
     // Switch to No AI (Off): move up twice from Claude (2 -> 1 -> 0) and apply.
@@ -3539,10 +3540,10 @@ fn error_pane_shows_column_suggestions_and_fix_with_ai() {
     assert!(s.contains("Did you mean: revenue?"), "expected typo suggestion:\n{s}");
     assert!(s.contains("Fix with AI") && s.contains("Copy error"), "{s}");
 
-    // Clicking Fix with AI starts AI repair and focuses Editor so draft streams visibly.
+    // Clicking Fix with AI starts AI repair right inside the switchable `✦ AI` bottom pane.
     r.click(MouseButton::Left, &Hit::Do(Action::Fix));
     assert!(r.app.ai.work.is_some());
-    assert_eq!(r.app.focus, Focus::Editor);
+    assert_eq!(r.app.q().unwrap().bottom, BottomView::Ai);
 }
 
 #[test]
@@ -4060,12 +4061,12 @@ fn multiline_ai_prompts_expand_and_named_workspaces_swap_tabs_and_dashboards() {
     let s0 = r.screen();
     assert!(!s0.contains("◈ default"), "single workspace must not clutter top bar:\n{s0}");
 
-    // 2. Ask AI prompt expands smoothly on long text + Shift+Enter / multi-line paste.
+    // 2. Ask AI bottom pane prompt expands smoothly on long text + Shift+Enter / multi-line paste.
     r.app.act(Action::Ask);
     let long_ask = "Compare daily orders, net revenue, and cancellation rate by country over the last 30 days.\nExclude test accounts and include a 7-day rolling average column.\nOrder by revenue descending and filter out days with fewer than 10 orders.";
     r.app.input(Event::Paste(long_ask.into()));
     let s_ask = r.screen();
-    assert!(s_ask.contains("lines ·") && s_ask.contains("Shift+Enter newline") && s_ask.contains("7-day rolling average"), "{s_ask}");
+    assert!(s_ask.contains("Shift+Enter newline") && s_ask.contains("7-day rolling average"), "{s_ask}");
     dump_buf(&mut r, "01_ai_ask_expanded");
     r.key(KeyCode::Esc, KeyModifiers::NONE);
 
@@ -4174,13 +4175,9 @@ fn large_sql_paste_collapses_to_chip_and_hover_shows_formatted_sql() {
     dump_buf(&mut r, "01_sql_chip_compact");
 
     // Verify `expanded()` restores the full SQL for the AI provider.
-    if let Some(Overlay::Prompt { input, .. }) = &r.app.overlay {
-        let exp = input.expanded();
-        assert!(exp.contains("```sql\nselect date(created_at)"), "{exp}");
-        assert!(exp.contains("and add a 7-day rolling revenue column"), "{exp}");
-    } else {
-        panic!("expected Ask prompt overlay");
-    }
+    let exp = r.app.q().unwrap().ai_thread.input.expanded();
+    assert!(exp.contains("```sql\nselect date(created_at)"), "{exp}");
+    assert!(exp.contains("and add a 7-day rolling revenue column"), "{exp}");
 
     // 2. Hovering over the `[[ query1 ]]` chip pops up the formatted SQL preview card!
     let chip_rect = r
@@ -4585,4 +4582,186 @@ fn read_only_guard_requires_full_query_approval_for_non_select() {
     r.app.run(false);
     assert!(r.app.overlay.is_none(), "SELECT under cost limit should run without approval modal");
     assert!(matches!(r.app.q().unwrap().state, RunState::Running { .. }));
+}
+
+#[test]
+fn multi_turn_ai_bottom_pane_conversation_diff_thinking_and_zoom() {
+    let dump_dir = std::env::var("BQX_DUMP_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = c.modifier.contains(ratatui::style::Modifier::BOLD) as u8;
+                let ital = c.modifier.contains(ratatui::style::Modifier::ITALIC) as u8;
+                out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rgb(c.fg), rgb(c.bg), bold, ital, c.symbol().replace('\n', " ")));
+            }
+            out.push_str("---ROW---\n");
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut r = Rig::new(136, 36).in_colour();
+    r.app.cfg.ai.provider = "claude".into();
+    r.app.cfg.ai.ask_model = "sonnet".into();
+    r.app.cfg.ai.effort = "high".into();
+    r.app.ai.client = crate::ai::Ai::configured(&r.app.cfg.ai.url, "claude", "", "high");
+    r.app.ai.ask_ready = true;
+    r.app.ai.confirmed_remote = r.app.ai_remote_key();
+
+    let v1_sql = "WITH daily AS (\n  SELECT\n    DATE(event_ts) AS day,\n    COUNT(*) AS clicks\n  FROM `acme-prod.events.clickouts`\n  WHERE event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)\n  GROUP BY 1\n)\nSELECT * FROM daily ORDER BY day DESC";
+    r.typed(v1_sql);
+    r.dry(312 << 20, vec![]);
+
+    // 1. Ctrl+L switches the bottom pane to `✦ AI` while keeping SQL Editor full-width above!
+    r.ctrl('l');
+    assert_eq!(r.app.q().unwrap().bottom, BottomView::Ai);
+    assert_eq!(r.app.focus, Focus::Results);
+    let s1 = r.screen();
+    assert!(s1.contains("RESULTS") && s1.contains("AI") && s1.contains("Multi-turn BigQuery chat with Claude"), "{s1}");
+    assert!(s1.contains("Explain this query") && s1.contains("Make it cheaper"), "{s1}");
+    dump_buf(&mut r, "01_ai_pane_empty_welcome");
+
+    // 2. Populate a realistic 3-turn conversation (SQL v1 -> Q&A explanation -> SQL v2 with cost drop).
+    let v2_sql = "WITH daily AS (\n  SELECT\n    DATE(c.event_ts) AS day,\n    COUNT(c.click_id) AS clicks,\n    COUNT(DISTINCT s.session_id) AS sessions\n  FROM `acme-prod.events.clickouts` c\n  LEFT JOIN `acme-prod.events.session_started` s USING (session_id)\n  WHERE c.event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)\n    AND NOT ENDS_WITH(c.user_email, '@internal.acme')\n  GROUP BY 1\n)\nSELECT\n  day,\n  clicks,\n  sessions,\n  SAFE_DIVIDE(clicks, sessions) AS ctr\nFROM daily\nORDER BY day DESC";
+
+    if let Some(q) = r.app.q() {
+        let len = q.ed.text().len();
+        q.ed.replace(0..len, v2_sql);
+        q.ai_thread.turns = vec![
+            crate::app::ai_chat::AiTurn {
+                user: "last 7 days of clicks from clickouts".into(),
+                reply: "Built a 7-day daily CTE aggregating clickouts by date.".into(),
+                sql: Some(v1_sql.into()),
+                prev_sql: None,
+                prev_bytes: None,
+                new_bytes: Some(312 << 20),
+                bad: false,
+                applied: false,
+                thought: Some((1400, "Claude".into(), "Grounded acme-prod.events.clickouts and filtered on event_ts.".into())),
+                provider: "Claude".into(),
+                grounded: vec!["clickouts".into()],
+                note: None,
+                show_thought: false,
+                show_sql: false,
+            },
+            crate::app::ai_chat::AiTurn {
+                user: "why is this scanning 312 MB?".into(),
+                reply: "Filtering on TIMESTAMP `event_ts` scans all partitions; filtering directly on the DATE partition column `event_date` prunes 94% of scanned bytes.".into(),
+                sql: None,
+                prev_sql: None,
+                prev_bytes: None,
+                new_bytes: None,
+                bad: false,
+                applied: false,
+                thought: None,
+                provider: "Claude".into(),
+                grounded: vec!["clickouts".into()],
+                note: None,
+                show_thought: false,
+                show_sql: false,
+            },
+            crate::app::ai_chat::AiTurn {
+                user: "switch to event_date, join session_started for CTR, and exclude @internal.acme".into(),
+                reply: "Switched filter to partition column `event_date`, left-joined `session_started` for CTR via `SAFE_DIVIDE`, and excluded internal emails.".into(),
+                sql: Some(v2_sql.into()),
+                prev_sql: Some(v1_sql.into()),
+                prev_bytes: Some(312 << 20),
+                new_bytes: Some(18 << 20),
+                bad: false,
+                applied: true,
+                thought: Some((1800, "Claude".into(), "Switching WHERE clause from event_ts to partition column event_date.\nJoining session_started on session_id and computing SAFE_DIVIDE(clicks, sessions) AS ctr.\nFiltering out @internal.acme domain rows before aggregation.".into())),
+                provider: "Claude".into(),
+                grounded: vec!["clickouts".into(), "session_started".into()],
+                note: None,
+                show_thought: false,
+                show_sql: false,
+            },
+        ];
+        q.ai_thread.sel = Some(2);
+    }
+    r.app.after_input();
+    r.dry(18 << 20, vec![]);
+
+    let s2 = r.screen();
+    assert!(s2.contains("AI (3)") && s2.contains("312 MB → 18.0 MB (-94%)") && s2.contains("Applied ✓") && s2.contains("Verify v") && s2.contains("Revert u"), "{s2}");
+    dump_buf(&mut r, "02_ai_pane_multi_turn_thread");
+
+    // 3. Click Turn 3's collapsible Thinking chip + Diff chip -> both expand inline cleanly!
+    r.click(MouseButton::Left, &Hit::AiTurnThought(2));
+    r.click(MouseButton::Left, &Hit::AiTurnSql(2));
+    let s3 = r.screen();
+    assert!(s3.contains("▾ ◈ Thought 1.8s") && s3.contains("Switching WHERE clause") && s3.contains("▾ Diff d") && s3.contains("LEFT JOIN"), "{s3}");
+    dump_buf(&mut r, "03_ai_pane_expanded_diff_and_thought");
+
+    // Collapse them back and test live streaming turn at bottom of thread!
+    r.click(MouseButton::Left, &Hit::AiTurnThought(2));
+    r.click(MouseButton::Left, &Hit::AiTurnSql(2));
+
+    // 4. Live streaming turn right inside the conversation thread!
+    let (wid, tab) = (902, r.app.tab().id);
+    let stop = r._rt.spawn(async {}).abort_handle();
+    if let Some(q) = r.app.q() {
+        q.ai_thread.pending_user = Some("add a 7-day rolling average of CTR".into());
+    }
+    r.app.ai.work = Some(AiWork::new(wid, tab, true, "reading tables", r.app.q().unwrap().ed.version, stop));
+    r.app.update(Msg::AiGrounded { id: wid, tables: vec!["clickouts".into(), "session_started".into()], has_context: true });
+    r.app.update(Msg::AiStep { id: wid, step: "writing".into(), why: None });
+    r.app.update(Msg::AiThink { id: wid, text: "Computing rolling 7-day CTR with AVG(ctr) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW).".into() });
+    r.app.update(Msg::AiText { id: wid, text: "Adding a 7-day rolling average window over daily CTR.\n```sql\nAVG(ctr) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS ctr_7d_avg".into() });
+    let s4 = r.screen();
+    assert!(s4.contains("add a 7-day rolling average") && s4.contains("ctr_7d_avg") && s4.contains("▍"), "{s4}");
+    dump_buf(&mut r, "04_ai_pane_live_streaming");
+
+    // Cancel live work and zoom `✦ AI` fullscreen (`Alt+Z`) for deep reading!
+    r.app.stop_ai();
+    if let Some(q) = r.app.q() {
+        q.ai_thread.pending_user = None;
+        q.ai_thread.turns[2].show_sql = true;
+    }
+    r.app.act(Action::Zoom);
+    let s5 = r.screen();
+    assert!(s5.contains("Split") && s5.contains("AI (3)") && s5.contains("LEFT JOIN"), "{s5}");
+    dump_buf(&mut r, "05_ai_pane_fullscreen_zoom");
+    r.app.act(Action::Zoom); // back to split
+
+    // 5. Clicking Revert restores v1_sql into the editor; clicking Apply puts v2_sql back!
+    r.click(MouseButton::Left, &Hit::AiTurnRevert(2));
+    assert!(r.text().contains("COUNT(*) AS clicks") && !r.text().contains("SAFE_DIVIDE"));
+    r.click(MouseButton::Left, &Hit::AiTurnApply(2));
+    assert!(r.text().contains("SAFE_DIVIDE(clicks, sessions)"));
+
+    // 6. Running the query auto-switches bottom pane back to `RESULTS` while keeping `✦ AI (3)` badge!
+    r.dry(18 << 20, vec![]);
+    r.key(KeyCode::F(5), KeyModifiers::NONE);
+    assert_eq!(r.app.q().unwrap().bottom, BottomView::Results);
+    r.answer(7, 7);
+    let s6 = r.screen();
+    assert!(s6.contains("RESULTS") && s6.contains("AI (3)") && s6.contains("7 rows"), "{s6}");
+    dump_buf(&mut r, "06_results_with_ai_tab_badge");
+
+    // 7. SQLite persistence round-trip: save workspace tabs & restore preserves all 3 turns!
+    r.app.save_tabs();
+    let (_, saved, _) = r.app.store.load_workspace(&r.app.workspace).unwrap();
+    let restored = crate::app::ai_chat::AiThread::from_store_json(&saved[0].ai_thread);
+    assert_eq!(restored.turns.len(), 3);
+    assert_eq!(restored.turns[2].new_bytes, Some(18 << 20));
+
+    // 8. Narrow laptop terminal (96x28) + browse mode (`Esc` -> `t` / `d` / `i`) never panics or clips controls.
+    r.ctrl('l');
+    r.term.resize(ratatui::layout::Rect::new(0, 0, 96, 28)).unwrap();
+    r.key(KeyCode::Esc, KeyModifiers::NONE); // typing -> browse
+    assert!(!r.app.q().unwrap().ai_thread.typing);
+    let sn = r.screen();
+    assert!(sn.contains("browse") && sn.contains("AI (3)"), "{sn}");
+    r.key(KeyCode::Char('i'), KeyModifiers::NONE); // browse -> typing
+    assert!(r.app.q().unwrap().ai_thread.typing);
 }

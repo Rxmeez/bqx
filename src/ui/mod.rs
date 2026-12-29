@@ -1,5 +1,6 @@
 //! Rendering. Views read `App` and paint cells directly; the only state they
 //! change is scroll offsets and the click map.
+mod ai_chat;
 mod ai_studio;
 mod chart;
 mod dashboard;
@@ -644,7 +645,7 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
 fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme;
     let (mut top, mut bottom) = (r, Rect::default());
-    let has = app.q().is_some_and(|q| !matches!(q.state, RunState::Idle));
+    let has = app.q().is_some_and(|q| !matches!(q.state, RunState::Idle) || q.bottom == BottomView::Ai);
     if app.layout.zoom && app.focus == Focus::Results {
         (top, bottom) = (Rect::default(), r);
     } else if !app.layout.zoom {
@@ -688,7 +689,9 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             bottom.height -= 1;
         }
         app.pointer.hits.push((bottom, Hit::ResultsPane));
-        grid::results(b, bottom, app);
+        if let Some(c) = grid::results(b, bottom, app) {
+            caret = Some(c);
+        }
     }
     // The popup may extend over the results pane, so it is painted last.
     if top.height > 0 {
@@ -1014,6 +1017,13 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
                 };
                 (" TABLE ", t.accent2, format!(" {pg} "), None)
             }
+            (_, TabKind::Query(q)) if q.bottom == BottomView::Ai => {
+                let n = q.ai_thread.turns.len();
+                let mode = if q.ai_thread.typing { "typing" } else { "browse" };
+                let meta = if n > 0 { format!(" {n} turn{} · {mode} ", if n == 1 { "" } else { "s" }) } else { format!(" {mode} ") };
+                (" AI CHAT ", t.accent2, meta, None)
+            }
+            (_, TabKind::Query(q)) if q.bottom == BottomView::Plan => (" PLAN ", t.accent, String::new(), None),
             _ => {
                 if let Some(g) = app.grid() {
                     let s = g.top();
@@ -1208,6 +1218,24 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
             vec![("i", "insert"), ("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+K", "commands"), ("Space", "menu"), ("?", "help")]
         }
         (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+E", "explore"), ("Ctrl+K", "commands"), ("Esc", "results"), ("F1", "help")],
+        (_, TabKind::Query(q)) if q.bottom == BottomView::Ai && q.ai_thread.typing => {
+            vec![("Enter", "send"), ("Shift+Enter", "newline"), ("Esc", "browse"), ("Ctrl+L", "editor"), ("Alt+Z", if app.layout.zoom { "split" } else { "full" })]
+        }
+        (_, TabKind::Query(q)) if q.bottom == BottomView::Ai => {
+            vec![
+                ("i", "type"),
+                ("j/k", "turn"),
+                ("t", "thought"),
+                ("d", "diff"),
+                ("a", "apply"),
+                ("v", "verify"),
+                ("u", "revert"),
+                ("Esc", if app.layout.zoom { "split" } else { "editor" }),
+            ]
+        }
+        (_, TabKind::Query(q)) if q.bottom == BottomView::Plan => {
+            vec![("j/k", "scroll"), ("O", "optimize with AI"), ("p", "results"), ("Esc", "results")]
+        }
         (_, TabKind::Jobs(_)) => vec![("Enter", "open query"), ("/", "search"), ("f", "status"), ("x", "cancel"), ("Ctrl+K", "commands"), ("?", "help")],
         (_, TabKind::Dashboard(d)) if d.zoomed.is_none() => vec![("r", "refresh all"), ("+", "add widget"), ("e", "edit studio"), ("f", "filters"), ("Enter", "zoom"), ("?", "help")],
         (_, TabKind::Table(x)) if x.page != TablePage::Preview || x.grid.is_none() => vec![("Tab", "next page"), ("s", "query"), ("/", "filter"), ("q", "close"), ("?", "help")],
@@ -1253,6 +1281,16 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::TutNext => Some(("Next walkthrough step (or Finish)".into(), "Alt+→".into())),
         Hit::TutSkip => Some(("Dismiss walkthrough and turn it off in config.toml".into(), String::new())),
         Hit::AiBadge => Some(("Configure AI provider, model, effort, or turn No AI on".into(), "Space a p".into())),
+        Hit::BottomTab(BottomView::Results) => Some(("Switch bottom pane to Results".into(), "1".into())),
+        Hit::BottomTab(BottomView::Ai) => Some(("Switch bottom pane to Multi-Turn AI Chat".into(), "Ctrl+L  ·  2".into())),
+        Hit::BottomTab(BottomView::Plan) => Some(("Switch bottom pane to Query Execution Plan".into(), "p  ·  3".into())),
+        Hit::AiThreadClear => Some(("Clear thread and start a fresh AI conversation".into(), "n".into())),
+        Hit::AiAutoApply => Some(("Toggle auto-applying validated SQL vs preview-first".into(), String::new())),
+        Hit::AiTurnThought(_) => Some(("Expand or collapse this turn's AI thinking trace".into(), "t".into())),
+        Hit::AiTurnSql(_) => Some(("Expand or collapse SQL diff preview".into(), "d".into())),
+        Hit::AiTurnApply(_) => Some(("Apply this turn's SQL into the editor".into(), "a".into())),
+        Hit::AiTurnRevert(_) => Some(("Revert editor to the SQL before this turn".into(), "u".into())),
+        Hit::AiTurnVerify(_) => Some(("Run before & after SQL in parallel to verify refactor".into(), "v".into())),
         Hit::AiSetupProvider(_) => Some(("Select AI provider (or No AI)".into(), "↑ / ↓".into())),
         Hit::AiSetupModel(_) => Some(("Pick model for this provider".into(), "← / →  ·  / custom".into())),
         Hit::AiSetupEffort(_) => Some(("Set reasoning effort level".into(), "1-4  ·  e".into())),

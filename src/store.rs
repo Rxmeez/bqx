@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryItem {
@@ -30,6 +30,8 @@ pub struct SavedTab {
     pub kind: String,
     /// Dashboard `.toml` path or linked `.sql` file path (optional).
     pub path: String,
+    /// Serialized per-tab multi-turn AI conversation thread (JSON, empty when none).
+    pub ai_thread: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -228,6 +230,23 @@ impl Store {
                     [],
                 )?;
             }
+            tx.execute("PRAGMA user_version = 2", [])?;
+            tx.commit()?;
+            ver = 2;
+        }
+        if ver < 3 {
+            let tx = self.db.transaction()?;
+            // Persist per-tab multi-turn AI threads alongside workspace tabs.
+            let has_col: bool = tx
+                .prepare("PRAGMA table_info(workspace_tabs)")
+                .and_then(|mut st| {
+                    let cols = st.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+                    Ok(cols.iter().any(|c| c == "ai_thread"))
+                })
+                .unwrap_or(false);
+            if !has_col {
+                tx.execute("ALTER TABLE workspace_tabs ADD COLUMN ai_thread TEXT NOT NULL DEFAULT ''", [])?;
+            }
             tx.execute(&format!("PRAGMA user_version = {SCHEMA_VERSION}"), [])?;
             tx.commit()?;
             ver = SCHEMA_VERSION;
@@ -355,6 +374,7 @@ impl Store {
                     project: r.get(3)?,
                     kind: "query".into(),
                     path: String::new(),
+                    ai_thread: String::new(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -409,9 +429,9 @@ impl Store {
         for (i, t) in tabs.iter().enumerate() {
             let kind = if t.kind.is_empty() { "query" } else { t.kind.as_str() };
             tx.execute(
-                "INSERT INTO workspace_tabs(workspace, pos, kind, title, sql, cursor, project, path)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![name, i as i64, kind, t.title, t.sql, t.cursor as i64, t.project, t.path],
+                "INSERT INTO workspace_tabs(workspace, pos, kind, title, sql, cursor, project, path, ai_thread)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![name, i as i64, kind, t.title, t.sql, t.cursor as i64, t.project, t.path, t.ai_thread],
             )?;
         }
         tx.execute("INSERT OR REPLACE INTO kv VALUES('active_workspace', ?1)", [name])?;
@@ -442,7 +462,7 @@ impl Store {
         };
         let mut st = self
             .db
-            .prepare("SELECT kind, title, sql, cursor, project, path FROM workspace_tabs WHERE workspace=?1 ORDER BY pos")?;
+            .prepare("SELECT kind, title, sql, cursor, project, path, ai_thread FROM workspace_tabs WHERE workspace=?1 ORDER BY pos")?;
         let tabs = st
             .query_map([name], |r| {
                 Ok(SavedTab {
@@ -452,6 +472,7 @@ impl Store {
                     cursor: r.get::<_, i64>(3)?.max(0) as usize,
                     project: r.get(4)?,
                     path: r.get(5)?,
+                    ai_thread: r.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -553,10 +574,10 @@ mod tests {
     #[test]
     fn workspaces_save_load_rename_delete_and_migrate_legacy_tabs() {
         let mut s = Store::memory().unwrap();
-        let q1 = SavedTab { title: "orders".into(), sql: "SELECT 1".into(), cursor: 4, project: "prod".into(), kind: "query".into(), path: String::new() };
-        let d1 = SavedTab { title: "Q4 Board".into(), sql: String::new(), cursor: 0, project: "prod".into(), kind: "dashboard".into(), path: "/tmp/q4.toml".into() };
+        let q1 = SavedTab { title: "orders".into(), sql: "SELECT 1".into(), cursor: 4, project: "prod".into(), kind: "query".into(), path: String::new(), ai_thread: String::new() };
+        let d1 = SavedTab { title: "Q4 Board".into(), sql: String::new(), cursor: 0, project: "prod".into(), kind: "dashboard".into(), path: "/tmp/q4.toml".into(), ai_thread: String::new() };
         s.save_workspace("q4-board", "prod", &[q1, d1], 1).unwrap();
-        s.save_workspace("checkout-bug", "stg", &[SavedTab { title: "repro".into(), sql: "SELECT 2".into(), cursor: 0, project: "stg".into(), kind: "query".into(), path: String::new() }], 0).unwrap();
+        s.save_workspace("checkout-bug", "stg", &[SavedTab { title: "repro".into(), sql: "SELECT 2".into(), cursor: 0, project: "stg".into(), kind: "query".into(), path: String::new(), ai_thread: String::new() }], 0).unwrap();
 
         let list = s.list_workspaces().unwrap();
         assert_eq!(list.len(), 2);

@@ -391,6 +391,15 @@ pub struct Popup {
     pub touched: bool,
 }
 
+/// Which view is currently active in a query tab's switchable bottom pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BottomView {
+    #[default]
+    Results,
+    Ai,
+    Plan,
+}
+
 #[derive(Default)]
 pub struct QueryTab {
     pub ed: Editor,
@@ -426,8 +435,11 @@ pub struct QueryTab {
     pub file_path: Option<std::path::PathBuf>,
     /// The query that followed this one last time.
     pub follow: Option<String>,
-    pub show_plan: bool,
+    /// Active bottom-pane view: `Results` (grid/chart/error), `Ai` (multi-turn thread), or `Plan`.
+    pub bottom: BottomView,
     pub plan_top: usize,
+    /// Per-tab multi-turn conversational AI thread (persisted in SQLite).
+    pub ai_thread: super::ai_chat::AiThread,
     pub popup: Option<Popup>,
     /// Text, and whether it came from history rather than the model.
     pub ghost: Option<(String, bool)>,
@@ -616,6 +628,28 @@ pub enum Hit {
     Do(super::Action),
     /// Expands or collapses the AI thinking disclosure item.
     ToggleThinking,
+    /// Switches the query tab's bottom pane between `Results`, `Ai`, and `Plan`.
+    BottomTab(BottomView),
+    /// Focuses the prompt input box inside the bottom AI pane.
+    AiChatInput,
+    /// Clears / starts a new AI conversation thread for the active tab.
+    AiThreadClear,
+    /// Toggles auto-apply vs preview-first in the bottom AI pane.
+    AiAutoApply,
+    /// Sends the current prompt text inside the bottom AI pane.
+    AiChatSend,
+    /// Sends a clickable starter prompt chip inside an empty AI pane.
+    AiStarter(&'static str),
+    /// Expands/collapses thinking trace on AI turn `idx`.
+    AiTurnThought(usize),
+    /// Expands/collapses SQL/diff preview on AI turn `idx`.
+    AiTurnSql(usize),
+    /// Applies AI turn `idx`'s SQL into the editor.
+    AiTurnApply(usize),
+    /// Reverts editor back to the SQL before AI turn `idx`.
+    AiTurnRevert(usize),
+    /// Launches `Verify Refactor` comparing before/after SQL of AI turn `idx`.
+    AiTurnVerify(usize),
     /// Acts like a key press.
     Press(KeyCode, KeyModifiers),
     /// Inside a dialog, but on nothing in particular.

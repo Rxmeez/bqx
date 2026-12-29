@@ -5,23 +5,29 @@ use crate::grid::ops::{self, compact};
 use crate::grid::sheet::Kind as SheetKind;
 use crate::ui::fx::What;
 
-/// The lower pane of a query tab: results, progress, error or plan.
-pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
+/// The lower pane of a query tab: switchable between `RESULTS`, `✦ AI`, and `PLAN`.
+/// Returns an optional cursor caret position when `✦ AI` prompt input is focused.
+pub fn results(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme;
     let tab = app.tabs[app.active].id;
-    if app.focus == Focus::Editor
-        && app.ai.work.as_ref().is_some_and(|w| w.sql && w.tab == tab)
-    {
-        return draft(b, r, app);
-    }
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let usd = app.cfg.usd_per_tib;
     let moving = app.cfg.animations;
     let ai_enabled = app.cfg.ai.enabled;
-    let Some(q) = app.q() else { return };
-    if q.show_plan {
-        let has_job = q.job.is_some();
-        let x0 = title(b, r, &t, "QUERY PLAN", focused);
+    let bottom_view = app.q().map_or(BottomView::Results, |q| q.bottom);
+
+    if bottom_view == BottomView::Ai {
+        return super::ai_chat::draw(b, r, app);
+    }
+    if app.focus == Focus::Editor
+        && app.ai.work.as_ref().is_some_and(|w| w.sql && w.tab == tab)
+    {
+        draft(b, r, app);
+        return None;
+    }
+    if bottom_view == BottomView::Plan {
+        let has_job = app.q().is_some_and(|q| q.job.is_some());
+        let x0 = super::ai_chat::bottom_tabs(b, r, app, "RESULTS", focused);
         let mut plan_hits = vec![];
         if ai_enabled && has_job && r.width >= 52 {
             let opt_lbl = " O  Optimize slow stage with AI ";
@@ -32,7 +38,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             }
         }
         let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width.saturating_sub(3), height: r.height.saturating_sub(1) };
-        let Some(q) = app.q() else { return };
+        let q = app.q()?;
         match &q.job {
             Some(j) => {
                 let n = plan(b, inner, &t, j, usd, q.plan_top);
@@ -41,8 +47,9 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             None => _ = put(b, inner.x, inner.y + 1, inner.width, "The plan appears once a query has run", t.s(t.dim)),
         }
         app.pointer.hits.extend(plan_hits);
-        return;
+        return None;
     }
+    let q = app.q()?;
     let mid = r.y + r.height / 2;
     match &q.state {
         RunState::Idle => {
@@ -53,21 +60,21 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             running::draw(b, r, &t, &running::Run { ms, cancel: *cancel, sent: job.is_some(), live: live.as_ref(), usual: *usual, moving }, focused);
         }
         RunState::Failed(m) if m.contains("was cancelled") => {
-            title(b, r, &t, "CANCELLED", focused);
+            super::ai_chat::bottom_tabs(b, r, app, "CANCELLED", focused);
             put(b, r.x + 2, r.y + 2, r.width.saturating_sub(3), "Stopped at your request", t.s(t.dim));
         }
         // Once the text has been fixed, the old message is history.
         RunState::Failed(_) if matches!(q.dry, Dry::Ok(_)) && q.sql != q.statement_text() => {
-            title(b, r, &t, "READY", focused);
+            super::ai_chat::bottom_tabs(b, r, app, "READY", focused);
             put(b, r.x + 2, r.y + 2, r.width.saturating_sub(3), "The error of the last run is gone. Ctrl+Enter runs the query", t.s(t.dim));
         }
         RunState::Failed(m) => {
-            title(b, r, &t, "ERROR", focused);
-            // Errors raised while running have no place in the text.
+            let err_text = m.clone();
             let placed = matches!(q.dry, Dry::Err(_, Some(_)));
+            super::ai_chat::bottom_tabs(b, r, app, "ERROR", focused);
+            // Errors raised while running have no place in the text.
             let w = r.width.saturating_sub(6) as usize;
             let mut y = r.y + 2;
-            let err_text = m.clone();
             let ai_enabled = app.cfg.ai.enabled;
             let sugg = app.error_suggestions(&err_text);
             let err_start_y = r.y + 2;
@@ -116,11 +123,13 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
         }
         RunState::Done if q.grid.is_none() => {
             let children = q.children.len();
-            title(b, r, &t, "DONE", focused);
             let what = q.job.as_ref().map(|j| j.statement.to_lowercase().replace('_', " ")).unwrap_or_default();
-            let s = match q.affected {
-                Some(n) => format!("✓ {} rows affected in {}", util::count(n as u64), util::duration(q.took)),
-                None => format!("✓ {} finished in {}", if what.is_empty() { "statement" } else { &what }, util::duration(q.took)),
+            let affected = q.affected;
+            let took = q.took;
+            super::ai_chat::bottom_tabs(b, r, app, "DONE", focused);
+            let s = match affected {
+                Some(n) => format!("✓ {} rows affected in {}", util::count(n as u64), util::duration(took)),
+                None => format!("✓ {} finished in {}", if what.is_empty() { "statement" } else { &what }, util::duration(took)),
             };
             put(b, r.x + (r.width.saturating_sub(width(&s) as u16)) / 2, mid, r.width, &s, t.bold(t.good));
             if children > 0 && mid + 2 < r.bottom() {
@@ -138,6 +147,7 @@ pub fn results(b: &mut Buffer, r: Rect, app: &mut App) {
             draw(b, r, app, &heading, false);
         }
     }
+    None
 }
 
 /// The query a model is writing, with live step timeline, streaming thinking
@@ -292,7 +302,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let t = app.theme;
     let recent = app.recent();
     if recent.is_empty() {
-        title(b, r, &t, "RESULTS", focused);
+        super::ai_chat::bottom_tabs(b, r, app, "RESULTS", focused);
         let auth_issue = app.toast.as_ref().is_some_and(|m| m.text.contains("credentials") || m.text.contains("Google login expired"))
             || app.q().is_some_and(|q| matches!(&q.dry, Dry::Err(m, _) if m.contains("credentials") || m.contains("Google login expired")));
         if auth_issue && r.height >= 10 && r.width >= 56 {
@@ -361,7 +371,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             app.pointer.hits.push((line, Hit::Used(tr.clone())));
         }
     }
-    let x = title(b, r, &t, "RECENT QUERIES", focused && !on_tables);
+    let x = super::ai_chat::bottom_tabs(b, r, app, "RECENT QUERIES", focused && !on_tables);
     put_right(b, x, r.right() - 2, r.y, "Ctrl+R searches all", t.s(t.faint));
     let usd = app.cfg.usd_per_tib;
     for (n, &i) in recent.iter().enumerate() {
@@ -396,10 +406,15 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     let usd = app.cfg.usd_per_tib;
     let want = app.layout.show_profile;
     let zoomed = app.layout.zoom && app.focus == Focus::Results;
-    let x = title(b, r, &t, name, focused);
-    if !plain {
-        app.pointer.hits.push((Rect { x: r.x, y: r.y, width: x.saturating_sub(r.x), height: 1 }, Hit::PaneHeader(Focus::Results)));
-    }
+    let x = if plain || app.q().is_none() {
+        let x = title(b, r, &t, name, focused);
+        if !plain {
+            app.pointer.hits.push((Rect { x: r.x, y: r.y, width: x.saturating_sub(r.x), height: 1 }, Hit::PaneHeader(Focus::Results)));
+        }
+        x
+    } else {
+        super::ai_chat::bottom_tabs(b, r, app, name, focused)
+    };
     let run = app.q().map(|q| (q.took, q.job.as_ref().map(|j| (j.billed, j.cache_hit)), q.children.len(), q.active_child));
     let Some(g) = app.grid() else { return };
 

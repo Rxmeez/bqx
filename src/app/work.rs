@@ -346,7 +346,7 @@ impl App {
         q.active_child = None;
         q.follow = None;
         q.affected = None;
-        q.show_plan = false;
+        q.bottom = BottomView::Results;
         let (sql, project, params) = (q.sql.clone(), q.project.clone(), q.param_list());
         let (bq, o) = (self.bq.clone(), self.opts(params));
         self.layout.zoom = false;
@@ -988,13 +988,13 @@ impl App {
             ));
         }
         if let Some(q) = self.q() {
-            q.show_plan = false;
+            q.bottom = BottomView::Ai;
         }
-        self.focus = Focus::Editor;
+        self.focus = Focus::Results;
         let prompt = format!(
             "Optimize this BigQuery SQL to eliminate the execution bottlenecks below while keeping the exact same output columns and semantics. Filter early, avoid unnecessary shuffles/skew, and prune unused columns.\n{details}"
         );
-        self.ask(&prompt);
+        self.ask_thread("Optimize slow query plan stage", &prompt);
     }
 
     pub fn explain(&mut self) {

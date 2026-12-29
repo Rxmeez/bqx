@@ -1,0 +1,1034 @@
+//! Multi-turn conversational AI thread docked inside each query tab's
+//! switchable bottom pane (`RESULTS | ✦ AI | PLAN`).
+//! Supports both iterative SQL editing (with `$0` dry-run validation, cost
+//! delta badges, inline diff, 1-click Apply/Revert/Verify Refactor) and
+//! pure Q&A without touching the SQL editor.
+use super::action::Action;
+use super::overlay::Input;
+use super::state::*;
+use super::{App, Msg, Tone};
+use crate::ai::{self, ChatMsg};
+use crate::bq::client::Source;
+use crate::bq::types::*;
+use crate::util;
+use crate::values::Column;
+use futures::{FutureExt, StreamExt};
+use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn default_auto_apply() -> bool {
+    true
+}
+
+/// One completed user → assistant exchange in a query tab's AI thread.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiTurn {
+    /// What the user asked (display form).
+    pub user: String,
+    /// Concise prose explanation/summary from the model (or full Q&A answer).
+    pub reply: String,
+    /// Validated SQL generated in this turn, if any (`None` for pure Q&A).
+    #[serde(default)]
+    pub sql: Option<String>,
+    /// Editor SQL immediately before this turn (enables 1-click Revert & Verify Refactor).
+    #[serde(default)]
+    pub prev_sql: Option<String>,
+    /// Dry-run scan bytes of `prev_sql` vs `sql` for cost-delta badges.
+    #[serde(default)]
+    pub prev_bytes: Option<u64>,
+    #[serde(default)]
+    pub new_bytes: Option<u64>,
+    /// True when BigQuery dry-run still reported an error on `sql`.
+    #[serde(default)]
+    pub bad: bool,
+    /// True when `sql` has been applied to the editor.
+    #[serde(default)]
+    pub applied: bool,
+    /// Thinking trace `(elapsed_ms, provider_badge, full_thinking)` if emitted.
+    #[serde(default)]
+    pub thought: Option<(u64, String, String)>,
+    /// Provider badge (`Claude`, `Codex`, `Antigravity`, `Ollama`, etc.).
+    #[serde(default)]
+    pub provider: String,
+    /// Short table names grounded in this turn.
+    #[serde(default)]
+    pub grounded: Vec<String>,
+    /// Optional assumption/warning note from `values::assumes`.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Transient UI state: whether this turn's thinking trace is expanded inline.
+    #[serde(skip)]
+    pub show_thought: bool,
+    /// Transient UI state: whether this turn's SQL / diff block is expanded inline.
+    #[serde(skip)]
+    pub show_sql: bool,
+}
+
+/// Per-tab multi-turn conversational AI state (persisted in SQLite per workspace tab).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiThread {
+    #[serde(default)]
+    pub turns: Vec<AiTurn>,
+    /// Tables grounded in prior turns so follow-ups reuse `$0` schemas immediately.
+    #[serde(default)]
+    pub grounded_refs: Vec<TableRef>,
+    /// Auto-apply valid SQL drafts to the editor (with 1-click Revert & Verify Refactor).
+    #[serde(default = "default_auto_apply")]
+    pub auto_apply: bool,
+    /// Prompt input box docked at the bottom of the AI pane.
+    #[serde(skip)]
+    pub input: Input,
+    /// True when typing in the prompt box; false when browsing/scrolling turns.
+    #[serde(skip)]
+    pub typing: bool,
+    /// Selected turn index when browsing (`None` = pinned to latest).
+    #[serde(skip)]
+    pub sel: Option<usize>,
+    /// Lines scrolled up from the bottom (`0` = anchored to latest message / stream).
+    #[serde(skip)]
+    pub scroll_up: usize,
+    /// User prompt currently in flight (shown immediately while streaming).
+    #[serde(skip)]
+    pub pending_user: Option<String>,
+}
+
+impl Default for AiThread {
+    fn default() -> Self {
+        Self {
+            turns: vec![],
+            grounded_refs: vec![],
+            auto_apply: true,
+            input: Input::default(),
+            typing: true,
+            sel: None,
+            scroll_up: 0,
+            pending_user: None,
+        }
+    }
+}
+
+impl AiThread {
+    /// Serializes a compact copy for SQLite (capped at last 20 turns & 4 KB thinking/turn).
+    pub fn to_store_json(&self) -> String {
+        if self.turns.is_empty() && self.auto_apply {
+            return String::new();
+        }
+        let skip = self.turns.len().saturating_sub(20);
+        let compact_turns: Vec<AiTurn> = self
+            .turns
+            .iter()
+            .skip(skip)
+            .cloned()
+            .map(|mut t| {
+                if let Some((ms, badge, mut th)) = t.thought.take() {
+                    if th.len() > 4096 {
+                        let cut = th.floor_char_boundary(4096);
+                        th.truncate(cut);
+                    }
+                    t.thought = Some((ms, badge, th));
+                }
+                t
+            })
+            .collect();
+        let slim = AiThread {
+            turns: compact_turns,
+            grounded_refs: self.grounded_refs.iter().take(16).cloned().collect(),
+            auto_apply: self.auto_apply,
+            ..Default::default()
+        };
+        serde_json::to_string(&slim).unwrap_or_default()
+    }
+
+    pub fn from_store_json(raw: &str) -> Self {
+        if raw.trim().is_empty() {
+            return Self::default();
+        }
+        let mut t: Self = serde_json::from_str(raw).unwrap_or_default();
+        t.typing = true;
+        t.scroll_up = 0;
+        t.sel = t.turns.len().checked_sub(1);
+        t
+    }
+
+    pub fn selected_idx(&self) -> Option<usize> {
+        if self.turns.is_empty() {
+            return None;
+        }
+        Some(self.sel.unwrap_or(self.turns.len() - 1).min(self.turns.len() - 1))
+    }
+}
+
+/// Completed multi-turn chat payload delivered from the async worker back to the UI thread.
+pub struct AiChatResult {
+    pub user: String,
+    pub reply: String,
+    pub sql: Option<String>,
+    pub prev_sql: Option<String>,
+    pub prev_bytes: Option<u64>,
+    pub new_bytes: Option<u64>,
+    pub grounded: Vec<String>,
+    pub grounded_refs: Vec<TableRef>,
+    pub bad: bool,
+    pub note: (String, bool),
+}
+
+/// Builds compacted provider-agnostic conversation history + current turn prompt.
+/// - Last 4 turns keep user prompt + assistant summary (never duplicating huge SQL blocks).
+/// - Earlier turns beyond 4 are compressed into 1-line summary bullets.
+/// - Current editor SQL (plus manual-edit note if changed since last turn), live
+///   dry-run cost/error, `$0` grounded schemas, and `.bqx/context.md` go into the current prompt.
+pub fn build_chat_messages(
+    thread: &AiThread,
+    current_sql: &str,
+    dry_summary: &str,
+    tables_notes: &str,
+    value_notes: &str,
+    team_ctx: &str,
+    request: &str,
+) -> (Vec<ChatMsg>, String) {
+    let mut history: Vec<ChatMsg> = Vec::new();
+    let total = thread.turns.len();
+    let full_from = total.saturating_sub(4);
+
+    if full_from > 0 {
+        let mut summary = String::from("Earlier conversation summary:\n");
+        for (i, t) in thread.turns[..full_from].iter().enumerate() {
+            let what = if let Some(b) = t.new_bytes {
+                format!("SQL ({})", util::bytes(b))
+            } else if t.sql.is_some() {
+                "SQL".into()
+            } else {
+                util::one_line(&t.reply, 60)
+            };
+            summary.push_str(&format!("- Turn {}: \"{}\" → {what}\n", i + 1, util::one_line(&t.user, 64)));
+        }
+        history.push(ChatMsg::user(summary));
+        history.push(ChatMsg::assistant("Understood — continuing from that context."));
+    }
+
+    for t in &thread.turns[full_from..] {
+        history.push(ChatMsg::user(t.user.clone()));
+        let mut asst = String::new();
+        if !t.reply.trim().is_empty() {
+            asst.push_str(t.reply.trim());
+        }
+        if let Some(sql) = &t.sql {
+            if !asst.is_empty() {
+                asst.push('\n');
+            }
+            let cost_s = t.new_bytes.map(|b| format!(" ({})", util::bytes(b))).unwrap_or_default();
+            let status = if t.bad { " [had dry-run error]" } else { "" };
+            // Include compact SQL only for the most recent prior turn if editor was cleared;
+            // otherwise current editor SQL is supplied in full below.
+            asst.push_str(&format!("[Produced SQL{cost_s}{status}: {} lines]", sql.lines().count()));
+        }
+        if asst.is_empty() {
+            asst.push_str("[Updated SQL]");
+        }
+        history.push(ChatMsg::assistant(asst));
+    }
+
+    let mut prompt = String::new();
+    if !team_ctx.is_empty() {
+        prompt.push_str(team_ctx);
+    }
+    if !current_sql.trim().is_empty() {
+        let manual_edit = thread
+            .turns
+            .last()
+            .and_then(|t| t.sql.as_deref())
+            .is_some_and(|last_sql| last_sql.trim() != current_sql.trim());
+        let hdr = if manual_edit {
+            "Current editor SQL (edited by user since last turn):"
+        } else {
+            "Current editor SQL:"
+        };
+        prompt.push_str(&format!("{hdr}\n```sql\n{}\n```\n", current_sql.trim()));
+    }
+    if !dry_summary.is_empty() {
+        prompt.push_str(&format!("Latest BigQuery status: {dry_summary}\n\n"));
+    }
+    if !tables_notes.is_empty() {
+        prompt.push_str("Tables:\n");
+        prompt.push_str(tables_notes);
+        prompt.push_str(value_notes);
+        prompt.push('\n');
+    }
+    let rec = ai::recipes(request);
+    if !rec.is_empty() {
+        prompt.push_str(&rec);
+    }
+    prompt.push_str(&format!("Request: {request}"));
+    (history, prompt)
+}
+
+/// Compact line-level diff between `prev` and `next` SQL (`' '`, `'-'`, `'+'`)
+/// using LCS so inline turn diffs are clear and concise.
+pub fn compute_sql_diff(prev: &str, next: &str) -> Vec<(char, String)> {
+    let a: Vec<&str> = prev.lines().collect();
+    let b: Vec<&str> = next.lines().collect();
+    let (n, m) = (a.len(), b.len());
+    // Guard against huge quadratic DP on 500+ line queries.
+    if n * m > 40_000 {
+        let mut out = Vec::new();
+        for l in a.iter().take(12) {
+            out.push(('-', (*l).to_string()));
+        }
+        for l in b.iter().take(24) {
+            out.push(('+', (*l).to_string()));
+        }
+        return out;
+    }
+    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push((' ', a[i].to_string()));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(('-', a[i].to_string()));
+            i += 1;
+        } else {
+            out.push(('+', b[j].to_string()));
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(('-', a[i].to_string()));
+        i += 1;
+    }
+    while j < m {
+        out.push(('+', b[j].to_string()));
+        j += 1;
+    }
+    out
+}
+
+/// Formats a compact cost delta string like `"312 MB → 18 MB (-94%)"` or `"42 MB"`.
+pub fn format_cost_delta(prev: Option<u64>, next: Option<u64>) -> Option<String> {
+    let nb = next?;
+    match prev {
+        Some(pb) if pb > 0 && pb != nb => {
+            let pct = ((nb as f64 - pb as f64) / pb as f64 * 100.0).round() as i64;
+            let sign = if pct > 0 { "+" } else { "" };
+            Some(format!("{} → {} ({sign}{pct}%)", util::bytes(pb), util::bytes(nb)))
+        }
+        _ => Some(util::bytes(nb)),
+    }
+}
+
+impl App {
+    /// Opens/focuses the switchable bottom `✦ AI` pane for the active query tab.
+    /// If already focused in the AI pane and typing with an empty input, returns
+    /// focus to the Editor (fast `Ctrl+L` toggle).
+    pub fn open_ai_pane(&mut self) {
+        if self.q().is_none() {
+            self.new_query("", None);
+        }
+        let already_ai = self.focus == Focus::Results && self.q().is_some_and(|q| q.bottom == BottomView::Ai);
+        if already_ai {
+            let empty_typing = self.q().is_some_and(|q| q.ai_thread.typing && q.ai_thread.input.text.is_empty());
+            if empty_typing {
+                self.focus = Focus::Editor;
+                return;
+            }
+            if let Some(q) = self.q() {
+                q.ai_thread.typing = true;
+                q.ai_thread.scroll_up = 0;
+            }
+            return;
+        }
+        if !self.need_ai(Action::Ask) {
+            return;
+        }
+        if let Some(q) = self.q() {
+            q.bottom = BottomView::Ai;
+            q.ai_thread.typing = true;
+            q.ai_thread.scroll_up = 0;
+        }
+        self.focus = Focus::Results;
+    }
+
+    /// Switches the active query tab's bottom pane (`Results`, `Ai`, or `Plan`).
+    pub fn set_bottom_view(&mut self, view: BottomView) {
+        if view == BottomView::Ai && !self.cfg.ai.enabled {
+            self.open_ai_provider_picker();
+            return;
+        }
+        if let Some(q) = self.q() {
+            q.bottom = view;
+            if view == BottomView::Ai {
+                q.ai_thread.typing = true;
+                q.ai_thread.scroll_up = 0;
+            } else if view == BottomView::Plan {
+                q.plan_top = 0;
+            }
+        }
+        self.focus = Focus::Results;
+    }
+
+    /// Submits a multi-turn prompt on the active query tab. Reuses accumulated `$0`
+    /// grounded tables, includes current editor SQL + dry-run cost/error + prior
+    /// conversation turns, and streams live progress right inside the `✦ AI` pane.
+    pub fn ask_thread(&mut self, display_prompt: &str, expanded_prompt: &str) {
+        if expanded_prompt.trim().is_empty() {
+            return;
+        }
+        if !self.need_ai(Action::Ask) {
+            return;
+        }
+        let project = self.project.clone();
+        let tab = self.tab().id;
+        let usd_per_tib = self.cfg.usd_per_tib;
+        let (mut tables, current, dry_summary, prev_bytes, thread_snap, version) = {
+            let Some(q) = self.q() else { return };
+            q.bottom = BottomView::Ai;
+            q.ai_thread.pending_user = Some(display_prompt.to_string());
+            q.ai_thread.scroll_up = 0;
+            let cur = q.statement_text().trim().to_string();
+            let mut tbls = crate::sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project).tables();
+            // Reuse tables already grounded in earlier turns of this thread!
+            for r in &q.ai_thread.grounded_refs {
+                if !tbls.contains(r) {
+                    tbls.push(r.clone());
+                }
+            }
+            let (ds, pb) = match (&q.state, &q.dry) {
+                (RunState::Failed(m), _) => (format!("Last run failed: {}", util::one_line(m, 220)), None),
+                (_, Dry::Err(m, _)) => (format!("Dry-run error: {}", util::one_line(m, 220)), None),
+                (_, Dry::Ok(d)) if d.unknown => ("Dry-run cost unknown (script / dynamic SQL)".into(), None),
+                (_, Dry::Ok(d)) => (
+                    format!("Dry-run scans {} (~{})", util::bytes(d.bytes), util::usd(util::cost(d.bytes, usd_per_tib))),
+                    Some(d.bytes),
+                ),
+                _ => (String::new(), None),
+            };
+            (tbls, cur, ds, pb, q.ai_thread.clone(), q.ed.version)
+        };
+        self.focus = Focus::Results;
+
+        // Pin any tables explicitly named in the user's request (`p.d.t`, `p:d.t`, `d.t`).
+        for r in super::work::extract_prompt_table_refs(expanded_prompt, &project) {
+            let r = self.cat.concrete(&r);
+            if !tables.contains(&r) {
+                tables.push(r);
+            }
+        }
+        let (mut ranked, intact_tokens, words) = super::work::rank_catalog_tables(&self.cat, expanded_prompt, &project, &tables);
+        let unloaded_datasets = super::work::unloaded_datasets_for(&self.cat, &project, &intact_tokens, &words);
+
+        let mut infos: HashMap<TableRef, Arc<TableInfo>> = tables
+            .iter()
+            .chain(ranked.iter().map(|x| &x.1))
+            .filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone())))
+            .collect();
+        let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
+        let id = self.id();
+        let (ai_client, bq, m, o) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
+        let display_user = display_prompt.to_string();
+        let request = expanded_prompt.to_string();
+        let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
+        let lower = crate::sql::writes_lower(&sample);
+
+        let stop = self.spawn(|tx| async move {
+            let step = |s: &str, why: Option<String>| _ = tx.send(Msg::AiStep { id, step: s.into(), why });
+            let write = |s: &str| _ = tx.send(Msg::AiText { id, text: s.into() });
+            let think = |s: &str| _ = tx.send(Msg::AiThink { id, text: s.into() });
+
+            if ranked.first().map_or(0, |x| x.0) < 1000 && !unloaded_datasets.is_empty() && !intact_tokens.is_empty() {
+                let extra = super::work::discover_in_unloaded_datasets(&bq, &tx, &project, &unloaded_datasets, &intact_tokens, &words, &tables).await;
+                if !extra.is_empty() {
+                    let mut seen: HashSet<TableRef> = ranked.iter().map(|x| x.1.clone()).collect();
+                    for (sc, tr) in extra {
+                        if seen.insert(tr.clone()) {
+                            ranked.push((sc, tr));
+                        }
+                    }
+                    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+                    ranked.truncate(24);
+                }
+            }
+
+            let missing: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| !infos.contains_key(t)).cloned().collect();
+            let mut found = futures::stream::iter(missing.into_iter().map(|t| {
+                let bq = bq.clone();
+                async move { super::work::fetch_table_or_shard(&bq, t).await }
+            }))
+            .buffer_unordered(8);
+            while let Some((i, orig, resolved)) = found.next().await {
+                if let Ok(i) = i {
+                    let arc = Arc::new(i.clone());
+                    infos.insert(orig.clone(), arc.clone());
+                    if resolved != orig {
+                        infos.insert(resolved.clone(), arc);
+                    }
+                    _ = tx.send(Msg::Table(resolved, Ok(i)));
+                }
+            }
+
+            let every: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
+            let reads: Vec<_> = every
+                .iter()
+                .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none())
+                .take(8)
+                .map(|t| {
+                    let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
+                    async move {
+                        let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
+                        let parts = futures::future::join_all(crate::values::places(i.rows).into_iter().map(|(at, n)| bq.rows(&src, &fields, at, n)));
+                        let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
+                        Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
+                    }
+                })
+                .collect();
+            let mut reads = futures::stream::iter(reads).buffer_unordered(8);
+            while let Some(r) = reads.next().await {
+                if let Some((t, c)) = r {
+                    sampled.insert(t.clone(), c.clone());
+                    _ = tx.send(Msg::Samples(t, c));
+                }
+            }
+
+            let texts: Vec<String> = ranked
+                .iter()
+                .map(|(_, t)| {
+                    let cols = infos.get(t).into_iter().flat_map(|i| i.fields.iter().map(|f| f.name.to_lowercase()));
+                    let vals = sampled.get(t).into_iter().flatten().flat_map(|c| c.values.iter().map(|v| v.to_lowercase()));
+                    cols.chain(vals).collect::<Vec<_>>().join(" ")
+                })
+                .collect();
+            for w in &words {
+                let has: Vec<usize> = (0..texts.len()).filter(|&i| texts[i].contains(w.as_str())).collect();
+                has.iter().for_each(|&i| ranked[i].0 += 120 / has.len() as u32);
+            }
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+            for (_, tr) in ranked.into_iter().take(6) {
+                if !tables.contains(&tr) {
+                    tables.push(tr);
+                }
+            }
+            tables.retain(|t| infos.contains_key(t));
+            let mut values: Vec<Column> = sampled.into_values().flatten().collect();
+            values.sort_by(|a, b| (&a.table, &a.name).cmp(&(&b.table, &b.name)));
+            let used: Vec<String> = tables.iter().map(|t| t.sql(&project)).collect();
+            let mut notes = String::new();
+            for t in &tables {
+                notes += &super::work::schema_note_pub(t, &infos[t], &project);
+            }
+            let value_notes = crate::values::notes(&values, &used);
+            let team_ctx = crate::context::prompt_block();
+            let grounded_names: Vec<String> = tables.iter().map(|t| t.table.clone()).collect();
+            let _ = tx.send(Msg::AiGrounded { id, tables: grounded_names.clone(), has_context: !team_ctx.is_empty() });
+
+            let (history, prompt) = build_chat_messages(&thread_snap, &current, &dry_summary, &notes, &value_notes, &team_ctx, &request);
+            let mut asked = request.clone();
+            if !current.is_empty() {
+                asked += &format!("\n{current}");
+            }
+            let known: Arc<tokio::sync::Mutex<HashSet<TableRef>>> = Arc::new(tokio::sync::Mutex::new(tables.iter().cloned().collect()));
+
+            let res = async {
+                let check = |s: String| {
+                    let (bq, project, o) = (bq.clone(), project.clone(), o.clone());
+                    async move { bq.dry_run(&project, &s, &o).await.map(|d| d.bytes) }.boxed()
+                };
+                let lookup = super::work::make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone());
+                let tr = ai::chat_turn(&ai_client, &m, &history, &prompt, &asked, &values, check, lookup, step, write, think).await?;
+                let bad = tr.wrong.is_some();
+                let (sql, note) = match tr.sql {
+                    Some(raw_sql) => {
+                        let note = if !bad { crate::values::assumes(&asked, &raw_sql, &values) } else { Default::default() };
+                        let s = raw_sql.trim().trim_end_matches(';').trim_end();
+                        let s = if lower { crate::sql::lower_keywords(s) } else { s.to_string() };
+                        (Some(crate::sql::format::format(&s).trim_end().to_string()), note)
+                    }
+                    None => (None, Default::default()),
+                };
+                let grounded_refs: Vec<TableRef> = known.lock().await.iter().cloned().collect();
+                anyhow::Ok(Box::new(AiChatResult {
+                    user: display_user,
+                    reply: tr.reply,
+                    sql,
+                    prev_sql: (!current.is_empty()).then_some(current),
+                    prev_bytes,
+                    new_bytes: tr.bytes,
+                    grounded: grounded_names,
+                    grounded_refs,
+                    bad,
+                    note,
+                }))
+            }
+            .await;
+            _ = tx.send(Msg::AiChatDone { id, res });
+        });
+        self.ai.work = Some(AiWork::new(id, tab, true, "reading tables", version, stop));
+    }
+
+    /// Handles completion of a multi-turn AI chat turn.
+    pub(super) fn finish_ai_chat_turn(&mut self, id: u64, res: anyhow::Result<Box<AiChatResult>>) {
+        let Some(w) = self.ai.work.take_if(|w| w.id == id) else { return };
+        let tab = w.tab;
+        let prov_badge = self.ai.client.provider().badge().to_string();
+        let thought_rec = (!w.full_thinking.trim().is_empty()).then(|| {
+            let ms = w.thought_ms.unwrap_or_else(|| w.think_since.map_or(0, |t0| t0.elapsed().as_millis() as u64));
+            (ms, prov_badge.clone(), w.full_thinking)
+        });
+        if let Some(q) = self.q_by(tab) {
+            q.ai_thread.pending_user = None;
+        }
+        match res {
+            Ok(done) => {
+                let mut applied_now = false;
+                let mut note_msg = done.note.clone();
+                let has_sql = done.sql.is_some();
+                let bad = done.bad;
+                if let Some(q) = self.q_by(tab) {
+                    if let Some(sql) = &done.sql
+                        && q.ai_thread.auto_apply
+                    {
+                        let r = q.ed.statement();
+                        q.ed.replace(r.0..r.1, sql);
+                        q.popup = None;
+                        q.ghost = None;
+                        applied_now = true;
+                    }
+                    if let Some(th) = &thought_rec {
+                        q.last_thought = Some(th.clone());
+                    }
+                    for tr in done.grounded_refs {
+                        if !q.ai_thread.grounded_refs.contains(&tr) {
+                            q.ai_thread.grounded_refs.push(tr);
+                        }
+                    }
+                    let note_text = (!done.note.0.trim().is_empty()).then(|| done.note.0.trim().to_string());
+                    let turn = AiTurn {
+                        user: done.user,
+                        reply: done.reply,
+                        sql: done.sql,
+                        prev_sql: done.prev_sql,
+                        prev_bytes: done.prev_bytes,
+                        new_bytes: done.new_bytes,
+                        bad,
+                        applied: applied_now,
+                        thought: thought_rec,
+                        provider: prov_badge.clone(),
+                        grounded: done.grounded,
+                        note: note_text,
+                        show_thought: false,
+                        show_sql: !applied_now && has_sql,
+                    };
+                    q.ai_thread.turns.push(turn);
+                    if q.ai_thread.turns.len() > 24 {
+                        q.ai_thread.turns.remove(0);
+                    }
+                    q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
+                    q.ai_thread.scroll_up = 0;
+                }
+                if applied_now {
+                    self.after_input();
+                }
+                self.queue_save();
+                if has_sql {
+                    if bad {
+                        self.toast(Tone::Bad, format!("{prov_badge}'s draft still has a dry-run error. Check SQL or ask a follow-up"));
+                    } else if applied_now {
+                        let extra = std::mem::take(&mut note_msg.0);
+                        self.toast(if note_msg.1 { Tone::Warn } else { Tone::Good }, format!("Applied validated SQL. {extra}Ctrl+Enter runs it"));
+                    } else {
+                        self.toast(Tone::Good, "SQL ready in AI pane — press a or click Apply");
+                    }
+                }
+            }
+            Err(e) => self.toast(Tone::Bad, format!("{prov_badge} error: {e}")),
+        }
+    }
+
+    /// Applies turn `idx`'s generated SQL into the active query editor.
+    pub fn apply_turn_sql(&mut self, idx: usize) {
+        let sql = self.q().and_then(|q| q.ai_thread.turns.get(idx)?.sql.clone());
+        let Some(sql) = sql else {
+            return self.toast(Tone::Info, "This turn has no SQL to apply");
+        };
+        if let Some(q) = self.q() {
+            let r = q.ed.statement();
+            q.ed.replace(r.0..r.1, &sql);
+            q.popup = None;
+            q.ghost = None;
+            for (i, t) in q.ai_thread.turns.iter_mut().enumerate() {
+                t.applied = i == idx;
+            }
+        }
+        self.after_input();
+        self.queue_save();
+        self.toast(Tone::Good, format!("Applied SQL from turn {} · Ctrl+Enter to run", idx + 1));
+    }
+
+    /// Reverts the active query editor back to the SQL from before turn `idx`.
+    pub fn revert_turn_sql(&mut self, idx: usize) {
+        let prev = self.q().and_then(|q| q.ai_thread.turns.get(idx)?.prev_sql.clone());
+        let Some(prev) = prev else {
+            return self.toast(Tone::Info, "No previous SQL saved for this turn");
+        };
+        if let Some(q) = self.q() {
+            let r = q.ed.statement();
+            q.ed.replace(r.0..r.1, &prev);
+            q.popup = None;
+            q.ghost = None;
+            if let Some(t) = q.ai_thread.turns.get_mut(idx) {
+                t.applied = false;
+            }
+        }
+        self.after_input();
+        self.queue_save();
+        self.toast(Tone::Info, format!("Reverted editor to SQL before turn {}", idx + 1));
+    }
+
+    /// Runs `Verify Refactor` comparing turn `idx`'s `prev_sql` vs its new `sql`.
+    pub fn verify_turn_sql(&mut self, idx: usize) {
+        let pair = self.q().and_then(|q| {
+            let t = q.ai_thread.turns.get(idx)?;
+            Some((t.prev_sql.clone()?, t.sql.clone()?))
+        });
+        let Some((before, after)) = pair else {
+            return self.toast(Tone::Info, "Need both previous and revised SQL to verify refactor");
+        };
+        if let Some(q) = self.q() {
+            q.bottom = BottomView::Results;
+        }
+        self.verify_refactor_pair(format!("Before turn {}", idx + 1), before, format!("Turn {}", idx + 1), after);
+    }
+
+    /// Clears the active tab's AI thread and starts a fresh conversation.
+    pub fn clear_ai_thread(&mut self) {
+        let tid = self.tab().id;
+        if self.ai.work.as_ref().is_some_and(|w| w.tab == tid) {
+            self.stop_ai();
+        }
+        if let Some(q) = self.q() {
+            let keep_auto = q.ai_thread.auto_apply;
+            q.ai_thread = AiThread { auto_apply: keep_auto, typing: true, ..Default::default() };
+        }
+        self.queue_save();
+        self.toast(Tone::Info, "Started a new AI thread for this tab");
+    }
+
+    /// Keyboard controller when `focus == Focus::Results` and `q.bottom == BottomView::Ai`.
+    pub(super) fn ai_chat_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(M::CONTROL);
+        let shift = k.modifiers.contains(M::SHIFT);
+        let alt = k.modifiers.contains(M::ALT);
+        let tab = self.tab().id;
+        let busy = self.ai.work.as_ref().is_some_and(|w| w.tab == tab);
+
+        let typing = self.q().is_some_and(|q| q.ai_thread.typing);
+        if typing {
+            let newline = (k.code == K::Enter && (shift || alt)) || (ctrl && k.code == K::Char('j'));
+            if newline {
+                if let Some(q) = self.q() {
+                    q.ai_thread.input.insert_newline();
+                }
+                return;
+            }
+            match k.code {
+                K::Esc => {
+                    if busy {
+                        self.stop_ai();
+                        if let Some(q) = self.q() {
+                            q.ai_thread.pending_user = None;
+                        }
+                        self.toast(Tone::Info, "Cancelled AI turn");
+                        return;
+                    }
+                    let has_turns = self.q().is_some_and(|q| !q.ai_thread.turns.is_empty());
+                    if has_turns {
+                        if let Some(q) = self.q() {
+                            q.ai_thread.typing = false;
+                            q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
+                        }
+                    } else if self.layout.zoom {
+                        self.layout.zoom = false;
+                    } else {
+                        if let Some(q) = self.q()
+                            && q.ai_thread.input.text.is_empty()
+                        {
+                            q.bottom = BottomView::Results;
+                        }
+                        self.focus = Focus::Editor;
+                    }
+                }
+                K::Enter => {
+                    if busy {
+                        return self.toast(Tone::Info, "AI is still answering — Esc cancels");
+                    }
+                    let (disp, exp) = match self.q() {
+                        Some(q) => {
+                            let d = q.ai_thread.input.text.trim().to_string();
+                            let e = q.ai_thread.input.expanded().trim().to_string();
+                            if !e.is_empty() {
+                                q.ai_thread.input = Input::default();
+                            }
+                            (d, e)
+                        }
+                        None => return,
+                    };
+                    if !exp.is_empty() {
+                        self.ask_thread(&disp, &exp);
+                    }
+                }
+                K::Up => {
+                    if let Some(q) = self.q() {
+                        if q.ai_thread.input.text.is_empty() && !q.ai_thread.turns.is_empty() {
+                            q.ai_thread.typing = false;
+                            q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
+                        } else {
+                            q.ai_thread.input.move_vert(-1, 84);
+                        }
+                    }
+                }
+                K::Down => {
+                    if let Some(q) = self.q() {
+                        q.ai_thread.input.move_vert(1, 84);
+                    }
+                }
+                K::PageUp => {
+                    if let Some(q) = self.q() {
+                        q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(6);
+                    }
+                }
+                K::PageDown => {
+                    if let Some(q) = self.q() {
+                        q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(6);
+                    }
+                }
+                _ => {
+                    if let Some(q) = self.q() {
+                        q.ai_thread.input.key(k);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Browse mode: navigate turns, expand thinking/diff, apply/revert/verify.
+        match k.code {
+            K::Esc => {
+                if busy {
+                    self.stop_ai();
+                    if let Some(q) = self.q() {
+                        q.ai_thread.pending_user = None;
+                    }
+                    self.toast(Tone::Info, "Cancelled AI turn");
+                } else if self.layout.zoom {
+                    self.layout.zoom = false;
+                } else {
+                    self.focus = Focus::Editor;
+                }
+            }
+            K::Char('i') | K::Enter => {
+                if let Some(q) = self.q() {
+                    q.ai_thread.typing = true;
+                    q.ai_thread.scroll_up = 0;
+                }
+            }
+            K::Char('j') | K::Down => {
+                if let Some(q) = self.q() {
+                    let n = q.ai_thread.turns.len();
+                    if n > 0 {
+                        let cur = q.ai_thread.selected_idx().unwrap_or(0);
+                        if cur + 1 < n {
+                            q.ai_thread.sel = Some(cur + 1);
+                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(4);
+                        } else {
+                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(2);
+                        }
+                    }
+                }
+            }
+            K::Char('k') | K::Up => {
+                if let Some(q) = self.q() {
+                    let n = q.ai_thread.turns.len();
+                    if n > 0 {
+                        let cur = q.ai_thread.selected_idx().unwrap_or(n - 1);
+                        if cur > 0 {
+                            q.ai_thread.sel = Some(cur - 1);
+                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(4);
+                        } else {
+                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(2);
+                        }
+                    }
+                }
+            }
+            K::PageUp => {
+                if let Some(q) = self.q() {
+                    q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(8);
+                }
+            }
+            K::PageDown => {
+                if let Some(q) = self.q() {
+                    q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(8);
+                }
+            }
+            K::Char('G') | K::End => {
+                if let Some(q) = self.q() {
+                    q.ai_thread.scroll_up = 0;
+                    q.ai_thread.sel = q.ai_thread.turns.len().checked_sub(1);
+                }
+            }
+            K::Char('g') | K::Home => {
+                if let Some(q) = self.q() {
+                    q.ai_thread.scroll_up = 10_000;
+                    if !q.ai_thread.turns.is_empty() {
+                        q.ai_thread.sel = Some(0);
+                    }
+                }
+            }
+            K::Char('t') => {
+                if let Some(w) = self.ai.work.as_mut().filter(|w| w.tab == tab) {
+                    w.show_thinking = !w.show_thinking;
+                } else if let Some(q) = self.q()
+                    && let Some(idx) = q.ai_thread.selected_idx()
+                    && let Some(t) = q.ai_thread.turns.get_mut(idx)
+                    && t.thought.is_some()
+                {
+                    t.show_thought = !t.show_thought;
+                }
+            }
+            K::Char('d') => {
+                if let Some(q) = self.q()
+                    && let Some(idx) = q.ai_thread.selected_idx()
+                    && let Some(t) = q.ai_thread.turns.get_mut(idx)
+                    && t.sql.is_some()
+                {
+                    t.show_sql = !t.show_sql;
+                }
+            }
+            K::Char('a') => {
+                if let Some(idx) = self.q().and_then(|q| q.ai_thread.selected_idx()) {
+                    self.apply_turn_sql(idx);
+                }
+            }
+            K::Char('u') => {
+                if let Some(idx) = self.q().and_then(|q| q.ai_thread.selected_idx()) {
+                    self.revert_turn_sql(idx);
+                }
+            }
+            K::Char('v') => {
+                if let Some(idx) = self.q().and_then(|q| q.ai_thread.selected_idx()) {
+                    self.verify_turn_sql(idx);
+                }
+            }
+            K::Char('y') => {
+                let copy_str = self.q().and_then(|q| {
+                    let idx = q.ai_thread.selected_idx()?;
+                    let t = q.ai_thread.turns.get(idx)?;
+                    t.sql.clone().or_else(|| (!t.reply.is_empty()).then(|| t.reply.clone()))
+                });
+                if let Some(s) = copy_str {
+                    util::copy(&s);
+                    self.toast(Tone::Good, "Copied turn SQL / reply");
+                }
+            }
+            K::Char('n') => self.clear_ai_thread(),
+            K::Char('1') => self.set_bottom_view(BottomView::Results),
+            K::Char('2') => self.set_bottom_view(BottomView::Ai),
+            K::Char('3') | K::Char('p') => self.set_bottom_view(BottomView::Plan),
+            K::Char('z') => self.act(Action::Zoom),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compacts_multi_turn_history_and_tracks_manual_edits() {
+        let mut thread = AiThread::default();
+        for i in 1..=6 {
+            thread.turns.push(AiTurn {
+                user: format!("turn {i} request"),
+                reply: format!("summary {i}"),
+                sql: Some(format!("SELECT {i} AS n")),
+                prev_sql: None,
+                prev_bytes: Some(100 << 20),
+                new_bytes: Some((100 - i * 10) << 20),
+                bad: false,
+                applied: true,
+                thought: None,
+                provider: "Claude".into(),
+                grounded: vec!["orders".into()],
+                note: None,
+                show_thought: false,
+                show_sql: false,
+            });
+        }
+        let (hist, prompt) = build_chat_messages(
+            &thread,
+            "SELECT 6 AS n, 'edited' AS flag",
+            "Dry-run scans 20.0 MB (~$0.00)",
+            "-- `p.d.orders` (id INT64)\n",
+            "",
+            "",
+            "now group by flag",
+        );
+        // First 2 turns compacted into 1 summary exchange + 4 recent turns = 10 messages.
+        assert_eq!(hist.len(), 10);
+        assert!(hist[0].content.contains("Turn 1:") && hist[0].content.contains("Turn 2:"));
+        assert!(prompt.contains("edited by user since last turn"));
+        assert!(prompt.contains("Dry-run scans 20.0 MB"));
+        assert!(prompt.contains("Request: now group by flag"));
+    }
+
+    #[test]
+    fn computes_clean_sql_diff_and_cost_deltas() {
+        let d = compute_sql_diff("SELECT a,\n  b\nFROM t", "SELECT a,\n  c,\n  b\nFROM t\nWHERE d = 1");
+        assert!(d.contains(&('+', "  c,".into())));
+        assert!(d.contains(&('+', "WHERE d = 1".into())));
+        assert_eq!(format_cost_delta(Some(100 << 20), Some(25 << 20)).as_deref(), Some("100 MB → 25.0 MB (-75%)"));
+        assert_eq!(format_cost_delta(None, Some(42 << 20)).as_deref(), Some("42.0 MB"));
+    }
+
+    #[test]
+    fn thread_round_trips_through_store_json() {
+        let mut th = AiThread { auto_apply: false, ..Default::default() };
+        th.grounded_refs.push(TableRef::new("p", "d", "clickouts"));
+        th.turns.push(AiTurn {
+            user: "last 7 days".into(),
+            reply: "Built CTE".into(),
+            sql: Some("SELECT 1".into()),
+            prev_sql: Some("SELECT 0".into()),
+            prev_bytes: Some(10),
+            new_bytes: Some(5),
+            bad: false,
+            applied: true,
+            thought: Some((1200, "Claude".into(), "x".repeat(6000))),
+            provider: "Claude".into(),
+            grounded: vec!["clickouts".into()],
+            note: None,
+            show_thought: true,
+            show_sql: true,
+        });
+        let raw = th.to_store_json();
+        let back = AiThread::from_store_json(&raw);
+        assert_eq!(back.turns.len(), 1);
+        assert!(!back.auto_apply);
+        assert_eq!(back.grounded_refs.len(), 1);
+        assert!(back.turns[0].thought.as_ref().unwrap().2.len() <= 4096);
+        assert!(!back.turns[0].show_thought, "transient UI flags reset on load");
+    }
+}
