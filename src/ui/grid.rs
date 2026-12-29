@@ -524,9 +524,14 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if !busy && !s.filters.is_empty() && need(&names) + width(&facts) + 2 > room {
         facts = util::count(shown) + " rows";
     }
+    let s_kind = g.top().kind.clone();
+    let heat_on = g.top().heatmap;
+    let recipe_n = g.top().recipe_steps();
+    let is_chart = g.top().chart.is_some();
+    let selected_count = g.top().selected.len();
     let mut chips = vec![];
     let mut header_right = r.right() - 1;
-    if !plain && g.top().chart.is_none() && r.width >= 56 {
+    if !plain && !is_chart && r.width >= 56 {
         let zlbl = if zoomed { " ↙ Split z " } else { " ↗ Full z " };
         let zw = width(zlbl) as u16;
         if header_right > x + zw + 8 {
@@ -537,99 +542,43 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             header_right = zx.saturating_sub(2);
         }
     }
-    let right = put_right(b, x, header_right, r.y, &facts, t.s(t.dim)).saturating_sub(2);
-    let mut cx = x;
-    if !path.is_empty() {
-        cx = runs(b, cx, r.y, right, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
+
+    // Progressive disclosure: only allocate a 2nd context strip when filters, breadcrumbs,
+    // comparison sides, loaded-only warning, row selection, or Actions->SQL recipe are active.
+    let has_context_strip = !path.is_empty()
+        || !sides.is_empty()
+        || !names.is_empty()
+        || partial
+        || selected_count > 0
+        || (s_kind == SheetKind::Data && !is_chart && recipe_n > 0);
+
+    // Trim facts cleanly if narrow so the inline toolbar never collides with row count.
+    let want_inline_bar = s_kind == SheetKind::Data && !is_chart && r.width >= 56;
+    let min_bar_room = if want_inline_bar { 24usize } else { 0 };
+    let hdr_room = header_right.saturating_sub(x) as usize;
+    while !busy && min_bar_room + width(&facts) + 2 > hdr_room {
+        let Some(i) = facts.rfind(" · ") else { break };
+        facts.truncate(i);
     }
-    for (l, st, hit, gap) in sides {
-        let w = (width(&l) as u16).min(right.saturating_sub(cx));
-        put(b, cx, r.y, w, &l, st);
-        chips.extend(hit.map(|h| (Rect { x: cx, y: r.y, width: w, height: 1 }, h)));
-        cx += w + u16::from(gap);
-    }
-    for (i, l) in names.iter().enumerate() {
-        let left = names.len() - i;
-        let w = width(l) as u16;
-        // Keep room to say how many filters did not fit.
-        if cx + w + if left > 1 { 6 } else { 0 } > right {
-            put(b, cx, r.y, right.saturating_sub(cx), &format!(" +{left} ▼ "), t.s(t.bg).bg(t.warn));
-            chips.push((Rect { x: cx, y: r.y, width: 6.min(right.saturating_sub(cx)), height: 1 }, Hit::Filters));
-            cx += 7;
-            break;
-        }
-        chips.push((Rect { x: cx, y: r.y, width: w, height: 1 }, Hit::Filter(i)));
-        cx = put(b, cx, r.y, w, l, t.s(t.warn).bg(t.raised)) + 1;
-    }
-    if partial && let Some(l) = [" loaded rows only · R uses all ", " loaded only ", " part "].into_iter().find(|l| cx + width(l) as u16 <= right) {
-        chips.push((Rect { x: cx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Press(KeyCode::Char('R'), KeyModifiers::NONE)));
-        cx = put(b, cx, r.y, right - cx, l, t.s(t.bg).bg(t.warn)) + 1;
-    }
-    let s = g.top();
-    if !s.selected.is_empty() {
-        put(b, cx, r.y, right.saturating_sub(cx), &format!("{} selected", util::count(s.selected.len() as u64)), t.s(t.good));
-    }
-    let mut body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
-    if g.top().chart.is_some() {
-        app.pointer.hits.extend(chips);
-        return super::chart::draw(b, body, app, focused);
-    }
-    let s_kind = g.top().kind.clone();
-    // Clickable contextual action bar: grouped into Explore │ Output clusters with
-    // clear overflow count inside `⋯ More` on narrow terminals.
-    if s_kind == SheetKind::Data && body.height >= 8 && body.width >= 56 {
-        let bar = Rect { height: 1, ..body };
-        let show_keys = bar.width >= 96;
-        // `None` inserts a quiet vertical cluster divider `│`.
-        let query_items: &[Option<(&str, &str, Hit)>] = &[
-            Some(("Filter", "f", Hit::PaneKey(Focus::Results, 'f'))),
-            Some(("Facets", "I", Hit::Do(crate::app::Action::FacetFilter))),
-            Some(("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap))),
-            Some(("Chart", "t", Hit::Do(crate::app::Action::Chart))),
-            Some(("Group", "A", Hit::Do(crate::app::Action::Group))),
-            None,
-            Some(("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs))),
-            Some(("Export", "e", Hit::Do(crate::app::Action::Export))),
-            Some(("Save", "W", Hit::Do(crate::app::Action::SaveTable))),
+    let facts_left = put_right(b, x, header_right, r.y, &facts, t.s(t.dim)).saturating_sub(2);
+
+    // T1 Single Unified Results Header Bar: core 4 actions + `⋯ More m` right inline
+    // on `r.y` (reclaiming +1 vertical row of data on every unfiltered query!).
+    if want_inline_bar && facts_left > x + 12 {
+        let show_keys = r.width >= 104;
+        let mut ax = x;
+        put(b, ax, r.y, 1, "│", t.s(t.border).bg(t.panel));
+        ax += 2;
+        let inline_items: &[(&str, &str, Hit)] = &[
+            ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
+            ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
+            ("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap)),
+            ("Export", "e", Hit::Do(crate::app::Action::Export)),
         ];
-        let file_items: &[Option<(&str, &str, Hit)>] = &[
-            Some(("Filter", "f", Hit::PaneKey(Focus::Results, 'f'))),
-            Some(("Facets", "I", Hit::Do(crate::app::Action::FacetFilter))),
-            Some(("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap))),
-            Some(("Chart", "t", Hit::Do(crate::app::Action::Chart))),
-            Some(("Group", "A", Hit::Do(crate::app::Action::Group))),
-            None,
-            Some(("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs))),
-            Some(("Export", "e", Hit::Do(crate::app::Action::Export))),
-        ];
-        let heat_on = g.top().heatmap;
-        let recipe_n = g.top().recipe_steps();
-        let items = if plain { file_items } else { query_items };
-        let mut ax = bar.x + 1;
-        let mut aright = bar.right().saturating_sub(1);
-        // "Actions -> SQL" live pill appears right-aligned whenever filters, sorts, or hidden columns are active.
-        if recipe_n > 0 {
-            let rlbl = format!(" ↳ SQL ({recipe_n}) Q ");
-            let rw = width(&rlbl) as u16;
-            if aright > ax + rw + 12 {
-                let rx = aright - rw;
-                put(b, rx, bar.y, rw, &rlbl, t.bold(t.bg).bg(t.accent2));
-                chips.push((Rect { x: rx, y: bar.y, width: rw, height: 1 }, Hit::Do(crate::app::Action::RecipeSql)));
-                aright = rx.saturating_sub(2);
-            }
-        }
-        // Always keep room for the `⋯ More m` overflow button so narrow terminals never drop it.
         let more_reserve = if show_keys { 12u16 } else { 9u16 };
-        let items_right = aright.saturating_sub(more_reserve);
+        let items_right = facts_left.saturating_sub(more_reserve);
         let mut hidden = 0usize;
-        for entry in items {
-            let Some((label, key, hit)) = entry else {
-                if hidden == 0 && ax + 2 <= items_right {
-                    put(b, ax, bar.y, 1, "│", t.s(t.border).bg(t.panel));
-                    ax += 2;
-                }
-                continue;
-            };
+        for (label, key, hit) in inline_items {
             let is_heat_active = *label == "Heat" && heat_on;
             let show_k = show_keys && !key.is_empty();
             let pw = (width(label) + 2 + if show_k { width(key) + 1 } else { 0 }) as u16;
@@ -642,27 +591,79 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             } else {
                 (t.panel, t.s(t.dim).bg(t.panel), t.s(t.accent).bg(t.panel))
             };
-            let mut px = put(b, ax, bar.y, pw, &format!(" {label}"), fg);
+            let mut px = put(b, ax, r.y, pw, &format!(" {label}"), fg);
             if show_k {
-                px = put(b, px, bar.y, items_right.saturating_sub(px), &format!(" {key}"), kg);
+                px = put(b, px, r.y, items_right.saturating_sub(px), &format!(" {key}"), kg);
             }
-            put(b, px, bar.y, 1, " ", t.s(t.dim).bg(bg));
-            chips.push((Rect { x: ax, y: bar.y, width: pw, height: 1 }, hit.clone()));
+            put(b, px, r.y, 1, " ", t.s(t.dim).bg(bg));
+            chips.push((Rect { x: ax, y: r.y, width: pw, height: 1 }, hit.clone()));
             ax += pw + 1;
         }
-        // Always draw `⋯ More m` (or `⋯ +N m` when actions overflow on narrow screens).
         let more_lbl = if hidden > 0 { format!("⋯ +{hidden}") } else { "⋯ More".into() };
         let mpw = (width(&more_lbl) + 2 + if show_keys { 2 } else { 0 }) as u16;
-        if ax + mpw <= aright {
-            let mut px = put(b, ax, bar.y, mpw, &format!(" {more_lbl}"), t.s(if hidden > 0 { t.accent2 } else { t.dim }).bg(t.panel));
+        if ax + mpw <= facts_left {
+            let mut px = put(b, ax, r.y, mpw, &format!(" {more_lbl}"), t.s(if hidden > 0 { t.accent2 } else { t.dim }).bg(t.panel));
             if show_keys {
-                px = put(b, px, bar.y, aright.saturating_sub(px), " m", t.s(t.accent).bg(t.panel));
+                px = put(b, px, r.y, facts_left.saturating_sub(px), " m", t.s(t.accent).bg(t.panel));
             }
-            put(b, px, bar.y, 1, " ", t.s(t.dim).bg(t.panel));
-            chips.push((Rect { x: ax, y: bar.y, width: mpw, height: 1 }, Hit::PaneMenu(Focus::Results)));
+            put(b, px, r.y, 1, " ", t.s(t.dim).bg(t.panel));
+            chips.push((Rect { x: ax, y: r.y, width: mpw, height: 1 }, Hit::PaneMenu(Focus::Results)));
+        }
+    }
+
+    let mut body = Rect { y: r.y + 1, height: r.height.saturating_sub(1), ..r };
+
+    // Progressive context strip: appears ONLY when filters, breadcrumbs, comparison sides,
+    // loaded-only notice, selection count, or `↳ SQL (N) Q` recipe are active.
+    if has_context_strip && body.height >= 2 {
+        let cy = body.y;
+        let mut cx = r.x + 2;
+        let mut cright = r.right().saturating_sub(1);
+        if s_kind == SheetKind::Data && !is_chart && recipe_n > 0 {
+            let rlbl = format!(" ↳ SQL ({recipe_n}) Q ");
+            let rw = width(&rlbl) as u16;
+            if cright > cx + rw + 6 {
+                let rx = cright - rw;
+                put(b, rx, cy, rw, &rlbl, t.bold(t.bg).bg(t.accent2));
+                chips.push((Rect { x: rx, y: cy, width: rw, height: 1 }, Hit::Do(crate::app::Action::RecipeSql)));
+                cright = rx.saturating_sub(2);
+            }
+        }
+        if !path.is_empty() {
+            cx = runs(b, cx, cy, cright, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
+        }
+        for (l, st, hit, gap) in sides {
+            let w = (width(&l) as u16).min(cright.saturating_sub(cx));
+            put(b, cx, cy, w, &l, st);
+            chips.extend(hit.map(|h| (Rect { x: cx, y: cy, width: w, height: 1 }, h)));
+            cx += w + u16::from(gap);
+        }
+        for (i, l) in names.iter().enumerate() {
+            let left = names.len() - i;
+            let w = width(l) as u16;
+            if cx + w + if left > 1 { 6 } else { 0 } > cright {
+                put(b, cx, cy, cright.saturating_sub(cx), &format!(" +{left} ▼ "), t.s(t.bg).bg(t.warn));
+                chips.push((Rect { x: cx, y: cy, width: 6.min(cright.saturating_sub(cx)), height: 1 }, Hit::Filters));
+                cx += 7;
+                break;
+            }
+            chips.push((Rect { x: cx, y: cy, width: w, height: 1 }, Hit::Filter(i)));
+            cx = put(b, cx, cy, w, l, t.s(t.warn).bg(t.raised)) + 1;
+        }
+        if partial && let Some(l) = [" loaded rows only · R uses all ", " loaded only ", " part "].into_iter().find(|l| cx + width(l) as u16 <= cright) {
+            chips.push((Rect { x: cx, y: cy, width: width(l) as u16, height: 1 }, Hit::Press(KeyCode::Char('R'), KeyModifiers::NONE)));
+            cx = put(b, cx, cy, cright - cx, l, t.s(t.bg).bg(t.warn)) + 1;
+        }
+        if selected_count > 0 {
+            put(b, cx, cy, cright.saturating_sub(cx), &format!("{} selected", util::count(selected_count as u64)), t.s(t.good));
         }
         body.y += 1;
         body.height = body.height.saturating_sub(1);
+    }
+
+    if is_chart {
+        app.pointer.hits.extend(chips);
+        return super::chart::draw(b, body, app, focused);
     }
     // Optional 1-line inline cell preview ("formula bar") when the active cell is
     // truncated, multi-line, or nested JSON/STRUCT/ARRAY, with a hairline divider
@@ -696,7 +697,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if show_profile && s_kind == SheetKind::Data {
         let w = 38;
         body.width -= w;
-        profile(b, Rect { x: body.right(), width: w, ..body }, &t, g);
+        profile(b, Rect { x: body.right(), width: w, ..body }, &t, g, &mut chips);
     }
     let on = show_profile && s_kind == SheetKind::Data;
     app.layout.profiling = on;
@@ -1076,8 +1077,10 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     app.pointer.hits.extend(hits);
 }
 
-/// Live profile of the current column.
-fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid) {
+/// Live interactive profile of the current column: compact stats + p50/p95,
+/// inline numeric box-plot (`min ├────┼──◆────┤ max`), eighth-block histogram
+/// with peak highlight, and 1-click bin filtering.
+fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid, hits: &mut Vec<(Rect, Hit)>) {
     fill(b, r, t.panel);
     for y in r.y..r.bottom() {
         put(b, r.x, y, 1, "│", t.s(t.border));
@@ -1100,42 +1103,116 @@ fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid) {
     put(b, e + 1, y, (r.right() - 1).saturating_sub(e + 1), &ty.to_lowercase(), t.s(t.ty));
     y += 1;
     let nulls = if p.rows == 0 { 0.0 } else { p.nulls as f64 / p.rows as f64 * 100.0 };
-    let mut rows: Vec<(&str, String)> = vec![("distinct", util::count(p.distinct as u64)), ("nulls", format!("{} ({nulls:.1}%)", util::count(p.nulls as u64)))];
+    let fmt_stat = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
+    let has_boxplot = matches!((p.min_num, p.max_num), (Some(lo), Some(hi)) if hi > lo);
+    let mut rows: Vec<(&str, String)> = vec![
+        ("distinct", util::count(p.distinct as u64)),
+        ("nulls", format!("{} ({nulls:.1}%)", util::count(p.nulls as u64))),
+    ];
     if !g.whole() {
         rows.insert(0, ("covers", format!("{} loaded rows", util::count(p.rows as u64))));
     }
-    rows.push(("min", p.min.clone()));
-    rows.push(("max", p.max.clone()));
-    for (k, v) in [("sum", p.sum), ("mean", p.mean), ("median", p.median), ("stddev", p.stddev)] {
-        if let Some(v) = v {
-            rows.push((k, format!("{}", (v * 1000.0).round() / 1000.0)));
-        }
+    if !has_boxplot {
+        rows.push(("min", p.min.clone()));
+        rows.push(("max", p.max.clone()));
+    }
+    if let Some(v) = p.sum {
+        rows.push(("sum", fmt_stat(v)));
+    }
+    if let Some(v) = p.mean {
+        rows.push(("mean", fmt_stat(v)));
+    }
+    match (p.median, p.p95) {
+        (Some(p50), Some(p95)) => rows.push(("p50 / p95", format!("{} / {}", compact(p50), compact(p95)))),
+        (Some(p50), None) => rows.push(("median", fmt_stat(p50))),
+        _ => {}
+    }
+    if !has_boxplot && let Some(v) = p.stddev {
+        rows.push(("stddev", fmt_stat(v)));
     }
     for (k, v) in rows {
         if y >= r.bottom() {
             return;
         }
-        put(b, x, y, 9, k, t.s(t.dim));
-        put_right(b, x + 9, r.right() - 1, y, &util::fit(&util::one_line(&v, 80), w as usize - 10), t.s(t.text));
+        put(b, x, y, 10, k, t.s(t.dim));
+        put_right(b, x + 10, r.right() - 1, y, &util::fit(&util::one_line(&v, 80), w as usize - 11), t.s(t.text));
         y += 1;
     }
+
+    // 1-row inline numeric box-plot: `24.1k ├────┼──◆────┤ 128.5k` (p50 = ┼, mean = ◆).
+    if let (Some(lo), Some(hi)) = (p.min_num, p.max_num)
+        && hi > lo
+        && y + 2 < r.bottom()
+    {
+        y += 1;
+        let lo_s = compact(lo);
+        let hi_s = compact(hi);
+        let right = r.right() - 1;
+        let hi_x = put_right(b, x + 10, right, y, &hi_s, t.s(t.dim));
+        let lo_end = put(b, x, y, hi_x.saturating_sub(x), &lo_s, t.s(t.dim));
+        let track_x = lo_end + 1;
+        let track_end = hi_x.saturating_sub(1);
+        if track_end > track_x + 3 {
+            let tw = (track_end - track_x) as usize;
+            put(b, track_x, y, 1, "├", t.s(t.border));
+            for cx in (track_x + 1)..(track_end - 1) {
+                put(b, cx, y, 1, "─", t.s(t.border));
+            }
+            put(b, track_end - 1, y, 1, "┤", t.s(t.border));
+            let pos = |v: f64| -> u16 {
+                let frac = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+                let inner = tw.saturating_sub(2).max(1);
+                track_x + 1 + (frac * (inner - 1) as f64).round() as u16
+            };
+            if let Some(m) = p.median {
+                put(b, pos(m), y, 1, "●", t.bold(t.accent2));
+            }
+            if let Some(mn) = p.mean {
+                put(b, pos(mn), y, 1, "◆", t.bold(t.warn));
+            }
+        }
+        y += 1;
+        if y + 2 < r.bottom() {
+            let leg = "● p50  ◆ mean";
+            put_right(b, x, right, y, leg, t.s(t.faint));
+            y += 1;
+        }
+    }
+
+    if p.bins.is_empty() || y + 1 >= r.bottom() {
+        return;
+    }
     y += 1;
-    let top = p.bins.iter().map(|x| x.1).max().unwrap_or(1).max(1) as f64;
-    let lw = if p.histogram { p.bins.iter().map(|x| width(&x.0)).max().unwrap_or(4).min(16) } else { 14 } as u16;
-    for (l, n) in &p.bins {
+    let right = r.right() - 1;
+    let hdr = if p.histogram { "DISTRIBUTION" } else { "TOP VALUES" };
+    put(b, x, y, w, hdr, t.s(t.faint));
+    let any_clickable = p.bin_filters.iter().any(Option::is_some);
+    if any_clickable {
+        put_right(b, x + 13, right, y, "click to filter", t.s(t.faint));
+    }
+    y += 1;
+
+    let top_n = p.bins.iter().map(|x| x.1).max().unwrap_or(1).max(1);
+    let top_f = top_n as f64;
+    let lw = if p.histogram { p.bins.iter().map(|x| width(&x.0)).max().unwrap_or(4).min(15) } else { 13 } as u16;
+    for (idx, (l, n)) in p.bins.iter().enumerate() {
         if y >= r.bottom() {
             return;
         }
-        let nx = put_right(b, x, r.right() - 1, y, &compact(*n as f64), t.s(t.dim));
+        let nx = put_right(b, x, right, y, &compact(*n as f64), t.s(t.dim));
+        let is_peak = *n == top_n && *n > 0;
         if p.histogram {
-            put_right(b, x, x + lw, y, &util::fit(l, lw as usize), t.s(t.dim));
+            put_right(b, x, x + lw, y, &util::fit(l, lw as usize), t.s(if is_peak { t.text } else { t.dim }));
         } else {
             put(b, x, y, lw, &util::fit(&util::one_line(l, 60), lw as usize), t.s(t.text));
         }
-        let bw = nx.saturating_sub(x + lw + 2);
-        // Low blocks leave a gap, so even bars read as bars.
-        let len = ((*n as f64 / top * f64::from(bw)).round() as usize).max(usize::from(*n > 0));
-        put(b, x + lw + 1, y, bw, &"▆".repeat(len), t.s(t.accent));
+        let bw = nx.saturating_sub(x + lw + 2) as usize;
+        let bar_s = ops::bar(*n as f64 / top_f, bw);
+        let bar_col = if is_peak { t.accent2 } else { t.accent };
+        put(b, x + lw + 1, y, bw as u16, &bar_s, t.s(bar_col));
+        if p.bin_filters.get(idx).is_some_and(Option::is_some) {
+            hits.push((Rect { x: r.x + 1, y, width: r.width.saturating_sub(2), height: 1 }, Hit::ProfileBin(c, idx)));
+        }
         y += 1;
     }
 }

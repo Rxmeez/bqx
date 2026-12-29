@@ -444,6 +444,15 @@ pub fn only_selected(s: &Sheet) -> Option<Sheet> {
     Some(Sheet::new(format!("{} selected", rows.len()), Kind::Data, Arc::new(s.frame.take(&all, &rows))))
 }
 
+/// Filter action attached to a clickable bar in the Results Profile sidebar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProfileBinFilter {
+    /// Numeric bucket `[lo, hi]` (inclusive on the final bin, `[lo, hi)` otherwise).
+    Range { lo: f64, hi: f64, inclusive_hi: bool },
+    /// Exact match (`= val`) for categorical or low-cardinality top values.
+    Equals(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
     pub rows: usize,
@@ -451,12 +460,17 @@ pub struct Profile {
     pub distinct: usize,
     pub min: String,
     pub max: String,
+    pub min_num: Option<f64>,
+    pub max_num: Option<f64>,
     pub sum: Option<f64>,
     pub mean: Option<f64>,
     pub median: Option<f64>,
+    pub p95: Option<f64>,
     pub stddev: Option<f64>,
     /// `(label, count)`: histogram bins for numbers and times, else top values.
     pub bins: Vec<(String, usize)>,
+    /// Optional 1-click filter corresponding to each entry in `bins`.
+    pub bin_filters: Vec<Option<ProfileBinFilter>>,
     pub histogram: bool,
 }
 
@@ -506,11 +520,13 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
             }
             let n = v.len() as f64;
             if !is_ts {
+                p.min_num = Some(a);
+                p.max_num = Some(b);
                 let mean = sum / n;
                 p.sum = Some(sum);
                 p.mean = Some(mean);
                 p.stddev = Some((v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt());
-                // O(N) median via quickselect instead of O(N log N) full sort.
+                // O(N) median and p95 via quickselect instead of O(N log N) full sort.
                 let vlen = v.len();
                 let (left, &mut m2, _) = v.select_nth_unstable_by(vlen / 2, f64::total_cmp);
                 let m1 = if vlen % 2 == 1 {
@@ -519,6 +535,9 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
                     left.iter().copied().max_by(f64::total_cmp).unwrap_or(m2)
                 };
                 p.median = Some((m1 + m2) / 2.0);
+                let p95_idx = ((vlen.saturating_sub(1)) as f64 * 0.95).round() as usize;
+                let (_, &mut q95, _) = v.select_nth_unstable_by(p95_idx.min(vlen - 1), f64::total_cmp);
+                p.p95 = Some(q95);
             }
             // High-cardinality / continuous numbers (e.g. >12 distinct, or >=5 values
             // where >=80% are unique) read much better as a binned histogram than flat
@@ -532,22 +551,23 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
                     bins[(((x - a) / step) as usize).min(nb - 1)] += 1;
                 }
                 p.histogram = true;
-                p.bins = bins
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &n)| {
-                        let x0 = a + step * i as f64;
-                        let lbl = if is_ts {
-                            fmt_ts(x0 as i64).chars().take(16).collect()
-                        } else if nb <= 6 {
-                            let x1 = a + step * (i + 1) as f64;
-                            format!("{}–{}", compact(x0), compact(x1))
-                        } else {
-                            compact(x0)
-                        };
-                        (lbl, n)
-                    })
-                    .collect();
+                for (i, &cnt) in bins.iter().enumerate() {
+                    let x0 = a + step * i as f64;
+                    let x1 = a + step * (i + 1) as f64;
+                    let lbl = if is_ts {
+                        fmt_ts(x0 as i64).chars().take(16).collect()
+                    } else if nb <= 6 {
+                        format!("{}–{}", compact(x0), compact(x1))
+                    } else {
+                        compact(x0)
+                    };
+                    p.bins.push((lbl, cnt));
+                    p.bin_filters.push((!is_ts && cnt > 0).then_some(ProfileBinFilter::Range {
+                        lo: x0,
+                        hi: x1,
+                        inclusive_hi: i + 1 == nb,
+                    }));
+                }
                 return p;
             }
         }
@@ -563,6 +583,7 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
         let mut top: Vec<(String, usize)> = counts.into_values().map(|(r, n)| (f.text(c, r), n)).collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top.truncate(12);
+        p.bin_filters = top.iter().map(|(val, _)| Some(ProfileBinFilter::Equals(val.clone()))).collect();
         p.bins = top;
         return p;
     }
@@ -594,6 +615,7 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
         let mut top: Vec<(String, usize)> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top.truncate(12);
+        p.bin_filters = top.iter().map(|(val, _)| Some(ProfileBinFilter::Equals(val.clone()))).collect();
         p.bins = top;
         return p;
     }
@@ -627,6 +649,7 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
         top.push(("true".to_string(), t_cnt));
     }
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    p.bin_filters = top.iter().map(|(val, _)| Some(ProfileBinFilter::Equals(val.clone()))).collect();
     p.bins = top;
     p
 }

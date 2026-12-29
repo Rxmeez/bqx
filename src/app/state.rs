@@ -721,6 +721,8 @@ pub enum Hit {
     PasteChip(usize),
     /// Floating selection quick-action: opens bottom AI pane with selected SQL pre-attached.
     AskSelection,
+    /// Clickable histogram bucket or top-value bar in the Results Profile panel `(src_col, bin_idx)`.
+    ProfileBin(usize, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

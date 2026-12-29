@@ -792,6 +792,38 @@ impl App {
                 }
             }
             Hit::Filter(i) => return self.drop_filter(i),
+            Hit::ProfileBin(col, bin_idx) => {
+                self.focus = Focus::Results;
+                if right {
+                    return;
+                }
+                let filter_spec = self
+                    .grid()
+                    .and_then(|g| g.profile.as_ref())
+                    .and_then(|(_, p)| p.bin_filters.get(bin_idx))
+                    .and_then(|opt| opt.clone());
+                if let Some(spec) = filter_spec {
+                    use crate::grid::ops::ProfileBinFilter;
+                    use crate::grid::sheet::{Filter, Op};
+                    let fmt_num = |v: f64| {
+                        let r = (v * 1000.0).round() / 1000.0;
+                        if (r - r.round()).abs() < 1e-9 {
+                            format!("{}", r.round() as i64)
+                        } else {
+                            format!("{r}")
+                        }
+                    };
+                    let filters = match spec {
+                        ProfileBinFilter::Equals(val) => vec![Filter { col, op: Op::Eq, val }],
+                        ProfileBinFilter::Range { lo, hi, inclusive_hi } => vec![
+                            Filter { col, op: Op::Ge, val: fmt_num(lo) },
+                            Filter { col, op: if inclusive_hi { Op::Le } else { Op::Lt }, val: fmt_num(hi) },
+                        ],
+                    };
+                    self.slice(super::slice::Slice::Filter(filters));
+                }
+                return;
+            }
             Hit::Changes(w) => {
                 self.focus = Focus::Results;
                 let sorted = self.grid().is_some_and(|g| !g.top().sorts.is_empty());
