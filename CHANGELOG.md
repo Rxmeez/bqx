@@ -1,10 +1,6 @@
 # Changelog
 
-All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
-
-## v0.25.0 — 2-Job Parallel CI (`Clippy & Tests` ∥ `Release & Perf Guard`) & Fixed `mold` Cache Key
-- **2-Job Parallel CI**: Split `.github/workflows/ci.yml` into concurrent `Clippy & Tests (ubuntu-latest)` (`target/debug`) and `Release & Perf Guard (ubuntu-latest)` (`target/release`) jobs with independent `Swatinem/rust-cache@v2` keys (`dev-mold` / `release-mold`), both required directly by `main` branch protection.
-- **Fixed `mold` Cache Key Ordering**: Moved `RUSTFLAGS=-C link-arg=-fuse-ld=mold` into workflow `env:` before `Swatinem/rust-cache@v2` so `rust-cache` hashes `RUSTFLAGS` properly and avoids false cache misses on `dev` and `release` dependencies.
+All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
 ## v0.24.0 — Consistent Text Selection, Hover Polish & Reliable `[[ query1 ]]` SQL Paste Chips
 - **No Full-Box Hover Highlight**: Excluded `Hit::AiChatInput` and `Hit::TextInput` from the generic hover background paint so hovering over the AI composer or any input box never lights up the entire box as selected.

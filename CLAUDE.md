@@ -100,7 +100,7 @@ and leave the code simpler than you found it. Keep this file true.
 - AI work is one `App::ai.work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model. Non-local providers require explicit session confirmation (`App::ai.confirmed_remote`) before sending schemas or prompts.
 - **Docs & Skill Freshness Guard**: `cli::tests::docs_and_skill_stay_in_sync_with_cli` verifies that every CLI subcommand appears in `README.md`, `cli_ops::subcommand_help`, and `SKILL.md`, and that `CHANGELOG.md` has an entry for the current `Cargo.toml` version. Keep docs, `SKILL.md`, and `CHANGELOG.md` updated whenever adding commands or bumping versions.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
-- **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` on every push to `main`** so `bqx --version`, BigQuery job discovery labels (`app=bqx`, `app_version`), and release artifacts stay cleanly versioned.
+- **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` (and create a `v0.X.0` release tag) ONLY for user-facing code/feature/fix changes** — do **not** bump the version or create a release tag for CI-only or docs-only changes.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
