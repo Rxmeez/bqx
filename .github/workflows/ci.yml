@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -25,6 +29,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Enable fast linker (lld) if available
+        run: |
+          if command -v clang >/dev/null && command -v ld.lld >/dev/null; then
+            echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            echo "Using clang + lld"
+          else
+            echo "Using default linker"
+          fi
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test

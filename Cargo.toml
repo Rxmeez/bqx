@@ -1,6 +1,6 @@
 [package]
 name = "bqx"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 description = "Fast, cost-guarded BigQuery TUI and agent-first CLI"
 license = "MIT"
@@ -44,8 +44,7 @@ tempfile = "3"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 panic = "abort"
 strip = "symbols"
 
@@ -53,6 +52,13 @@ strip = "symbols"
 # keeping `bqx`'s own hot loops at full opt-level = 3.
 [profile.release.package."*"]
 opt-level = "s"
+
+# Maximum-compression LTO profile used exclusively by release.yml for shipped
+# GitHub Release & Homebrew binaries without slowing down CI or local builds.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 # Dependencies are always optimised: the grid and lexer stay usable in dev builds.
 [profile.dev.package."*"]
