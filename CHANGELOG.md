@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
+All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
 ## v0.24.0 — Consistent Text Selection, Hover Polish & Reliable `[[ query1 ]]` SQL Paste Chips
 - **No Full-Box Hover Highlight**: Excluded `Hit::AiChatInput` and `Hit::TextInput` from the generic hover background paint so hovering over the AI composer or any input box never lights up the entire box as selected.
