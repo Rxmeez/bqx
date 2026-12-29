@@ -2,6 +2,10 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.26.0 — Elevated `YOU` Chat Strips, Turn Dividers & Wrapped Inline Markdown
+- **Clear User vs Agent Turn Separation (Option A + D)**: User messages in the AI multi-turn pane now render on an elevated `t.raised` strip with a left accent rail (`▌`), a compact `YOU` badge, styled `[[ queryN ]]` / `[[ pasteN ]]` pills, a 1-row breathing gap before the dedicated `✦ Provider` header, and a quiet `─` hairline dividing turns.
+- **Multi-Line-Safe Inline Markdown Wrapping**: Parses `` `code` ``, `**bold**`, and leading `- ` / `* ` bullets on full paragraphs *before* word-wrapping so long inline code spans stay cleanly styled across line wraps with zero stray backticks.
+
 ## v0.25.0 — UI/UX Polish Pack (Zero-Tofu Icons, AI Markdown & Transcript Selection, Profile Histograms, Grouped Results Bar, Sticky CTE, OSC 11 Auto-Theme)
 - **Zero-Tofu Menlo-Verified Iconography**: Replaced all standard-font missing glyphs (`☰`, `⤢`, `⤡`, `⎘`, `⋈`, `⎙`, and Braille spinner frames) with universally supported geometric/arrow/box glyphs (`≡`, `⊞`, `↗`, `↙`, `↔`, `◐◓◑◒`) verified 100% present in macOS Menlo.
 - **AI Inline Markdown & Transcript Drag-to-Select**: AI chat prose now renders `` `inline code` `` pills, `**bold**` text, and `• ` list bullets cleanly, and supports mouse drag / double-click text selection + `Ctrl/Cmd+C` (or `y`) copy directly inside the scrollable AI transcript.

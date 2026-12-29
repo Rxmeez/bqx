@@ -5406,3 +5406,94 @@ fn ui_ux_polish_pack_glyphs_markdown_histogram_sticky_cte_and_osc11() {
     let cur = r.app.q().unwrap().ed.cur;
     assert_eq!(r.app.q().unwrap().ed.line_of(cur), 0);
 }
+
+#[test]
+fn ai_chat_option_ad_user_strip_turn_divider_and_wrapped_markdown() {
+    let mut r = Rig::new(136, 36).in_colour();
+    let dump_dir = std::env::var("BQX_DUMP_CHAT_AD_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = u8::from(c.modifier.contains(ratatui::style::Modifier::BOLD));
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", c.symbol().replace('\t', " "), rgb(c.fg), rgb(c.bg), bold));
+            }
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    r.app.ai.ready = true;
+    r.app.ai.ask_ready = true;
+    r.app.cfg.ai.enabled = true;
+    r.app.open_ai_pane();
+    {
+        let q = r.app.q().unwrap();
+        q.ai_thread.turns.push(super::ai_chat::AiTurn {
+            user: "Can you improve this query [[ query1 ]]".into(),
+            reply: "Table `acme-prod.sales.orders_raw` was scanned without pruning, so I switched to `acme-prod.analytics.orders`, replacing `SELECT * with explicit columns, a partition filter on order_date, and deterministic ordering for LIMIT 100`.".into(),
+            sql: Some("SELECT order_id, order_date, revenue FROM `acme-prod.analytics.orders` WHERE order_date >= CURRENT_DATE() - 7 ORDER BY order_date DESC LIMIT 100".into()),
+            prev_sql: Some("SELECT * FROM `acme-prod.sales.orders_raw` LIMIT 100".into()),
+            prev_bytes: Some(420 << 30),
+            new_bytes: Some(730 << 10),
+            bad: false,
+            applied: true,
+            thought: Some((600, "Antigravity".into(), "Checked schema and partition column.".into())),
+            provider: "Antigravity".into(),
+            grounded: vec!["orders".into()],
+            note: None,
+            show_thought: false,
+            show_sql: false,
+        });
+        q.ai_thread.turns.push(super::ai_chat::AiTurn {
+            user: "what do you know about bqx".into(),
+            reply: "bqx is an interactive **BigQuery TUI** for safely exploring schemas, authoring queries, and running BigQuery SQL.\n- Automatically pulls real table schemas via free `$0` metadata APIs\n- Validates queries with a `$0` dry-run before running, plus quick CTE previews with `Ctrl+Shift+Enter`".into(),
+            sql: None,
+            prev_sql: None,
+            prev_bytes: None,
+            new_bytes: None,
+            bad: false,
+            applied: false,
+            thought: None,
+            provider: "Antigravity".into(),
+            grounded: vec![],
+            note: None,
+            show_thought: false,
+            show_sql: false,
+        });
+    }
+
+    // 1. Split-pane view
+    let s_split = r.screen();
+    assert!(s_split.contains(" YOU ") && s_split.contains("what do you know about bqx"), "{s_split}");
+    assert!(s_split.contains("✦ Antigravity"), "{s_split}");
+    dump_buf(&mut r, "01_ai_chat_ad_split");
+
+    // 2. Fullscreen AI view: both turns + divider + wrapped inline code with ZERO stray backticks!
+    r.app.layout.zoom = true;
+    let s_full = r.screen();
+    assert!(s_full.contains(" YOU ") && s_full.contains("Can you improve this query [[ query1 ]]"), "{s_full}");
+    assert!(s_full.contains("────────"), "expected quiet hairline divider between turns:\n{s_full}");
+    assert!(
+        s_full.contains("SELECT *")
+            && s_full.contains("with explicit columns")
+            && s_full.contains("deterministic ordering for LIMIT 100"),
+        "{s_full}"
+    );
+    assert!(!s_full.contains('`'), "wrapped inline code must never leave stray backticks:\n{s_full}");
+    assert!(!s_full.contains("**BigQuery TUI**"), "bold markdown delimiters must be stripped:\n{s_full}");
+    // Verify user turn strip has `t.raised` fill and `YOU` badge has `t.accent` background.
+    let t = r.app.theme;
+    assert_eq!(r.colour(" YOU ", true), t.accent);
+    // Verify wrapped second line of inline code still has `t.raised` code background!
+    assert_eq!(r.colour("deterministic", true), t.raised);
+    dump_buf(&mut r, "02_ai_chat_ad_fullscreen");
+}
