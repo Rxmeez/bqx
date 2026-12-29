@@ -640,6 +640,8 @@ pub enum Hit {
     BottomTab(BottomView),
     /// Focuses the prompt input box inside the bottom AI pane.
     AiChatInput,
+    /// Selectable AI conversation transcript viewport (`top` is the first visible row index).
+    AiTranscript { top: usize },
     /// Interactive text input surface (click to place caret, drag/double-click to select).
     TextInput(TextInputGeo),
     /// Clears / starts a new AI conversation thread for the active tab.

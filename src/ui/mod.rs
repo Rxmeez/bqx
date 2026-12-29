@@ -26,7 +26,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use theme::Theme;
 
-pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub const SPIN: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 pub fn spin() -> &'static str {
     SPIN[(util::now_ms() / 80) as usize % SPIN.len()]
@@ -610,6 +610,7 @@ fn hover(b: &mut Buffer, app: &App) {
         | Hit::DashWidget(_)
         | Hit::Point(_)
         | Hit::AiChatInput
+        | Hit::AiTranscript { .. }
         | Hit::TextInput(..) => {}
         Hit::Splitter | Hit::ExplorerEdge | Hit::HeadEdge(_) => {
             for y in r.top()..r.bottom() {
@@ -885,7 +886,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         &[("▰", t.s(t.accent2)), ("▰ ", t.s(t.accent)), ("bqx", t.bold(t.text)), (" ", Style::new())],
     );
 
-    // Compact left icon buttons (`☰` Explore, `◫` Dashboards) keep mouse entry points
+    // Compact left icon buttons (`≡` Explore, `⊞` Dashboards) keep mouse entry points
     // 1 click away (hover coach reveals labels & shortcuts) while reclaiming ~21 cols for tabs.
     let on_exp = app.focus == Focus::Explorer;
     let ex_w = 3u16;
@@ -897,7 +898,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         t.s(t.accent).bg(t.raised)
     };
     let bx = x;
-    x = put(b, x, r.y, ex_w, " ☰ ", ex_st);
+    x = put(b, x, r.y, ex_w, " ≡ ", ex_st);
     app.pointer.hits.push((Rect { x: bx, width: ex_w, ..r }, Hit::Do(crate::app::action::Action::FocusExplorer)));
 
     if r.width >= 60 {
@@ -912,7 +913,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
             t.s(t.dim).bg(t.raised)
         };
         let dx = x;
-        x = put(b, x, r.y, dw, " ◫ ", db_st);
+        x = put(b, x, r.y, dw, " ⊞ ", db_st);
         app.pointer.hits.push((Rect { x: dx, width: dw, ..r }, Hit::Do(crate::app::action::Action::Dashboards)));
     }
     if app.active == 0 {
@@ -994,7 +995,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
                     RunState::Done => ("●", Some(t.good)),
                     RunState::Idle => ("", None),
                 },
-                TabKind::Dashboard(_) => ("◫", Some(t.accent2)),
+                TabKind::Dashboard(_) => ("⊞", Some(t.accent2)),
                 TabKind::Table(_) | TabKind::Catalog(_) => ("▦", Some(t.dim)),
                 TabKind::Jobs(_) => ("◷", Some(t.dim)),
                 TabKind::File(_) => ("▤", Some(t.dim)),
@@ -1231,7 +1232,7 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     // 3. Mouse Select alert pill — progressive disclosure: hidden in default App mode,
     // high-contrast amber when terminal text-selection mode (`Alt+M`) is active.
     if !app.cfg.mouse {
-        let mlbl = " ⎙ Mouse: Select (Alt+M) ";
+        let mlbl = " ▪ Mouse: Select (Alt+M) ";
         let mw = width(mlbl) as u16;
         if right >= x + mw + 2 {
             let mx = right - mw;

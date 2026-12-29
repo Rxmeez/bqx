@@ -81,8 +81,14 @@ impl Fx {
     }
 
     /// The colour to draw a price in, on its way to `to`.
-    pub fn chip(&mut self, tab: u64, to: Color, on: bool) -> Color {
+    /// When `snap_good` is true (e.g. cost dropped into the green/cheap zone),
+    /// snaps straight to `to` instead of blending through red (`t.bad`).
+    pub fn chip(&mut self, tab: u64, to: Color, on: bool, snap_good: bool) -> Color {
         let was = self.chip.replace((tab, to));
+        if snap_good {
+            self.live.retain(|x| !matches!(x.0, What::Cost(_)));
+            return to;
+        }
         if let Some((_, from)) = was.filter(|w| on && w.0 == tab && w.1 != to) {
             self.start(What::Cost(from));
         }
@@ -159,15 +165,18 @@ mod tests {
         assert_eq!(mix(Color::Indexed(3), b, 0.5), Color::Indexed(3));
         let mut f = Fx::default();
         // The first price of a tab has nothing to come from.
-        assert_eq!(f.chip(1, a, true), a);
-        assert_eq!(f.chip(2, b, true), b);
+        assert_eq!(f.chip(1, a, true, false), a);
+        assert_eq!(f.chip(2, b, true, false), b);
         assert!(!f.running());
-        assert_ne!(f.chip(2, a, true), a);
+        assert_ne!(f.chip(2, a, true, false), a);
         assert!(f.running());
         f.tick(Instant::now() + LONG);
         assert!(!f.running());
-        assert_eq!(f.chip(2, a, true), a);
-        f.chip(2, b, false);
+        assert_eq!(f.chip(2, a, true, false), a);
+        f.chip(2, b, false, false);
+        assert!(!f.running());
+        // Cost drops (`snap_good = true`) snap straight to green without blending through red.
+        assert_eq!(f.chip(2, a, true, true), a);
         assert!(!f.running());
     }
 }

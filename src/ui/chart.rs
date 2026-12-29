@@ -52,7 +52,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let s = g.top();
     draw_sheet(b, r, &t, s, hover, focused, false, &mut hits);
     if can_zoom && r.height > 7 && r.width >= 50 {
-        let zlbl = if zoomed { " ⤡ Split z " } else { " ⤢ Full z " };
+        let zlbl = if zoomed { " ↙ Split z " } else { " ↗ Full z " };
         let zw = width(zlbl) as u16;
         let zx = r.right().saturating_sub(zw + 1);
         let zy = r.y;
@@ -221,7 +221,7 @@ fn controls(b: &mut Buffer, r: Rect, t: &Theme, c: &Chart, focused: bool, hits: 
     let pills: &[(&str, Hit)] = &[
         (" ← Grid q ", Hit::PaneKey(Focus::Results, 'q')),
         (" Export e ", Hit::Do(crate::app::Action::Export)),
-        (" ◫ Pin ", Hit::Do(crate::app::Action::PinToDashboard)),
+        (" ⊞ Pin ", Hit::Do(crate::app::Action::PinToDashboard)),
     ];
     for (lbl, hit) in pills {
         let pw = width(lbl) as u16;

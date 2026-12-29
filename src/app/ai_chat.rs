@@ -93,6 +93,12 @@ pub struct AiThread {
     /// User prompt currently in flight (shown immediately while streaming).
     #[serde(skip)]
     pub pending_user: Option<String>,
+    /// Mouse drag selection inside the AI transcript: `((anchor_row, anchor_col), (cur_row, cur_col))`.
+    #[serde(skip)]
+    pub transcript_sel: Option<((usize, usize), (usize, usize))>,
+    /// Rendered plain text per transcript row (populated on draw for exact drag-copy).
+    #[serde(skip)]
+    pub transcript_lines: Vec<String>,
 }
 
 impl Default for AiThread {
@@ -106,6 +112,8 @@ impl Default for AiThread {
             sel: None,
             scroll_up: 0,
             pending_user: None,
+            transcript_sel: None,
+            transcript_lines: vec![],
         }
     }
 }
@@ -158,6 +166,35 @@ impl AiThread {
             return None;
         }
         Some(self.sel.unwrap_or(self.turns.len() - 1).min(self.turns.len() - 1))
+    }
+
+    /// Normalized `(start_row, start_col), (end_row, end_col)` when a non-empty transcript selection exists.
+    pub fn normalized_transcript_sel(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.transcript_sel?;
+        if a == b {
+            return None;
+        }
+        if a <= b { Some((a, b)) } else { Some((b, a)) }
+    }
+
+    /// Extracts the exact selected substring from rendered transcript rows.
+    pub fn selected_transcript_text(&self) -> Option<String> {
+        let ((r0, c0), (r1, c1)) = self.normalized_transcript_sel()?;
+        let mut out = Vec::new();
+        for r in r0..=r1 {
+            let Some(line) = self.transcript_lines.get(r) else { continue };
+            let chars: Vec<char> = line.chars().collect();
+            let lo = if r == r0 { c0.min(chars.len()) } else { 0 };
+            let hi = if r == r1 { c1.min(chars.len()) } else { chars.len() };
+            if lo < hi {
+                let seg: String = chars[lo..hi].iter().collect();
+                out.push(seg.trim_end().to_string());
+            } else if r != r0 && r != r1 {
+                out.push(String::new());
+            }
+        }
+        let joined = out.join("\n").trim().to_string();
+        (!joined.is_empty()).then_some(joined)
     }
 }
 
@@ -739,6 +776,7 @@ impl App {
     /// Keyboard controller when `focus == Focus::Results` and `q.bottom == BottomView::Ai`.
     pub(super) fn ai_chat_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(M::CONTROL);
+        let cmd = ctrl || k.modifiers.contains(M::SUPER);
         let shift = k.modifiers.contains(M::SHIFT);
         let alt = k.modifiers.contains(M::ALT);
         let tab = self.tab().id;
@@ -755,11 +793,15 @@ impl App {
             }
             match k.code {
                 K::Esc => {
-                    if let Some(q) = self.q()
-                        && q.ai_thread.input.selection().is_some()
-                    {
-                        q.ai_thread.input.clear_selection();
-                        return;
+                    if let Some(q) = self.q() {
+                        if q.ai_thread.input.selection().is_some() {
+                            q.ai_thread.input.clear_selection();
+                            return;
+                        }
+                        if q.ai_thread.transcript_sel.is_some() {
+                            q.ai_thread.transcript_sel = None;
+                            return;
+                        }
                     }
                     if busy {
                         self.stop_ai();
@@ -820,13 +862,18 @@ impl App {
                         q.ai_thread.input.move_vert(1, 84, shift);
                     }
                 }
-                K::Char('c') if ctrl => {
-                    if let Some(sel) = self.q().and_then(|q| q.ai_thread.input.selected_text()) {
+                K::Char('c') if cmd => {
+                    if let Some(sel) = self.q().and_then(|q| {
+                        q.ai_thread
+                            .input
+                            .selected_text()
+                            .or_else(|| q.ai_thread.selected_transcript_text())
+                    }) {
                         util::copy(&sel);
                         self.toast(Tone::Info, "Copied selection");
                     }
                 }
-                K::Char('x') if ctrl => {
+                K::Char('x') if cmd => {
                     if let Some(q) = self.q()
                         && let Some(sel) = q.ai_thread.input.selected_text()
                     {
@@ -856,7 +903,19 @@ impl App {
 
         // Browse mode: navigate turns, expand thinking/diff, apply/revert/verify.
         match k.code {
+            K::Char('c') if cmd => {
+                if let Some(sel) = self.q().and_then(|q| q.ai_thread.selected_transcript_text()) {
+                    util::copy(&sel);
+                    self.toast(Tone::Info, "Copied selection");
+                }
+            }
             K::Esc => {
+                if let Some(q) = self.q()
+                    && q.ai_thread.transcript_sel.is_some()
+                {
+                    q.ai_thread.transcript_sel = None;
+                    return;
+                }
                 if busy {
                     self.stop_ai();
                     if let Some(q) = self.q() {
@@ -963,6 +1022,11 @@ impl App {
                 }
             }
             K::Char('y') => {
+                if let Some(sel) = self.q().and_then(|q| q.ai_thread.selected_transcript_text()) {
+                    util::copy(&sel);
+                    self.toast(Tone::Good, "Copied selection");
+                    return;
+                }
                 let copy_str = self.q().and_then(|q| {
                     let idx = q.ai_thread.selected_idx()?;
                     let t = q.ai_thread.turns.get(idx)?;

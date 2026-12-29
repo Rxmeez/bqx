@@ -524,12 +524,24 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if !busy && !s.filters.is_empty() && need(&names) + width(&facts) + 2 > room {
         facts = util::count(shown) + " rows";
     }
-    let right = put_right(b, x, r.right() - 1, r.y, &facts, t.s(t.dim)).saturating_sub(2);
+    let mut chips = vec![];
+    let mut header_right = r.right() - 1;
+    if !plain && g.top().chart.is_none() && r.width >= 56 {
+        let zlbl = if zoomed { " ↙ Split z " } else { " ↗ Full z " };
+        let zw = width(zlbl) as u16;
+        if header_right > x + zw + 8 {
+            let zx = header_right - zw;
+            let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+            put(b, zx, r.y, zw, zlbl, zst);
+            chips.push((Rect { x: zx, y: r.y, width: zw, height: 1 }, Hit::ZoomPane(Focus::Results)));
+            header_right = zx.saturating_sub(2);
+        }
+    }
+    let right = put_right(b, x, header_right, r.y, &facts, t.s(t.dim)).saturating_sub(2);
     let mut cx = x;
     if !path.is_empty() {
         cx = runs(b, cx, r.y, right, &[("› ", t.s(t.faint)), (&path.join(" › "), t.s(t.accent2)), ("  ", Style::new())]);
     }
-    let mut chips = vec![];
     for (l, st, hit, gap) in sides {
         let w = (width(&l) as u16).min(right.saturating_sub(cx));
         put(b, cx, r.y, w, &l, st);
@@ -563,68 +575,67 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         return super::chart::draw(b, body, app, focused);
     }
     let s_kind = g.top().kind.clone();
-    // Clickable contextual action bar: mouse-friendly entry points that subtly
-    // teach their 1-key shortcut so users graduate to keyboard naturally.
+    // Clickable contextual action bar: grouped into Explore │ Output clusters with
+    // clear overflow count inside `⋯ More` on narrow terminals.
     if s_kind == SheetKind::Data && body.height >= 8 && body.width >= 56 {
         let bar = Rect { height: 1, ..body };
-        let show_keys = bar.width >= 104;
-        let query_items: &[(&str, &str, Hit)] = &[
-            ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
-            ("Facets", "I", Hit::Do(crate::app::Action::FacetFilter)),
-            ("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap)),
-            ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
-            ("Group", "A", Hit::Do(crate::app::Action::Group)),
-            ("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs)),
-            ("Export", "e", Hit::Do(crate::app::Action::Export)),
-            ("Save Table", "W", Hit::Do(crate::app::Action::SaveTable)),
-            ("◫ Pin", "", Hit::Do(crate::app::Action::PinToDashboard)),
-            ("⋯ More", "m", Hit::PaneMenu(Focus::Results)),
+        let show_keys = bar.width >= 96;
+        // `None` inserts a quiet vertical cluster divider `│`.
+        let query_items: &[Option<(&str, &str, Hit)>] = &[
+            Some(("Filter", "f", Hit::PaneKey(Focus::Results, 'f'))),
+            Some(("Facets", "I", Hit::Do(crate::app::Action::FacetFilter))),
+            Some(("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap))),
+            Some(("Chart", "t", Hit::Do(crate::app::Action::Chart))),
+            Some(("Group", "A", Hit::Do(crate::app::Action::Group))),
+            None,
+            Some(("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs))),
+            Some(("Export", "e", Hit::Do(crate::app::Action::Export))),
+            Some(("Save", "W", Hit::Do(crate::app::Action::SaveTable))),
         ];
-        let file_items: &[(&str, &str, Hit)] = &[
-            ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
-            ("Facets", "I", Hit::Do(crate::app::Action::FacetFilter)),
-            ("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap)),
-            ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
-            ("Group", "A", Hit::Do(crate::app::Action::Group)),
-            ("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs)),
-            ("Export", "e", Hit::Do(crate::app::Action::Export)),
-            ("⋯ More", "m", Hit::PaneMenu(Focus::Results)),
+        let file_items: &[Option<(&str, &str, Hit)>] = &[
+            Some(("Filter", "f", Hit::PaneKey(Focus::Results, 'f'))),
+            Some(("Facets", "I", Hit::Do(crate::app::Action::FacetFilter))),
+            Some(("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap))),
+            Some(("Chart", "t", Hit::Do(crate::app::Action::Chart))),
+            Some(("Group", "A", Hit::Do(crate::app::Action::Group))),
+            None,
+            Some(("Copy…", "Y", Hit::Do(crate::app::Action::CopyAs))),
+            Some(("Export", "e", Hit::Do(crate::app::Action::Export))),
         ];
         let heat_on = g.top().heatmap;
         let recipe_n = g.top().recipe_steps();
         let items = if plain { file_items } else { query_items };
         let mut ax = bar.x + 1;
         let mut aright = bar.right().saturating_sub(1);
-        if !plain {
-            let zlbl = if zoomed { " ⤡ Split z " } else { " ⤢ Full z " };
-            let zw = width(zlbl) as u16;
-            if aright > ax + zw + 8 {
-                let zx = aright - zw;
-                let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.panel) };
-                put(b, zx, bar.y, zw, zlbl, zst);
-                chips.push((Rect { x: zx, y: bar.y, width: zw, height: 1 }, Hit::ZoomPane(Focus::Results)));
-                aright = zx.saturating_sub(1);
-            }
-        }
-        // "Actions -> SQL" live pill appears whenever filters, sorts, or hidden columns are active.
+        // "Actions -> SQL" live pill appears right-aligned whenever filters, sorts, or hidden columns are active.
         if recipe_n > 0 {
             let rlbl = format!(" ↳ SQL ({recipe_n}) Q ");
             let rw = width(&rlbl) as u16;
-            if aright > ax + rw + 8 {
+            if aright > ax + rw + 12 {
                 let rx = aright - rw;
                 put(b, rx, bar.y, rw, &rlbl, t.bold(t.bg).bg(t.accent2));
                 chips.push((Rect { x: rx, y: bar.y, width: rw, height: 1 }, Hit::Do(crate::app::Action::RecipeSql)));
-                aright = rx.saturating_sub(1);
+                aright = rx.saturating_sub(2);
             }
         }
-        // Lightweight inline buttons on `t.panel` so the toolbar separates cleanly from
-        // the elevated `t.raised` column header row below; buttons light up on hover.
-        for (label, key, hit) in items {
+        // Always keep room for the `⋯ More m` overflow button so narrow terminals never drop it.
+        let more_reserve = if show_keys { 12u16 } else { 9u16 };
+        let items_right = aright.saturating_sub(more_reserve);
+        let mut hidden = 0usize;
+        for entry in items {
+            let Some((label, key, hit)) = entry else {
+                if hidden == 0 && ax + 2 <= items_right {
+                    put(b, ax, bar.y, 1, "│", t.s(t.border).bg(t.panel));
+                    ax += 2;
+                }
+                continue;
+            };
             let is_heat_active = *label == "Heat" && heat_on;
             let show_k = show_keys && !key.is_empty();
             let pw = (width(label) + 2 + if show_k { width(key) + 1 } else { 0 }) as u16;
-            if ax + pw > aright {
-                break;
+            if hidden > 0 || ax + pw > items_right {
+                hidden += 1;
+                continue;
             }
             let (bg, fg, kg) = if is_heat_active {
                 (t.raised, t.bold(t.good).bg(t.raised), t.bold(t.good).bg(t.raised))
@@ -633,11 +644,22 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             };
             let mut px = put(b, ax, bar.y, pw, &format!(" {label}"), fg);
             if show_k {
-                px = put(b, px, bar.y, aright.saturating_sub(px), &format!(" {key}"), kg);
+                px = put(b, px, bar.y, items_right.saturating_sub(px), &format!(" {key}"), kg);
             }
             put(b, px, bar.y, 1, " ", t.s(t.dim).bg(bg));
             chips.push((Rect { x: ax, y: bar.y, width: pw, height: 1 }, hit.clone()));
             ax += pw + 1;
+        }
+        // Always draw `⋯ More m` (or `⋯ +N m` when actions overflow on narrow screens).
+        let more_lbl = if hidden > 0 { format!("⋯ +{hidden}") } else { "⋯ More".into() };
+        let mpw = (width(&more_lbl) + 2 + if show_keys { 2 } else { 0 }) as u16;
+        if ax + mpw <= aright {
+            let mut px = put(b, ax, bar.y, mpw, &format!(" {more_lbl}"), t.s(if hidden > 0 { t.accent2 } else { t.dim }).bg(t.panel));
+            if show_keys {
+                px = put(b, px, bar.y, aright.saturating_sub(px), " m", t.s(t.accent).bg(t.panel));
+            }
+            put(b, px, bar.y, 1, " ", t.s(t.dim).bg(t.panel));
+            chips.push((Rect { x: ax, y: bar.y, width: mpw, height: 1 }, Hit::PaneMenu(Focus::Results)));
         }
         body.y += 1;
         body.height = body.height.saturating_sub(1);

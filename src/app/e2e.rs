@@ -2789,7 +2789,7 @@ fn discoverability_action_bars_context_palette_and_searchable_help() {
     let mut r = Rig::with_rows(20);
     let s = r.screen();
     // Top bar compact icon pills + editor pills + results action strip with inline 1-key hints.
-    assert!(s.contains("☰") && s.contains("◫") && s.contains("Ctrl+K"), "{s}");
+    assert!(s.contains("≡") && s.contains("⊞") && s.contains("Ctrl+K"), "{s}");
     assert!(s.contains("Format") && s.contains("Save") && s.contains("Pin"), "{s}");
     assert!(s.contains("Filter f") && s.contains("Chart t") && s.contains("Export e") && s.contains("More m"), "{s}");
 
@@ -3652,7 +3652,7 @@ fn dashboard_card_quick_actions_reorder_and_markdown_snapshot() {
     }
 
     let s = r.screen();
-    assert!(s.contains("⎘ MD"), "expected Markdown export button in dashboard header:\n{s}");
+    assert!(s.contains("≡ MD"), "expected Markdown export button in dashboard header:\n{s}");
     assert!(
         r.app.pointer.hits.iter().any(|(_, h)| *h == Hit::DashCardAct(0, DashCardAct::MoveRight)),
         "expected MoveRight quick-action button on focused card 0"
@@ -5203,4 +5203,206 @@ fn consistent_input_selection_hover_and_sql_paste_chips_everywhere() {
     } else {
         panic!("expected Picker still open after Ctrl+X");
     }
+}
+
+#[test]
+fn ui_ux_polish_pack_glyphs_markdown_histogram_sticky_cte_and_osc11() {
+    // 1. OSC 11 light/dark terminal background parser.
+    assert_eq!(crate::ui::theme::parse_osc11_light("\x1b]11;rgb:ffff/ffff/ffff\x07"), Some(true));
+    assert_eq!(crate::ui::theme::parse_osc11_light("\x1b]11;rgb:f5f5/f5f5/f0f0\x1b\\"), Some(true));
+    assert_eq!(crate::ui::theme::parse_osc11_light("\x1b]11;rgb:0f0f/1111/1717\x07"), Some(false));
+    assert_eq!(crate::ui::theme::parse_osc11_light("\x1b]11;rgb:1e/1e/2e\x07"), Some(false));
+    assert_eq!(crate::ui::theme::parse_osc11_light("not-an-osc"), None);
+
+    let mut r = Rig::new(136, 36).in_colour();
+    let dump_dir = std::env::var("BQX_DUMP_POLISH_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = u8::from(c.modifier.contains(ratatui::style::Modifier::BOLD));
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", c.symbol().replace('\t', " "), rgb(c.fg), rgb(c.bg), bold));
+            }
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    // 2. AI Markdown rendering (`code`, **bold**, bullets) + mouse drag selection in AI transcript.
+    r.app.ai.ready = true;
+    r.app.ai.ask_ready = true;
+    r.app.cfg.ai.enabled = true;
+    r.app.open_ai_pane();
+    {
+        let q = r.app.q().unwrap();
+        q.ai_thread.turns.push(super::ai_chat::AiTurn {
+            user: "How do I cut the scan cost on clickouts?".into(),
+            reply: "Filter on `event_date` to cut scan bytes by **94%**:\n- Replace `DATE(event_ts)` with `event_date`\n- Use `SAFE_DIVIDE` for CTR".into(),
+            sql: Some("SELECT event_date, COUNT(*) AS clicks\nFROM acme.events.clickouts\nWHERE event_date >= CURRENT_DATE() - 7\nGROUP BY 1".into()),
+            prev_sql: None,
+            prev_bytes: Some(420 << 30),
+            new_bytes: Some(18 << 20),
+            bad: false,
+            applied: true,
+            thought: Some((1400, "Claude".into(), "Checked partition column event_date.".into())),
+            provider: "Claude".into(),
+            grounded: vec!["clickouts".into()],
+            note: None,
+            show_thought: false,
+            show_sql: false,
+        });
+    }
+    let s1 = r.screen();
+    // Raw markdown delimiters stripped; clean bullet & inline code shown; zero tofu icons.
+    assert!(s1.contains("Filter on event_date to cut scan bytes by 94%:"), "{s1}");
+    assert!(s1.contains("• Replace DATE(event_ts) with event_date"), "{s1}");
+    assert!(!s1.contains("`event_date`") && !s1.contains("**94%**"), "{s1}");
+    assert!(!s1.contains('☰') && !s1.contains('⤢') && !s1.contains('⤡'), "{s1}");
+
+    // Drag-select "event_date" directly on the rendered AI transcript!
+    let (tr_rect, tr_top) = r
+        .app
+        .pointer
+        .hits
+        .iter()
+        .find_map(|(rect, h)| match h {
+            Hit::AiTranscript { top } => Some((*rect, *top)),
+            _ => None,
+        })
+        .expect("expected Hit::AiTranscript");
+    let target_row_idx = r
+        .app
+        .q()
+        .unwrap()
+        .ai_thread
+        .transcript_lines
+        .iter()
+        .position(|l| l.contains("Filter on event_date"))
+        .expect("expected rendered Filter on event_date row");
+    let line_str = r.app.q().unwrap().ai_thread.transcript_lines[target_row_idx].clone();
+    let col_start = line_str[..line_str.find("event_date").unwrap()].chars().count();
+    let col_end = col_start + "event_date".len();
+    let screen_y = tr_rect.y + (target_row_idx - tr_top) as u16;
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tr_rect.x + col_start as u16,
+        row: screen_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: tr_rect.x + col_end as u16,
+        row: screen_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    r.app.input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: tr_rect.x + col_end as u16,
+        row: screen_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(r.app.q().unwrap().ai_thread.selected_transcript_text().as_deref(), Some("event_date"));
+    let _ = r.screen();
+    let sel_bg = r.app.theme.sel;
+    assert_eq!(r.term.backend().buffer()[(tr_rect.x + col_start as u16 + 1, screen_y)].bg, sel_bg);
+    dump_buf(&mut r, "01_ai_markdown_and_transcript_selection");
+
+    // 3. Binned numeric histogram in Results Profile + grouped Results toolbar with header Full z!
+    r.app.set_bottom_view(BottomView::Results);
+    let mut f = Frame::new(vec![
+        Field::new("country", Ty::String),
+        Field::new("revenue", Ty::Float),
+    ]);
+    for (ctry, rev) in [
+        ("US", 128450.5),
+        ("JP", 96400.3),
+        ("UK", 84210.0),
+        ("DE", 61900.2),
+        ("CA", 52100.8),
+        ("FR", 39200.0),
+        ("AU", 24100.1),
+    ] {
+        f.cols[0].push_str(ctry);
+        f.cols[1].push_float(rev);
+        f.len += 1;
+    }
+    let mut sh = Sheet::new("results", Kind::Data, Arc::new(f));
+    sh.col = 1; // focus `revenue`
+    sh.heatmap = true;
+    let tid = r.app.tab().id;
+    if let Some(q) = r.app.q() {
+        q.grid = Some(Grid::new(sh, None, 7, tid));
+        q.state = RunState::Done;
+        q.took = 310;
+    }
+    r.app.layout.show_profile = Some(true);
+    let s2 = r.screen();
+    let prof = &r.app.q().unwrap().grid.as_ref().unwrap().profile.as_ref().unwrap().1;
+    assert!(prof.histogram, "continuous unique floats must bin into a histogram");
+    assert_eq!(prof.bins.len(), 6);
+    assert!(s2.contains("↗ Full z") && s2.contains("│") && s2.contains("⋯ More m"), "{s2}");
+    dump_buf(&mut r, "02_results_histogram_and_grouped_toolbar");
+
+    // Narrow width (`64 cols`) surfaces `⋯ +N` overflow indicator cleanly.
+    let mut r_narrow = Rig::new(64, 30).in_colour();
+    let mut fnarrow = Frame::new(vec![Field::new("x", Ty::Int)]);
+    fnarrow.cols[0].push_int(1);
+    fnarrow.cols[0].push_int(2);
+    fnarrow.len = 2;
+    let sh_n = Sheet::new("results", Kind::Data, Arc::new(fnarrow));
+    let tid_n = r_narrow.app.tab().id;
+    if let Some(q) = r_narrow.app.q() {
+        q.grid = Some(Grid::new(sh_n, None, 2, tid_n));
+        q.state = RunState::Done;
+        q.took = 40;
+    }
+    let s_narrow = r_narrow.screen();
+    assert!(s_narrow.contains("⋯ +"), "expected narrow toolbar overflow count:\n{s_narrow}");
+
+    // 4. Snap-green cost drops + clickable Sticky CTE header when scrolled deep in a long query!
+    let mut long_sql = String::from("WITH daily_clicks AS (\n  SELECT\n    event_date,\n    country,\n");
+    for i in 1..=22 {
+        long_sql.push_str(&format!("    COUNTIF(step = {i}) AS step_{i},\n"));
+    }
+    long_sql.push_str("    COUNT(*) AS total_clicks\n  FROM `acme-prod.events.clickouts`\n  WHERE event_date >= CURRENT_DATE() - 7\n  GROUP BY 1, 2\n)\nSELECT * FROM daily_clicks ORDER BY total_clicks DESC");
+    r.app.focus = Focus::Editor;
+    r.app.q().unwrap().ed.set(&long_sql);
+    // Prime expensive dry-run ($2.56), then drop to cheap (<$0.001) — must snap straight to green (never flash red!).
+    r.dry(420 << 30, vec![]);
+    let _ = r.screen();
+    r.dry(18 << 20, vec![]);
+    let _ = r.screen();
+    let cheap_bg = r.colour(" <$0.001 ", true);
+    assert_ne!(cheap_bg, r.app.theme.bad, "cost drop into green must never flash red");
+
+    // Scroll deep into `daily_clicks` CTE: sticky header `↳ WITH daily_clicks AS (` appears and clicking jumps to line 1!
+    {
+        let q = r.app.q().unwrap();
+        let line20_off = q.ed.line(20).start;
+        q.ed.go(line20_off, false);
+        q.ed.top = 12;
+    }
+    let s3 = r.screen();
+    assert!(s3.contains("↳ WITH daily_clicks AS (") && s3.contains("line 1 · click to jump"), "{s3}");
+    dump_buf(&mut r, "03_sticky_cte_and_snap_green_cost");
+
+    // Clicking the sticky CTE bar jumps straight back to `daily_clicks` definition on line 0!
+    let sticky_hit = r
+        .app
+        .pointer
+        .hits
+        .iter()
+        .find_map(|(_, h)| matches!(h, Hit::JumpToOffset(_)).then(|| h.clone()))
+        .expect("expected clickable Hit::JumpToOffset on sticky CTE header");
+    r.click(MouseButton::Left, &sticky_hit);
+    let cur = r.app.q().unwrap().ed.cur;
+    assert_eq!(r.app.q().unwrap().ed.line_of(cur), 0);
 }

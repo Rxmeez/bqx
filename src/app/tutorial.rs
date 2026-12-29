@@ -25,12 +25,12 @@ pub const STEP_INFO: [StepInfo; STEPS] = [
     },
     StepInfo {
         title: "Write SQL, Fullscreen & Live Cost Guard",
-        body: "bqx dry-runs as you type (see the cost chip below the editor) and asks before expensive runs. Click ⤢ Full or press Alt+Z to write fullscreen — Esc or running returns to split screen.",
-        try_hint: "Try it: press Alt+Z or click ⤢ Full (Esc returns to split)",
+        body: "bqx dry-runs as you type (see the cost chip below the editor) and asks before expensive runs. Click ↗ Full or press Alt+Z to write fullscreen — Esc or running returns to split screen.",
+        try_hint: "Try it: press Alt+Z or click ↗ Full (Esc returns to split)",
     },
     StepInfo {
         title: "Slice, Filter & Chart Results ($0 Local)",
-        body: "Use the Results bar above the table: click Filter (f), Chart (t), Group (A), Export (e), or ⤢ Full (z). Click any column header to sort, or right-click for column actions.",
+        body: "Use the Results bar above the table: click Filter (f), Chart (t), Group (A), Export (e), or ↗ Full (z). Click any column header to sort, or right-click for column actions.",
         try_hint: "Try it: click Chart t (or press t) to plot the sample rows",
     },
     StepInfo {
@@ -40,7 +40,7 @@ pub const STEP_INFO: [StepInfo; STEPS] = [
     },
     StepInfo {
         title: "Mini-Dashboards & You're Ready!",
-        body: "Click ◫ Pin from any query or chart to build a disposable Mini-Dashboard in Widget Studio (KPI tiles, multi-series charts, shared filters, manual refresh). Click ◫ Boards anytime.",
+        body: "Click ⊞ Pin from any query or chart to build a disposable Mini-Dashboard in Widget Studio (KPI tiles, multi-series charts, shared filters, manual refresh). Click ⊞ Boards anytime.",
         try_hint: "Click Finish — this walkthrough turns itself off in config.toml",
     },
 ];
