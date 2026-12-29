@@ -11,34 +11,56 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Declared in workflow env so Swatinem/rust-cache@v2 hashes RUSTFLAGS into the
+  # cache key before restoring (avoiding false cache invalidation on mold).
+  RUSTFLAGS: -C link-arg=-fuse-ld=mold
 
 jobs:
-  check:
-    name: Test & Clippy (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # Release.yml builds and publishes both macOS targets. Keep routine
-        # lint and tests on Ubuntu to avoid paying the macOS runner multiplier
-        # on every push and pull request.
-        os: [ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  dev:
+    name: Clippy & Tests (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install fast linker (mold)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Enable fast linker (mold)
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold
-          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-          mold --version
+        with:
+          key: dev-mold
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+
+  release:
+    name: Release & Perf Guard (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install fast linker (mold)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-mold
       - name: Performance regression guard (release)
         run: cargo test --locked --release perf_regression -- --nocapture --test-threads=1
       - name: Release build
         run: cargo build --locked --release
+
+  # 1-second aggregator job keeping the exact required status check name
+  # configured on `main` branch protection.
+  check:
+    name: Test & Clippy (ubuntu-latest)
+    needs: [dev, release]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify dev and release jobs succeeded
+        run: |
+          if [ "${{ needs.dev.result }}" != "success" ] || [ "${{ needs.release.result }}" != "success" ]; then
+            echo "dev=${{ needs.dev.result }} release=${{ needs.release.result }}"
+            exit 1
+          fi

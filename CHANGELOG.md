@@ -2,6 +2,10 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.25.0 — 2-Job Parallel CI (`Clippy & Tests` ∥ `Release & Perf Guard`) & Fixed `mold` Cache Key
+- **2-Job Parallel CI**: Split `.github/workflows/ci.yml` into concurrent `Clippy & Tests (ubuntu-latest)` (`target/debug`) and `Release & Perf Guard (ubuntu-latest)` (`target/release`) jobs with independent `Swatinem/rust-cache@v2` keys (`dev-mold` / `release-mold`), plus a 1-second `Test & Clippy (ubuntu-latest)` gate job preserving `main` branch protection.
+- **Fixed `mold` Cache Key Ordering**: Moved `RUSTFLAGS=-C link-arg=-fuse-ld=mold` into workflow `env:` before `Swatinem/rust-cache@v2` so `rust-cache` hashes `RUSTFLAGS` properly and avoids false cache misses on `dev` and `release` dependencies.
+
 ## v0.24.0 — Consistent Text Selection, Hover Polish & Reliable `[[ query1 ]]` SQL Paste Chips
 - **No Full-Box Hover Highlight**: Excluded `Hit::AiChatInput` and `Hit::TextInput` from the generic hover background paint so hovering over the AI composer or any input box never lights up the entire box as selected.
 - **Consistent Partial Text Selection Everywhere**: Unified all single-line and multi-line `Input` boxes across the entire app (AI multi-turn chat, AI Dashboard prompt/revise, Ask overlay, Command Palette, History, Find/Filter, Export, Save Table, Params, Settings, Widget Studio, Dashboard Filters, AI Connection Studio) on two shared renderers (`single_field` / `multiline_field_on`) with click-to-place caret, mouse drag & double-click word/pill selection, `Shift+Arrows/Home/End`, `Ctrl/Cmd+A`, `Ctrl/Cmd+C` (copies selection without dismissing overlays), `Ctrl/Cmd+X`, `Ctrl/Cmd+V`, and selection-aware typing/Backspace/Delete.
