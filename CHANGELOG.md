@@ -2,6 +2,10 @@
 
 All notable changes to `bqx` are documented here. Every push to `main` bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.23.0 — Faster CI & Local Release Builds (`lto = "thin"` + `[profile.dist]` + `mold`)
+- **Split `[profile.release]` vs `[profile.dist]`**: Switched `[profile.release]` to parallel `lto = "thin"` (default `codegen-units` & shared `panic = "unwind"` so `cargo test --release` and `cargo build --release` reuse 100% of compiled dependencies), cutting local release rebuilds **3.8×** (`1m 43s` → `27s`) while keeping `[profile.dist]` (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) exclusively for GitHub Releases & Homebrew tarballs in `.github/workflows/release.yml`.
+- **Faster GitHub Actions CI**: Added PR-only `concurrency` (`cancel-in-progress` on pull requests, never on `main`), enabled `mold` fast linker on `ubuntu-latest`, and kept 100% release binary build + `perf_regression` coverage on every PR.
+
 ## v0.22.0 — `bqx only` Filter in Jobs Explorer (`F3`) & Query History (`Ctrl+R`)
 - **Job Origin Detection (`Job.from_bqx`)**: Reads the BigQuery `client=bqx` / `app=bqx` job labels attached by `bqx` so queries run from `bqx` are cleanly distinguished from Google Sheets, Looker Studio, scheduled queries, and BigQuery Web Console jobs.
 - **Jobs Explorer `bqx only` Toggle (`F3` → `o` / clickable `✦ bqx only`)**: Adds a persistent `bqx only` toggle chip right beside `mine | everyone | all ▾` and tags `bqx`-originated jobs with a subtle `bqx` badge in the Jobs list.
