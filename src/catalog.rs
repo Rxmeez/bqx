@@ -28,10 +28,6 @@ impl Catalog {
         self.projects.iter().chain(&self.extra).any(|p| p == project)
     }
 
-    pub fn each_table(&self) -> impl Iterator<Item = (TableRef, &TableItem)> {
-        self.tables.iter().flat_map(|((p, d), ts)| ts.iter().map(move |t| (TableRef::new(p, d, &t.id), t)))
-    }
-
     /// Every table, with date-sharded ones folded into `name_*`.
     pub fn each_listed(&self) -> impl Iterator<Item = (TableRef, Cow<'_, TableItem>)> {
         self.tables.iter().flat_map(|((p, d), ts)| fold_shards(ts).into_iter().map(move |t| (TableRef::new(p, d, &t.id), t)))

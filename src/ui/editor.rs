@@ -247,14 +247,15 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let ask_model = app.cfg.ai.ask_model.clone();
     let work = app.ai.work.as_ref().filter(|w| w.tab == tab && w.sql).map(|w| {
         let thinking_now = !w.thinking.is_empty() && w.thought_ms.is_none() && w.chars == 0;
-        (w.step.clone(), w.since.elapsed().as_secs_f64(), w.chars, thinking_now)
+        let has_thought = !w.thinking.trim().is_empty() || w.thought_ms.is_some();
+        (w.step.clone(), w.since.elapsed().as_secs_f64(), w.chars, thinking_now, has_thought, w.show_thinking)
     });
     let ai_busy = work.is_some();
     let mut right = r.right() - 1;
     let mut lint = lint;
     let last_thought_ms = (!ai_busy).then(|| app.q().and_then(|q| q.last_thought.as_ref().map(|t| t.0))).flatten();
     if let Some(ms) = last_thought_ms {
-        let lbl = format!(" ◈ Thought {:.1}s ", ms as f64 / 1000.0);
+        let lbl = format!(" ▸ ◈ Thought {:.1}s ", ms as f64 / 1000.0);
         let lw = width(&lbl) as u16;
         if right > r.x + lw + 36 {
             let tx = right - lw;
@@ -291,14 +292,24 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let chip = scanned.map(|n| app.fx.chip(tab, t.cost(util::cost(n, usd)), on));
     let Some(q) = app.q() else { return };
     let x = r.x + 2;
-    if let Some((step, secs, chars, thinking_now)) = work {
+    if let Some((step, secs, chars, thinking_now, has_thought, show_thinking)) = work {
         let cancel_lbl = " Esc Cancel ";
         let cw = width(cancel_lbl) as u16;
         let cancel_x = right.saturating_sub(cw);
         if cancel_x > x + 16 {
             put(b, cancel_x, r.y, cw, cancel_lbl, t.s(t.text).bg(t.raised));
             app.pointer.hits.push((Rect { x: cancel_x, y: r.y, width: cw, height: 1 }, Hit::Do(Action::Cancel)));
-            right = cancel_x.saturating_sub(2);
+            right = cancel_x.saturating_sub(1);
+        }
+        if has_thought {
+            let th_lbl = if show_thinking { " ▾ Thinking " } else { " ▸ Thinking " };
+            let tw = width(th_lbl) as u16;
+            if right > x + tw + 24 {
+                let tx = right - tw;
+                put(b, tx, r.y, tw, th_lbl, t.s(t.accent2).bg(t.raised));
+                app.pointer.hits.push((Rect { x: tx, y: r.y, width: tw, height: 1 }, Hit::ToggleThinking));
+                right = tx.saturating_sub(1);
+            }
         }
         let brand = super::logos::brand_color(Some(prov), t);
         let model_tag = if ask_model.is_empty() || ask_model == "default" {

@@ -1925,33 +1925,54 @@ fn ai_thinking_viewport_folds_on_sql_and_dash_shows_live_progress() {
     let stop = r._rt.spawn(async {}).abort_handle();
     r.app.ai.work = Some(AiWork::new(id, tab, true, "reading tables", r.app.q().unwrap().ed.version, stop));
 
-    // Grounded tables + thinking stream + branded footer (no "local model").
+    // Grounded tables + collapsible thinking stream + branded footer (no "local model").
     r.app.update(Msg::AiGrounded { id, tables: vec!["orders".into(), "users".into()], has_context: true });
     r.app.update(Msg::AiStep { id, step: "writing".into(), why: None });
     r.app.update(Msg::AiThink {
         id,
         text: "Checking partition filter on created_at and joining users on user_id.\nComputing daily revenue and cancellation rate with safe_divide(cancelled, total).\nGrouping by day and country with a clean CTE structure.".into(),
     });
+    // Starts collapsed by default: compact disclosure row (`▸`) with live 1-line tail snippet.
     let s = r.screen();
-    dump_buf(&mut r, "01_sql_thinking");
+    dump_buf(&mut r, "01_sql_thinking_collapsed");
     assert!(s.contains("Claude"), "expected branded provider in footer/header:\n{s}");
     assert!(!s.contains("local model"), "should not hardcode 'local model':\n{s}");
     assert!(s.contains("2 tables + context.md"), "expected grounded indicator:\n{s}");
-    assert!(s.contains("Thinking") && s.contains("Computing daily revenue"), "expected live thinking viewport:\n{s}");
+    assert!(s.contains("▸") && s.contains("Thinking") && s.contains("Grouping by day"), "expected collapsed collapsible thinking header with tail snippet:\n{s}");
+    assert!(!s.contains("Computing daily revenue"), "body lines should stay hidden while collapsed:\n{s}");
     assert!(s.contains("Esc Cancel"), "expected clickable Cancel pill:\n{s}");
 
-    // Once SQL tokens start arriving, thinking collapses cleanly to `Thought for ...` and caret appears.
+    // Clicking the collapsible header (or pressing `Space a t`) expands full multi-line reasoning inline.
+    r.click(MouseButton::Left, &Hit::ToggleThinking);
+    let s_exp = r.screen();
+    dump_buf(&mut r, "02_sql_thinking_expanded");
+    assert!(s_exp.contains("▾") && s_exp.contains("Computing daily revenue") && s_exp.contains("click / Space a t to collapse"), "expected expanded thinking viewport:\n{s_exp}");
+
+    // Collapse back via Action::ShowThought (`Space a t`) before SQL tokens stream in.
+    r.app.act(Action::ShowThought);
+    assert!(r.screen().contains("▸") && !r.screen().contains("Computing daily revenue"));
+
+    // Once SQL tokens start arriving, thinking stays neatly folded as `▸ ✓ Thought for ...` and caret appears.
     r.app.update(Msg::AiText {
         id,
         text: "```sql\nWITH daily AS (\n  SELECT\n    DATE(o.created_at) AS day,\n    u.country,\n    COUNT(*) AS orders,\n    SUM(o.revenue_usd) AS revenue\n  FROM `acme-prod.analytics.orders` o\n  JOIN `acme-prod.analytics.users` u USING (user_id)\n  WHERE o.created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 14 DAY)\n  GROUP BY 1, 2\n)\nSELECT * FROM daily ORDER BY day DESC".into(),
     });
     let s = r.screen();
-    dump_buf(&mut r, "02_sql_streaming_folded");
-    assert!(s.contains("Thought for "), "thinking should fold into summary once SQL streams:\n{s}");
+    dump_buf(&mut r, "03_sql_streaming_folded");
+    assert!(s.contains("▸") && s.contains("Thought for "), "thinking should stay folded as collapsible summary once SQL streams:\n{s}");
     assert!(s.contains("SELECT * FROM daily ORDER BY day DESC") && s.contains("▍"), "expected streaming SQL + caret:\n{s}");
 
     // AI Dashboard Planning + Generating redesigned progress UI.
     r.key(KeyCode::Esc, KeyModifiers::NONE);
+    // Also verify Command Palette no longer says "local AI".
+    r.app.act(Action::Palette);
+    for ch in "Ask AI".chars() {
+        r.key(KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    let pal = r.screen();
+    assert!(pal.contains("Ask AI to write a query") && !pal.contains("local AI"), "palette should not say 'local AI':\n{pal}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
     let mut st = crate::app::ai_dash::AiDashState::new(false);
     st.gen_id = 55;
     st.prompt = crate::app::overlay::Input::new("Track daily revenue, cancellation rate, and top countries over the last 14 days");
@@ -1967,8 +1988,12 @@ fn ai_thinking_viewport_folds_on_sql_and_dash_shows_live_progress() {
         text: "Selecting 2 top KPI tiles (Total Revenue, Cancellation Rate) and 2 charts (Daily Revenue by Status, Top Countries) sharing @date_range and @country filters.".into(),
     });
     let s = r.screen();
-    dump_buf(&mut r, "03_dash_planning_thinking");
-    assert!(s.contains("Grounded 3 tables") && s.contains("Thinking") && s.contains("Selecting 2 top KPI tiles"), "{s}");
+    assert!(s.contains("Grounded 3 tables") && s.contains("▸") && s.contains("Thinking"), "{s}");
+    // Pressing `t` expands AI Dashboard thinking inline too!
+    r.key(KeyCode::Char('t'), KeyModifiers::NONE);
+    let s = r.screen();
+    dump_buf(&mut r, "04_dash_planning_thinking_expanded");
+    assert!(s.contains("Grounded 3 tables") && s.contains("▾") && s.contains("Selecting 2 top KPI tiles"), "{s}");
 
     // Transition to Generating with progress bar & live widget SQL preview.
     if let Some(Overlay::AiDash(st)) = &mut r.app.overlay {

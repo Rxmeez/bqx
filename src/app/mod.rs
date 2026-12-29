@@ -1218,7 +1218,14 @@ impl App {
                     let m = &self.cfg.ai.ask_model;
                     match (self.ai.ask_ready, found) {
                         (true, _) => self.act(a),
-                        (_, true) => self.toast(Tone::Bad, format!("The AI server does not list {m} yet. For Ollama: ollama pull {m}")),
+                        (_, true) => self.toast(
+                            Tone::Bad,
+                            if prov == crate::ai::Provider::Ollama {
+                                format!("Ollama does not have {m} yet. Run: ollama pull {m}")
+                            } else {
+                                format!("{} does not list {m} yet. Switch model in Space a p", prov.badge())
+                            },
+                        ),
                         _ if prov.cli_bin().is_some() => {
                             let bin = prov.cli_bin().unwrap();
                             if crate::ai::which_bin(bin).is_some() {
@@ -1281,7 +1288,7 @@ impl App {
                         }
                         self.after_input();
                         if bad {
-                            self.toast(Tone::Bad, "The model's draft still has an error, shown below it. Ctrl+Z restores yours");
+                            self.toast(Tone::Bad, format!("{}'s draft still has an error, shown below it. Ctrl+Z restores yours", self.ai.client.provider().badge()));
                         } else {
                             self.toast(if note.1 { Tone::Warn } else { Tone::Good }, format!("BigQuery accepts this draft. {}Check that it answers your question", note.0));
                         }

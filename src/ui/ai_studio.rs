@@ -105,11 +105,16 @@ pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &m
                 y += 1;
             }
 
-            // Rolling thinking viewport (folds to `✓ Thought for X.Xs` once JSON begins streaming).
+            // Collapsible AI thinking disclosure (click or press `t` to expand/collapse).
             if y < r.bottom().saturating_sub(3) {
                 y += 1;
-                let max_th = r.bottom().saturating_sub(y + 3).min(3);
-                y = draw_thinking_box(b, x, y, inner_w, max_th, t, &st.thinking, st.thought_ms, st.think_since, st.plan_chars > 0);
+                let th_y = y;
+                let max_th = r.bottom().saturating_sub(y + 3).min(6);
+                let next_y = draw_thinking_box(b, x, y, inner_w, max_th, t, &st.thinking, st.thought_ms, st.think_since, st.plan_chars > 0, st.show_thinking, "t");
+                if next_y > th_y {
+                    app.pointer.hits.push((Rect { x, y: th_y, width: inner_w, height: 1 }, Hit::ToggleThinking));
+                    y = next_y;
+                }
             }
             if y + 1 < r.bottom().saturating_sub(2) {
                 pulse_bar(b, x, y + 1, inner_w.min(48), t, brand, app.cfg.animations);

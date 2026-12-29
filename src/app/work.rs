@@ -11,7 +11,7 @@ use crate::export::{Format, Writer};
 use crate::util;
 use crate::values::Column;
 use futures::{FutureExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -711,13 +711,15 @@ impl App {
         });
     }
 
-    /// Writes (or repairs) a query with the local model. The draft is dry-run
-    /// and any error is fed back, twice at most; `bad` says it is still wrong.
+    /// Writes (or repairs) a query with the active AI provider. Explicitly
+    /// named tables, bare table names across all cached projects/history, and
+    /// unloaded datasets are grounded at `$0` cost before drafting, and any
+    /// `INFORMATION_SCHEMA` probe or ungrounded table in a repair is resolved
+    /// via `$0` BigQuery metadata APIs.
     pub fn ask(&mut self, request: &str) {
         if !self.need_ai(Action::Ask) {
             return;
         }
-        let words: Vec<String> = request.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2 && !["the", "and", "for", "per", "has", "have", "with", "each", "most", "from", "which", "who", "all"].contains(w)).map(|w| w.trim_end_matches('s').to_string()).collect();
         let project = self.project.clone();
         let tab = self.tab().id;
         let mut tables = vec![];
@@ -726,21 +728,22 @@ impl App {
             current = q.statement_text().trim().to_string();
             tables = crate::sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &project).tables();
         }
-        // Rank the project's tables by name overlap with the request, then use.
-        let mut ranked: Vec<(u32, TableRef)> = self
-            .cat
-            .each_table()
-            .filter(|(r, _)| r.project == project && !tables.contains(r))
-            .map(|(r, _)| {
-                let n = format!("{} {}", r.dataset, r.table).to_lowercase();
-                let hits = words.iter().filter(|w| n.contains(w.as_str())).count() as u32;
-                (hits * 100 + self.cat.usage.get(&r).copied().unwrap_or(0).min(50), r)
-            })
+        // Pin any tables explicitly named in the user's request (`p.d.t`, `p:d.t`, `d.t`).
+        for r in extract_prompt_table_refs(request, &project) {
+            let r = self.cat.concrete(&r);
+            if !tables.contains(&r) {
+                tables.push(r);
+            }
+        }
+        // Rank tables across ALL cached projects, folded date shards, query usage, and SQLite schema cache.
+        let (mut ranked, intact_tokens, words) = rank_catalog_tables(&self.cat, request, &project, &tables);
+        let unloaded_datasets = unloaded_datasets_for(&self.cat, &project, &intact_tokens, &words);
+
+        let mut infos: HashMap<TableRef, Arc<TableInfo>> = tables
+            .iter()
+            .chain(ranked.iter().map(|x| &x.1))
+            .filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone())))
             .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
-        // Names alone miss much: the columns of the best ones decide.
-        ranked.truncate(24);
-        let mut infos: HashMap<TableRef, Arc<TableInfo>> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter_map(|t| Some((t.clone(), self.cat.infos.get(t)?.clone()))).collect();
         let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         let id = self.id();
         let (ai, bq, m, o) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
@@ -753,12 +756,37 @@ impl App {
             let step = |s: &str, why: Option<String>| _ = tx.send(Msg::AiStep { id, step: s.into(), why });
             let write = |s: &str| _ = tx.send(Msg::AiText { id, text: s.into() });
             let think = |s: &str| _ = tx.send(Msg::AiThink { id, text: s.into() });
+
+            // If we didn't find an exact bare-table match in the loaded catalog yet
+            // and the active project has unloaded datasets, list them at $0 cost.
+            if ranked.first().map_or(0, |x| x.0) < 1000 && !unloaded_datasets.is_empty() && !intact_tokens.is_empty() {
+                let extra = discover_in_unloaded_datasets(&bq, &tx, &project, &unloaded_datasets, &intact_tokens, &words, &tables).await;
+                if !extra.is_empty() {
+                    let mut seen: HashSet<TableRef> = ranked.iter().map(|x| x.1.clone()).collect();
+                    for (sc, tr) in extra {
+                        if seen.insert(tr.clone()) {
+                            ranked.push((sc, tr));
+                        }
+                    }
+                    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+                    ranked.truncate(24);
+                }
+            }
+
             let missing: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| !infos.contains_key(t)).cloned().collect();
-            let mut found = futures::stream::iter(missing.into_iter().map(|t| { let bq = bq.clone(); async move { (bq.table(&t).await, t) } })).buffer_unordered(8);
-            while let Some((i, t)) = found.next().await {
+            let mut found = futures::stream::iter(missing.into_iter().map(|t| {
+                let bq = bq.clone();
+                async move { fetch_table_or_shard(&bq, t).await }
+            }))
+            .buffer_unordered(8);
+            while let Some((i, orig, resolved)) = found.next().await {
                 if let Ok(i) = i {
-                    infos.insert(t.clone(), Arc::new(i.clone()));
-                    _ = tx.send(Msg::Table(t, Ok(i)));
+                    let arc = Arc::new(i.clone());
+                    infos.insert(orig.clone(), arc.clone());
+                    if resolved != orig {
+                        infos.insert(resolved.clone(), arc);
+                    }
+                    _ = tx.send(Msg::Table(resolved, Ok(i)));
                 }
             }
             // Rows are free to read and show how values are spelled.
@@ -814,12 +842,14 @@ impl App {
             }
             let mut note = Default::default();
             let mut bad = false;
+            let known: Arc<tokio::sync::Mutex<HashSet<TableRef>>> = Arc::new(tokio::sync::Mutex::new(tables.iter().cloned().collect()));
             let res = async {
                 let check = |s: String| {
                     let (bq, project, o) = (bq.clone(), project.clone(), o.clone());
                     async move { bq.dry_run(&project, &s, &o).await.map(|_| ()) }.boxed()
                 };
-                let (sql, wrong) = ai::draft(&ai, &m, &user, &asked, &values, check, step, write, think).await?;
+                let lookup = make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone());
+                let (sql, wrong) = ai::draft(&ai, &m, &user, &asked, &values, check, lookup, step, write, think).await?;
                 bad = wrong.is_some();
                 if !bad {
                     note = crate::values::assumes(&asked, &sql, &values);
@@ -839,7 +869,7 @@ impl App {
     /// Non-local URLs require an explicit privacy confirmation once per session.
     pub(super) fn need_ai(&mut self, then: Action) -> bool {
         if self.ai.work.is_some() {
-            self.toast(Tone::Info, "The AI model is still working");
+            self.toast(Tone::Info, "AI is still working");
             return false;
         }
         if !self.cfg.ai.enabled {
@@ -938,7 +968,17 @@ impl App {
         let (ai, m) = (self.ai.client.clone(), self.cfg.ai.ask_model.clone());
         let stop = self.spawn(|tx| async move {
             let t = tx.clone();
-            let res = ai.chat(&m, "You are a concise senior data engineer. Plain text, no markdown.", &user, 0.1, |s| _ = t.send(Msg::AiText { id, text: s.into() })).await;
+            let th = tx.clone();
+            let res = ai
+                .chat_stream(
+                    &m,
+                    "You are a concise senior data engineer inside bqx (a BigQuery TUI). Plain text, no markdown.",
+                    &user,
+                    0.1,
+                    |s| _ = t.send(Msg::AiText { id, text: s.into() }),
+                    |s| _ = th.send(Msg::AiThink { id, text: s.into() }),
+                )
+                .await;
             _ = tx.send(Msg::AiDone { id, res, sql: false, bad: false, note: Default::default() });
         });
         self.ai.work = Some(AiWork::new(id, tab, false, "reading the query", 0, stop));
@@ -959,13 +999,499 @@ pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>,
         .boxed()
 }
 
-/// One line for a model: the table, its columns and its partition.
+/// One line for a model: the table, its columns (including nested STRUCTs) and its partition.
 pub(super) fn schema_note_pub(t: &TableRef, i: &TableInfo, project: &str) -> String {
     schema_note(t, i, project)
 }
 
+fn format_field_schema(f: &Field, depth: usize) -> String {
+    if f.fields.is_empty() || depth >= 3 {
+        return format!("{} {}", f.name, f.type_label());
+    }
+    let mut sub: Vec<String> = f.fields.iter().take(16).map(|c| format_field_schema(c, depth + 1)).collect();
+    if f.fields.len() > 16 {
+        sub.push(format!("+{} more", f.fields.len() - 16));
+    }
+    let ty = if f.repeated { format!("ARRAY<STRUCT<{}>>", sub.join(", ")) } else { format!("STRUCT<{}>", sub.join(", ")) };
+    format!("{} {ty}", f.name)
+}
+
 fn schema_note(t: &TableRef, i: &TableInfo, project: &str) -> String {
-    let cols: Vec<_> = i.fields.iter().take(60).map(|f| format!("{} {}", f.name, f.type_label())).collect();
+    let mut cols: Vec<String> = Vec::new();
+    let mut total_len = 0usize;
+    for f in i.fields.iter().take(60) {
+        let s = format_field_schema(f, 0);
+        if total_len + s.len() > 4500 && !cols.is_empty() {
+            cols.push(format!("+{} more", i.fields.len().saturating_sub(cols.len())));
+            break;
+        }
+        total_len += s.len() + 2;
+        cols.push(s);
+    }
     let by = i.partition.as_ref().map_or(String::new(), |(c, _)| format!(" partitioned by {c}"));
     format!("-- {} ({}){by}\n", t.sql(project), cols.join(", "))
+}
+
+const STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "per", "has", "have", "with", "each", "most", "from", "which", "who", "all",
+    "last", "days", "day", "week", "weeks", "month", "months", "year", "years", "give", "show", "get",
+    "find", "count", "total", "sum", "avg", "table", "tables", "view", "query", "select", "where",
+    "group", "order", "dashboard", "monitor", "create", "build", "make", "write", "using", "into",
+];
+
+const NON_TABLE_EXTS: &[&str] = &[
+    "com", "io", "org", "net", "ai", "dev", "gov", "edu", "co", "uk",
+    "sql", "csv", "json", "toml", "md", "txt", "yml", "yaml", "parquet", "rs", "py", "js", "ts", "html", "css",
+];
+
+fn valid_project_id(s: &str) -> bool {
+    let mut b = s.bytes();
+    let Some(first) = b.next() else { return false };
+    first.is_ascii_alphabetic()
+        && s.len() >= 2
+        && s.len() <= 63
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+fn valid_dataset_id(s: &str) -> bool {
+    let mut b = s.bytes();
+    let Some(first) = b.next() else { return false };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && s.len() <= 1024
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn valid_table_id(s: &str) -> bool {
+    let mut b = s.bytes();
+    let Some(first) = b.next() else { return false };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && s.len() <= 1024
+        && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'$' | b'*'))
+}
+
+fn parse_qualified_ref(raw: &str, default_project: &str, quoted: bool) -> Option<TableRef> {
+    let s = raw.trim().trim_matches('`');
+    if s.is_empty() || s.contains("://") || s.to_ascii_uppercase().contains("INFORMATION_SCHEMA") {
+        return None;
+    }
+    // `project:dataset.table`
+    if let Some((p, rest)) = s.split_once(':') {
+        let (d, t) = rest.split_once('.')?;
+        if !t.contains('.') && valid_project_id(p) && valid_dataset_id(d) && valid_table_id(t) {
+            return Some(TableRef::new(p, d, t));
+        }
+        return None;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    match parts.as_slice() {
+        [p, d, t] => {
+            if !quoted && NON_TABLE_EXTS.iter().any(|ext| t.eq_ignore_ascii_case(ext)) {
+                return None;
+            }
+            if valid_project_id(p) && valid_dataset_id(d) && valid_table_id(t) {
+                return Some(TableRef::new(p, d, t));
+            }
+            None
+        }
+        [d, t] if !default_project.is_empty() => {
+            if !quoted {
+                if d.len() <= 1 || t.len() <= 1 {
+                    return None;
+                }
+                if NON_TABLE_EXTS.iter().any(|ext| t.eq_ignore_ascii_case(ext)) {
+                    return None;
+                }
+            }
+            if valid_dataset_id(d) && valid_table_id(t) {
+                return Some(TableRef::new(default_project, d, t));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extracts explicit BigQuery table references (`project.dataset.table`,
+/// `project:dataset.table`, or `dataset.table`, backticked or unquoted) from a
+/// natural-language prompt or SQL text.
+pub(crate) fn extract_prompt_table_refs(text: &str, default_project: &str) -> Vec<TableRef> {
+    let mut out = Vec::new();
+    let mut push = |r: TableRef| {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    };
+    // 1. Backtick-quoted spans first.
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once('`') {
+        let Some((inside, tail)) = after.split_once('`') else { break };
+        if let Some(r) = parse_qualified_ref(inside, default_project, true) {
+            push(r);
+        }
+        rest = tail;
+    }
+    // 2. Unquoted whitespace-delimited tokens containing `.` or `:`.
+    for raw in text.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\'' | '?' | '!' | '`' | '.' | ':'));
+        if (tok.contains('.') || tok.contains(':'))
+            && let Some(r) = parse_qualified_ref(tok, default_project, false)
+        {
+            push(r);
+        }
+    }
+    out
+}
+
+/// Extracts concrete table references AND `(project, dataset)` scopes from an
+/// `INFORMATION_SCHEMA` probe or BigQuery error message for `$0` metadata lookup.
+pub(crate) fn extract_sql_table_hints(text: &str, default_project: &str) -> (Vec<TableRef>, Vec<(String, String)>) {
+    let mut tables = extract_prompt_table_refs(text, default_project);
+    let mut datasets: Vec<(String, String)> = Vec::new();
+    let mut push_ds = |p: String, d: String| {
+        if !datasets.iter().any(|x| x.0 == p && x.1 == d) {
+            datasets.push((p, d));
+        }
+    };
+    // Detect `project.dataset.INFORMATION_SCHEMA...` or `dataset.INFORMATION_SCHEMA...`
+    for raw in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let tok = raw.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.'));
+        let upper = tok.to_ascii_uppercase();
+        if let Some(idx) = upper.find("INFORMATION_SCHEMA") {
+            let prefix = tok[..idx].trim_end_matches('.');
+            if let Some((p, d)) = prefix.split_once(':') {
+                if valid_project_id(p) && valid_dataset_id(d) {
+                    push_ds(p.to_string(), d.to_string());
+                }
+            } else {
+                let parts: Vec<&str> = prefix.split('.').collect();
+                match parts.as_slice() {
+                    [p, d] if valid_project_id(p) && valid_dataset_id(d) => push_ds((*p).into(), (*d).into()),
+                    [d] if !default_project.is_empty() && valid_dataset_id(d) => push_ds(default_project.into(), (*d).into()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Pair any quoted table_name literals (e.g. `WHERE table_name IN ('clickouts', 'session_started')`)
+    // with the discovered dataset(s).
+    if !datasets.is_empty() {
+        let mut rest = text;
+        while let Some((_, after)) = rest.split_once('\'') {
+            let Some((lit, tail)) = after.split_once('\'') else { break };
+            let lit = lit.trim();
+            if lit.len() >= 2
+                && !lit.contains(' ')
+                && !lit.to_ascii_uppercase().contains("INFORMATION_SCHEMA")
+                && valid_table_id(lit)
+            {
+                for (p, d) in &datasets {
+                    let r = TableRef::new(p, d, lit);
+                    if !tables.contains(&r) {
+                        tables.push(r);
+                    }
+                }
+            }
+            rest = tail;
+        }
+    }
+    (tables, datasets)
+}
+
+pub(crate) fn prompt_tokens(request: &str) -> (Vec<String>, Vec<String>) {
+    let low = request.to_ascii_lowercase();
+    let intact: Vec<String> = low
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .map(|w| w.trim_matches('_'))
+        .filter(|w| w.len() > 2 && !STOP_WORDS.contains(w))
+        .map(String::from)
+        .collect();
+    let sub: Vec<String> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() > 2 && !STOP_WORDS.contains(w))
+        .map(|w| w.trim_end_matches('s').to_string())
+        .collect();
+    (intact, sub)
+}
+
+fn score_table_name(r: &TableRef, active_project: &str, usage: u32, intact: &[String], words: &[String]) -> u32 {
+    let tbl = r.table.to_ascii_lowercase();
+    let tbl_stem = tbl.trim_end_matches('*').trim_end_matches('_');
+    let tbl_sing = tbl_stem.trim_end_matches('s');
+    let ds = r.dataset.to_ascii_lowercase();
+    let mut score = 0u32;
+    for tok in intact {
+        let tok_sing = tok.trim_end_matches('s');
+        if tbl == *tok || tbl_stem == *tok || (tok_sing.len() > 2 && tbl_sing == tok_sing) {
+            score += 1000;
+        } else if tbl.contains(tok.as_str()) {
+            score += 180;
+        } else if ds.contains(tok.as_str()) {
+            score += 50;
+        }
+    }
+    for w in words {
+        if tbl.contains(w.as_str()) {
+            score += 90;
+        } else if ds.contains(w.as_str()) {
+            score += 40;
+        }
+    }
+    if score > 0 || usage > 0 {
+        if r.project == active_project {
+            score += 40;
+        }
+        score += usage.min(80);
+    } else if r.project == active_project {
+        score += 10;
+    }
+    score
+}
+
+/// Ranks candidate tables across ALL cached projects (with date shards folded),
+/// query history usage, and SQLite schema cache. Preserves `snake_case` tokens
+/// so bare table names like `clickouts` and `session_started` match cleanly.
+pub(crate) fn rank_catalog_tables(
+    cat: &crate::catalog::Catalog,
+    request: &str,
+    project: &str,
+    pinned: &[TableRef],
+) -> (Vec<(u32, TableRef)>, Vec<String>, Vec<String>) {
+    let (intact, words) = prompt_tokens(request);
+    let mut seen: HashSet<TableRef> = pinned.iter().cloned().collect();
+    let mut ranked: Vec<(u32, TableRef)> = Vec::new();
+    let mut consider = |raw: TableRef| {
+        let usage = cat.usage.get(&raw).copied().unwrap_or(0);
+        let concrete = cat.concrete(&raw);
+        let usage = usage.max(cat.usage.get(&concrete).copied().unwrap_or(0));
+        if !seen.insert(concrete.clone()) {
+            return;
+        }
+        let sc = score_table_name(&raw, project, usage, &intact, &words).max(score_table_name(&concrete, project, usage, &intact, &words));
+        ranked.push((sc, concrete));
+    };
+    for (r, _) in cat.each_listed() {
+        consider(r);
+    }
+    for r in cat.usage.keys() {
+        consider(r.clone());
+    }
+    for r in cat.infos.keys() {
+        consider(r.clone());
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+    ranked.truncate(24);
+    (ranked, intact, words)
+}
+
+/// Lists datasets in the active project whose tables haven't been loaded into the
+/// catalog yet, prioritizing dataset names overlapping the prompt (capped at 40).
+pub(super) fn unloaded_datasets_for(cat: &crate::catalog::Catalog, project: &str, intact: &[String], words: &[String]) -> Vec<(String, String)> {
+    let Some(ds) = cat.datasets.get(project) else { return vec![] };
+    let mut unloaded: Vec<(u32, (String, String))> = ds
+        .iter()
+        .filter(|d| !cat.tables.contains_key(&(project.to_string(), d.id.clone())))
+        .map(|d| {
+            let low = d.id.to_ascii_lowercase();
+            let hits = intact.iter().filter(|w| low.contains(w.as_str())).count() as u32 * 2
+                + words.iter().filter(|w| low.contains(w.as_str())).count() as u32;
+            (hits, (project.to_string(), d.id.clone()))
+        })
+        .collect();
+    unloaded.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.1.cmp(&b.1.1)));
+    unloaded.truncate(40);
+    unloaded.into_iter().map(|x| x.1).collect()
+}
+
+/// Concurrently lists tables in unloaded datasets at `$0` cost to resolve bare
+/// table names even when a project has many datasets.
+pub(super) async fn discover_in_unloaded_datasets(
+    bq: &crate::bq::Client,
+    tx: &std::sync::mpsc::Sender<Msg>,
+    active_project: &str,
+    datasets: &[(String, String)],
+    intact: &[String],
+    words: &[String],
+    pinned: &[TableRef],
+) -> Vec<(u32, TableRef)> {
+    let futs = datasets.iter().cloned().map(|(p, d)| {
+        let bq = bq.clone();
+        async move { (p.clone(), d.clone(), bq.tables(&p, &d).await) }
+    });
+    let mut stream = futures::stream::iter(futs).buffer_unordered(8);
+    let mut hits = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while let Ok(Some((p, d, res))) = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), stream.next()).await {
+        if let Ok(ts) = res {
+            let folded = crate::catalog::fold_shards(&ts);
+            for item in &folded {
+                let raw = TableRef::new(&p, &d, &item.id);
+                let sc = score_table_name(&raw, active_project, 0, intact, words);
+                if sc >= 130 {
+                    // Resolve wildcard `name_*` to the newest concrete shard in `ts`.
+                    let concrete = if let Some(stem) = item.id.strip_suffix('*') {
+                        ts.iter()
+                            .filter(|x| x.id.starts_with(stem))
+                            .map(|x| &x.id)
+                            .max()
+                            .map_or_else(|| raw.clone(), |id| TableRef::new(&p, &d, id))
+                    } else {
+                        raw
+                    };
+                    if !pinned.contains(&concrete) {
+                        hits.push((sc, concrete));
+                    }
+                }
+            }
+            _ = tx.send(Msg::Tables(p, d, Ok(ts)));
+        }
+    }
+    hits
+}
+
+/// Fetches a table's `$0` schema; if the table name ends with `*` (wildcard shard),
+/// resolves it to the newest concrete shard in that dataset first.
+pub(super) async fn fetch_table_or_shard(bq: &crate::bq::Client, orig: TableRef) -> (anyhow::Result<TableInfo>, TableRef, TableRef) {
+    if let Some(stem) = orig.table.strip_suffix('*')
+        && let Ok(ts) = bq.tables(&orig.project, &orig.dataset).await
+        && let Some(latest) = ts.iter().filter(|x| x.id.starts_with(stem)).map(|x| &x.id).max()
+    {
+        let resolved = TableRef::new(&orig.project, &orig.dataset, latest);
+        let res = bq.table(&resolved).await;
+        return (res, orig, resolved);
+    }
+    let res = bq.table(&orig).await;
+    (res, orig.clone(), orig)
+}
+
+/// Builds a `$0` dynamic schema lookup closure for `ai::draft()`: whenever the
+/// model probes `INFORMATION_SCHEMA` or hits an ungrounded table error during
+/// repair, fetches the real BigQuery table schemas / dataset table list and
+/// returns them as prompt notes.
+pub(super) fn make_schema_lookup(
+    bq: crate::bq::Client,
+    tx: std::sync::mpsc::Sender<Msg>,
+    project: String,
+    known: Arc<tokio::sync::Mutex<HashSet<TableRef>>>,
+) -> impl Fn(String) -> futures::future::BoxFuture<'static, Option<String>> {
+    move |text: String| {
+        let (bq, tx, project, known) = (bq.clone(), tx.clone(), project.clone(), known.clone());
+        async move {
+            let (cand_tables, cand_datasets) = extract_sql_table_hints(&text, &project);
+            let mut to_fetch = Vec::new();
+            {
+                let mut seen = known.lock().await;
+                for t in cand_tables {
+                    if seen.insert(t.clone()) {
+                        to_fetch.push(t);
+                    }
+                }
+            }
+            let mut out = String::new();
+            let mut futs = futures::stream::iter(to_fetch.into_iter().take(8).map(|t| {
+                let bq = bq.clone();
+                async move { fetch_table_or_shard(&bq, t).await }
+            }))
+            .buffer_unordered(4);
+            while let Some((res, _, resolved)) = futs.next().await {
+                if let Ok(info) = res {
+                    out.push_str(&schema_note(&resolved, &info, &project));
+                    _ = tx.send(Msg::Table(resolved, Ok(info)));
+                }
+            }
+            // If an INFORMATION_SCHEMA probe targeted a dataset and we didn't get
+            // specific table schemas yet, list the dataset's tables at $0 cost.
+            if out.is_empty() && !cand_datasets.is_empty() {
+                for (p, d) in cand_datasets.into_iter().take(3) {
+                    if let Ok(ts) = bq.tables(&p, &d).await {
+                        let names: Vec<String> = crate::catalog::fold_shards(&ts).into_iter().take(30).map(|t| t.id.clone()).collect();
+                        if !names.is_empty() {
+                            out.push_str(&format!("-- Tables in `{p}.{d}`: {}\n", names.join(", ")));
+                        }
+                        _ = tx.send(Msg::Tables(p, d, Ok(ts)));
+                    }
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Catalog;
+
+    #[test]
+    fn extracts_explicit_qualified_table_refs_from_prompt() {
+        let prompt = "give me last 7 days of clicks for my-prod.analytics.clickouts and my-prod.analytics.session_started, plus `other-proj:raw_ds.events_*` and web.users (ignore v1.2, 3.14, e.g., orders.csv, context.md, example.com)";
+        let refs = extract_prompt_table_refs(prompt, "default-proj");
+        assert_eq!(
+            refs,
+            vec![
+                TableRef::new("other-proj", "raw_ds", "events_*"),
+                TableRef::new("my-prod", "analytics", "clickouts"),
+                TableRef::new("my-prod", "analytics", "session_started"),
+                TableRef::new("default-proj", "web", "users"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_sql_table_hints_from_information_schema_probe() {
+        let sql = "SELECT column_name, data_type FROM `my-prod.web.INFORMATION_SCHEMA.COLUMNS` WHERE table_name IN ('clickouts', 'session_started')";
+        let (tables, datasets) = extract_sql_table_hints(sql, "default-proj");
+        assert_eq!(datasets, vec![("my-prod".into(), "web".into())]);
+        assert!(tables.contains(&TableRef::new("my-prod", "web", "clickouts")), "{tables:?}");
+        assert!(tables.contains(&TableRef::new("my-prod", "web", "session_started")), "{tables:?}");
+    }
+
+    #[test]
+    fn ranks_bare_table_names_across_projects_shards_and_usage() {
+        let mut cat = Catalog::default();
+        // 100 daily shards in active project should fold into 1 entry instead of flooding the 24-table cap.
+        let shards: Vec<TableItem> = (1..=100)
+            .map(|d| TableItem { id: format!("noise_2026{:04}", d), ..Default::default() })
+            .collect();
+        cat.put_tables("active-proj", "logs", shards);
+        // `clickouts` lives in another cached project!
+        cat.put_tables("warehouse-proj", "web", vec![TableItem { id: "clickouts".into(), ..Default::default() }]);
+        // `session_started` was never expanded in Explorer, only seen in query history (`cat.usage`)!
+        cat.usage.insert(TableRef::new("warehouse-proj", "web", "session_started"), 12);
+
+        let (ranked, _, _) = rank_catalog_tables(
+            &cat,
+            "give me last 7 days of clicks from clickouts and session_started",
+            "active-proj",
+            &[],
+        );
+        let top2: Vec<&str> = ranked.iter().take(2).map(|x| x.1.table.as_str()).collect();
+        assert!(top2.contains(&"clickouts") && top2.contains(&"session_started"), "expected both bare tables in top 2, got: {ranked:?}");
+
+        // Active-project tie-breaker: if active-proj ALSO has `clickouts`, it ranks above warehouse-proj.
+        cat.put_tables("active-proj", "analytics", vec![TableItem { id: "clickouts".into(), ..Default::default() }]);
+        let (ranked2, _, _) = rank_catalog_tables(&cat, "clicks from clickouts", "active-proj", &[]);
+        assert_eq!(ranked2[0].1, TableRef::new("active-proj", "analytics", "clickouts"));
+    }
+
+    #[test]
+    fn schema_note_expands_nested_structs() {
+        let mut val_field = Field::new("value", Ty::Record);
+        val_field.fields = vec![Field::new("string_value", Ty::String), Field::new("int_value", Ty::Int)];
+        let mut params = Field::new("event_params", Ty::Record);
+        params.repeated = true;
+        params.fields = vec![Field::new("key", Ty::String), val_field];
+
+        let info = TableInfo {
+            fields: vec![Field::new("event_date", Ty::Date), params],
+            partition: Some(("event_date".into(), "DAY".into())),
+            ..Default::default()
+        };
+        let note = schema_note(&TableRef::new("p", "ds", "clickouts"), &info, "p");
+        assert!(
+            note.contains("event_params ARRAY<STRUCT<key STRING, value STRUCT<string_value STRING, int_value INT64>>>"),
+            "expected expanded nested STRUCT schema:\n{note}"
+        );
+        assert!(note.contains("partitioned by event_date"), "{note}");
+    }
 }

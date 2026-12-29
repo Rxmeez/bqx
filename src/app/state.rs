@@ -234,6 +234,8 @@ pub struct AiWork {
     pub thinking: String,
     /// Full thinking trace preserved for the expandable Thinking Drawer (capped at 64 KB).
     pub full_thinking: String,
+    /// Whether the inline collapsible thinking section is expanded.
+    pub show_thinking: bool,
     pub think_since: Option<std::time::Instant>,
     /// Total time spent thinking once answer tokens start arriving.
     pub thought_ms: Option<u64>,
@@ -267,6 +269,7 @@ impl AiWork {
             step,
             thinking: String::new(),
             full_thinking: String::new(),
+            show_thinking: false,
             think_since: None,
             thought_ms: None,
             chars: 0,
@@ -611,6 +614,8 @@ pub enum Hit {
     Insert(TableRef, String),
     /// Runs a command.
     Do(super::Action),
+    /// Expands or collapses the AI thinking disclosure item.
+    ToggleThinking,
     /// Acts like a key press.
     Press(KeyCode, KeyModifiers),
     /// Inside a dialog, but on nothing in particular.

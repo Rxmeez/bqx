@@ -610,10 +610,15 @@ pub fn partial_sql(s: &str) -> String {
     if s.split_once("```").is_some_and(|(_, r)| !r.contains('\n')) { String::new() } else { extract_sql(s) }
 }
 
-pub const SYSTEM: &str = "You write GoogleSQL for BigQuery. Use only the tables and columns given. \
-Quote table names with backticks exactly as given. Filter on the partition column when there is one. \
+pub const SYSTEM: &str = "You are the SQL assistant inside bqx, an interactive BigQuery TUI. \
+You write GoogleSQL for BigQuery. Use only the tables and columns given. \
+Quote table names with backticks exactly as given. Filter on the partition column when there is one to stay fast and within bqx's cost guardrails. \
 Reply with one SQL query in a ```sql block and nothing else.
-Work in steps: one CTE per step in a `with` clause, each selecting from the one before by the names it gave.
+How bqx works with your reply:
+- bqx automatically fetches real table schemas and sampled column values via free BigQuery metadata APIs, and validates your SQL with a $0 BigQuery dry-run before showing it to the user.
+- NEVER write INFORMATION_SCHEMA, SHOW, or DESCRIBE queries to explore tables or columns unless the user explicitly asks for schema/table metadata — always write the final analytical query directly from the schemas provided.
+- Work in steps: one CTE per step in a `with` clause, each selecting from the one before by the names it gave (bqx users can preview any individual CTE under the cursor with Ctrl+Shift+Enter).
+- When the user asks for a reusable/parameterized query or mentions @parameters, use BigQuery `@param` syntax (bqx detects @params automatically in its interactive parameter bar).
 Rules that are easy to get wrong in BigQuery:
 - A window function cannot be nested in another one or in an aggregate. Compute it in a CTE, then aggregate in the next.
 - Every selected column is aggregated or in the group by.
@@ -720,8 +725,49 @@ pub fn repair(request: &str, sql: &str, error: &str) -> String {
     format!("{request}\n\nYou answered:\n```sql\n{sql}\n```\nBigQuery rejected it: {error}{at}{hint}{}\nReply with the whole corrected query.", like(request, sql, error))
 }
 
+/// True when the draft queries BigQuery metadata (`INFORMATION_SCHEMA`, `SHOW`,
+/// `DESCRIBE`) even though the user asked for an analytical query rather than
+/// schema inspection. Prevents models from stopping at an intermediate schema
+/// probe that happens to pass `dry_run()`.
+pub fn is_unrequested_metadata_query(asked: &str, sql: &str) -> bool {
+    let low = asked.to_ascii_lowercase();
+    let wants_meta = [
+        "information_schema",
+        "list columns",
+        "show columns",
+        "list tables",
+        "show tables",
+        "table schema",
+        "column names",
+        "column list",
+        "all columns",
+        "describe table",
+        "ddl",
+        "metadata",
+        "table_options",
+        "jobs_by_",
+        "routines",
+        "schemata",
+    ]
+    .iter()
+    .any(|k| low.contains(k));
+    if wants_meta {
+        return false;
+    }
+    let toks: Vec<_> = crate::sql::lex(sql).into_iter().filter(|t| !matches!(t.kind, crate::sql::Kind::Comment)).collect();
+    if let Some(first) = toks.first() {
+        let f = first.text(sql);
+        if f.eq_ignore_ascii_case("SHOW") || f.eq_ignore_ascii_case("DESCRIBE") || f.eq_ignore_ascii_case("DESC") {
+            return true;
+        }
+    }
+    toks.iter().any(|t| t.text(sql).to_ascii_uppercase().contains("INFORMATION_SCHEMA"))
+}
+
 /// Writes a query and corrects it until `check` accepts it. Returns what is
 /// still wrong when it never does. `asked` is all that the user said.
+/// `lookup` resolves extra `$0` BigQuery metadata whenever a draft probes
+/// `INFORMATION_SCHEMA` or references an ungrounded table during repair.
 #[allow(clippy::too_many_arguments)]
 pub async fn draft(
     ai: &Ai,
@@ -730,16 +776,44 @@ pub async fn draft(
     asked: &str,
     values: &[Column],
     check: impl Fn(String) -> BoxFuture<'static, Result<()>>,
+    lookup: impl Fn(String) -> BoxFuture<'static, Option<String>>,
     step: impl Fn(&str, Option<String>),
     write: impl Fn(&str),
     think: impl Fn(&str),
 ) -> Result<(String, Option<anyhow::Error>)> {
+    let mut prompt = user.to_string();
     step("writing", None);
-    let mut sql = extract_sql(&ai.chat_stream(m, SYSTEM, user, 0.1, &write, &think).await?);
-    step("checking", None);
-    let mut wrong = check(sql.clone()).await.err();
-    // Repair, start afresh, repair: small models repeat their mistakes.
-    for n in 0..3 {
+    let mut sql = extract_sql(&ai.chat_stream(m, SYSTEM, &prompt, 0.1, &write, &think).await?);
+
+    let mut wrong: Option<anyhow::Error>;
+    let mut meta_hops: u8 = 0;
+    let mut repair_hops: u8 = 0;
+    loop {
+        if is_unrequested_metadata_query(asked, &sql) {
+            if meta_hops >= 2 {
+                wrong = Some(anyhow::anyhow!(
+                    "Draft is an INFORMATION_SCHEMA / metadata query rather than the requested analytical query"
+                ));
+                break;
+            }
+            meta_hops += 1;
+            step("fetching table schemas", Some("Model probed INFORMATION_SCHEMA — resolving schemas via $0 API".into()));
+            if let Some(extra) = lookup(sql.clone()).await
+                && !extra.trim().is_empty()
+            {
+                prompt.push_str("\n\nAdditional grounded BigQuery schemas:\n");
+                prompt.push_str(&extra);
+            }
+            let feedback = "You returned an INFORMATION_SCHEMA / metadata inspection query instead of answering the user's request. \
+Do NOT query INFORMATION_SCHEMA — use the real table schemas provided above and write the actual analytical SQL query.";
+            step(&format!("writing query, attempt {}", repair_hops + meta_hops + 1), Some(feedback.into()));
+            let ask = repair(&prompt, &sql, feedback);
+            sql = extract_sql(&ai.chat_stream(m, SYSTEM, &ask, 0.1, &write, &think).await?);
+            continue;
+        }
+
+        step("checking", None);
+        wrong = check(sql.clone()).await.err();
         if wrong.as_ref().is_some_and(|e| e.to_string().contains("STRUCT<")) {
             let other = rename_ctes(&sql);
             if check(other.clone()).await.is_ok() {
@@ -747,21 +821,35 @@ pub async fn draft(
             }
         }
         let Some(e) = &wrong else { break };
-        let (ask, heat) = if n == 1 { (user.to_string(), 0.7) } else { (repair(user, &sql, &e.to_string()), 0.1) };
-        step(&format!("{}, attempt {}", if n == 1 { "starting over" } else { "repairing" }, n + 2), Some(e.to_string()));
+        if repair_hops >= 3 {
+            break;
+        }
+        // Before asking the model to repair, fetch `$0` schemas for any ungrounded
+        // table referenced in the draft SQL or BigQuery error message.
+        if let Some(extra) = lookup(format!("{sql}\n{e}")).await
+            && !extra.trim().is_empty()
+        {
+            prompt.push_str("\n\nAdditional grounded BigQuery schemas:\n");
+            prompt.push_str(&extra);
+        }
+        let (ask, heat) = if repair_hops == 1 { (prompt.clone(), 0.7) } else { (repair(&prompt, &sql, &e.to_string()), 0.1) };
+        repair_hops += 1;
+        step(
+            &format!("{}, attempt {}", if repair_hops == 2 { "starting over" } else { "repairing" }, repair_hops + 1),
+            Some(e.to_string()),
+        );
         sql = extract_sql(&ai.chat_stream(m, SYSTEM, &ask, heat, &write, &think).await?);
-        step("checking", None);
-        wrong = check(sql.clone()).await.err();
     }
+
     if wrong.is_none() {
         // A value that no row has gives an empty answer, not an error.
         sql = values::correct(&sql, values);
         if let Some(e) = values::complaint(asked, &sql, values) {
             step("correcting a condition", Some(e.clone()));
-            let other = extract_sql(&ai.chat_stream(m, SYSTEM, &revise(user, &sql, &e), 0.1, &write, &think).await?);
+            let other = extract_sql(&ai.chat_stream(m, SYSTEM, &revise(&prompt, &sql, &e), 0.1, &write, &think).await?);
             step("checking", None);
             let other = values::correct(&other, values);
-            if values::faithful(asked, &sql, &other) && check(other.clone()).await.is_ok() {
+            if !is_unrequested_metadata_query(asked, &other) && values::faithful(asked, &sql, &other) && check(other.clone()).await.is_ok() {
                 sql = other;
             }
         }
@@ -881,7 +969,8 @@ mod tests {
                         async move { bq.dry_run(&project, &s, &o).await.map(|_| ()) }.boxed()
                     };
                     let first_word = |_: &str| if seen.get().is_none() { seen.set(Some(t.elapsed())) };
-                    let (sql, res) = match draft(&ai, m, &user, q, &values, check, |_, _| (), first_word, |_| ()).await {
+                    let no_lookup = |_: String| async { None }.boxed();
+                    let (sql, res) = match draft(&ai, m, &user, q, &values, check, no_lookup, |_, _| (), first_word, |_| ()).await {
                         Ok((s, None)) => (s.clone(), Ok(s)),
                         Ok((s, Some(e))) => (s, Err(e)),
                         Err(e) => (String::new(), Err(e)),
@@ -1031,5 +1120,99 @@ mod tests {
         assert_eq!(cfg.y, vec!["orders"]);
         assert_eq!(cfg.split.as_deref(), Some("status"));
         assert_eq!(cfg.grain, "day");
+    }
+
+    #[test]
+    fn system_prompt_teaches_bqx_and_forbids_unrequested_metadata_probes() {
+        assert!(SYSTEM.contains("bqx"), "SYSTEM should explain bqx environment");
+        assert!(SYSTEM.contains("INFORMATION_SCHEMA"), "SYSTEM should forbid unrequested INFORMATION_SCHEMA probes");
+        assert!(SYSTEM.contains("Ctrl+Shift+Enter"), "SYSTEM should mention CTE preview workflow");
+        assert!(SYSTEM.contains("@param"), "SYSTEM should mention @param bar support");
+    }
+
+    #[test]
+    fn is_unrequested_metadata_query_blocks_probes_unless_asked() {
+        let probe = "SELECT column_name, data_type FROM `acme.events.INFORMATION_SCHEMA.COLUMNS` WHERE table_name IN ('clickouts', 'session_started')";
+        assert!(is_unrequested_metadata_query("give me last 7 days of clicks for acme.events.clickouts", probe));
+        assert!(is_unrequested_metadata_query("last 7 days of sessions", "SHOW TABLES IN acme.events"));
+        assert!(is_unrequested_metadata_query("last 7 days of sessions", "DESCRIBE acme.events.clickouts"));
+
+        // Explicitly requested metadata queries are allowed!
+        assert!(!is_unrequested_metadata_query("list columns in acme.events.clickouts", probe));
+        assert!(!is_unrequested_metadata_query("query INFORMATION_SCHEMA.JOBS_BY_PROJECT for top queries", "SELECT job_id FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT"));
+
+        // Real analytical queries (even with comments mentioning INFORMATION_SCHEMA) are allowed.
+        assert!(!is_unrequested_metadata_query(
+            "last 7 days of clicks",
+            "-- no INFORMATION_SCHEMA needed\nSELECT DATE(ts) AS day, COUNT(*) AS clicks FROM `acme.events.clickouts` GROUP BY 1"
+        ));
+    }
+
+    #[test]
+    fn draft_intercepts_information_schema_and_resolves_schemas_via_lookup() {
+        use futures::FutureExt;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_srv = calls.clone();
+
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 32_768];
+                    let read = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                    let reply = if n == 0 {
+                        // First attempt: model foolishly emits INFORMATION_SCHEMA.COLUMNS.
+                        "```sql\nSELECT column_name FROM `acme.events.INFORMATION_SCHEMA.COLUMNS` WHERE table_name IN ('clickouts', 'session_started')\n```"
+                    } else {
+                        // Second attempt must have received the real schemas injected by `lookup`.
+                        assert!(req.contains("click_id") && req.contains("session_id"), "retry prompt missing injected schemas:\n{req}");
+                        "```sql\nSELECT DATE(c.event_ts) AS day, COUNT(c.click_id) AS clicks FROM `acme.events.clickouts` c GROUP BY 1\n```"
+                    };
+                    let body = format!("{}\n", serde_json::json!({"message": {"content": reply}, "done": true}));
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let ai = Ai::new(&format!("http://{addr}"));
+            let check = |_sql: String| async { Ok(()) }.boxed();
+            let lookup = |sql: String| {
+                async move {
+                    if sql.contains("INFORMATION_SCHEMA") {
+                        Some("-- `acme.events.clickouts` (event_ts TIMESTAMP, click_id STRING)\n-- `acme.events.session_started` (event_ts TIMESTAMP, session_id STRING)\n".into())
+                    } else {
+                        None
+                    }
+                }
+                .boxed()
+            };
+            let (sql, wrong) = draft(
+                &ai,
+                "mock",
+                "Tables:\n\nRequest: give me last 7 days of clicks for acme.events.clickouts",
+                "give me last 7 days of clicks for acme.events.clickouts",
+                &[],
+                check,
+                lookup,
+                |_, _| {},
+                |_| {},
+                |_| {},
+            )
+            .await
+            .unwrap();
+            srv.abort();
+            assert!(wrong.is_none(), "expected clean analytical SQL, got err: {wrong:?}");
+            assert!(!sql.contains("INFORMATION_SCHEMA"), "should never return INFORMATION_SCHEMA: {sql}");
+            assert!(sql.contains("COUNT(c.click_id)"), "expected final analytical query: {sql}");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "expected 1 probe interception + 1 final generation");
+        });
     }
 }

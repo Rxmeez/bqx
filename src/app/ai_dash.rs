@@ -12,7 +12,7 @@ use crate::values::Column;
 use futures::FutureExt;
 use futures::stream::StreamExt;
 use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
@@ -156,6 +156,7 @@ pub struct AiDashState {
     pub since: Option<Instant>,
     pub plan_steps: Vec<(String, bool)>,
     pub thinking: String,
+    pub show_thinking: bool,
     pub think_since: Option<Instant>,
     pub thought_ms: Option<u64>,
     pub plan_chars: usize,
@@ -186,6 +187,7 @@ impl AiDashState {
             since: None,
             plan_steps: vec![],
             thinking: String::new(),
+            show_thinking: false,
             think_since: None,
             thought_ms: None,
             plan_chars: 0,
@@ -563,6 +565,11 @@ impl App {
                 }
             }
             AiDashPhase::Planning | AiDashPhase::Generating => {
+                if k.code == K::Char('t') {
+                    st.show_thinking = !st.show_thinking;
+                    self.overlay = Some(Overlay::AiDash(st));
+                    return;
+                }
                 if k.code == K::Esc {
                     st.cancel_work();
                     if st.blueprint.is_some() {
@@ -706,6 +713,7 @@ impl App {
         st.error = None;
         st.since = Some(Instant::now());
         st.thinking.clear();
+        st.show_thinking = false;
         st.think_since = None;
         st.thought_ms = None;
         st.plan_chars = 0;
@@ -730,24 +738,16 @@ impl App {
             seed_tables.dedup();
         }
 
-        let words: Vec<String> = request
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.len() > 2 && !["the", "and", "for", "per", "has", "have", "with", "each", "most", "from", "which", "who", "all", "dashboard", "monitor", "show", "create", "build"].contains(w))
-            .map(|w| w.trim_end_matches('s').to_string())
-            .collect();
-        let mut ranked: Vec<(u32, TableRef)> = self
-            .cat
-            .each_table()
-            .filter(|(r, _)| r.project == project && !seed_tables.contains(r))
-            .map(|(r, _)| {
-                let n = format!("{} {}", r.dataset, r.table).to_lowercase();
-                let hits = words.iter().filter(|w| n.contains(w.as_str())).count() as u32;
-                (hits * 100 + self.cat.usage.get(&r).copied().unwrap_or(0).min(50), r)
-            })
-            .collect();
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+        // Pin any tables explicitly named in the user's dashboard prompt (`p.d.t`, `p:d.t`, `d.t`).
+        for r in super::work::extract_prompt_table_refs(&request, &project) {
+            let r = self.cat.concrete(&r);
+            if !seed_tables.contains(&r) {
+                seed_tables.push(r);
+            }
+        }
+        let (mut ranked, intact_tokens, words) = super::work::rank_catalog_tables(&self.cat, &request, &project, &seed_tables);
         ranked.truncate(20);
+        let unloaded_datasets = super::work::unloaded_datasets_for(&self.cat, &project, &intact_tokens, &words);
 
         let mut infos: HashMap<TableRef, Arc<TableInfo>> = seed_tables
             .iter()
@@ -761,16 +761,33 @@ impl App {
             let (tables_notes, value_notes, values, tables) = if let Some(cached) = cached_notes {
                 cached
             } else {
+                if ranked.first().map_or(0, |x| x.0) < 1000 && !unloaded_datasets.is_empty() && !intact_tokens.is_empty() {
+                    let extra = super::work::discover_in_unloaded_datasets(&bq, &tx, &project, &unloaded_datasets, &intact_tokens, &words, &seed_tables).await;
+                    if !extra.is_empty() {
+                        let mut seen: HashSet<TableRef> = ranked.iter().map(|x| x.1.clone()).collect();
+                        for (sc, tr) in extra {
+                            if seen.insert(tr.clone()) {
+                                ranked.push((sc, tr));
+                            }
+                        }
+                        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+                        ranked.truncate(20);
+                    }
+                }
                 let missing: Vec<TableRef> = seed_tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| !infos.contains_key(t)).cloned().collect();
                 let mut found = futures::stream::iter(missing.into_iter().map(|t| {
                     let bq = bq.clone();
-                    async move { (bq.table(&t).await, t) }
+                    async move { super::work::fetch_table_or_shard(&bq, t).await }
                 }))
                 .buffer_unordered(8);
-                while let Some((i, t)) = found.next().await {
+                while let Some((i, orig, resolved)) = found.next().await {
                     if let Ok(i) = i {
-                        infos.insert(t.clone(), Arc::new(i.clone()));
-                        _ = tx.send(Msg::Table(t, Ok(i)));
+                        let arc = Arc::new(i.clone());
+                        infos.insert(orig.clone(), arc.clone());
+                        if resolved != orig {
+                            infos.insert(resolved.clone(), arc);
+                        }
+                        _ = tx.send(Msg::Table(resolved, Ok(i)));
                     }
                 }
                 let every: Vec<TableRef> = seed_tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
@@ -880,6 +897,7 @@ impl App {
         st.error = None;
         st.since = Some(Instant::now());
         st.thinking.clear();
+        st.show_thinking = false;
         st.think_since = None;
         st.thought_ms = None;
         st.step_msg = format!("Generating {} widgets with {}…", enabled.len(), self.ai.client.provider().badge());
@@ -898,7 +916,7 @@ impl App {
             })
             .collect();
 
-        let (tables_notes, value_notes, values) = (st.tables_notes.clone(), st.value_notes.clone(), st.values.clone());
+        let (tables_notes, value_notes, values, grounded_tables) = (st.tables_notes.clone(), st.value_notes.clone(), st.values.clone(), st.tables.clone());
         let project = self.project.clone();
         let (ai_client, bq, model) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone());
         let filters: Vec<DashFilter> = bp
@@ -914,12 +932,13 @@ impl App {
             let tables_notes = Arc::new(tables_notes);
             let value_notes = Arc::new(value_notes);
             let values = Arc::new(values);
+            let known: Arc<tokio::sync::Mutex<HashSet<TableRef>>> = Arc::new(tokio::sync::Mutex::new(grounded_tables.into_iter().collect()));
             let filters_arc = Arc::new(filters);
             let range = bp.date_range.clone();
             type GenWidget = (WidgetDef, Option<DryRun>);
             let mut results: Vec<(usize, Option<GenWidget>)> = futures::stream::iter(enabled.into_iter().enumerate().map(|(idx, w)| {
                 let (tx, ai_client, bq, model, project, base_opts) = (tx.clone(), ai_client.clone(), bq.clone(), model.clone(), project.clone(), base_opts.clone());
-                let (tables_notes, value_notes, values, filters_arc) = (tables_notes.clone(), value_notes.clone(), values.clone(), filters_arc.clone());
+                let (tables_notes, value_notes, values, filters_arc, known) = (tables_notes.clone(), value_notes.clone(), values.clone(), filters_arc.clone(), known.clone());
                 let range_c = range.clone();
                 async move {
                     let prompt = ai::widget_sql_prompt(&tables_notes, &value_notes, &range_c, &filters_arc, &w);
@@ -938,6 +957,7 @@ impl App {
                         }
                         .boxed()
                     };
+                    let lookup = super::work::make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone());
                     let tx_step = tx.clone();
                     let step_cb = move |s: &str, why: Option<String>| {
                         let _ = tx_step.send(Msg::AiDashStep { id: gen_id, idx, step: s.into(), bytes: None, err: why });
@@ -950,7 +970,7 @@ impl App {
                     let think_cb = move |th: &str| {
                         let _ = tx_think.send(Msg::AiDashThink { id: gen_id, text: th.into() });
                     };
-                    match ai::draft(&ai_client, &model, &prompt, &w.goal, &values, check, step_cb, write_cb, think_cb).await {
+                    match ai::draft(&ai_client, &model, &prompt, &w.goal, &values, check, lookup, step_cb, write_cb, think_cb).await {
                         Ok((sql, wrong)) => {
                             let sql = sql.trim().trim_end_matches(';').trim_end();
                             let sql = if lower { crate::sql::lower_keywords(sql) } else { sql.to_string() };
