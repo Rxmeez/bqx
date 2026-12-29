@@ -622,8 +622,10 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         body.height = body.height.saturating_sub(1);
     }
     // Optional 1-line inline cell preview ("formula bar") when the active cell is
-    // truncated, multi-line, or nested JSON/STRUCT/ARRAY.
+    // truncated, multi-line, or nested JSON/STRUCT/ARRAY, with a hairline divider
+    // so it reads as part of the grid rather than stacking onto the status bar.
     let mut formula_bar: Option<(String, String, String)> = None;
+    let formula_sep = body.height >= 9;
     if s_kind == SheetKind::Data && body.height >= 7 && body.width >= 48 {
         let s = g.top();
         if let Some(&row_idx) = s.rows.get(s.row)
@@ -638,7 +640,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
                 let nested = matches!(f.ty, Ty::Json | Ty::Record) || f.repeated;
                 if nested || raw.contains('\n') || width(&raw) > col_w {
                     formula_bar = Some((f.name.clone(), f.type_label(), raw));
-                    body.height -= 1;
+                    body.height -= 1 + u16::from(formula_sep);
                 }
             }
         }
@@ -658,30 +660,37 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     app.pointer.hits.extend(chips);
     table(b, body, app, focused);
     if let Some((col_name, ty_lbl, raw)) = formula_bar {
-        let fy = body.bottom();
+        if formula_sep {
+            let sy = body.bottom();
+            for cx in (r.x + 1)..r.right().saturating_sub(1) {
+                put(b, cx, sy, 1, "─", t.s(t.border));
+            }
+        }
+        let fy = body.bottom() + u16::from(formula_sep);
         let fr = Rect { x: r.x, y: fy, width: r.width, height: 1 };
-        fill(b, fr, t.raised);
-        let mut fright = fr.right().saturating_sub(1);
+        fill(b, fr, t.panel);
+        let mut fright = fr.right().saturating_sub(2);
         let copy_btn = " y copy ";
         let cw = width(copy_btn) as u16;
         if fright > fr.x + cw + 28 {
-            let cx = put_right(b, fr.x + 20, fright, fy, copy_btn, t.s(t.dim).bg(t.raised));
+            let cx = put_right(b, fr.x + 20, fright, fy, copy_btn, t.s(t.dim).bg(t.panel));
             app.pointer.hits.push((Rect { x: cx, y: fy, width: cw, height: 1 }, Hit::CopyText(raw.clone())));
             fright = cx.saturating_sub(1);
         }
         let insp_btn = " Enter inspect ";
         let iw = width(insp_btn) as u16;
         if fright > fr.x + iw + 24 {
-            let ix = put_right(b, fr.x + 16, fright, fy, insp_btn, t.s(t.accent).bg(t.raised));
+            let ix = put_right(b, fr.x + 16, fright, fy, insp_btn, t.s(t.accent).bg(t.panel));
             app.pointer.hits.push((Rect { x: ix, y: fy, width: iw, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             fright = ix.saturating_sub(1);
         }
+        put(b, fr.x + 1, fy, 1, "▎", t.s(t.accent2).bg(t.panel));
         let tag = format!(" {} ({}) ", util::fit(&col_name, 16), ty_lbl.to_lowercase());
-        let fx = put(b, fr.x, fy, fright.saturating_sub(fr.x), &tag, t.bold(t.accent2).bg(t.raised));
+        let fx = put(b, fr.x + 2, fy, fright.saturating_sub(fr.x + 2), &tag, t.bold(t.accent2).bg(t.panel));
         let preview_w = fright.saturating_sub(fx + 1) as usize;
         if preview_w >= 6 {
             let single = util::one_line(&raw, preview_w);
-            put(b, fx + 1, fy, preview_w as u16, &single, t.s(t.text).bg(t.raised));
+            put(b, fx + 1, fy, preview_w as u16, &single, t.s(t.text).bg(t.panel));
         }
     }
 }

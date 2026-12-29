@@ -504,7 +504,7 @@ pub fn draw_studio(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut
     app.pointer.hits.push((Rect { x: run_x, y: r.y + 1, width: save_x.saturating_sub(1).saturating_sub(run_x), height: 1 }, Hit::Press(KeyCode::F(5), KeyModifiers::NONE)));
 
     // Responsive split: side-by-side when wide (>=110), stacked top/bottom when narrow!
-    let inner = Rect { x: r.x + 2, y: r.y + 3, width: r.width - 4, height: r.height.saturating_sub(5) };
+    let inner = Rect { x: r.x + 2, y: r.y + 3, width: r.width - 4, height: r.height.saturating_sub(6) };
     let (left, right_pane) = if r.width >= 110 {
         let lw = (inner.width * 44 / 100).clamp(40, 56);
         (
@@ -701,7 +701,7 @@ pub fn draw_studio(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut
     }
 
     let foot = "←/→ change   Space multi-Y   v cycle view   Tab SQL/controls   F5 run preview   Ctrl+S save   Esc cancel";
-    put(b, x, r.bottom() - 1, right.saturating_sub(x), &util::fit(foot, right.saturating_sub(x) as usize), t.s(t.dim));
+    put(b, x, r.bottom() - 2, right.saturating_sub(x), &util::fit(foot, right.saturating_sub(x) as usize), t.s(t.dim));
     caret
 }
 
