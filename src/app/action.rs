@@ -100,6 +100,8 @@ pub enum Action {
     ForceDashRefresh,
     /// Launch the interactive walkthrough tutorial.
     Tutorial,
+    /// Open the 3-step First-Time Setup Wizard (BigQuery, AI provider, theme & keys).
+    SetupWizard,
     /// Open the AI Provider Switcher (Ollama, Claude CLI, Codex CLI, Gemini CLI, APIs).
     AiProvider,
     /// Create a mini-dashboard with AI (Blueprint Preview -> dry-run verified widgets).
@@ -240,7 +242,8 @@ pub const SPECS: &[Spec] = &[
     s(A::Palette, "Find anything", "Ctrl+K / Ctrl+Shift+P", " ", "App"),
     s(A::Config, "Settings", "", ",", "App"),
     s(A::Help, "Keyboard shortcuts", "F1 / ?", "?", "App"),
-    s(A::Tutorial, "Start walkthrough tutorial", "", "", "App"),
+    s(A::SetupWizard, "Setup wizard (BigQuery, AI, theme)", "", "", "App"),
+    s(A::Tutorial, "Start walkthrough sandbox ($0 sample data)", "", "", "App"),
     s(A::Quit, "Quit", "Ctrl+Q", "Q", "App"),
 ];
 
@@ -256,7 +259,8 @@ impl Action {
             A::ExternalEditor => "vim nvim vscode editor external open",
             A::Dashboards => "dashboard board monitor kpi tile widgets temp mini",
             A::Workspaces => "workspace workspaces tab group session switch context project",
-            A::Tutorial => "walkthrough onboarding guide learn tour intro help",
+            A::Tutorial => "walkthrough onboarding guide learn tour intro help sandbox",
+            A::SetupWizard => "setup wizard onboarding first run welcome gcloud ai provider theme vim",
             A::AiProvider => "ai provider claude codex antigravity gemini ollama openai anthropic model connect login switch",
         A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",
             A::AddPartitionFilter => "partition filter where date timestamp scan cost cheaper",

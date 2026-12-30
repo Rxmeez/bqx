@@ -36,7 +36,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "bqx: a BigQuery terminal client & agent-first CLI
 
-Usage: bqx [options] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
+Usage: bqx [options] [--setup] [file.csv|file.tsv|file.parquet|file.sql|board.toml]
        bqx query       -e \"SELECT ...\" [--dest=p.d.t --replace|--append] [--allow-write] [--no-cache] [--max-usd=0.25] [--json]
        bqx dry-run     -e \"SELECT ...\" [--audit] [--max-usd=0.25] [--json]
        bqx diff        <a.sql|tableA> <b.sql|tableB> [--by=col1,col2] [--max-usd=0.50] [--fail-on-diff] [--json]
@@ -131,6 +131,7 @@ struct Args {
     skill_dir: Option<std::path::PathBuf>,
     live: bool,
     update_source: bool,
+    setup: bool,
 }
 
 /// Two-pass CLI parser: parses flags regardless of position (before or after the
@@ -176,6 +177,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
         skill_dir: None,
         live: false,
         update_source: false,
+        setup: false,
     };
     let val = |flag: &str, v: Option<&str>| {
         v.map(str::trim)
@@ -238,6 +240,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
                 a.by.extend(r.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()));
             }
             "--sql-only" => a.sql_only = true,
+            "--setup" => a.setup = true,
             "--fail-on-diff" => a.fail_on_diff = true,
             "-j" | "--jobs" => a.jobs = true,
             "-a" | "--all" => a.all_users = true,
@@ -556,7 +559,9 @@ fn main() -> Result<()> {
     if let Some(p) = &args.project {
         app.open_in(p);
     }
-    if let Some(d) = open_dash {
+    if args.setup {
+        app.open_setup_wizard(false);
+    } else if let Some(d) = open_dash {
         app.open_dashboard_path(d);
     } else if let Some(f) = &args.file {
         if f.extension().is_some_and(|e| e == "sql") {
@@ -570,7 +575,7 @@ fn main() -> Result<()> {
             app.open_file(f)?;
         }
     } else {
-        app.maybe_start_tutorial();
+        app.maybe_start_setup();
     }
     let mut term = ratatui::init();
     if app.cfg.theme == "auto"
@@ -712,6 +717,19 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             app.after_ai_login(prov, ok);
             app.redraw = true;
         }
+        if std::mem::take(&mut app.gcloud_login_cmd) {
+            paused.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(210));
+            let ok = run_interactive_gcloud_login(term, app);
+            paused.store(false, std::sync::atomic::Ordering::SeqCst);
+            while let Ok(m) = rx.try_recv() {
+                if !matches!(m, app::Msg::Input(_)) {
+                    app.update(m);
+                }
+            }
+            app.after_gcloud_login(ok);
+            app.redraw = true;
+        }
         if mouse != app.cfg.mouse {
             mouse = app.cfg.mouse;
             if mouse { execute!(stdout(), event::EnableMouseCapture)? } else { execute!(stdout(), event::DisableMouseCapture)? }
@@ -772,6 +790,46 @@ fn run_interactive_ai_login(
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(anyhow::anyhow!("`{}` exited with {s}", cmd.join(" "))),
         Err(e) => Err(anyhow::anyhow!("Could not launch `{prog}`: {e}")),
+    }
+}
+
+/// Suspends the TUI, runs `gcloud auth application-default login` with full terminal
+/// stdin/stdout, and cleanly restores `bqx` right back to the Setup Wizard.
+fn run_interactive_gcloud_login(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
+    let cmd = ["gcloud", "auth", "application-default", "login"];
+    leave();
+    ratatui::restore();
+    println!("\n=== bqx: Sign in to Google Cloud (`{}`) ===", cmd.join(" "));
+    println!("Complete authentication in your browser to enable BigQuery access.\n");
+    let _ = stdout().flush();
+    let status = std::process::Command::new(cmd[0]).args(&cmd[1..]).status();
+    let ok = match &status {
+        Ok(s) if s.success() => true,
+        Ok(s) => {
+            eprintln!("\n`{}` exited with {s}.", cmd.join(" "));
+            false
+        }
+        Err(e) => {
+            eprintln!("\nCould not run `gcloud`: {e}");
+            false
+        }
+    };
+    if ok {
+        println!("\nGoogle Cloud sign-in complete — returning to bqx…");
+        let _ = stdout().flush();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    } else {
+        eprint!("Press Enter to return to bqx… ");
+        let _ = std::io::stderr().flush();
+        let mut _line = String::new();
+        let _ = std::io::stdin().read_line(&mut _line);
+    }
+    *term = ratatui::init();
+    enter(app.cfg.mouse)?;
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(anyhow::anyhow!("`{}` exited with {s}", cmd.join(" "))),
+        Err(e) => Err(anyhow::anyhow!("Could not launch `gcloud`: {e}")),
     }
 }
 

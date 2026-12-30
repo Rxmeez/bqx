@@ -81,6 +81,13 @@ impl App {
             self.overlay = Some(o);
             return self.ai_setup_key(k);
         }
+        if let Overlay::Setup(st) = o {
+            if k.code == K::Char('c') && ctrl {
+                self.skip_setup(*st, false);
+                return;
+            }
+            return self.setup_key(k, st);
+        }
         if let Overlay::Help { filter, top } = &mut o
             && k.code == K::Esc
             && !filter.text.is_empty()
@@ -623,6 +630,7 @@ impl App {
                 self.overlay = Some(o);
                 return self.ai_setup_key(k);
             }
+            Overlay::Setup(_) => {}
             Overlay::Vault(v) => match k.code {
                 K::Esc | K::Enter | K::Char('q') => return,
                 K::Char('y') => {

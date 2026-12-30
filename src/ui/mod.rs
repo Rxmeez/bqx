@@ -12,6 +12,7 @@ mod jobs;
 mod logos;
 mod overlay;
 mod running;
+mod setup;
 mod table;
 pub mod theme;
 
@@ -585,6 +586,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 | crate::app::overlay::Overlay::WidgetStudio(_)
                 | crate::app::overlay::Overlay::AiDash(_)
                 | crate::app::overlay::Overlay::AiSetup(_)
+                | crate::app::overlay::Overlay::Setup(_)
                 | crate::app::overlay::Overlay::ScriptJobs(_)
                 | crate::app::overlay::Overlay::Settings(_)
                 | crate::app::overlay::Overlay::Cell(_)

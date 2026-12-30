@@ -56,6 +56,7 @@ impl App {
     /// Auto-starts the walkthrough only on a genuinely fresh interactive session
     /// (never when opening a file, never when history already exists, and never
     /// after `tutorial = false` has been saved).
+    #[cfg(test)]
     pub fn maybe_start_tutorial(&mut self) {
         if !self.cfg.tutorial || !self.history.is_empty() || self.store.get("tutorial_done").is_some() {
             return;

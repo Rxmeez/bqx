@@ -42,6 +42,18 @@ fn adc_path() -> PathBuf {
         .join("application_default_credentials.json")
 }
 
+/// Fast local check (no subprocess/network) for whether GCP Application Default Credentials exist on disk.
+pub fn has_adc() -> bool {
+    adc_path().is_file()
+}
+
+/// Pretty path to the ADC credentials file for onboarding display.
+pub fn adc_display_path() -> String {
+    let p = adc_path();
+    p.strip_prefix(dirs::home_dir().unwrap_or_default())
+        .map_or_else(|_| p.display().to_string(), |rel| format!("~/{}", rel.display()))
+}
+
 /// The project gcloud is configured for, read from env or disk (no subprocess).
 pub fn gcloud_project() -> Option<String> {
     for var in ["GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT", "DEVSHELL_PROJECT_ID"] {
@@ -72,6 +84,10 @@ pub fn gcloud_project() -> Option<String> {
         }
     }
     None
+}
+
+pub fn quota_project() -> Option<String> {
+    read_quota_project()
 }
 
 fn read_quota_project() -> Option<String> {

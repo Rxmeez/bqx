@@ -565,6 +565,7 @@ impl App {
             A::Jobs => self.open_jobs(),
             A::Help => self.overlay = Some(Overlay::Help { top: 0, filter: Input::default() }),
             A::Tutorial => self.start_tutorial(),
+            A::SetupWizard => self.open_setup_wizard(false),
             A::ToggleExplorer => {
                 self.layout.show_explorer = !self.layout.show_explorer;
                 self.store.set("explorer_pinned", if self.layout.show_explorer { "1" } else { "0" });

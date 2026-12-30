@@ -825,6 +825,8 @@ pub enum Overlay {
     AiDash(Box<super::ai_dash::AiDashState>),
     /// Two-pane AI Connection Studio (No AI, providers with logos, model & effort).
     AiSetup(Box<super::ai_dash::AiSetupState>),
+    /// 3-step First-Time Setup Wizard (BigQuery & guardrails, AI provider, theme & keys).
+    Setup(Box<super::setup::SetupState>),
     /// BigQuery Savings Vault & 12-week query activity heatmap (`Space u $`).
     Vault(Box<crate::store::VaultStats>),
 }
@@ -903,6 +905,15 @@ impl Overlay {
                 _ => None,
             },
             Overlay::AiSetup(st) if st.editing_model => Some(&mut st.custom_model),
+            Overlay::Setup(st) => {
+                if st.editing_project {
+                    Some(&mut st.project)
+                } else if st.ai.editing_model {
+                    Some(&mut st.ai.custom_model)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
