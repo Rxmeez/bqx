@@ -207,7 +207,6 @@ fn push_i64(n: i64, out: &mut String) {
 fn write_json_row_keys(f: &Frame, r: usize, keys: &[String], out: &mut String) {
     use std::fmt::Write;
     out.push('{');
-    let mut ts_buf = String::new();
     for (idx, (field, c)) in f.fields.iter().zip(&f.cols).enumerate() {
         if let Some(k) = keys.get(idx) {
             out.push_str(k);
@@ -242,9 +241,9 @@ fn write_json_row_keys(f: &Frame, r: usize, keys: &[String], out: &mut String) {
             }
             Data::Text(t) => push_json_str(t.get(r), out),
             Data::Ts(v) => {
-                ts_buf.clear();
-                ts_buf.push_str(&crate::grid::frame::fmt_ts(v[r]));
-                push_json_str(&ts_buf, out);
+                out.push('"');
+                crate::grid::frame::write_ts(v[r], out);
+                out.push('"');
             }
         }
     }
@@ -641,12 +640,11 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
                 }
             }
             DataType::Timestamp(unit, None) => {
-                let push_dt = |c: &mut crate::grid::frame::Col, us: i64| {
-                    match chrono::DateTime::from_timestamp_micros(us) {
-                        Some(t) if us % 1_000_000 == 0 => c.push_str(&t.format("%Y-%m-%dT%H:%M:%S").to_string()),
-                        Some(t) => c.push_str(&t.format("%Y-%m-%dT%H:%M:%S%.f").to_string()),
-                        None => c.push_str(&us.to_string()),
-                    }
+                let mut buf = String::new();
+                let mut push_dt = |c: &mut crate::grid::frame::Col, us: i64| {
+                    buf.clear();
+                    crate::grid::frame::write_moment(us, 'T', &mut buf);
+                    c.push_str(&buf);
                 };
                 match unit {
                     TimeUnit::Second => push_prim::<aa::types::TimestampSecondType, _>(a, dest, |c, v| push_dt(c, v * 1_000_000)),
@@ -656,8 +654,12 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
                 }
             }
             DataType::Date32 => {
-                let epoch = chrono::NaiveDate::default();
-                push_prim::<aa::types::Date32Type, _>(a, dest, |c, v| c.push_str(&(epoch + chrono::Duration::days(i64::from(v))).to_string()));
+                let mut buf = String::new();
+                push_prim::<aa::types::Date32Type, _>(a, dest, |c, v| {
+                    buf.clear();
+                    crate::grid::frame::write_day(i64::from(v), &mut buf);
+                    c.push_str(&buf);
+                });
             }
             DataType::Date64 => {
                 let epoch = chrono::NaiveDate::default();
@@ -720,10 +722,10 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
     f.len += n;
 }
 
-fn push_prim<T, F>(a: &dyn aa::Array, dest: &mut crate::grid::frame::Col, f: F)
+fn push_prim<T, F>(a: &dyn aa::Array, dest: &mut crate::grid::frame::Col, mut f: F)
 where
     T: aa::ArrowPrimitiveType,
-    F: Fn(&mut crate::grid::frame::Col, T::Native),
+    F: FnMut(&mut crate::grid::frame::Col, T::Native),
 {
     use aa::Array;
     let arr = a.as_any().downcast_ref::<aa::PrimitiveArray<T>>().unwrap();

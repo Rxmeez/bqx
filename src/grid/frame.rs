@@ -483,11 +483,78 @@ impl Frame {
 
 /// `2024-01-31 09:30:00[.ffffff]`, always UTC.
 pub fn write_ts(us: i64, out: &mut String) {
+    write_moment(us, ' ', out);
+}
+
+/// Year, month and day of a day counted from 1970, for the years 0 to 9999.
+/// From "chrono-Compatible Low-Level Date Algorithms" by Howard Hinnant.
+fn civil(day: i64) -> Option<(u32, u32, u32)> {
+    if !(-719_528..=2_932_896).contains(&day) {
+        return None;
+    }
+    // Counted from March 1st of the year 0, so that leap days come last.
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    Some((y as u32, m as u32, (doy - (153 * mp + 2) / 5 + 1) as u32))
+}
+
+/// Appends `n` with exactly `w` digits, at most ten.
+fn digits(mut n: u32, w: usize, out: &mut String) {
+    let mut b = [b'0'; 10];
+    for d in b[..w].iter_mut().rev() {
+        *d = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.push_str(std::str::from_utf8(&b[..w]).expect("digits are ASCII"));
+}
+
+/// `2024-01-31`, from days since 1970.
+pub fn write_day(day: i64, out: &mut String) {
     use std::fmt::Write;
-    match chrono::DateTime::from_timestamp_micros(us) {
-        Some(t) if us % 1_000_000 == 0 => _ = write!(out, "{}", t.format("%Y-%m-%d %H:%M:%S")),
-        Some(t) => _ = write!(out, "{}", t.format("%Y-%m-%d %H:%M:%S%.f")),
-        None => _ = write!(out, "{us}"),
+    let Some((y, m, d)) = civil(day) else {
+        let far = chrono::Duration::try_days(day).and_then(|d| chrono::NaiveDate::default().checked_add_signed(d));
+        _ = match far {
+            Some(x) => write!(out, "{x}"),
+            None => write!(out, "{day}"),
+        };
+        return;
+    };
+    for (n, w, before) in [(y, 4, ""), (m, 2, "-"), (d, 2, "-")] {
+        out.push_str(before);
+        digits(n, w, out);
+    }
+}
+
+/// A day and a time with `sep` between them, from microseconds since 1970, UTC.
+/// Large results are full of these, and `chrono` takes five times as long.
+pub fn write_moment(us: i64, sep: char, out: &mut String) {
+    use std::fmt::Write;
+    let day = us.div_euclid(86_400_000_000);
+    if civil(day).is_none() {
+        let frac = if us % 1_000_000 == 0 { "" } else { "%.f" };
+        _ = match chrono::DateTime::from_timestamp_micros(us) {
+            Some(t) => write!(out, "{}", t.format(&format!("%Y-%m-%d{sep}%H:%M:%S{frac}"))),
+            None => write!(out, "{us}"),
+        };
+        return;
+    }
+    write_day(day, out);
+    out.push(sep);
+    let rest = us.rem_euclid(86_400_000_000);
+    let (s, frac) = ((rest / 1_000_000) as u32, (rest % 1_000_000) as u32);
+    for (n, before) in [(s / 3600, ""), (s / 60 % 60, ":"), (s % 60, ":")] {
+        out.push_str(before);
+        digits(n, 2, out);
+    }
+    if frac > 0 {
+        out.push('.');
+        if frac % 1000 == 0 { digits(frac / 1000, 3, out) } else { digits(frac, 6, out) }
     }
 }
 
@@ -501,6 +568,37 @@ pub fn fmt_ts(us: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moments_read_like_chrono_writes_them() {
+        let mut seed = 0xdead_beef_cafe_f00du64;
+        let mut cases = vec![0, -1, 1, 999, 1000, -86_400_000_000, -62_167_219_200_000_000, -62_167_219_200_000_001, 253_402_300_799_999_999, 253_402_300_800_000_000, i64::MIN, i64::MAX, 951_782_400_000_000, 4_107_542_399_000_000];
+        for i in 0..200_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let us = seed as i64 >> (i % 40);
+            cases.push(match i % 3 { 0 => us, 1 => us / 1000 * 1000, _ => us / 1_000_000 * 1_000_000 });
+        }
+        for us in cases {
+            let t = chrono::DateTime::from_timestamp_micros(us);
+            for sep in [' ', 'T'] {
+                let want = match t {
+                    Some(t) if us % 1_000_000 == 0 => t.format(&format!("%Y-%m-%d{sep}%H:%M:%S")).to_string(),
+                    Some(t) => t.format(&format!("%Y-%m-%d{sep}%H:%M:%S%.f")).to_string(),
+                    None => us.to_string(),
+                };
+                let mut got = String::new();
+                write_moment(us, sep, &mut got);
+                assert_eq!(got, want, "{us}");
+            }
+        }
+        for day in (-800_000..3_000_000).step_by(7).chain([-719_528, -719_529, 2_932_896, 2_932_897]) {
+            let mut got = String::new();
+            write_day(day, &mut got);
+            assert_eq!(got, (chrono::NaiveDate::default() + chrono::Duration::days(day)).to_string());
+        }
+    }
 
     #[test]
     fn null_bitset_appends_across_word_boundaries() {
