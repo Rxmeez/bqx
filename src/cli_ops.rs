@@ -1584,8 +1584,9 @@ pub(crate) mod tests {
                     json!({"tables": tables})
                 }
             } else if path.ends_with("/data") {
-                let start: u64 = l.split("startIndex=").nth(1).and_then(|s| s.split(['&', ' ']).next()?.parse().ok()).unwrap_or(0);
-                let rows: Vec<Value> = (0..100).map(|i| json!({"f": [{"v": (start + i).to_string()}]})).collect();
+                let number = |name: &str| l.split(name).nth(1).and_then(|s| s.split(['&', ' ']).next()?.parse::<u64>().ok());
+                let start = number("startIndex=").unwrap_or(0);
+                let rows: Vec<Value> = (0..number("maxResults=").unwrap_or(100).min(100)).map(|i| json!({"f": [{"v": (start + i).to_string()}]})).collect();
                 json!({"totalRows": "600", "rows": rows})
             } else {
                 json!({"type": "TABLE", "numRows": "600", "schema": {"fields": [{"name": "id", "type": "INT64"}]}})
