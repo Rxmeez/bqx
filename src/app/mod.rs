@@ -392,6 +392,7 @@ impl App {
                 if !infos.is_empty() {
                     let _ = tx.send(Msg::CachedSchemas(infos));
                 }
+                let _ = Store::prune_cache(&path);
             });
         }
         if self.history_partial {

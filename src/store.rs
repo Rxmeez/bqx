@@ -72,6 +72,11 @@ pub fn fingerprint(sql: &str) -> i64 {
     h as i64
 }
 
+/// Cached entries from before this time are too old to use.
+fn cache_cutoff() -> i64 {
+    crate::util::now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000)
+}
+
 impl Store {
     pub fn open(dir: &std::path::Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -99,6 +104,18 @@ impl Store {
         Self { db, path: None }.cache_prefix(prefix)
     }
 
+    /// Deletes cached entries that nobody renewed for 30 days, to keep the file
+    /// small. Finding them reads all of the cache: not for the UI thread. It
+    /// does not lock the file while it looks.
+    pub fn prune_cache(path: &std::path::Path) -> Result<usize> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        let cutoff = cache_cutoff();
+        let old: Vec<String> = db.prepare("SELECT k FROM cache WHERE at < ?1")?.query_map([cutoff], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut st = db.prepare("DELETE FROM cache WHERE k = ?1 AND at < ?2")?;
+        old.iter().try_fold(0, |n, k| Ok(n + st.execute(params![k, cutoff])?))
+    }
+
     #[cfg(test)]
     pub fn memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
@@ -123,9 +140,6 @@ impl Store {
         )?;
         let mut s = Self { db, path: None };
         s.migrate()?;
-        // Evict stale SQLite cache entries older than 30 days to keep DB & RAM bounded.
-        let cutoff = crate::util::now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000);
-        let _ = s.db.execute("DELETE FROM cache WHERE at < ?1", [cutoff]);
         Ok(s)
     }
 
@@ -573,14 +587,14 @@ impl Store {
     }
 
     pub fn cache_get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
-        let s: String = self.db.prepare_cached("SELECT v FROM cache WHERE k=?1").ok()?.query_row([k], |r| r.get(0)).ok()?;
+        let s: String = self.db.prepare_cached("SELECT v FROM cache WHERE k=?1 AND at >= ?2").ok()?.query_row(params![k, cache_cutoff()], |r| r.get(0)).ok()?;
         serde_json::from_str(&s).ok()
     }
 
     pub fn cache_prefix<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
-        let Ok(mut st) = self.db.prepare_cached("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
+        let Ok(mut st) = self.db.prepare_cached("SELECT v FROM cache WHERE k >= ?1 AND k < ?2 AND at >= ?3") else { return vec![] };
         let hi = format!("{prefix}\u{10FFFF}");
-        let Ok(rows) = st.query_map([prefix, &hi], |r| r.get::<_, String>(0)) else { return vec![] };
+        let Ok(rows) = st.query_map(params![prefix, hi, cache_cutoff()], |r| r.get::<_, String>(0)) else { return vec![] };
         rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
     }
 
@@ -702,6 +716,24 @@ mod tests {
         let h = s.history().unwrap();
         assert_eq!(h.len(), 2);
         assert_eq!((h[0].at, h[0].runs), (20, 2));
+    }
+
+    #[test]
+    fn old_cache_entries_are_not_used_and_go_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        for k in ["tb/old", "tb/new"] {
+            s.cache_put(k, &k);
+        }
+        s.db.execute("UPDATE cache SET at = ?1 WHERE k = 'tb/old'", [cache_cutoff() - 1000]).unwrap();
+        // Opening again reads nothing of the cache, so the old entry is still there, but not to be seen.
+        let s = Store::open(dir.path()).unwrap();
+        let count = || s.db.query_row("SELECT count(*) FROM cache", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count(), s.cache_get::<String>("tb/old")), (2, None));
+        assert_eq!(s.cache_prefix::<String>("tb/"), ["tb/new"]);
+        assert_eq!(Store::cache_prefix_readonly::<String>(s.path().unwrap(), "tb/"), ["tb/new"]);
+        assert_eq!(Store::prune_cache(s.path().unwrap()).unwrap(), 1);
+        assert_eq!((count(), s.cache_get::<String>("tb/new").as_deref()), (1, Some("tb/new")));
     }
 
     #[test]
