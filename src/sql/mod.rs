@@ -362,6 +362,15 @@ pub fn readable(sql: &str, w: usize) -> std::borrow::Cow<'_, str> {
     if s.len() < 20_000 && s.lines().any(|l| crate::util::width(l) > w) { format::format(s).into() } else { s.into() }
 }
 
+/// Where `word` first appears, whatever the case of ASCII letters.
+pub fn find_ci(hay: &str, word: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), word.as_bytes());
+    let Some(first) = n.first() else { return Some(0) };
+    let last = h.len().checked_sub(n.len())?;
+    // Nearly every place is ruled out by its first byte.
+    (0..=last).find(|&i| h[i].eq_ignore_ascii_case(first) && h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
 pub fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }

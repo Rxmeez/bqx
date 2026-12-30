@@ -2,9 +2,15 @@
 //! scope elsewhere, and predicted join conditions after ON.
 use super::lexer::{Kind as Tk, Token};
 use super::scope::{Cols, Ctx, Rel, Target};
-use super::{dict, is_ident, quote_path};
-use crate::bq::types::{Field, TableRef, Ty};
+use super::{dict, find_ci, is_ident, quote_path};
+use crate::bq::types::{Field, TableItem, TableRef, Ty};
 use crate::catalog::Catalog;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+
+/// More than anyone scrolls through.
+const MOST: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemKind {
@@ -44,21 +50,52 @@ fn quality(name: &str, typed: &str) -> Option<i32> {
     if typed.is_empty() {
         return Some(0);
     }
-    let (n, t) = (name.to_ascii_lowercase(), typed.to_ascii_lowercase());
-    if n == t {
-        return Some(130);
+    // Asked for every known table with every key, so nothing is allocated.
+    let (n, t) = (name.as_bytes(), typed.as_bytes());
+    match find_ci(name, typed) {
+        Some(0) if n.len() == t.len() => Some(130),
+        Some(0) => Some(100 - (n.len() - t.len()).min(30) as i32 / 3),
+        Some(i) => Some(if n[i - 1].is_ascii_alphanumeric() { 40 } else { 70 }),
+        // Subsequence, e.g. `ctid` for `customer_transaction_id`.
+        None => {
+            let mut it = n.iter();
+            (t.len() > 1 && t.iter().all(|c| it.any(|x| x.eq_ignore_ascii_case(c)))).then_some(12)
+        }
     }
-    if n.starts_with(&t) {
-        return Some(100 - (n.len() - t.len()).min(30) as i32 / 3);
-    }
-    if let Some(i) = n.find(&t) {
-        let edge = !n.as_bytes()[i - 1].is_ascii_alphanumeric();
-        return Some(if edge { 70 } else { 40 });
-    }
-    // Subsequence, e.g. `ctid` for `customer_transaction_id`.
-    let mut it = n.bytes();
-    (t.len() > 1 && t.bytes().all(|c| it.any(|x| x == c))).then_some(12)
 }
+
+/// A table that matches, before anything is written about it.
+struct Found<'a> {
+    score: i32,
+    /// What stands before the name in the label, with its dot.
+    path: std::rc::Rc<str>,
+    used: u32,
+    t: Cow<'a, TableItem>,
+}
+
+impl Found<'_> {
+    fn label(&self) -> impl Iterator<Item = u8> {
+        self.path.bytes().chain(self.t.id.bytes())
+    }
+}
+
+/// Best first, in the order of `finish`.
+impl Ord for Found<'_> {
+    fn cmp(&self, o: &Self) -> Ordering {
+        o.score.cmp(&self.score).then_with(|| if self.path == o.path { self.t.id.cmp(&o.t.id) } else { self.label().cmp(o.label()) })
+    }
+}
+impl PartialOrd for Found<'_> {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl PartialEq for Found<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
+    }
+}
+impl Eq for Found<'_> {}
 
 fn clause(c: &Ctx, at: usize, from: usize) -> Option<usize> {
     let mut d = 0;
@@ -246,7 +283,7 @@ pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat
     if value_pos {
         let using = cl_word == "USING";
         let names = cols.iter().flat_map(|(_, f)| f.iter().map(|f| f.name.to_ascii_lowercase()));
-        let mut seen = std::collections::HashMap::<String, u32>::new();
+        let mut seen = HashMap::<String, u32>::new();
         names.for_each(|n| *seen.entry(n).or_default() += 1);
         for (r, fs) in &cols {
             for (i, f) in fs.iter().enumerate() {
@@ -307,7 +344,7 @@ fn column(f: &Field, owner: String, score: i32) -> Item {
     Item { label: f.name.clone(), insert: quote_path(&f.name), kind: ItemKind::Column, detail, score }
 }
 
-fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, out: &mut Completion) {
+fn tables<'a>(ctx: &Ctx, typed: &str, cat: &'a Catalog, project: &str, quoted: bool, out: &mut Completion) {
     let wrap = |p: String| if quoted { format!("`{p}`") } else { quote_path(&p) };
     for (n, _) in &ctx.ctes {
         if let Some(s) = quality(n, typed) {
@@ -316,6 +353,13 @@ fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, ou
     }
     let (owner, last) = typed.rsplit_once('.').unwrap_or(("", typed));
     let olow = owner.to_ascii_lowercase();
+    // Typing a date asks for one shard; otherwise they are one table.
+    let raw = last.bytes().any(|b| b.is_ascii_digit());
+    let mut used: HashMap<(&str, &str), HashMap<&str, u32>> = HashMap::new();
+    for (r, n) in &cat.usage {
+        used.entry((&r.project, &r.dataset)).or_default().insert(&r.table, *n);
+    }
+    let mut best: BinaryHeap<Found> = BinaryHeap::new();
     for ((p, d), ts) in &cat.tables {
         let own = p == project;
         // With a qualifier typed, only matching datasets qualify.
@@ -323,28 +367,39 @@ fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, ou
         if !owner.is_empty() && olow != ds && !(olow.len() == p.len() + 1 + d.len() && olow == format!("{}.{ds}", p.to_ascii_lowercase())) {
             continue;
         }
-        let full = !own || olow.contains('.');
-        // Typing a date asks for one shard; otherwise they are one table.
-        let raw = last.bytes().any(|b| b.is_ascii_digit());
-        let ts = if raw { ts.iter().map(std::borrow::Cow::Borrowed).collect() } else { crate::catalog::fold_shards(ts) };
-        for t in &ts {
-            let q = quality(&t.id, last).or_else(|| if owner.is_empty() { quality(d, last).map(|q| q / 3) } else { None });
-            let Some(q) = q else { continue };
-            let r = TableRef::new(p, d, &t.id);
-            let used = cat.usage.get(&r).copied().unwrap_or(0);
-            let path = if full { r.full() } else { format!("{d}.{}", t.id) };
-            let view = t.kind.contains("VIEW");
-            let mut detail = if view { "view".to_string() } else { "table".into() };
-            if let Some(g) = &t.partition {
-                detail = format!("{detail} · {}", g.to_lowercase());
+        let path: std::rc::Rc<str> = if !own || olow.contains('.') { format!("{p}.{d}.") } else { format!("{d}.") }.into();
+        let by_dataset = if owner.is_empty() { quality(d, last).map(|q| q / 3) } else { None };
+        let used = used.get(&(p.as_str(), d.as_str()));
+        let mut see = |t: Cow<'a, TableItem>| {
+            let Some(q) = quality(&t.id, last).or(by_dataset) else { return };
+            let used = used.and_then(|u| u.get(t.id.as_str())).copied().unwrap_or(0);
+            let boost = if used > 0 { (f64::from(used + 1).ln() * 60.0) as i32 } else { 0 } + if own { 100 } else { 0 };
+            let f = Found { score: q * 10 + boost, path: path.clone(), used, t };
+            if best.len() < MOST {
+                best.push(f);
+            } else if let Some(mut worst) = best.peek_mut().filter(|w| f < **w) {
+                *worst = f;
             }
-            if used > 0 {
-                detail = format!("{detail} · used {used}×");
-            }
-            let boost = (f64::from(used + 1).ln() * 60.0) as i32 + if own { 100 } else { 0 };
-            let kind = if view { ItemKind::View } else { ItemKind::Table };
-            out.items.push(Item { insert: wrap(path.clone()), label: path, kind, detail, score: q * 10 + boost });
+        };
+        // A shard ends in a date, and few datasets have any.
+        let dated = |t: &TableItem| t.id.len() > 8 && t.id.as_bytes()[t.id.len() - 8..].iter().all(u8::is_ascii_digit);
+        if raw || !ts.iter().any(dated) {
+            ts.iter().for_each(|t| see(Cow::Borrowed(t)));
+        } else {
+            crate::catalog::fold_shards(ts).into_iter().for_each(see);
         }
+    }
+    for Found { score, path, used, t } in best {
+        let label = format!("{path}{}", t.id);
+        let view = t.kind.contains("VIEW");
+        let mut detail = if view { "view".to_string() } else { "table".into() };
+        if let Some(g) = &t.partition {
+            detail = format!("{detail} · {}", g.to_lowercase());
+        }
+        if used > 0 {
+            detail = format!("{detail} · used {used}×");
+        }
+        out.items.push(Item { insert: wrap(label.clone()), label, kind: if view { ItemKind::View } else { ItemKind::Table }, detail, score });
     }
     let (dp, dq) = match owner {
         "" => (project, true),
@@ -425,7 +480,7 @@ fn joins(cols: &[(&Rel, Cols)], typed: &str, out: &mut Completion) {
 fn finish(mut c: Completion) -> Option<Completion> {
     c.items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
     c.items.dedup_by(|a, b| a.label == b.label && a.kind == b.kind);
-    c.items.truncate(200);
+    c.items.truncate(MOST);
     (!c.items.is_empty() || !c.needs.is_empty() || !c.needs_tables.is_empty()).then_some(c)
 }
 
@@ -541,6 +596,50 @@ mod tests {
     #[test]
     fn predicts_join_keys() {
         assert_eq!(labels("select * from shop.orders o join shop.customers c on |")[0], "o.customer_id = c.id");
+    }
+
+    /// Only the best tables are written out; they have to be the ones that
+    /// sorting all of them would put first.
+    #[test]
+    fn keeps_the_best_of_many_tables() {
+        let mut c = cat();
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for (p, d) in [("p", "ord"), ("p", "ord-2"), ("p", "core"), ("other-proj", "p"), ("other-proj", "ord")] {
+            let mut ids: Vec<String> = (0..400).map(|i| format!("{}_{i}", ["orders", "ORDERS_x", "o_r_d", "customers", "word"][rnd(5) as usize])).collect();
+            ids.extend((1..=9).map(|i| format!("ord_2026010{i}")));
+            for id in ids.iter().step_by(7) {
+                c.usage.insert(TableRef::new(p, d, id), rnd(9) as u32);
+            }
+            let kind = |i: u64| ["TABLE", "VIEW"][i as usize].to_string();
+            c.tables.insert((p.into(), d.into()), ids.into_iter().map(|id| TableItem { id, kind: kind(rnd(2)), ..Default::default() }).collect());
+        }
+        for (typed, last, owned) in [("ord", "ord", ""), ("ORDERS_1", "ORDERS_1", ""), ("o", "o", ""), ("ord.o", "o", "ord"), ("other-proj.ord.", "", "other-proj.ord"), ("", "", "")] {
+            let mut all: Vec<(i32, String)> = vec![];
+            for ((p, d), ts) in &c.tables {
+                let (own, full) = (p == "p", format!("{p}.{d}"));
+                if !owned.is_empty() && owned != d && owned != full {
+                    continue;
+                }
+                let ts = if last.contains('1') { ts.clone() } else { crate::catalog::fold_shards(ts).into_iter().map(|t| t.into_owned()).collect() };
+                for t in &ts {
+                    let Some(q) = quality(&t.id, last).or_else(|| quality(d, last).filter(|_| owned.is_empty()).map(|q| q / 3)) else { continue };
+                    let used = c.usage.get(&TableRef::new(p, d, &t.id)).copied().unwrap_or(0);
+                    let label = if own && !owned.contains('.') { format!("{d}.{}", t.id) } else { format!("{full}.{}", t.id) };
+                    all.push((q * 10 + (f64::from(used + 1).ln() * 60.0) as i32 + if own { 100 } else { 0 }, label));
+                }
+            }
+            all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            assert!(all.len() > MOST, "{typed}");
+            let sql = format!("select * from {typed}");
+            let got = complete(&sql, &lex(&sql), sql.len(), (0, sql.len()), &c, "p", true).unwrap();
+            let got: Vec<_> = got.items.into_iter().filter(|i| matches!(i.kind, ItemKind::Table | ItemKind::View)).map(|i| (i.score, i.label)).collect();
+            assert!(got.len() > MOST - 10, "{typed}: {}", got.len());
+            assert_eq!(got, all[..got.len()], "{typed}");
+        }
     }
 
     #[test]
