@@ -704,6 +704,12 @@ impl App {
                 return;
             }
             Hit::Do(a) => return self.act(a),
+            Hit::SchemaTable(key) => {
+                if !self.layout.collapsed_tables.remove(&key) {
+                    self.layout.collapsed_tables.insert(key);
+                }
+                return;
+            }
             Hit::Insert(r, s) => return self.insert_column(&r, &s),
             Hit::Recent(i) => return self.open_history(i, false),
             Hit::Used(r) => return self.open_table(r, TablePage::Schema),

@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.28.0 — Redesigned On-Demand Schema Sidebar (Off by Default, Collapsible Tables & Join Keys)
+- **Off by Default + `Schema (N)` Toggle Pill**: The Editor Schema sidebar now defaults to **off** so SQL gets 100% horizontal width, and toggles cleanly on/off via the clickable `Schema` / `Schema (N)` pill in the Editor header (or `Action::Columns`, persisted in SQLite) plus a `×` close button in the panel header.
+- **Aligned Header & Collapsible Table Cards**: Added an aligned `SCHEMA (N)  click to insert  ×` header, subtle `t.raised` collapsible table strips (`▾ table  411 KB` → `▸ table  8 cols · 411 KB`) with 1-row breathing gaps between tables, and compact type labels (`str`, `int`, `num`, `ts`, `date`, `bool`).
+- **Join-Key (`↔`), In-Query (`●`), Partition (`◷`) & Cluster (`◈`) Markers**: Automatically highlights shared join candidate columns across 2+ joined tables (`↔`) alongside columns already used in the query (`●`) and BigQuery partition/clustering keys.
+
 ## v0.27.0 — T1 Unified Results Header Bar & On-Demand Interactive Profile Panel
 - **T1 Single Unified Results Header Bar**: Merged core actions (`Filter f`, `Chart t`, `Heat H`, `Profile i`, `Export e`, `⋯ More m`) inline onto the `RESULTS | ✦ AI | PLAN` row alongside row stats and `↗ Full z`, eliminating the permanent 2nd toolbar row to reclaim +1 full vertical row of visible data on every unfiltered query. Active filters, breadcrumbs, comparisons, and `↳ SQL (N) Q` appear cleanly on a progressive context strip only when active.
 - **Interactive Profile Panel (Off by Default)**: The column profile sidebar is now **off by default** so query columns get full horizontal width, and toggles cleanly on/off via `Profile i` or `i`. When open, it displays `p50 / p95` quantiles, a 1-row inline numeric box-plot (`min ├────●◆────┤ max`), smooth eighth-block distribution bars with peak-bin highlighting (`t.accent2`), and **1-click cross-filtering** (click any histogram bucket or categorical bar to filter the Results grid, with `u` undo and `↳ SQL (N) Q` recipe integration).
