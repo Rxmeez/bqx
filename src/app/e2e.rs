@@ -5610,6 +5610,23 @@ fn ui_ux_polish_pack_glyphs_markdown_histogram_sticky_cte_and_osc11() {
 }
 
 #[test]
+fn a_cte_header_leads_to_the_statement_under_the_cursor() {
+    let mut r = Rig::new(136, 36);
+    let one = |n: usize| format!("with daily as (\n  select\n{}    1\n  from shop.orders\n)\nselect * from daily;\n", format!("    {n},\n").repeat(40));
+    let sql = one(1) + &one(2);
+    r.app.q().unwrap().ed.set(&sql);
+    let second = sql.rfind("daily as").unwrap();
+    {
+        let ed = &mut r.app.q().unwrap().ed;
+        ed.cur = second + 200;
+        ed.top = ed.line_of(ed.cur) - 2;
+    }
+    let s = r.screen();
+    assert!(s.contains("WITH daily AS (") && s.contains("line 47 · click to jump"), "{s}");
+    assert!(r.app.pointer.hits.iter().any(|h| h.1 == Hit::JumpToOffset(second)), "the first statement has a CTE of the same name");
+}
+
+#[test]
 fn ai_chat_option_ad_user_strip_turn_divider_and_wrapped_markdown() {
     let mut r = Rig::new(136, 36).in_colour();
     let dump_dir = std::env::var("BQX_DUMP_CHAT_AD_SHOTS").ok().map(std::path::PathBuf::from);

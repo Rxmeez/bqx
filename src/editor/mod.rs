@@ -4,6 +4,7 @@
 pub mod vim;
 use crate::sql::{self, Token, is_ident};
 use crate::util::width;
+use std::cell::Cell;
 use std::ops::Range;
 use std::time::Instant;
 use unicode_segmentation::GraphemeCursor;
@@ -16,14 +17,19 @@ struct Edit {
     group: u32,
 }
 
+/// An answer for one version of the text and one place of the cursor.
+type Kept<T> = Cell<Option<(u64, usize, T)>>;
+
 pub struct Editor {
     text: String,
     lines: Vec<usize>,
     toks: Vec<Token>,
     semicolons: usize,
     has_params: bool,
-    stmt_cache: Option<(u64, usize, (usize, usize))>,
-    cte_cache: Option<(u64, usize, Option<String>)>,
+    /// Every key and frame asks for these several times: the statement, and the
+    /// name of the CTE around the cursor.
+    stmt: Kept<(usize, usize)>,
+    cte: Kept<Option<Token>>,
     pub cur: usize,
     pub anchor: Option<usize>,
     goal: Option<usize>,
@@ -61,8 +67,8 @@ impl Editor {
             toks: vec![],
             semicolons: 0,
             has_params: false,
-            stmt_cache: None,
-            cte_cache: None,
+            stmt: Cell::new(None),
+            cte: Cell::new(None),
             cur: 0,
             anchor: None,
             goal: None,
@@ -99,32 +105,22 @@ impl Editor {
     pub fn has_params(&self) -> bool {
         self.has_params
     }
-    /// Statement range cached by `(version, cursor)` so rendering never re-scans
-    /// a multi-thousand-line file on unchanged frames.
-    pub fn cached_statement(&mut self) -> (usize, usize) {
-        if let Some((v, c, r)) = self.stmt_cache
-            && v == self.version
-            && c == self.cur
-        {
-            return r;
-        }
-        let r = self.statement();
-        self.stmt_cache = Some((self.version, self.cur, r));
-        r
+    /// The same as `statement`, which keeps its answer.
+    pub fn cached_statement(&self) -> (usize, usize) {
+        self.statement()
     }
-    /// CTE name under the cursor cached by `(version, cursor)` without allocating
-    /// the full preview SQL string on every render frame.
-    pub fn cached_cte_name(&mut self) -> Option<String> {
-        if let Some((v, c, ref name)) = self.cte_cache
-            && v == self.version
-            && c == self.cur
-        {
-            return name.clone();
-        }
-        let stmt = self.cached_statement();
-        let name = sql::cte_name_at(&self.text, &self.toks, stmt, self.cur);
-        self.cte_cache = Some((self.version, self.cur, name.clone()));
-        name
+    /// Name of the CTE around the cursor, and where it is defined.
+    pub fn cte(&self) -> Option<(&str, usize)> {
+        let at = (self.version, self.cur);
+        let t = match self.cte.get() {
+            Some((v, c, t)) if (v, c) == at => t,
+            _ => {
+                let t = sql::cte_at(&self.text, &self.toks, self.statement(), self.cur);
+                self.cte.set(Some((at.0, at.1, t)));
+                t
+            }
+        }?;
+        Some((t.text(&self.text).trim_matches('`'), t.start))
     }
 
     fn reindex(&mut self) {
@@ -284,8 +280,15 @@ impl Editor {
     pub fn selected(&self) -> Option<&str> {
         self.selection().map(|r| &self.text[r])
     }
+    /// Byte range of the statement around the cursor.
     pub fn statement(&self) -> (usize, usize) {
-        sql::statement_at(&self.text, &self.toks, self.cur)
+        let at = (self.version, self.cur);
+        if let Some((_, _, r)) = self.stmt.get().filter(|x| (x.0, x.1) == at) {
+            return r;
+        }
+        let r = sql::statement_at(&self.text, &self.toks, self.cur);
+        self.stmt.set(Some((at.0, at.1, r)));
+        r
     }
 
     // ---- editing -------------------------------------------------------
@@ -805,22 +808,19 @@ impl Editor {
 
     /// The bracket paired with the one at (or just before) the cursor.
     pub fn matching(&self, p: usize) -> Option<(usize, usize)> {
-        let br: Vec<(usize, u8)> = self
-            .toks
-            .iter()
-            .filter(|t| t.kind == sql::Kind::Punct)
-            .map(|t| (t.start, self.text.as_bytes()[t.start]))
-            .filter(|t| b"()[]".contains(&t.1))
-            .collect();
-        let i = br.iter().position(|t| t.0 == p).or_else(|| br.iter().position(|t| t.0 + 1 == p))?;
-        let open = matches!(br[i].1, b'(' | b'[');
+        let bracket = |t: &Token| Some(self.text.as_bytes()[t.start]).filter(|c| t.kind == sql::Kind::Punct && b"()[]".contains(c));
+        let at = |p: usize| self.toks.binary_search_by_key(&p, |t| t.start).ok().filter(|&i| bracket(&self.toks[i]).is_some());
+        let i = at(p).or_else(|| at(p.checked_sub(1)?))?;
+        let opens = |c: u8| matches!(c, b'(' | b'[');
+        let open = opens(bracket(&self.toks[i])?);
         let mut d = 0;
-        let mut it: Box<dyn Iterator<Item = &(usize, u8)>> = if open { Box::new(br[i..].iter()) } else { Box::new(br[..=i].iter().rev()) };
-        it.find(|t| {
-            d += if matches!(t.1, b'(' | b'[') == open { 1 } else { -1 };
+        let mut closes = |t: &&Token| {
+            let Some(c) = bracket(t) else { return false };
+            d += if opens(c) == open { 1 } else { -1 };
             d == 0
-        })
-        .map(|t| (br[i].0, t.0))
+        };
+        let m = if open { self.toks[i..].iter().find(&mut closes) } else { self.toks[..=i].iter().rev().find(&mut closes) };
+        m.map(|m| (self.toks[i].start, m.start))
     }
 
     pub fn find(&mut self, back: bool, from_here: bool) -> bool {
@@ -985,6 +985,52 @@ mod tests {
         let e = at("|f(')', (x))");
         assert_eq!(e.matching(1), Some((1, 10)));
         assert_eq!(e.matching(10), Some((10, 1)));
+    }
+
+    /// What is kept between keys has to be what a fresh look at the text gives.
+    #[test]
+    fn kept_answers_follow_every_edit() {
+        let mut seed = 11u64;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let parts = ["with a as (select 1), ", "`b c` as (", "select f(x[0]) ", "from t;\n", ";", "(", ")", "[", "]", "'(' ", "-- ) ;\n", "é ", "declare x int64;", "\n"];
+        for _ in 0..200 {
+            let mut e = Editor::new("");
+            for _ in 0..30 {
+                match rnd(8) {
+                    0 => e.undo(),
+                    1 => e.redo(),
+                    2 => e.backspace(),
+                    _ => e.insert(parts[rnd(parts.len())]),
+                }
+                for _ in 0..3 {
+                    e.cur = e.next(rnd(e.text.len() + 1).saturating_sub(1)).min(e.text.len());
+                    while !e.text.is_char_boundary(e.cur) {
+                        e.cur -= 1;
+                    }
+                    let toks = sql::lex(&e.text);
+                    let stmt = sql::statement_at(&e.text, &toks, e.cur);
+                    assert_eq!(e.statement(), stmt);
+                    let cte = sql::cte_at(&e.text, &toks, stmt, e.cur).map(|t| (t.text(&e.text).trim_matches('`').to_string(), t.start));
+                    assert_eq!(e.cte().map(|c| (c.0.to_string(), c.1)), cte);
+                    // The pair of a bracket, counted over all of them.
+                    let br: Vec<(usize, bool)> = toks.iter().filter(|t| t.kind == sql::Kind::Punct && ["(", ")", "[", "]"].contains(&t.text(&e.text))).map(|t| (t.start, ["(", "["].contains(&t.text(&e.text)))).collect();
+                    let i = br.iter().position(|b| b.0 == e.cur).or_else(|| br.iter().position(|b| b.0 + 1 == e.cur));
+                    let pair = i.and_then(|i| {
+                        let mut d = 0;
+                        let mut closes = |b: &&(usize, bool)| {
+                            d += if b.1 == br[i].1 { 1 } else { -1 };
+                            d == 0
+                        };
+                        let m = if br[i].1 { br[i..].iter().find(&mut closes) } else { br[..=i].iter().rev().find(&mut closes) };
+                        m.map(|m| (br[i].0, m.0))
+                    });
+                    assert_eq!(e.matching(e.cur), pair, "{:?} at {}", e.text, e.cur);
+                }
+            }
+        }
     }
 
     #[test]

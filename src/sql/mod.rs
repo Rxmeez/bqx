@@ -39,9 +39,8 @@ pub fn statement_at(sql: &str, toks: &[Token], pos: usize) -> (usize, usize) {
     (hit.0 + lead, hit.0 + sql[hit.0..hit.1].trim_end().len().max(lead))
 }
 
-/// Fast, zero-copy CTE name lookup under `pos` for rendering the editor header
-/// pill without allocating a full `preview_sql` string on every frame.
-pub fn cte_name_at(sql: &str, toks: &[Token], stmt: (usize, usize), pos: usize) -> Option<String> {
+/// The name of the top-level CTE around `pos`, as the token that defines it.
+pub fn cte_at(sql: &str, toks: &[Token], stmt: (usize, usize), pos: usize) -> Option<Token> {
     let (s0, s1) = stmt;
     let lo = toks.partition_point(|t| t.start < s0);
     let hi = toks.partition_point(|t| t.end <= s1);
@@ -100,7 +99,7 @@ pub fn cte_name_at(sql: &str, toks: &[Token], stmt: (usize, usize), pos: usize) 
         let ci = close_i?;
         let close_end = slice[ci].end;
         if pos >= name_tok.start && pos <= close_end {
-            return Some(name_tok.text(sql).trim_matches('`').to_string());
+            return Some(name_tok);
         }
         // Early stop: CTEs are strictly ordered in the buffer, so once a CTE
         // starts past `pos`, no later CTE can contain `pos`.
