@@ -103,7 +103,10 @@ and leave the code simpler than you found it. Keep this file true.
 - **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` (and create a `v0.X.0` release tag) ONLY for user-facing code/feature/fix changes** — do **not** bump the version or create a release tag for CI-only or docs-only changes.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
-- `jobs.query` always sends a `requestId`, so a retry cannot run a query twice.
+- `jobs.query` always sends a `requestId` and `materialize` attaches a client `jobId`, so retries cannot execute writes twice.
+- Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http` (per-chunk read timeout, no 90s cap), and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows.
+- `read_only_guard` (`RO` badge in top bar) is enforced across Editor, Dashboards, Widget Studio, Filter `options_sql`, Verify Refactor (which dry-runs both sides before `no_cache = true`), `bqx load`, and `bqx check`.
+- `Store::init` enforces `user_version <= SCHEMA_VERSION` and prunes SQLite `cache` rows older than 30 days; `config.toml` writes go through atomic temp-file + `rename`; `Sheet::mark` caps undo depth at 32; `ops::describe` bounds worker threads to `min(cpus, 8)`; and AI CLI providers use async `tokio::process::Command` with `kill_on_drop(true)`.
 
 ## Working on it
 
