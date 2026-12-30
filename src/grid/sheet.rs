@@ -716,9 +716,13 @@ impl Sheet {
 
     /// Remembers the view before a step. Sorts in a row count as one.
     pub fn mark(&mut self, sort: bool) {
+        const MAX_UNDO: usize = 32;
         if !(sort && self.back.last().is_some_and(|v| v.sort)) {
             let rows = (!self.sorts.is_empty() && self.frame.len >= super::BIG).then(|| (self.rows.clone(), self.frame.len));
             self.back.push(View { rows, filters: self.filters.clone(), sorts: self.sorts.clone(), row: self.row, top: self.top, sort });
+            if self.back.len() > MAX_UNDO {
+                self.back.remove(0);
+            }
         }
     }
 

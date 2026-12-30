@@ -50,7 +50,18 @@ impl App {
         let cfg = Config::parse(&new)?;
         let kept = self.config_file.as_ref().is_some_and(|p| {
             _ = p.parent().map(std::fs::create_dir_all);
-            std::fs::write(p, &new).is_ok()
+            // Atomic temp-file + rename so crashes never leave a truncated config.toml.
+            let tmp = p.with_extension(format!("toml.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, &new).is_ok() {
+                if std::fs::rename(&tmp, p).is_ok() {
+                    true
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    std::fs::write(p, &new).is_ok()
+                }
+            } else {
+                false
+            }
         });
         self.apply(cfg);
         Ok(kept)

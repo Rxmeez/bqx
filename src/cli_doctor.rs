@@ -101,7 +101,7 @@ impl DoctorReport {
 }
 
 pub fn run(cfg: &Config, explicit_project: Option<String>, live_ai: bool, as_json: bool) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let report = rt.block_on(collect_report(cfg, explicit_project, live_ai));
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);

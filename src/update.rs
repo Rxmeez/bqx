@@ -76,13 +76,16 @@ fn extract_tar_gz_bin(gz: &[u8]) -> Result<Vec<u8>> {
             break;
         }
         let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let name = std::str::from_utf8(&hdr[..name_end]).unwrap_or("");
+        let raw_name = std::str::from_utf8(&hdr[..name_end]).unwrap_or("");
+        let pref_end = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix = std::str::from_utf8(&hdr[345..345 + pref_end]).unwrap_or("");
+        let full_name = if prefix.is_empty() { raw_name.to_string() } else { format!("{prefix}/{raw_name}") };
         let size_end = hdr[124..136].iter().position(|&b| b == 0 || b == b' ').unwrap_or(12);
         let size_str = std::str::from_utf8(&hdr[124..124 + size_end]).unwrap_or("0").trim();
         let size = usize::from_str_radix(size_str, 8).unwrap_or(0);
         let data_start = pos + 512;
         let data_end = data_start.saturating_add(size).min(tar.len());
-        if name == "bqx" || name.ends_with("/bqx") {
+        if full_name == "bqx" || full_name.ends_with("/bqx") {
             return Ok(tar[data_start..data_end].to_vec());
         }
         pos = data_start + size.div_ceil(512) * 512;
@@ -215,7 +218,10 @@ fn try_release(check_only: bool) -> Result<ReleaseOutcome> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
-    std::fs::rename(&tmp, &me).context("Could not replace the installed bqx binary")?;
+    if let Err(e) = std::fs::rename(&tmp, &me) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("Could not replace the installed bqx binary");
+    }
     Ok(ReleaseOutcome::Updated { tag, commit })
 }
 

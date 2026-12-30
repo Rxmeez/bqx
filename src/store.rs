@@ -121,12 +121,20 @@ impl Store {
         )?;
         let mut s = Self { db, path: None };
         s.migrate()?;
+        // Evict stale SQLite cache entries older than 30 days to keep DB & RAM bounded.
+        let cutoff = crate::util::now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000);
+        let _ = s.db.execute("DELETE FROM cache WHERE at < ?1", [cutoff]);
         Ok(s)
     }
 
     /// Applies ordered schema migrations tracked by SQLite's `PRAGMA user_version`.
     fn migrate(&mut self) -> Result<()> {
         let mut ver: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if ver > SCHEMA_VERSION {
+            anyhow::bail!(
+                "bqx.db schema version ({ver}) is newer than this binary supports ({SCHEMA_VERSION}). Run `bqx update`."
+            );
+        }
         if ver < 1 {
             // Recompute history fingerprints from legacy DefaultHasher to stable FNV-1a,
             // merging any entries that now collide on (fp, project).

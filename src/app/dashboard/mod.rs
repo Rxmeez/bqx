@@ -119,6 +119,19 @@ impl DashboardTab {
     }
 }
 
+/// Stable filter- and path-aware SQLite cache key for a dashboard widget snapshot.
+pub(super) fn dash_cache_key(path: &std::path::Path, def: &DashboardDef, widget_id: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::grid::FxHasher::default();
+    path.to_string_lossy().hash(&mut h);
+    def.date_range.hash(&mut h);
+    for f in &def.filters {
+        f.name.hash(&mut h);
+        f.value.hash(&mut h);
+    }
+    format!("dash/{:016x}/{widget_id}", h.finish())
+}
+
 impl App {
     pub fn dashboards_dir(&self) -> PathBuf {
         util::expand_home(&self.cfg.dashboards_dir)
@@ -206,11 +219,11 @@ impl App {
             Ok(d) => d,
             Err(e) => return self.toast(Tone::Bad, e.to_string()),
         };
-        let slug = path.file_stem().map_or_else(|| "dash".into(), |s| s.to_string_lossy().into_owned());
         let mut widgets = Vec::with_capacity(def.widgets.len());
         for w in &def.widgets {
             let mut run = WidgetRun::default();
-            if let Some(snap) = self.store.cache_get::<FrameSnap>(&format!("dash/{slug}/{}", w.id)) {
+            let k = dash_cache_key(&path, &def, &w.id);
+            if let Some(snap) = self.store.cache_get::<FrameSnap>(&k) {
                 let (f, at) = snap.into_frame();
                 run.frame = Some(Arc::new(f));
                 run.updated_at = at;
@@ -417,8 +430,8 @@ impl App {
     pub(crate) fn got_dash_result(&mut self, tab: u64, idx: usize, run_id: u64, took: i64, res: anyhow::Result<(JobId, FirstPage)>) {
         let now = util::now_ms();
         let cache_key = self.dash_by(tab).and_then(|d| {
-            let slug = d.path.file_stem()?.to_string_lossy().into_owned();
-            Some(format!("dash/{slug}/{}", d.def.widgets.get(idx)?.id))
+            let wid = &d.def.widgets.get(idx)?.id;
+            Some(dash_cache_key(&d.path, &d.def, wid))
         });
         let Some(d) = self.dash_by(tab) else { return };
         let Some(w) = d.widgets.get_mut(idx).filter(|w| w.run_id == run_id) else { return };
