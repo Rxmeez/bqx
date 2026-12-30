@@ -1,7 +1,7 @@
 //! Context-aware completion: tables after FROM, columns of the relations in
 //! scope elsewhere, and predicted join conditions after ON.
 use super::lexer::{Kind as Tk, Token};
-use super::scope::{Ctx, Rel, Target};
+use super::scope::{Cols, Ctx, Rel, Target};
 use super::{dict, is_ident, quote_path};
 use crate::bq::types::{Field, TableRef, Ty};
 use crate::catalog::Catalog;
@@ -212,7 +212,7 @@ pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat
             }
         }
     }
-    let cols: Vec<(&Rel, Vec<Field>)> = rels.iter().map(|r| (r, ctx.columns(&r.target, &look, 8))).collect();
+    let cols: Vec<(&Rel, Cols)> = rels.iter().map(|r| (r, ctx.columns(&r.target, &look, 8))).collect();
 
     if let Some((q, last)) = typed.rsplit_once('.') {
         out.range.0 = pos - last.len();
@@ -220,9 +220,9 @@ pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat
         let head = parts.next().unwrap_or("");
         let owner = cols.iter().find(|(r, _)| r.alias.eq_ignore_ascii_case(head));
         let mut fields: Vec<Field> = match owner {
-            Some((_, f)) => f.clone(),
+            Some((_, f)) => f.to_vec(),
             // Not an alias, so perhaps a struct column.
-            None => cols.iter().flat_map(|c| &c.1).find(|f| f.name.eq_ignore_ascii_case(head)).map(|f| f.fields.clone()).unwrap_or_default(),
+            None => cols.iter().flat_map(|c| c.1.iter()).find(|f| f.name.eq_ignore_ascii_case(head)).map(|f| f.fields.clone()).unwrap_or_default(),
         };
         for p in parts {
             fields = fields.into_iter().find(|f| f.name.eq_ignore_ascii_case(p)).map(|f| f.fields).unwrap_or_default();
@@ -381,7 +381,7 @@ fn tables(ctx: &Ctx, typed: &str, cat: &Catalog, project: &str, quoted: bool, ou
 }
 
 /// Predicts `a.x = b.x` between the newest relation and the earlier ones.
-fn joins(cols: &[(&Rel, Vec<Field>)], typed: &str, out: &mut Completion) {
+fn joins(cols: &[(&Rel, Cols)], typed: &str, out: &mut Completion) {
     let Some(((new, nf), old)) = cols.split_last() else { return };
     // `customers.id` pairs with `customer_id`, also for names such as
     // `stg_customers` and `customers_snapshot`.
@@ -396,8 +396,8 @@ fn joins(cols: &[(&Rel, Vec<Field>)], typed: &str, out: &mut Completion) {
     };
     let keyish = |n: &str| ["id", "key", "uuid", "code", "sk"].iter().any(|k| n == *k || n.ends_with(&format!("_{k}")));
     for (o, of) in old {
-        for a in of {
-            for b in nf {
+        for a in of.iter() {
+            for b in nf.iter() {
                 let (x, y) = (a.name.to_ascii_lowercase(), b.name.to_ascii_lowercase());
                 if a.ty != b.ty || a.repeated || b.repeated || a.ty == Ty::Record {
                     continue;
@@ -475,7 +475,7 @@ pub fn expand_star(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), 
         .iter()
         .flat_map(|r| {
             c.columns(&r.target, &|t| cat.fields(t), 8)
-                .into_iter()
+                .iter()
                 .filter(|f| !skip.iter().any(|s| s.eq_ignore_ascii_case(&f.name)))
                 .map(|f| if many { format!("{}.{}", r.alias, quote_path(&f.name)) } else { quote_path(&f.name) })
                 .collect::<Vec<_>>()
