@@ -240,7 +240,7 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             let token = self.auth.token().await?;
-            let mut rq = self.http.request(method.clone(), format!("{}/{path}", self.base)).bearer_auth(token).query(query);
+            let mut rq = self.http.request(method.clone(), format!("{}/{path}", self.base)).bearer_auth(&token).query(query);
             if let Some(qp) = self.auth.quota_project() {
                 rq = rq.header("X-Goog-User-Project", qp);
             }
@@ -278,7 +278,7 @@ impl Client {
             let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
             let reason = v["error"]["errors"][0]["reason"].as_str().unwrap_or("");
             if status == StatusCode::UNAUTHORIZED && attempt == 1 {
-                self.auth.invalidate().await;
+                self.auth.invalidate(&token).await;
                 continue;
             }
             let retry = status.is_server_error()
@@ -496,7 +496,6 @@ impl Client {
         Ok((out, total))
     }
 
-
     /// The first rows of a table. When its columns are not known yet, they are
     /// asked for at the same time.
     pub async fn preview(&self, r: &TableRef, known: Option<Arc<TableInfo>>, want: u64) -> Result<(Frame, u64)> {
@@ -512,6 +511,7 @@ impl Client {
         let fields = rows(&info?)?;
         decode(page?, fields).await
     }
+
     pub async fn job(&self, j: &JobId) -> Result<Job> {
         let q = [("location", j.location.clone())];
         let job = Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?);
@@ -709,7 +709,7 @@ impl Client {
                 let resp = self
                     .stream_http
                     .post(&url)
-                    .bearer_auth(token)
+                    .bearer_auth(&token)
                     .header(reqwest::header::CONTENT_TYPE, format!("multipart/related; boundary={boundary}"))
                     .body(body.clone())
                     .send()
@@ -721,7 +721,7 @@ impl Client {
                     break serde_json::from_slice(&raw)?;
                 }
                 if status == StatusCode::UNAUTHORIZED && attempt == 1 {
-                    self.auth.invalidate().await;
+                    self.auth.invalidate(&token).await;
                     continue;
                 }
                 let err_v: Value = serde_json::from_slice(&raw).unwrap_or_default();
@@ -753,7 +753,7 @@ impl Client {
             let resp = self
                 .http
                 .post(&init_url)
-                .bearer_auth(token)
+                .bearer_auth(&token)
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", file_len.to_string())
                 .json(meta)
@@ -771,7 +771,7 @@ impl Client {
                 break loc;
             }
             if status == StatusCode::UNAUTHORIZED && attempt == 1 {
-                self.auth.invalidate().await;
+                self.auth.invalidate(&token).await;
                 continue;
             }
             let raw = resp.bytes().await?;
@@ -1239,6 +1239,16 @@ pub mod tests {
             assert_eq!(bq.clone().stored(&Source::Job(j.clone())).await.unwrap(), Some(TableRef::new("p", "_a", "r")));
         }
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// After a night every widget of a dashboard is refused at the same time.
+    #[tokio::test]
+    async fn one_new_token_is_enough_for_all_refused_requests() {
+        let (base, seen) = spawn_mock(|_, _, head, _| if head.contains("Bearer old") { (401, vec![], "{}".into()) } else { (200, vec![], "{}".into()) }).await;
+        let bq = Client::with_mock(&base, vec!["old", "new", "third", "fourth"], RESUMABLE_THRESHOLD);
+        let all = futures::future::join_all((0..8).map(|_| bq.projects())).await;
+        assert!(all.iter().all(Result::is_ok));
+        assert!(seen.lock().unwrap().iter().all(|(_, head, _)| head.contains("Bearer old") || head.contains("Bearer new")));
     }
 
     #[tokio::test]

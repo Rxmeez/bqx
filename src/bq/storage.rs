@@ -34,7 +34,7 @@ async fn alive<T>(f: impl Future<Output = T>) -> Result<T> {
 #[allow(clippy::too_many_arguments)]
 pub async fn read_table_batches(
     http: &reqwest::Client,
-    auth: &Auth,
+    auth: &Arc<Auth>,
     endpoint: &str,
     billing_project: &str,
     table: &TableRef,
@@ -59,7 +59,7 @@ pub async fn read_table_batches(
             .await?
             .context("Storage Read API: CreateReadSession failed")?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 {
-            auth.invalidate().await;
+            auth.invalidate(&token).await;
             continue;
         }
         break (token, resp);
@@ -244,7 +244,7 @@ async fn read_one_stream(
 #[allow(clippy::too_many_arguments)]
 pub async fn read_table(
     http: &reqwest::Client,
-    auth: &Auth,
+    auth: &Arc<Auth>,
     endpoint: &str,
     billing_project: &str,
     table: &TableRef,
@@ -583,7 +583,7 @@ pub mod tests {
     async fn the_answer_of_a_query_keeps_its_order() {
         let base = mock(40, 10, Duration::ZERO).await;
         let http = reqwest::Client::new();
-        let auth = Auth::mock(http.clone(), vec![]);
+        let auth = Arc::new(Auth::mock(http.clone(), vec![]));
         for (dataset, ordered) in [("_anon", true), ("shop", false)] {
             let mut ids = vec![];
             let table = TableRef::new("p", dataset, "t");
