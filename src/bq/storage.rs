@@ -17,10 +17,16 @@ use http_body_util::BodyExt;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 const ENDPOINT: &str = "https://bigquerystorage.googleapis.com";
 const CREATE_SESSION: &str = "/google.cloud.bigquery.storage.v1.BigQueryRead/CreateReadSession";
 const READ_ROWS: &str = "/google.cloud.bigquery.storage.v1.BigQueryRead/ReadRows";
+
+/// Gives up on a stream that sends nothing for a minute.
+async fn alive<T>(f: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(Duration::from_secs(60), f).await.map_err(|_| anyhow!("Storage Read API: nothing arrived for a minute"))
+}
 
 /// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API,
 /// streaming raw Arrow `RecordBatch`es concurrently across up to 4 gRPC streams.
@@ -39,14 +45,14 @@ pub async fn read_table_batches(
         let token = auth.token().await?;
         let max_streams = if limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
         let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
-        let resp = http
+        let rq = http
             .post(format!("{ENDPOINT}{CREATE_SESSION}"))
             .bearer_auth(&token)
             .header("content-type", "application/grpc")
             .header("te", "trailers")
-            .body(grpc_frame(&req_bytes))
-            .send()
-            .await
+            .body(grpc_frame(&req_bytes));
+        let resp = alive(rq.send())
+            .await?
             .context("Storage Read API: CreateReadSession failed")?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 {
             auth.invalidate().await;
@@ -58,7 +64,7 @@ pub async fn read_table_batches(
     let http_resp: http::Response<reqwest::Body> = resp.into();
     let mut create_body = http_resp.into_body();
     let mut body = BytesMut::new();
-    while let Some(frame) = create_body.frame().await {
+    while let Some(frame) = alive(create_body.frame()).await? {
         let frame = frame.context("Storage Read API: CreateReadSession stream error")?;
         if let Some(data) = frame.data_ref() {
             body.extend_from_slice(data);
@@ -153,14 +159,14 @@ async fn read_one_stream(
     limit: Option<u64>,
 ) -> Result<()> {
     let req = encode_read_rows(stream_name, 0);
-    let resp = http
+    let rq = http
         .post(format!("{ENDPOINT}{READ_ROWS}"))
         .bearer_auth(token)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
-        .body(grpc_frame(&req))
-        .send()
-        .await
+        .body(grpc_frame(&req));
+    let resp = alive(rq.send())
+        .await?
         .context("Storage Read API: ReadRows failed")?;
     check_grpc_http(&resp)?;
 
@@ -177,7 +183,7 @@ async fn read_one_stream(
     let mut buf = BytesMut::with_capacity(256 * 1024);
     let http_resp: http::Response<reqwest::Body> = resp.into();
     let mut body = http_resp.into_body();
-    while let Some(frame) = body.frame().await {
+    while let Some(frame) = alive(body.frame()).await? {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }

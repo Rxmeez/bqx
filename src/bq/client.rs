@@ -67,8 +67,7 @@ pub struct TableLineage {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    /// Streaming HTTP client with no total request timeout (only connect + per-chunk read idle timeout)
-    /// so large Storage Read API streams and resumable uploads never abort at 90s.
+    /// For Storage Read API streams and uploads, which may take any time.
     stream_http: reqwest::Client,
     auth: Arc<Auth>,
     base: String,
@@ -176,28 +175,33 @@ fn params_json(ps: &[Param]) -> Value {
         .collect()
 }
 
-/// What both HTTP clients have in common. The windows are fixed because hyper's
-/// adaptive ones start at 64 KB on every connection, and large answers then
-/// wait several round trips for them to open. A connection that is silent under
-/// a request for `ping` has to answer within `pong`: after a laptop slept or
-/// changed its network, requests would otherwise keep going into the dead
-/// connection until each has timed out.
-fn settings(ping: Duration, pong: Duration) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
-        .pool_idle_timeout(Duration::from_secs(120))
-        .http2_initial_stream_window_size(8 << 20)
-        .http2_initial_connection_window_size(16 << 20)
-        .http2_keep_alive_interval(ping)
-        .http2_keep_alive_timeout(pong)
+/// The clients for API calls and for streams and uploads. The windows are fixed
+/// because hyper's adaptive ones start at 64 KB on every connection, and large
+/// answers then wait several round trips for them to open. A connection that is
+/// silent under a request has to answer a ping: after a laptop slept or changed
+/// its network, requests would otherwise keep going into the dead connection
+/// until each has timed out. `second` is shorter in tests.
+fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<(reqwest::Client, reqwest::Client)> {
+    let common = |pong| {
+        tweak(reqwest::Client::builder())
+            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
+            .pool_idle_timeout(second * 120)
+            .http2_initial_stream_window_size(8 << 20)
+            .http2_initial_connection_window_size(16 << 20)
+            .http2_keep_alive_interval(second * 10)
+            .http2_keep_alive_timeout(second * pong)
+    };
+    let calls = common(10).connect_timeout(second * 10).timeout(second * 90).build()?;
+    // These may take any time. A read timeout would limit uploads too, because
+    // reqwest counts it from their start. On a slow line a ping waits behind
+    // the megabytes on their way.
+    let streams = common(60).connect_timeout(second * 15).build()?;
+    Ok((calls, streams))
 }
 
 impl Client {
     pub fn new() -> Result<Self> {
-        let s = Duration::from_secs;
-        let http = settings(s(10), s(10)).connect_timeout(s(10)).timeout(s(90)).build()?;
-        // On a slow line a ping waits behind the megabytes of an upload.
-        let stream_http = settings(s(10), s(60)).connect_timeout(s(15)).read_timeout(s(60)).build()?;
+        let (http, stream_http) = http_clients(Duration::from_secs(1), |b| b)?;
         Ok(Self {
             auth: Arc::new(Auth::new(http.clone())),
             http,
@@ -663,7 +667,7 @@ impl Client {
                 let token = self.auth.token().await?;
                 attempt += 1;
                 let resp = self
-                    .http
+                    .stream_http
                     .post(&url)
                     .bearer_auth(token)
                     .header(reqwest::header::CONTENT_TYPE, format!("multipart/related; boundary={boundary}"))
@@ -1036,7 +1040,7 @@ mod tests {
     async fn opens_wide_windows_and_replaces_a_dead_connection() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut bq = Client::with_mock(&format!("http://{}", l.local_addr().unwrap()), vec!["tok"], RESUMABLE_THRESHOLD);
-        bq.http = settings(Duration::from_millis(50), Duration::from_millis(50)).http2_prior_knowledge().build().unwrap();
+        bq.http = http_clients(Duration::from_millis(20), reqwest::ClientBuilder::http2_prior_knowledge).unwrap().0;
         let asking = tokio::spawn(async move { bq.projects().await.is_ok() });
 
         let (mut dead, _) = l.accept().await.unwrap();
@@ -1130,6 +1134,24 @@ mod tests {
         assert!(reqs.iter().any(|(r, _, b)| r.contains("uploadType=multipart") && b.contains("app_version")));
         assert!(reqs.iter().any(|(r, h, b)| r.contains("uploadType=resumable") && h.contains("x-upload-content-length") && b.contains("app_version")));
         assert!(reqs.iter().any(|(r, _, b)| r.starts_with("PUT /resumable/session-1") && b == "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n"));
+    }
+
+    /// 75 "seconds" for a file: more than the minute a silent stream gets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_uploads_are_not_cut_off() {
+        let (base, _) = spawn_mock(|_, req, _, _| {
+            std::thread::sleep(Duration::from_millis(1500));
+            (200, vec![], format!(r#"{{"jobReference":{{"projectId":"p","jobId":"{}"}},"status":{{"state":"DONE"}}}}"#, &req[..3]))
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.csv");
+        std::fs::write(&file, "a\n1\n").unwrap();
+        let mut bq = Client::with_mock(&base, vec!["tok"], RESUMABLE_THRESHOLD);
+        bq.stream_http = http_clients(Duration::from_millis(20), |b| b).unwrap().1;
+        assert_eq!(bq.load_file("p", &TableRef::new("p", "d", "t"), &file, WriteDisposition::Append, None, None).await.unwrap().id.id, "POS");
+        let put = bq.stream_http.put(&base).body(reqwest::Body::from(tokio::fs::File::open(&file).await.unwrap())).send().await;
+        assert!(put.unwrap().text().await.unwrap().contains("PUT"));
     }
 
     #[tokio::test]
