@@ -816,7 +816,11 @@ impl App {
             q.run_after_dry = false;
             let empty = q.statement_text().trim().trim_end_matches(';').is_empty();
             q.dry = if empty { Dry::Idle } else { Dry::Pending };
-            self.timers.dry_at = (!empty).then(|| Instant::now() + Duration::from_millis(280));
+            // The first change after a pause is often the only one, such as a
+            // paste, so it is priced at once. Typing is priced when it stops.
+            let (now, pause) = (Instant::now(), Duration::from_millis(280));
+            let alone = self.timers.changed.replace(now).is_none_or(|t| now - t > pause);
+            self.timers.dry_at = (!empty).then(|| if alone { now } else { now + pause });
         }
         if edited {
             self.queue_save();

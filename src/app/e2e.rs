@@ -122,6 +122,20 @@ fn unset_parameters_never_look_free() {
 }
 
 #[test]
+fn a_paste_is_priced_at_once_and_typing_when_it_stops() {
+    let mut r = Rig::new(120, 40);
+    let wait = |r: &Rig| r.app.timers.dry_at.unwrap().saturating_duration_since(Instant::now()).as_millis();
+    r.app.update(Msg::Input(Event::Paste("select 1".into())));
+    assert_eq!(wait(&r), 0);
+    r.typed("0");
+    assert!(wait(&r) > 200);
+    // Long after that key.
+    r.app.timers.changed = Instant::now().checked_sub(Duration::from_secs(1));
+    r.typed("0");
+    assert_eq!(wait(&r), 0);
+}
+
+#[test]
 fn stale_dry_runs_are_ignored() {
     let mut r = Rig::new(120, 40);
     r.typed("select 1");
