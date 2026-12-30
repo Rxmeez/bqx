@@ -760,12 +760,14 @@ struct SearchHit {
 
 pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usize, as_json: bool) -> Result<()> {
     let store = Store::open(&config::data_dir())?;
-    let mut tables: Vec<(String, String, Vec<TableItem>)> = store.cache_prefix("tb/");
-    let infos: Vec<TableInfo> = store.cache_prefix("ti/");
+    // Project ids are in lower case. The keys tell the project, so nothing of others is read.
+    let filter_proj = project.or_else(|| cfg.project.clone()).map(|p| p.to_ascii_lowercase());
+    let of = |kind: &str| filter_proj.as_ref().map_or(format!("{kind}/"), |p| format!("{kind}/{p}."));
+    let mut tables: Vec<(String, String, Vec<TableItem>)> = store.cache_prefix(&of("tb"));
+    let infos: Vec<TableInfo> = store.cache_prefix(&of("ti"));
     let info_map: HashMap<String, TableInfo> = infos.into_iter().map(|i| (i.r.full(), i)).collect();
 
     // If local cache is empty for the requested project, try fetching dataset/table lists live.
-    let filter_proj = project.or_else(|| cfg.project.clone());
     if tables.is_empty()
         && let Some(p) = filter_proj.clone().or_else(crate::bq::auth::gcloud_project)
     {

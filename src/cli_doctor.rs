@@ -149,7 +149,7 @@ async fn collect_report(cfg: &Config, explicit_project: Option<String>, live_ai:
     let data_dir = config::data_dir();
     match Store::open(&data_dir) {
         Ok(store) => {
-            let hist = store.history().map_or(0, |v| v.len());
+            let hist = store.history_len();
             checks.push(DoctorCheck {
                 name: "store".into(),
                 status: CheckStatus::Ok,

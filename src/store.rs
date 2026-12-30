@@ -408,6 +408,11 @@ impl Store {
         Ok(())
     }
 
+    /// How many queries are remembered, without reading them.
+    pub fn history_len(&self) -> i64 {
+        self.db.query_row("SELECT count(*) FROM history", [], |r| r.get(0)).unwrap_or(0)
+    }
+
     pub fn delete(&self, id: i64) -> Result<()> {
         self.db.prepare_cached("DELETE FROM history WHERE id=?1")?.execute([id])?;
         Ok(())
