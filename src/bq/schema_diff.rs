@@ -31,11 +31,12 @@ pub struct SchemaDiff {
     pub clustering_b: Vec<String>,
     pub require_filter_a: bool,
     pub require_filter_b: bool,
+    pub view_sql_changed: bool,
     pub field_changes: Vec<FieldChange>,
 }
 
 impl SchemaDiff {
-    /// True when schemas, partitioning, and clustering are completely identical
+    /// True when schemas, partitioning, clustering, and view SQL are completely identical
     /// (row counts & byte sizes may differ).
     pub fn is_schema_equal(&self) -> bool {
         self.field_changes.is_empty()
@@ -43,6 +44,7 @@ impl SchemaDiff {
             && self.partition_a == self.partition_b
             && self.clustering_a == self.clustering_b
             && self.require_filter_a == self.require_filter_b
+            && !self.view_sql_changed
     }
 
     /// Human-readable color-free report suitable for both CLI and TUI viewer.
@@ -75,6 +77,9 @@ impl SchemaDiff {
                 "Req filter:  {}  →  {}\n",
                 self.require_filter_a, self.require_filter_b
             ));
+        }
+        if self.view_sql_changed {
+            out.push_str("View SQL:    definition changed\n");
         }
 
         if self.is_schema_equal() {
@@ -130,6 +135,7 @@ pub fn diff_tables(a: &TableInfo, b: &TableInfo) -> SchemaDiff {
         clustering_b: b.clustering.clone(),
         require_filter_a: a.require_filter,
         require_filter_b: b.require_filter,
+        view_sql_changed: a.view_sql.as_deref().map(str::trim) != b.view_sql.as_deref().map(str::trim),
         field_changes,
     }
 }

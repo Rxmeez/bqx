@@ -16,6 +16,7 @@ struct Adc {
     client_id: Option<String>,
     client_secret: Option<String>,
     refresh_token: Option<String>,
+    quota_project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +28,7 @@ struct Token {
 pub struct Auth {
     http: reqwest::Client,
     cached: RwLock<Option<(String, Instant)>>,
+    quota_project: Option<String>,
     #[cfg(test)]
     test_tokens: Option<std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
@@ -40,20 +42,42 @@ fn adc_path() -> PathBuf {
         .join("application_default_credentials.json")
 }
 
-/// The project gcloud is configured for, read from disk (no subprocess).
+/// The project gcloud is configured for, read from env or disk (no subprocess).
 pub fn gcloud_project() -> Option<String> {
-    if let Ok(p) = std::env::var("GOOGLE_CLOUD_PROJECT") {
-        return Some(p);
+    for var in ["GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "GCLOUD_PROJECT", "DEVSHELL_PROJECT_ID"] {
+        if let Ok(p) = std::env::var(var)
+            && !p.trim().is_empty()
+        {
+            return Some(p.trim().to_string());
+        }
     }
     let dir = std::env::var_os("CLOUDSDK_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config/gcloud"));
     let active = std::fs::read_to_string(dir.join("active_config")).unwrap_or_else(|_| "default".into());
     let text = std::fs::read_to_string(dir.join(format!("configurations/config_{}", active.trim()))).ok()?;
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .find(|(k, _)| k.trim() == "project")
-        .map(|(_, v)| v.trim().to_string())
+    let mut section = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = sec.trim().to_ascii_lowercase();
+            continue;
+        }
+        if (section.is_empty() || section == "core")
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "project"
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+fn read_quota_project() -> Option<String> {
+    let text = std::fs::read_to_string(adc_path()).ok()?;
+    let adc: Adc = serde_json::from_str(&text).ok()?;
+    adc.quota_project_id.filter(|s| !s.trim().is_empty())
 }
 
 impl Auth {
@@ -61,9 +85,14 @@ impl Auth {
         Self {
             http,
             cached: RwLock::new(None),
+            quota_project: read_quota_project(),
             #[cfg(test)]
             test_tokens: None,
         }
+    }
+
+    pub fn quota_project(&self) -> Option<&str> {
+        self.quota_project.as_deref()
     }
 
     #[cfg(test)]
@@ -71,6 +100,7 @@ impl Auth {
         Self {
             http,
             cached: RwLock::new(None),
+            quota_project: None,
             test_tokens: Some(std::sync::Mutex::new(tokens.into_iter().map(String::from).collect())),
         }
     }
@@ -114,8 +144,16 @@ impl Auth {
             return Ok(Token { access_token: tok, expires_in: 3600 });
         }
         let path = adc_path();
-        let text = std::fs::read_to_string(&path)
-            .context("No Google credentials found. Run: gcloud auth application-default login")?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => {
+                // Headless GCE / GKE / Cloud Run fallback via Metadata Server.
+                if let Ok(tok) = self.metadata_token().await {
+                    return Ok(tok);
+                }
+                bail!("No Google credentials found. Run: gcloud auth application-default login");
+            }
+        };
         let adc: Adc = serde_json::from_str(&text).with_context(|| format!("Unreadable credentials: {}", path.display()))?;
         if adc.kind != "authorized_user" {
             return gcloud_token().await;
@@ -128,7 +166,23 @@ impl Auth {
         ];
         let r = self.http.post("https://oauth2.googleapis.com/token").form(&form).send().await.context("Cannot reach Google")?;
         if !r.status().is_success() {
-            bail!("Google login expired. Run: gcloud auth application-default login");
+            let st = r.status();
+            let body = r.text().await.unwrap_or_default();
+            bail!("Google login expired ({st}). Run: gcloud auth application-default login ({})", body.trim());
+        }
+        Ok(r.json().await?)
+    }
+
+    async fn metadata_token(&self) -> Result<Token> {
+        let r = self
+            .http
+            .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+            .header("Metadata-Flavor", "Google")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            bail!("metadata server returned {}", r.status());
         }
         Ok(r.json().await?)
     }

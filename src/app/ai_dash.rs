@@ -703,7 +703,7 @@ impl App {
     /// Stage 1: Grounds relevant BigQuery tables/schemas and asks AI for a structured JSON blueprint.
     fn ai_dash_start_plan(&mut self, revision: Option<String>) {
         let Some(Overlay::AiDash(st)) = &mut self.overlay else { return };
-        let request = st.prompt.text.trim().to_string();
+        let request = st.prompt.expanded().trim().to_string();
         let prev_bp = st.blueprint.clone();
         let cached_notes = (!st.tables_notes.is_empty()).then(|| (st.tables_notes.clone(), st.value_notes.clone(), st.values.clone(), st.tables.clone()));
         let gen_id = self.next_id;
@@ -924,9 +924,10 @@ impl App {
             .iter()
             .map(|f| DashFilter { name: f.name.clone(), ty: f.ty.clone(), value: f.default.clone(), options: f.options.clone(), options_sql: String::new() })
             .collect();
-        let today = chrono::Local::now().date_naive();
+        let today = chrono::Utc::now().date_naive();
         let base_opts = self.opts(vec![]);
         let lower = self.history.first().is_some_and(|h| crate::sql::writes_lower(&h.sql));
+        let team_ctx = Arc::new(crate::context::prompt_block());
 
         let stop = self.spawn(move |tx| async move {
             let tables_notes = Arc::new(tables_notes);
@@ -938,10 +939,10 @@ impl App {
             type GenWidget = (WidgetDef, Option<DryRun>);
             let mut results: Vec<(usize, Option<GenWidget>)> = futures::stream::iter(enabled.into_iter().enumerate().map(|(idx, w)| {
                 let (tx, ai_client, bq, model, project, base_opts) = (tx.clone(), ai_client.clone(), bq.clone(), model.clone(), project.clone(), base_opts.clone());
-                let (tables_notes, value_notes, values, filters_arc, known) = (tables_notes.clone(), value_notes.clone(), values.clone(), filters_arc.clone(), known.clone());
+                let (tables_notes, value_notes, team_ctx, values, filters_arc, known) = (tables_notes.clone(), value_notes.clone(), team_ctx.clone(), values.clone(), filters_arc.clone(), known.clone());
                 let range_c = range.clone();
                 async move {
-                    let prompt = ai::widget_sql_prompt(&tables_notes, &value_notes, &range_c, &filters_arc, &w);
+                    let prompt = ai::widget_sql_prompt(&tables_notes, &value_notes, &team_ctx, &range_c, &filters_arc, &w);
                     let last_dry: Arc<std::sync::Mutex<Option<DryRun>>> = Arc::new(std::sync::Mutex::new(None));
                     let last_dry_c = last_dry.clone();
                     let filters_c = filters_arc.clone();

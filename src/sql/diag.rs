@@ -164,13 +164,43 @@ pub fn inject_partition_filter(sql: &str, col: &str, ty: Ty) -> String {
         let rest = &sql[pos..];
         let ws_len = rest.len() - rest.trim_start().len();
         let insert_at = pos + ws_len;
-        let mut out = String::with_capacity(sql.len() + pred.len() + 10);
+        let pred_end = clause_start.or(semi_start).unwrap_or(sql.len());
+        // If the existing WHERE clause contains a top-level OR, parenthesize it
+        // so `WHERE a OR b` becomes `WHERE pred AND (a OR b)` instead of corrupting precedence.
+        let mut has_top_or = false;
+        let mut d = 0i32;
+        for t in &toks {
+            if t.start < insert_at || t.start >= pred_end {
+                continue;
+            }
+            let w = t.text(sql);
+            if t.kind == Kind::Punct {
+                match w {
+                    "(" | "[" => d += 1,
+                    ")" | "]" => d = (d - 1).max(0),
+                    _ => {}
+                }
+            } else if d == 0 && t.kind == Kind::Keyword && w.eq_ignore_ascii_case("OR") {
+                has_top_or = true;
+                break;
+            }
+        }
+        let mut out = String::with_capacity(sql.len() + pred.len() + 14);
         out.push_str(&sql[..insert_at]);
         out.push_str(&pred);
         out.push(' ');
         out.push_str(kw_and);
         out.push(' ');
-        out.push_str(&sql[insert_at..]);
+        if has_top_or {
+            let body = sql[insert_at..pred_end].trim_end();
+            let trail = &sql[insert_at + body.len()..];
+            out.push('(');
+            out.push_str(body);
+            out.push(')');
+            out.push_str(trail);
+        } else {
+            out.push_str(&sql[insert_at..]);
+        }
         return out;
     }
 
@@ -231,5 +261,12 @@ mod tests {
         let s3 = "select * from shop.orders;";
         let out3 = inject_partition_filter(s3, "day", Ty::Date);
         assert_eq!(out3, "select * from shop.orders where day >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY);");
+
+        let with_or = "SELECT * FROM t WHERE status = 'A' OR status = 'B' ORDER BY id";
+        let out_or = inject_partition_filter(with_or, "created_at", Ty::Date);
+        assert!(
+            out_or.contains("WHERE created_at >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY) AND (status = 'A' OR status = 'B') ORDER BY id"),
+            "OR precedence must be parenthesized: {out_or}"
+        );
     }
 }

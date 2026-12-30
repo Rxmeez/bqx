@@ -183,6 +183,12 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             .map(String::from)
             .ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))
     };
+    let any_val = |flag: &str, v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+            .ok_or_else(|| anyhow::anyhow!("{flag} needs a value"))
+    };
 
     let mut want_help = false;
     let mut want_version = false;
@@ -192,6 +198,10 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
 
     while let Some(s) = raw.next() {
         match s.as_str() {
+            "--" => {
+                pos.extend(raw.by_ref());
+                break;
+            }
             "-h" | "--help" => want_help = true,
             "-V" | "--version" => want_version = true,
             "--config" => want_config = true,
@@ -258,7 +268,7 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
             s if s.starts_with("--sample=") => a.sample = Some(s.split_once('=').map_or("", |x| x.1).parse::<u64>().map_err(|_| anyhow::anyhow!("--sample needs an integer"))?),
             "--location" => a.location = Some(val("--location", raw.next().as_deref())?),
             s if s.starts_with("--location=") => a.location = Some(val("--location", s.split_once('=').map(|x| x.1))?),
-            "--param" => a.params.push(cli::parse_param(&val("--param", raw.next().as_deref())?)?),
+            "--param" => a.params.push(cli::parse_param(&any_val("--param", raw.next().as_deref())?)?),
             s if s.starts_with("--param=") => a.params.push(cli::parse_param(s.split_once('=').map_or("", |x| x.1))?),
             "--target" => a.skill_target = Some(val("--target", raw.next().as_deref())?),
             s if s.starts_with("--target=") => a.skill_target = Some(val("--target", s.split_once('=').map(|x| x.1))?),
