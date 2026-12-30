@@ -2,85 +2,14 @@
 //! strings from the response body so scalar cells never allocate.
 use super::client::{FirstPage, Started};
 use super::types::{Field, JobId, Ty, str_of};
-use crate::grid::frame::{Frame, fmt_ts, write_ts};
+use crate::grid::frame::{Frame, write_ts};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::borrow::Cow;
 
-pub enum Raw<'a> {
-    Null,
-    Str(Cow<'a, str>),
-    Nested(Value),
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for Raw<'a> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Raw<'de>;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a BigQuery cell")
-            }
-            fn visit_unit<E: Error>(self) -> Result<Raw<'de>, E> {
-                Ok(Raw::Null)
-            }
-            fn visit_borrowed_str<E: Error>(self, s: &'de str) -> Result<Raw<'de>, E> {
-                Ok(Raw::Str(Cow::Borrowed(s)))
-            }
-            fn visit_str<E: Error>(self, s: &str) -> Result<Raw<'de>, E> {
-                Ok(Raw::Str(Cow::Owned(s.into())))
-            }
-            fn visit_bool<E: Error>(self, b: bool) -> Result<Raw<'de>, E> {
-                Ok(Raw::Str(Cow::Borrowed(if b { "true" } else { "false" })))
-            }
-            fn visit_i64<E: Error>(self, n: i64) -> Result<Raw<'de>, E> {
-                Ok(Raw::Str(Cow::Owned(n.to_string())))
-            }
-            fn visit_u64<E: Error>(self, n: u64) -> Result<Raw<'de>, E> {
-                Ok(Raw::Str(Cow::Owned(n.to_string())))
-            }
-            fn visit_f64<E: Error>(self, n: f64) -> Result<Raw<'de>, E> {
-                Ok(Raw::Str(Cow::Owned(n.to_string())))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Raw<'de>, A::Error> {
-                Value::deserialize(serde::de::value::SeqAccessDeserializer::new(a)).map(Raw::Nested)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Raw<'de>, A::Error> {
-                Value::deserialize(serde::de::value::MapAccessDeserializer::new(a)).map(Raw::Nested)
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-#[derive(Deserialize)]
-pub struct RawCell<'a> {
-    #[serde(borrow)]
-    pub v: Raw<'a>,
-}
-
-#[derive(Deserialize)]
-pub struct RawRow<'a> {
-    #[serde(borrow, default = "Vec::new")]
-    pub f: Vec<RawCell<'a>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RowsPage<'a> {
-    #[serde(borrow, default = "Vec::new")]
-    pub rows: Vec<RawRow<'a>>,
-    pub total_rows: Option<String>,
-    pub schema: Option<Value>,
-    pub job_complete: Option<bool>,
-    pub job_reference: Option<Value>,
-    pub num_dml_affected_rows: Option<String>,
-}
-
 /// Decodes a `rows` page JSON response directly into `(Frame, total_rows)` in a
-/// single streaming pass, pushing cells straight into `Frame::cols[i]` with zero
-/// intermediate `RawRow` / `RawCell` `Vec` allocations.
+/// single streaming pass, pushing cells straight into `Frame::cols[i]`.
 pub fn decode_rows_page(bytes: &[u8], fields: &[Field]) -> anyhow::Result<(Frame, u64)> {
     let mut frame = Frame::new(fields.to_vec());
     let mut scratch = String::new();
@@ -596,8 +525,9 @@ impl<'de> Visitor<'de> for NestedMap<'_> {
             if written > 0 {
                 self.out.push(',');
             }
-            quote(&self.field.fields[written].name, self.out);
-            self.out.push_str(":null");
+            let sub = &self.field.fields[written];
+            quote(&sub.name, self.out);
+            self.out.push_str(if sub.repeated { ":[]" } else { ":null" });
             written += 1;
         }
         self.out.push('}');
@@ -657,9 +587,8 @@ impl<'de> serde::de::DeserializeSeed<'de> for StructFieldEntrySeed<'_> {
     }
 }
 
-/// Decodes a `jobs.query` / `jobs.getQueryResults` response in a single streaming pass
-/// without intermediate `Vec<RawRow>` / `Vec<RawCell>` allocations. Falls back cleanly
-/// if a mock/non-standard response emits `"rows"` before `"schema"`.
+/// Decodes a `jobs.query` / `jobs.getQueryResults` response in a single streaming pass.
+/// The columns come before the rows; if they ever do not, the rows are read again.
 pub fn decode_first_page(bytes: &[u8], project: &str) -> anyhow::Result<Started> {
     struct FirstVisitor {
         fields: Vec<Field>,
@@ -751,18 +680,7 @@ pub fn decode_first_page(bytes: &[u8], project: &str) -> anyhow::Result<Started>
     de.deserialize_map(&mut vis)?;
     de.end()?;
     if vis.rows_before_schema {
-        let p: RowsPage = serde_json::from_slice(bytes)?;
-        let r = p.job_reference.unwrap_or_default();
-        let job = JobId { project: project.into(), id: str_of(&r["jobId"]), location: str_of(&r["location"]) };
-        let first = (p.job_complete == Some(true)).then(|| {
-            let fields = Field::from_api(&p.schema.unwrap_or_default());
-            FirstPage {
-                frame: into_frame(&fields, &p.rows),
-                total: p.total_rows.and_then(|t| t.parse().ok()).unwrap_or(0),
-                affected: p.num_dml_affected_rows.and_then(|t| t.parse().ok()),
-            }
-        });
-        return Ok(Started { job, first });
+        vis.frame = Some(decode_rows_page(bytes, &vis.fields)?.0);
     }
     let r = vis.job_ref.unwrap_or_default();
     let job = JobId { project: project.into(), id: str_of(&r["jobId"]), location: str_of(&r["location"]) };
@@ -780,66 +698,6 @@ fn push_scalar(field: &Field, col: &mut crate::grid::frame::Col, s: &str) {
         col.push_str(s);
     } else {
         col.push_api(s);
-    }
-}
-
-pub fn into_frame(fields: &[Field], rows: &[RawRow]) -> Frame {
-    let mut f = Frame::new(fields.to_vec());
-    f.reserve(rows.len());
-    let mut scratch = String::new();
-    for (i, field) in fields.iter().enumerate() {
-        for r in rows {
-            match r.f.get(i).map(|c| &c.v) {
-                None | Some(Raw::Null) => f.cols[i].push_null(),
-                Some(Raw::Str(s)) if field.repeated || field.ty == Ty::Record => f.cols[i].push_str(s),
-                Some(Raw::Str(s)) => f.cols[i].push_api(s),
-                Some(Raw::Nested(v)) => {
-                    scratch.clear();
-                    nested(field, v, field.repeated, &mut scratch);
-                    f.cols[i].push_str(&scratch);
-                }
-            }
-        }
-    }
-    f.len = rows.len();
-    f
-}
-
-/// Turns the positional `{f:[{v}]}` encoding into ordinary named JSON.
-fn nested(f: &Field, v: &Value, repeated: bool, out: &mut String) {
-    if repeated {
-        out.push('[');
-        for (i, x) in v.as_array().into_iter().flatten().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            nested(f, &x["v"], false, out);
-        }
-        out.push(']');
-        return;
-    }
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Object(_) if f.ty == Ty::Record => {
-            out.push('{');
-            for (i, sub) in f.fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                quote(&sub.name, out);
-                out.push(':');
-                nested(sub, &v["f"][i]["v"], sub.repeated, out);
-            }
-            out.push('}');
-        }
-        Value::String(s) => match f.ty {
-            Ty::Int | Ty::Bool | Ty::Json => out.push_str(s),
-            // NaN and infinities are not JSON numbers.
-            Ty::Float if s.parse::<f64>().is_ok_and(f64::is_finite) => out.push_str(s),
-            Ty::Timestamp => quote(&s.parse().map_or_else(|_| s.clone(), fmt_ts), out),
-            _ => quote(s, out),
-        },
-        other => out.push_str(&other.to_string()),
     }
 }
 
@@ -861,9 +719,8 @@ mod tests {
         let body = r#"{"totalRows":"2","rows":[
           {"f":[{"v":"7"},{"v":"a\"b"},{"v":[{"v":"p"},{"v":"q"}]},{"v":{"f":[{"v":"1"},{"v":null}]}},{"v":"0"}]},
           {"f":[{"v":null},{"v":null},{"v":[]},{"v":null},{"v":null}]}]}"#;
-        let p: RowsPage = serde_json::from_str(body).unwrap();
-        let f = into_frame(&fields, &p.rows);
-        assert_eq!(f.len, 2);
+        let (f, total) = decode_rows_page(body.as_bytes(), &fields).unwrap();
+        assert_eq!((f.len, total), (2, 2));
         assert_eq!(f.text(0, 0), "7");
         assert_eq!(f.text(1, 0), "a\"b");
         assert_eq!(f.text(2, 0), r#"["p","q"]"#);
@@ -872,23 +729,38 @@ mod tests {
         assert!(f.cols[0].is_null(1) && f.cols[3].is_null(1));
         assert_eq!(f.text(2, 1), "[]");
 
-        // Verify streaming decode_rows_page matches into_frame identically,
-        // including missing trailing cells and totalRows appearing after rows.
-        let (f2, total) = decode_rows_page(body.as_bytes(), &fields).unwrap();
-        assert_eq!(total, 2);
-        assert_eq!(f2.len, 2);
-        for c in 0..fields.len() {
-            for r in 0..2 {
-                assert_eq!(f2.cols[c].is_null(r), f.cols[c].is_null(r));
-                assert_eq!(f2.text(c, r), f.text(c, r));
-            }
-        }
+        // Cells that are missing at the end, and the number of rows after the rows.
         let body_trailing = r#"{"rows":[{"f":[{"v":"9"}]}],"totalRows":"1"}"#;
         let (f3, total3) = decode_rows_page(body_trailing.as_bytes(), &fields).unwrap();
         assert_eq!(total3, 1);
         assert_eq!(f3.len, 1);
         assert_eq!(f3.text(0, 0), "9");
         assert!(f3.cols[1].is_null(0) && f3.cols[4].is_null(0));
+    }
+
+    #[test]
+    fn nested_values_become_ordinary_json() {
+        let f = |name: &str, ty, repeated, fields: &[Field]| Field { repeated, fields: fields.to_vec(), ..Field::new(name, ty) };
+        let deep = f("deep", Ty::Record, true, &[f("k", Ty::Float, true, &[]), f("j", Ty::Json, false, &[])]);
+        let all = [f("i", Ty::Int, false, &[]), f("b", Ty::Bool, false, &[]), f("x", Ty::Float, false, &[]), f("t", Ty::Timestamp, false, &[]), f("n\"", Ty::Numeric, false, &[]), f("l", Ty::Timestamp, true, &[]), deep];
+        let read = |field: &Field, v: &str| {
+            let (f, _) = decode_rows_page(format!(r#"{{"rows":[{{"f":[{{"v":{v}}}]}}]}}"#).as_bytes(), std::slice::from_ref(field)).unwrap();
+            f.text(0, 0)
+        };
+        let one = f("r", Ty::Record, false, &all);
+        for (v, want) in [
+            (
+                r#"{"f":[{"v":"-9007199254740993"},{"v":"true"},{"v":"NaN"},{"v":"1500000"},{"v":"1.10"},{"v":[{"v":"0"},{"v":null}]},{"v":[{"v":{"f":[{"v":[{"v":"1e-7"},{"v":"-Infinity"}]},{"v":"{\"a\": [1]}"}]}},{"v":null}]}]}"#,
+                r#"{"i":-9007199254740993,"b":true,"x":"NaN","t":"1970-01-01 00:00:01.500","n\"":"1.10","l":["1970-01-01 00:00:00",null],"deep":[{"k":[1e-7,"-Infinity"],"j":{"a": [1]}},null]}"#,
+            ),
+            // Fields that are missing, null or empty.
+            (r#"{"f":[{"v":null},{}]}"#, r#"{"i":null,"b":null,"x":null,"t":null,"n\"":null,"l":[],"deep":[]}"#),
+            (r#"{"f":[{"v":"1"},{"v":null},{"v":null},{"v":null},{"v":null},{"v":[]},{"v":null}]}"#, r#"{"i":1,"b":null,"x":null,"t":null,"n\"":null,"l":[],"deep":[]}"#),
+        ] {
+            assert_eq!(read(&one, v), want);
+            serde_json::from_str::<Value>(want).unwrap();
+        }
+        assert_eq!(read(&Field { repeated: true, ..one.clone() }, r#"[{"v":{"f":[]}}]"#), r#"[{"i":null,"b":null,"x":null,"t":null,"n\"":null,"l":[],"deep":[]}]"#);
     }
 
     #[test]

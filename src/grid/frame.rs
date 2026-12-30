@@ -49,6 +49,24 @@ impl Text {
             }
         }
     }
+    /// The bytes of a value, for comparing. UTF-8 sorts like its letters do.
+    #[inline]
+    pub fn bytes_at(&self, i: usize) -> &[u8] {
+        let (a, z) = match &self.ends {
+            Ends::U32(v) => (if i == 0 { 0 } else { v[i - 1] as usize }, v[i] as usize),
+            Ends::U64(v) => (if i == 0 { 0 } else { v[i - 1] }, v[i]),
+        };
+        &self.buf.as_bytes()[a..z]
+    }
+    /// The text of rows that follow each other, without anything in between.
+    pub fn slice(&self, rows: std::ops::Range<usize>) -> &str {
+        let end = |i: usize| match &self.ends {
+            _ if i == 0 => 0,
+            Ends::U32(v) => v[i - 1] as usize,
+            Ends::U64(v) => v[i - 1],
+        };
+        &self.buf[end(rows.start)..end(rows.end)]
+    }
     fn reserve(&mut self, n: usize) {
         self.buf.reserve(n.saturating_mul(8));
         match &mut self.ends {
@@ -261,6 +279,68 @@ impl Col {
         }
     }
 
+    pub fn push_bool(&mut self, b: bool) {
+        match &mut self.data {
+            Data::Bool(v) => {
+                v.push(b);
+                self.nulls.push(false);
+            }
+            _ => self.push_api(if b { "true" } else { "false" }),
+        }
+    }
+
+    /// One bit for each row, set for a null, unless there are none.
+    pub fn null_words(&self) -> Option<&[u64]> {
+        self.nulls.bits.as_deref()
+    }
+
+    /// Adds many whole numbers or times. `nulls` has a bit set for each null.
+    pub fn extend_int(&mut self, new: &[i64], nulls: Option<Vec<u64>>) {
+        match &mut self.data {
+            Data::Int(v) | Data::Ts(v) => {
+                v.extend_from_slice(new);
+                self.nulls.append(Nulls { len: new.len(), bits: nulls });
+            }
+            _ => self.extend_each(new.len(), nulls, |c, i| c.push_int(new[i])),
+        }
+    }
+
+    pub fn extend_float(&mut self, new: &[f64], nulls: Option<Vec<u64>>) {
+        match &mut self.data {
+            Data::Float(v) => {
+                v.extend_from_slice(new);
+                self.nulls.append(Nulls { len: new.len(), bits: nulls });
+            }
+            _ => self.extend_each(new.len(), nulls, |c, i| c.push_float(new[i])),
+        }
+    }
+
+    /// Adds many texts that follow each other in `new` and stop at `ends`.
+    pub fn extend_text(&mut self, new: &str, ends: impl ExactSizeIterator<Item = usize>, nulls: Option<Vec<u64>>) {
+        let len = ends.len();
+        match &mut self.data {
+            Data::Text(t) if t.buf.len() + new.len() <= u32::MAX as usize && matches!(t.ends, Ends::U32(_)) => {
+                let base = t.buf.len();
+                t.buf.push_str(new);
+                if let Ends::U32(v) = &mut t.ends {
+                    v.extend(ends.map(|e| (base + e) as u32));
+                }
+                self.nulls.append(Nulls { len, bits: nulls });
+            }
+            _ => {
+                let ends: Vec<usize> = ends.collect();
+                self.extend_each(len, nulls, |c, i| c.push_str(&new[if i == 0 { 0 } else { ends[i - 1] }..ends[i]]));
+            }
+        }
+    }
+
+    /// For a column that keeps its values in another form.
+    fn extend_each(&mut self, n: usize, nulls: Option<Vec<u64>>, push: impl Fn(&mut Self, usize)) {
+        for i in 0..n {
+            if nulls.as_ref().is_some_and(|w| w[i / 64] >> (i % 64) & 1 == 1) { self.push_null() } else { push(self, i) }
+        }
+    }
+
     /// Copies one cell from a column of the same type.
     pub fn push_from(&mut self, src: &Col, i: usize) {
         if src.is_null(i) {
@@ -297,7 +377,7 @@ impl Col {
     }
 
     /// One column from parts that follow each other, without spare room.
-    fn concat(parts: Vec<Col>) -> Col {
+    pub(super) fn concat(parts: Vec<Col>) -> Col {
         let (mut rows, mut bytes) = (0, 0);
         for c in parts.iter().skip(1) {
             rows += c.nulls.len;
@@ -462,9 +542,26 @@ impl Frame {
         s
     }
 
+    /// A number with a unit, as people read it.
+    pub fn with_unit(&self, col: usize, row: usize) -> Option<String> {
+        match self.fields[col].unit {
+            // Text would be read as a number for nothing.
+            crate::bq::types::Unit::Plain => None,
+            unit => self.cols[col].num(row).and_then(|n| unit.write(n)),
+        }
+    }
+
     /// True when the column holds numbers stored as text (NUMERIC family).
     pub fn numeric_text(&self, col: usize) -> bool {
         self.fields[col].ty.numeric() && matches!(self.cols[col].data, Data::Text(_))
+    }
+
+    /// The first `n` rows.
+    pub fn head(self, n: u64) -> Frame {
+        if self.len as u64 <= n {
+            return self;
+        }
+        self.take(&(0..self.cols.len()).collect::<Vec<_>>(), &(0..n as u32).collect::<Vec<_>>())
     }
 
     /// A new frame with the chosen rows and columns, for exports.
@@ -504,6 +601,48 @@ fn civil(day: i64) -> Option<(u32, u32, u32)> {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     Some((y as u32, m as u32, (doy - (153 * mp + 2) / 5 + 1) as u32))
+}
+
+/// The number that these digits stand for.
+fn number(b: &[u8]) -> Option<i64> {
+    b.iter().try_fold(0, |n, d| d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0')))
+}
+
+/// Days since 1970 of a date like `2024-01-31`.
+pub fn day_of(s: &str) -> Option<i64> {
+    let quick = || {
+        let b: &[u8; 10] = s.as_bytes().try_into().ok()?;
+        let (y, m, d) = (number(&b[..4])?, number(&b[5..7])?, number(&b[8..])?);
+        let days = days(y, m, d).filter(|_| b[4] == b'-' && b[7] == b'-')?;
+        // The 31st of June would be another day.
+        (civil(days) == Some((y as u32, m as u32, d as u32))).then_some(days)
+    };
+    quick().or_else(|| Some((s.parse::<chrono::NaiveDate>().ok()? - chrono::NaiveDate::default()).num_days()))
+}
+
+/// The opposite of `civil`.
+fn days(y: i64, m: i64, d: i64) -> Option<i64> {
+    let y = y - i64::from(m <= 2);
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    ((1..=12).contains(&m) && d > 0).then_some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
+}
+
+/// Microseconds since 1970 of a time like `2024-01-31T09:30:00.5`, UTC.
+pub fn moment_of(s: &str) -> Option<i64> {
+    let quick = || {
+        let b = s.as_bytes();
+        let t = b.get(10..19).filter(|t| matches!(t[0], b'T' | b' ') && t[3] == b':' && t[6] == b':')?;
+        let (h, m, sec) = (number(&t[1..3])?, number(&t[4..6])?, number(&t[7..])?);
+        let frac = match b.get(19) {
+            None => 0,
+            Some(b'.') if (21..=26).contains(&b.len()) => number(&b[20..])? * 10i64.pow(26 - b.len() as u32),
+            _ => return None,
+        };
+        let day = day_of(s.get(..10)?).filter(|_| h < 24 && m < 60 && sec < 60)?;
+        Some((day * 86_400 + h * 3600 + m * 60 + sec) * 1_000_000 + frac)
+    };
+    quick().or_else(|| Some(s.parse::<chrono::NaiveDateTime>().ok()?.and_utc().timestamp_micros()))
 }
 
 /// Appends `n` with exactly `w` digits, at most ten.
@@ -599,6 +738,27 @@ mod tests {
             let mut got = String::new();
             write_day(day, &mut got);
             assert_eq!(got, (chrono::NaiveDate::default() + chrono::Duration::days(day)).to_string());
+        }
+    }
+
+    #[test]
+    fn days_and_moments_are_read_like_chrono_reads_them() {
+        let old_day = |s: &str| s.parse::<chrono::NaiveDate>().ok().map(|d| (d - chrono::NaiveDate::default()).num_days());
+        let old = |s: &str| s.parse::<chrono::NaiveDateTime>().ok().map(|d| d.and_utc().timestamp_micros());
+        for day in (-719_528..2_932_896).step_by(11) {
+            let mut s = String::new();
+            write_day(day, &mut s);
+            assert_eq!((day_of(&s), old_day(&s)), (Some(day), Some(day)), "{s}");
+        }
+        for s in ["2024-02-30", "2023-02-29", "2024-13-01", "2024-00-10", "2024-01-00", "2024-1-5", "24-01-05", "+12024-01-05", "-0001-01-05", "2024/01/05", "", "2024-01-3é", " 2024-01-05"] {
+            assert_eq!(day_of(s), old_day(s), "{s}");
+            let s = format!("{s}T01:02:03");
+            assert_eq!(moment_of(&s), old(&s), "{s}");
+        }
+        for t in ["T00:00:00", " 09:30:00", "T23:59:59.5", "T23:59:59.123456", "T23:59:59.1234567", "T23:59:60", "T24:00:00", "T12:60:00", "T1:02:03", "T01:02", "T01:02:03.", "T01:02:03Z", "t01:02:03", "", "T01:02:03.00é"] {
+            let s = format!("2024-02-29{t}");
+            // With a space the old way finds nothing, though it is a time as well.
+            assert_eq!(moment_of(&s), old(&s.replace(' ', "T")), "{s}");
         }
     }
 

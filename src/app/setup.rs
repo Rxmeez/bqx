@@ -211,8 +211,8 @@ impl App {
 
     /// Called by `main.rs` right after `gcloud auth application-default login` returns to `bqx`.
     pub fn after_gcloud_login(&mut self, res: anyhow::Result<()>) {
-        // Recreate BigQuery client so it picks up the newly written ADC file & quota project.
-        if let Ok(client) = crate::bq::Client::new() {
+        // The old client still knows the login and quota project from before.
+        if let Ok(client) = crate::bq::Client::live_check() {
             self.bq = client;
         }
         let has_adc = crate::bq::auth::has_adc();

@@ -2,8 +2,9 @@
 //! Computes instant distinct value counts for the active column, supports fuzzy
 //! search + multi-select checkboxes, and emits an undoable `Op::OneOf` filter.
 use super::overlay::Input;
+use crate::grid::ops;
 use crate::grid::sheet::{Filter, Op, Sheet};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub const COPY_AS_FORMATS: &[(&str, char, &str, &str)] = &[
     ("markdown", 'm', "Markdown table", "Slack, GitHub PRs, Notion"),
@@ -39,22 +40,6 @@ impl FacetState {
     pub fn from_sheet(sheet: &Sheet, col: usize) -> Self {
         let col_name = sheet.frame.fields.get(col).map_or_else(String::new, |f| f.name.clone());
         let c = &sheet.frame.cols[col];
-        let mut counts: HashMap<Option<String>, usize> = HashMap::new();
-        let mut buf = String::new();
-        for &r in &sheet.rows {
-            let ri = r as usize;
-            let key = if c.is_null(ri) {
-                None
-            } else if let Some(s) = c.str(ri) {
-                Some(s.to_string())
-            } else {
-                buf.clear();
-                c.write(ri, &mut buf);
-                Some(buf.clone())
-            };
-            *counts.entry(key).or_insert(0) += 1;
-        }
-
         // Pre-check existing `Op::OneOf` filter values on this column if present.
         let existing: Option<(HashSet<String>, bool)> = sheet.filters.iter().rev().find_map(|f| {
             if f.col == col
@@ -65,13 +50,11 @@ impl FacetState {
             None
         });
 
-        let total_distinct = counts.len();
-        let mut pairs: Vec<(Option<String>, usize)> = counts.into_iter().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        pairs.truncate(500);
-
-        let entries: Vec<FacetEntry> = pairs
+        let all = ops::counts(c, &sheet.rows);
+        let total_distinct = all.len();
+        let entries: Vec<FacetEntry> = ops::most_common(c, all, 500)
             .into_iter()
+            .map(|(r, n)| ((!c.is_null(r as usize)).then(|| sheet.frame.text(col, r as usize)), n))
             .map(|(value, count)| {
                 let checked = match &existing {
                     Some((set, inc_null)) => match &value {

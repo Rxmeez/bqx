@@ -212,7 +212,7 @@ impl Fuzzy {
         if needle.is_empty() {
             return (0..n).collect();
         }
-        let lower = needle.to_lowercase();
+        let plain = Needle::new(needle);
         let pat = Pattern::parse(needle, CaseMatching::Ignore, Normalization::Smart);
         // Sorts like `(Reverse(score), position)`, but as one number.
         let hits = |m: &mut nucleo_matcher::Matcher, range: std::ops::Range<usize>| {
@@ -221,7 +221,7 @@ impl Fuzzy {
                 .filter_map(|i| {
                     let s = text(i);
                     let score = pat.score(nucleo_matcher::Utf32Str::new(s, &mut buf), m)?;
-                    let score = if contains_ci(s, &lower) { score + 10_000 } else { score };
+                    let score = if plain.is_in(s) { score + 10_000 } else { score };
                     Some(u64::from(!score) << 32 | i as u64)
                 })
                 .collect();
@@ -247,17 +247,69 @@ impl Fuzzy {
     }
 }
 
-/// Case-insensitive search; `lower` must already be lowercase.
-pub fn contains_ci(hay: &str, lower: &str) -> bool {
-    if !lower.is_ascii() {
-        return hay.to_lowercase().contains(lower);
+/// How rare an ASCII letter is in names, text and SQL, both cases alike. The
+/// rarest one of a needle is what `memchr` looks for.
+const RARE: [u8; 256] = {
+    let mut r = [16u8; 256];
+    let common = b" etaosrnicdl_mup.fhgybwvkxjqz";
+    let mut i = 0;
+    while i < common.len() {
+        r[common[i] as usize] = i as u8;
+        r[common[i].to_ascii_uppercase() as usize] = i as u8;
+        i += 1;
     }
-    let (h, n) = (hay.as_bytes(), lower.as_bytes());
-    // Looks for the letter that is rarest in names and SQL, then around it.
-    const COMMON: &[u8] = b"etaosrnicdl_mup.fhgybwvkxjqz";
-    let Some((at, &c)) = n.iter().enumerate().max_by_key(|(_, c)| COMMON.iter().position(|x| x == *c).unwrap_or(16)) else { return true };
+    r
+};
+
+/// Text to look for in many places, upper and lower case alike.
+#[derive(Clone, Debug)]
+pub struct Needle {
+    lower: String,
+    /// The rarest letter and where it stands, unless the needle has letters
+    /// beyond ASCII.
+    rare: Option<(usize, u8)>,
+}
+
+impl Needle {
+    pub fn new(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let rare = rarest(&lower);
+        Self { lower, rare }
+    }
+
+    pub fn lower(&self) -> &str {
+        &self.lower
+    }
+
+    #[inline]
+    pub fn is_in(&self, hay: &str) -> bool {
+        match self.rare {
+            Some(rare) => found(hay.as_bytes(), self.lower.as_bytes(), rare),
+            None => self.lower.is_empty() || hay.to_lowercase().contains(&self.lower),
+        }
+    }
+}
+
+fn rarest(lower: &str) -> Option<(usize, u8)> {
+    lower.is_ascii().then(|| lower.bytes().enumerate().max_by_key(|x| RARE[x.1 as usize])).flatten()
+}
+
+#[inline]
+fn found(h: &[u8], n: &[u8], (at, c): (usize, u8)) -> bool {
     let Some(last) = h.len().checked_sub(n.len()) else { return false };
-    memchr::memchr2_iter(c.to_ascii_lowercase(), c.to_ascii_uppercase(), &h[at..=last + at]).any(|i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+    let (part, fits) = (&h[at..=last + at], |i: usize| h[i..i + n.len()].eq_ignore_ascii_case(n));
+    let (low, up) = (c.to_ascii_lowercase(), c.to_ascii_uppercase());
+    // Digits, spaces and underscores have one form, which is quicker to find.
+    if up == low { memchr::memchr_iter(c, part).any(fits) } else { memchr::memchr2_iter(low, up, part).any(fits) }
+}
+
+/// Case-insensitive search; `lower` must already be lowercase. To look into
+/// many texts, build a `Needle` once.
+pub fn contains_ci(hay: &str, lower: &str) -> bool {
+    match rarest(lower) {
+        Some(rare) => found(hay.as_bytes(), lower.as_bytes(), rare),
+        None => lower.is_empty() || hay.to_lowercase().contains(lower),
+    }
 }
 
 /// Text on the system clipboard.

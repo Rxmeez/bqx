@@ -463,7 +463,7 @@ fn perf_local() {
     let mut s = new();
     time("heatmap", &mut || {
         s.version += 1;
-        s.ensure_heatmap();
+        s.visible_src().into_iter().for_each(|c| _ = s.heat(c));
     });
     let mut s = new();
     time("select all", &mut || {
@@ -687,13 +687,13 @@ fn perf_v37_core() {
         let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
         bench("heatmap_1m_typed", 3, &mut || {
             s.version += 1;
-            s.ensure_heatmap();
+            s.visible_src().into_iter().for_each(|c| _ = s.heat(c));
         });
         bench("heatmap_after_sort_1m", 3, &mut || {
             s.col = 0;
             s.sorts.clear();
             s.sort(true, false);
-            s.ensure_heatmap();
+            s.visible_src().into_iter().for_each(|c| _ = s.heat(c));
         });
     }
     let f_wide = {
@@ -703,11 +703,11 @@ fn perf_v37_core() {
         let mut f = Frame::new(fields);
         f.reserve(20_000);
         for r in 0..20_000 {
-            for c in 0..1000 {
+            for (c, col) in f.cols.iter_mut().enumerate() {
                 if c % 3 == 0 {
-                    f.cols[c].push_str("standard_val_payload");
+                    col.push_str("standard_val_payload");
                 } else {
-                    f.cols[c].push_float(((r * 17 + c) % 1000) as f64);
+                    col.push_float(((r * 17 + c) % 1000) as f64);
                 }
             }
         }
@@ -723,7 +723,8 @@ fn perf_v37_core() {
         bench("find_miss_20k_x_1000", 3, &mut || assert!(!sw.find(false, true)));
         bench("heatmap_20k_x_1000", 3, &mut || {
             sw.version += 1;
-            sw.ensure_heatmap();
+            // The twelve columns that fit on the screen; before, all were counted.
+            (0..12).for_each(|c| _ = sw.heat(c));
         });
         bench("scroll_to_end_1000_cols", 20, &mut || {
             sw.left = 0;

@@ -258,6 +258,26 @@ fn cases_and_selections() {
     for (s, yes) in [("select 1", true), ("(select 1) union all (select 2)", true), ("with a as (select 1) select * from a", true), ("city", false), ("select", false), ("from t", false), ("from t |> limit 5", true), ("(a, b)", false), ("if(a, b, c)", false)] {
         assert_eq!(runnable(s), yes, "{s}");
     }
+    for (s, yes) in [
+        ("select * from t", false),
+        ("select * from t;", false),
+        ("-- order by a\nselect 'order by' from t limit 5", false),
+        ("select x, row_number() over (order by x) from (select * from t order by x)", false),
+        ("select array_agg(x order by y)[offset(0)] from t", false),
+        ("with a as (select 1 order by 1) select * from a", false),
+        ("select * from t Order /* so */ By x", true),
+        ("(select 1) union all (select 2) order by 1", true),
+        ("(select * from t order by x)", true),
+        ("with a as (select 1) (select * from a order by 1)", true),
+        ("from t |> order by x |> limit 5", true),
+        ("from t |> where a", false),
+        ("select 1; select 2", true),
+        ("begin select 1; end", true),
+        ("call p()", true),
+        ("", true),
+    ] {
+        assert_eq!(ordered(s), yes, "{s}");
+    }
 }
 
 /// Whether a selection is meant to run by itself. Selecting a word or part of
@@ -268,6 +288,29 @@ pub fn runnable(sql: &str) -> bool {
     let first = (0..toks.len()).find(|&i| !is(i, "(")).unwrap_or(0);
     const START: [&str; 28] = ["select", "with", "insert", "update", "delete", "merge", "create", "drop", "alter", "truncate", "declare", "begin", "set", "call", "export", "load", "grant", "revoke", "execute", "assert", "if", "loop", "while", "for", "repeat", "analyze", "commit", "undrop"];
     toks.len() > 1 && (START[..if first > 0 { 2 } else { START.len() }].iter().any(|w| is(first, w)) && !(is(0, "if") && is(1, "(")) || is(0, "from") && sql.contains("|>"))
+}
+
+/// Whether the rows of this query may come in an order that means something. It
+/// is false only for a plain query without an `order by` of its own.
+pub fn ordered(sql: &str) -> bool {
+    let toks: Vec<Token> = lex(sql).into_iter().filter(|t| t.kind != Kind::Comment).collect();
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.text(sql).eq_ignore_ascii_case(w));
+    let mut depth = 0;
+    !(is(0, "select") || is(0, "with") || is(0, "from"))
+        || (0..toks.len()).any(|i| match toks[i].text(sql) {
+            "(" => {
+                depth += 1;
+                // `with a as (..) (select .. order by x)`
+                depth == 1 && i > 0 && is(i - 1, ")")
+            }
+            ")" => {
+                depth -= 1;
+                false
+            }
+            // More than one statement.
+            ";" => i + 1 < toks.len(),
+            _ => depth == 0 && is(i, "order") && is(i + 1, "by"),
+        })
 }
 
 pub fn is_script(sql: &str, toks: &[Token]) -> bool {

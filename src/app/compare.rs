@@ -2,7 +2,6 @@
 //! rows of another tab. See `grid::diff` for how rows are matched.
 use super::overlay::{PickItem, PickKind};
 use super::state::*;
-use super::work::pages;
 use super::{App, Focus, Msg, Tone};
 use crate::bq::Client;
 use crate::bq::client::Source;
@@ -52,22 +51,26 @@ impl Rows {
     }
 
     /// The first `to` rows, loading what is missing. False when that failed.
-    async fn load(self, bq: Client, to: u64) -> (Frame, bool) {
-        let mut f = Arc::unwrap_or_clone(self.frame);
+    async fn load(self, bq: Client, to: u64) -> (Arc<Frame>, bool) {
+        let mut frame = self.frame;
+        let from = frame.len as u64;
         // Columns split out of a STRUCT come last, and new pages lack them.
-        f.cols.truncate(self.fields.len());
-        f.fields.truncate(self.fields.len());
-        let from = f.len as u64;
+        if frame.cols.len() > self.fields.len() {
+            let f = Arc::make_mut(&mut frame);
+            f.cols.truncate(self.fields.len());
+            f.fields.truncate(self.fields.len());
+        }
         if let Some(src) = self.source.filter(|_| from < to) {
-            let mut s = pages(bq, src, self.fields, from, to);
+            let f = Arc::make_mut(&mut frame);
+            let mut s = bq.rows_stream(src, self.fields, from, to);
             while let Some((_, page, _)) = s.next().await {
                 match page {
                     Ok((p, _)) => f.append(p),
-                    Err(_) => return (f, false),
+                    Err(_) => return (frame, false),
                 }
             }
         }
-        (f, true)
+        (frame, true)
     }
 }
 
@@ -163,7 +166,7 @@ impl App {
             let (totals, bq2) = ((old.total, new.total), bq.clone());
             let ((a, ok_a), (b, ok_b)) = futures::join!(old.load(bq, a), new.load(bq2, b));
             let work = move || {
-                let side = |name, f, total| Side { name, frame: Arc::new(f), total };
+                let side = |name, f, total| Side { name, frame: f, total };
                 diff::compare(&side(name, a, totals.0), &side(mine, b, totals.1), &pins).map(Box::new)
             };
             if let Ok(res) = tokio::task::spawn_blocking(work).await {

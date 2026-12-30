@@ -1,7 +1,9 @@
 //! Zero-dependency linear-time regex matcher (`~regex` / `!~regex` grid filters)
 //! and lightweight computed column evaluator (`+` in grid, e.g. `margin = rev - cost`).
+use super::FxHashMap;
 use super::frame::{Col, Frame};
 use crate::bq::types::{Field, Ty};
+use crate::util::Needle;
 use anyhow::{Result, anyhow, bail};
 
 // ---- Linear-time Thompson NFA Regex ------------------------------------
@@ -22,6 +24,8 @@ enum Inst {
 pub struct MiniRegex {
     prog: Vec<Inst>,
     anchored_start: bool,
+    /// Text that every match contains, and whether it is the whole pattern.
+    needs: Option<(Needle, bool)>,
 }
 
 impl MiniRegex {
@@ -38,50 +42,63 @@ impl MiniRegex {
         emit(&node, &mut prog);
         prog.push(Inst::Match);
         let anchored_start = matches!(prog.first(), Some(Inst::Start));
-        Ok(Self { prog, anchored_start })
+        let text = needed(&node);
+        // One instruction for each letter and `Match`: there is nothing else.
+        let whole = prog.len() == text.len() + 1;
+        let needs = (!text.is_empty()).then(|| (Needle::new(&text), whole));
+        Ok(Self { prog, anchored_start, needs })
     }
 
-    /// Returns true if any substring of `hay` matches the compiled pattern (case-insensitive).
-    /// One pass over the text: a match may start at every character, so the
-    /// first state joins the others at each of them.
-    pub fn is_match(&self, hay: &str) -> bool {
-        let mut chars = hay.chars().flat_map(char::to_lowercase).peekable();
-        let mut cur = Vec::with_capacity(self.prog.len());
-        let mut next = Vec::with_capacity(self.prog.len());
-        let mut seen = vec![0u32; self.prog.len()];
-        let mut mark = 1u32;
-        if self.add(0, (true, chars.peek().is_none()), &mut cur, &mut seen, mark) {
+    /// Returns true if any substring of `hay` matches the compiled pattern
+    /// (case-insensitive). `memo` keeps what was learned about the pattern: use
+    /// one for each thread, with this pattern only.
+    pub fn is_match(&self, hay: &str, memo: &mut Memo) -> bool {
+        match &self.needs {
+            Some((n, true)) => n.is_in(hay),
+            Some((n, false)) if !n.is_in(hay) => false,
+            _ => self.scan(hay, memo),
+        }
+    }
+
+    /// One pass over the text. The places in the pattern that a match can have
+    /// reached form a state, and what a letter does to a state is worked out once.
+    fn scan(&self, hay: &str, m: &mut Memo) -> bool {
+        if m.states.is_empty() {
+            m.restart(self);
+        }
+        let (bytes, mut i, mut at) = (hay.as_bytes(), 0, 0);
+        if m.states[0].matched {
             return true;
         }
-        while let Some(ch) = chars.next() {
-            if cur.is_empty() && self.anchored_start {
-                return false;
+        while let Some(&b) = bytes.get(i) {
+            let known = if b < 128 { m.next[at][b as usize] } else { UNKNOWN };
+            if known < DEAD {
+                at = known as usize;
+                i += 1;
+                continue;
             }
-            let at = (false, chars.peek().is_none());
-            next.clear();
-            mark = mark.wrapping_add(1);
-            for &pc in &cur {
-                let ok = match &self.prog[pc] {
-                    Inst::Char(c) => *c == ch,
-                    Inst::Any => ch != '\n',
-                    Inst::Class { neg, ranges } => ranges.iter().any(|&(a, b)| ch >= a && ch <= b) != *neg,
-                    _ => false,
-                };
-                if ok && self.add(pc + 1, at, &mut next, &mut seen, mark) {
-                    return true;
-                }
-            }
-            if !self.anchored_start && self.add(0, at, &mut next, &mut seen, mark) {
+            if known == MATCHED {
                 return true;
             }
-            std::mem::swap(&mut cur, &mut next);
+            if known == DEAD {
+                return false;
+            }
+            let ch = hay[i..].chars().next().expect("steps end between letters");
+            i += ch.len_utf8();
+            for low in ch.to_lowercase() {
+                let to = m.step(self, at, low);
+                if to == MATCHED || to == DEAD {
+                    return to == MATCHED;
+                }
+                at = to as usize;
+            }
         }
-        false
+        m.states[at].at_end
     }
 
-    /// Adds the states reachable from `pc` without reading a character. `at`
-    /// says whether this is the start and the end of the text. True on a match.
-    fn add(&self, pc: usize, at: (bool, bool), list: &mut Vec<usize>, seen: &mut [u32], mark: u32) -> bool {
+    /// Adds the places reachable from `pc` without reading a letter. `at` says
+    /// whether this is the start and the end of the text. True on a match.
+    fn add(&self, pc: usize, at: (bool, bool), list: &mut Vec<u32>, seen: &mut [u64], mark: u64) -> bool {
         if seen[pc] == mark {
             return false;
         }
@@ -91,10 +108,116 @@ impl MiniRegex {
             Inst::Jmp(to) => return self.add(to, at, list, seen, mark),
             Inst::Split(a, b) => return self.add(a, at, list, seen, mark) || self.add(b, at, list, seen, mark),
             Inst::Start => return at.0 && self.add(pc + 1, at, list, seen, mark),
-            Inst::End => return at.1 && self.add(pc + 1, at, list, seen, mark),
-            _ => list.push(pc),
+            Inst::End if at.1 => return self.add(pc + 1, at, list, seen, mark),
+            // Also `$`: the text may end here.
+            _ => list.push(pc as u32),
         }
         false
+    }
+}
+
+/// More states than this are forgotten and found again. Few patterns have more
+/// than ten.
+const MAX_STATES: usize = 2_000;
+const UNKNOWN: u32 = u32::MAX;
+const MATCHED: u32 = u32::MAX - 1;
+/// No match can start any more.
+const DEAD: u32 = u32::MAX - 2;
+
+/// The states of a pattern met so far.
+#[derive(Default)]
+pub struct Memo {
+    states: Vec<State>,
+    ids: FxHashMap<Box<[u32]>, u32>,
+    /// Where each ASCII letter leads from each state.
+    next: Vec<[u32; 128]>,
+    /// The same for all other letters.
+    far: FxHashMap<(u32, char), u32>,
+    seen: Vec<u64>,
+    mark: u64,
+}
+
+struct State {
+    places: Box<[u32]>,
+    matched: bool,
+    /// The text matches if it ends here.
+    at_end: bool,
+}
+
+impl Memo {
+    fn restart(&mut self, re: &MiniRegex) {
+        self.states.clear();
+        self.ids.clear();
+        self.next.clear();
+        self.far.clear();
+        self.seen.resize(re.prog.len(), 0);
+        self.enter(re, &[0], true);
+    }
+
+    /// The state of being at `from` and at all places these lead to. `first` is
+    /// the start of the text.
+    fn enter(&mut self, re: &MiniRegex, from: &[u32], first: bool) -> u32 {
+        let mut places = vec![];
+        self.mark += 1;
+        let matched = from.iter().any(|&pc| re.add(pc as usize, (first, false), &mut places, &mut self.seen, self.mark));
+        match matched {
+            true if first => self.keep(re, vec![], true, true),
+            true => MATCHED,
+            false if places.is_empty() && re.anchored_start && !first => DEAD,
+            false => {
+                places.sort_unstable();
+                self.keep(re, places, first, false)
+            }
+        }
+    }
+
+    fn keep(&mut self, re: &MiniRegex, places: Vec<u32>, first: bool, matched: bool) -> u32 {
+        // The first state is never met again: `^` only holds there.
+        if !first && let Some(&id) = self.ids.get(places.as_slice()) {
+            return id;
+        }
+        self.mark += 1;
+        let ends = |&pc: &u32| matches!(re.prog[pc as usize], Inst::End) && re.add(pc as usize, (first, true), &mut vec![], &mut self.seen, self.mark);
+        let at_end = places.iter().any(ends);
+        let (id, places) = (self.states.len() as u32, places.into_boxed_slice());
+        if !first {
+            self.ids.insert(places.clone(), id);
+        }
+        self.states.push(State { places, matched, at_end });
+        self.next.push([UNKNOWN; 128]);
+        id
+    }
+
+    /// Reads one lowercase letter.
+    fn step(&mut self, re: &MiniRegex, mut at: usize, ch: char) -> u32 {
+        let known = if ch.is_ascii() { self.next[at][ch as usize] } else { self.far.get(&(at as u32, ch)).copied().unwrap_or(UNKNOWN) };
+        if known != UNKNOWN {
+            return known;
+        }
+        if self.states.len() >= MAX_STATES || self.far.len() >= 50 * MAX_STATES {
+            let here = std::mem::take(&mut self.states[at].places).into_vec();
+            self.restart(re);
+            at = if at == 0 { 0 } else { self.keep(re, here, false, false) as usize };
+        }
+        let reads = |pc: &u32| match &re.prog[*pc as usize] {
+            Inst::Char(c) => *c == ch,
+            Inst::Any => ch != '\n',
+            Inst::Class { neg, ranges } => ranges.iter().any(|&(a, b)| ch >= a && ch <= b) != *neg,
+            _ => false,
+        };
+        let mut from: Vec<u32> = self.states[at].places.iter().filter(|pc| reads(pc)).map(|pc| pc + 1).collect();
+        // A match may also start after this letter.
+        if !re.anchored_start {
+            from.push(0);
+        }
+        let to = self.enter(re, &from, false);
+        if ch.is_ascii() {
+            self.next[at][ch as usize] = to;
+            self.next[at][ch.to_ascii_uppercase() as usize] = to;
+        } else {
+            self.far.insert((at as u32, ch), to);
+        }
+        to
     }
 }
 
@@ -222,6 +345,26 @@ impl RegexParser<'_> {
     }
 }
 
+/// The longest ASCII text that every match of `node` contains.
+fn needed(node: &RNode) -> String {
+    let longer = |a: String, b: String| if b.len() > a.len() { b } else { a };
+    match node {
+        RNode::Char(c) if c.is_ascii() => c.to_string(),
+        RNode::Plus(inner) => needed(inner),
+        RNode::Seq(items) => {
+            let (mut best, mut run) = (String::new(), String::new());
+            for it in items {
+                match it {
+                    RNode::Char(c) if c.is_ascii() => run.push(*c),
+                    _ => best = longer(longer(best, std::mem::take(&mut run)), needed(it)),
+                }
+            }
+            longer(best, run)
+        }
+        _ => String::new(),
+    }
+}
+
 fn emit(node: &RNode, prog: &mut Vec<Inst>) {
     match node {
         RNode::Empty => {}
@@ -294,13 +437,45 @@ enum Tok {
     Comma,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Func {
+    Abs,
+    Round,
+    Floor,
+    Ceil,
+    Sqrt,
+    Log10,
+    Ln,
+    Coalesce,
+    Pct,
+    Len,
+}
+
+impl Func {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "abs" => Some(Self::Abs),
+            "round" => Some(Self::Round),
+            "floor" => Some(Self::Floor),
+            "ceil" => Some(Self::Ceil),
+            "sqrt" => Some(Self::Sqrt),
+            "log" | "log10" => Some(Self::Log10),
+            "ln" => Some(Self::Ln),
+            "coalesce" => Some(Self::Coalesce),
+            "pct" => Some(Self::Pct),
+            "len" => Some(Self::Len),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Expr {
     Num(f64),
     Col(usize),
     Neg(Box<Expr>),
     Bin(char, Box<Expr>, Box<Expr>),
-    Call(String, Vec<Expr>),
+    Call(Func, Vec<Expr>),
 }
 
 /// Evaluates `name = expr` (or `expr`) directly against a `Frame` in memory.
@@ -329,21 +504,26 @@ pub fn eval_column(frame: &Frame, raw: &str) -> Result<(Field, Col)> {
     let mut col_sums: Vec<Option<f64>> = vec![None; frame.cols.len()];
     precompute_sums(&ast, frame, &mut col_sums);
 
-    let mut col = Col::new(Ty::Float, false);
-    let mut buf = String::new();
-    for r in 0..frame.len {
-        match eval_row(&ast, frame, r, &col_sums, &mut buf) {
-            Some(v) if v.is_finite() => col.push_float((v * 1e6).round() / 1e6),
-            _ => col.push_null(),
+    let part = |rows: std::ops::Range<usize>| {
+        let mut col = Col::new(Ty::Float, false);
+        col.reserve_exact(rows.len(), 0);
+        let mut buf = String::new();
+        for r in rows {
+            match eval_row(&ast, frame, r, &col_sums, &mut buf) {
+                Some(v) if v.is_finite() => col.push_float((v * 1e6).round() / 1e6),
+                _ => col.push_null(),
+            }
         }
-    }
+        col
+    };
+    let col = Col::concat(super::par_map(super::parts(frame.len), part));
     Ok((Field::new(&name, Ty::Float), col))
 }
 
 fn precompute_sums(e: &Expr, frame: &Frame, sums: &mut [Option<f64>]) {
     match e {
-        Expr::Call(name, args) => {
-            if name == "pct"
+        Expr::Call(func, args) => {
+            if matches!(func, Func::Pct)
                 && let Some(Expr::Col(c)) = args.first()
                 && sums[*c].is_none()
             {
@@ -379,35 +559,38 @@ fn eval_row(e: &Expr, frame: &Frame, r: usize, sums: &[Option<f64>], buf: &mut S
                 _ => None,
             }
         }
-        Expr::Call(name, args) => match name.as_str() {
-            "abs" => eval_row(args.first()?, frame, r, sums, buf).map(f64::abs),
-            "round" => {
+        Expr::Call(func, args) => match func {
+            Func::Abs => eval_row(args.first()?, frame, r, sums, buf).map(f64::abs),
+            Func::Round => {
                 let v = eval_row(args.first()?, frame, r, sums, buf)?;
                 let digits = args.get(1).and_then(|d| eval_row(d, frame, r, sums, buf)).unwrap_or(0.0);
                 let factor = 10f64.powi(digits.clamp(-6.0, 6.0) as i32);
                 Some((v * factor).round() / factor)
             }
-            "floor" => eval_row(args.first()?, frame, r, sums, buf).map(f64::floor),
-            "ceil" => eval_row(args.first()?, frame, r, sums, buf).map(f64::ceil),
-            "sqrt" => eval_row(args.first()?, frame, r, sums, buf).and_then(|v| (v >= 0.0).then(|| v.sqrt())),
-            "log" | "log10" => eval_row(args.first()?, frame, r, sums, buf).and_then(|v| (v > 0.0).then(|| v.log10())),
-            "ln" => eval_row(args.first()?, frame, r, sums, buf).and_then(|v| (v > 0.0).then(|| v.ln())),
-            "coalesce" => args.iter().find_map(|a| eval_row(a, frame, r, sums, buf)),
-            "pct" => {
+            Func::Floor => eval_row(args.first()?, frame, r, sums, buf).map(f64::floor),
+            Func::Ceil => eval_row(args.first()?, frame, r, sums, buf).map(f64::ceil),
+            Func::Sqrt => eval_row(args.first()?, frame, r, sums, buf).and_then(|v| (v >= 0.0).then(|| v.sqrt())),
+            Func::Log10 => eval_row(args.first()?, frame, r, sums, buf).and_then(|v| (v > 0.0).then(|| v.log10())),
+            Func::Ln => eval_row(args.first()?, frame, r, sums, buf).and_then(|v| (v > 0.0).then(|| v.ln())),
+            Func::Coalesce => args.iter().find_map(|a| eval_row(a, frame, r, sums, buf)),
+            Func::Pct => {
                 let Expr::Col(c) = args.first()? else { return None };
                 let total = sums[*c]?;
                 (total != 0.0).then(|| frame.cols[*c].num(r).map(|v| v / total * 100.0)).flatten()
             }
-            "len" => {
+            Func::Len => {
                 let Expr::Col(c) = args.first()? else { return None };
-                if frame.cols[*c].is_null(r) {
+                let col = &frame.cols[*c];
+                if col.is_null(r) {
                     return None;
                 }
+                if let Some(s) = col.str(r) {
+                    return Some(s.chars().count() as f64);
+                }
                 buf.clear();
-                frame.cols[*c].write(r, buf);
-                Some(buf.chars().count() as f64)
+                col.write(r, buf);
+                Some(buf.len() as f64)
             }
-            _ => None,
         },
     }
 }
@@ -556,11 +739,10 @@ impl ExprParser<'_> {
                         bail!("Unclosed '(' in call to {name}()");
                     }
                     self.pos += 1;
-                    let lower = name.to_ascii_lowercase();
-                    if !matches!(lower.as_str(), "abs" | "round" | "floor" | "ceil" | "sqrt" | "log" | "log10" | "ln" | "coalesce" | "pct" | "len") {
+                    let Some(func) = Func::parse(&name.to_ascii_lowercase()) else {
                         bail!("Unknown function '{name}'. Supported: abs, round, floor, ceil, sqrt, log, ln, coalesce, pct, len");
-                    }
-                    return Ok(Expr::Call(lower, args));
+                    };
+                    return Ok(Expr::Call(func, args));
                 }
                 let col = self
                     .frame
@@ -580,17 +762,21 @@ impl ExprParser<'_> {
 mod tests {
     use super::*;
 
+    fn hit(re: &MiniRegex, text: &str) -> bool {
+        re.is_match(text, &mut Memo::default())
+    }
+
     #[test]
     fn mini_regex_supports_anchors_classes_groups_and_alternation() {
         let re = MiniRegex::compile(r"^(us|eu)_[0-9]+$").unwrap();
-        assert!(re.is_match("US_42"));
-        assert!(re.is_match("eu_007"));
-        assert!(!re.is_match("ap_42"));
-        assert!(!re.is_match("prefix_us_42"));
+        assert!(hit(&re, "US_42"));
+        assert!(hit(&re, "eu_007"));
+        assert!(!hit(&re, "ap_42"));
+        assert!(!hit(&re, "prefix_us_42"));
 
         let re2 = MiniRegex::compile(r"err_\d+\w*").unwrap();
-        assert!(re2.is_match("fatal ERR_503_timeout"));
-        assert!(!re2.is_match("ok_200"));
+        assert!(hit(&re2, "fatal ERR_503_timeout"));
+        assert!(!hit(&re2, "ok_200"));
     }
 
     /// The definition of a match, tried from every character on its own.
@@ -626,24 +812,47 @@ mod tests {
         };
         let atoms = ["a", "b", ".", "[ab]", "[^a]", r"\d", r"\w", "(a|b1)", "(ab)*", "a+", "b?", ".*", "^", "$", "|", "(^a|b$)"];
         let (mut yes, mut no) = (0, 0);
-        for _ in 0..20_000 {
+        for _ in 0..4_000 {
             let pattern: String = (0..1 + rnd(5)).map(|_| atoms[rnd(atoms.len())]).collect();
             let Ok(re) = MiniRegex::compile(&pattern) else { continue };
-            let text: String = (0..rnd(9)).map(|_| ["a", "B", "1", " ", "\n", "É"][rnd(6)]).collect();
-            let want = matches_from_some_start(&re, &text);
-            assert_eq!(re.is_match(&text), want, "/{pattern}/ on {text:?}");
-            if want { yes += 1 } else { no += 1 }
+            // What was learned from one text holds for the next.
+            let mut memo = Memo::default();
+            for _ in 0..8 {
+                let text: String = (0..rnd(9)).map(|_| ["a", "B", "1", " ", "\n", "É", "İ"][rnd(7)]).collect();
+                let want = matches_from_some_start(&re, &text);
+                assert_eq!(re.is_match(&text, &mut memo), want, "/{pattern}/ on {text:?}");
+                if want { yes += 1 } else { no += 1 }
+            }
         }
         assert!(yes > 1000 && no > 1000, "{yes} {no}");
+    }
+
+    #[test]
+    fn a_pattern_with_too_many_states_forgets_some() {
+        // Which of the last twelve letters were an `a` makes 4,096 states.
+        let re = MiniRegex::compile("a[abé]...........c$").unwrap();
+        let (mut memo, mut seed) = (Memo::default(), 7u32);
+        for len in [40_000, 3, 20, 40_000] {
+            let mut text: String = (0..len).map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ['a', 'b', 'é', 'b'][(seed >> 16) as usize % 4]
+            }).collect();
+            text.push('c');
+            let letters: Vec<char> = text.chars().collect();
+            let want = letters.len() >= 14 && letters[letters.len() - 14] == 'a';
+            assert_eq!(re.is_match(&text, &mut memo), want);
+            assert!(memo.states.len() <= MAX_STATES);
+        }
+        assert!(memo.states.len() > 100);
     }
 
     #[test]
     fn long_values_take_time_in_proportion() {
         // Trying again from every character would take 40,000,000,000 steps.
         let text = "word ".repeat(40_000);
-        assert!(!MiniRegex::compile(r".*\d").unwrap().is_match(&text));
-        assert!(!MiniRegex::compile(r"[a-z ]+!$").unwrap().is_match(&text));
-        assert!(MiniRegex::compile(r"d.*word $").unwrap().is_match(&text));
+        assert!(!hit(&MiniRegex::compile(r".*\d").unwrap(), &text));
+        assert!(!hit(&MiniRegex::compile(r"[a-z ]+!$").unwrap(), &text));
+        assert!(hit(&MiniRegex::compile(r"d.*word $").unwrap(), &text));
     }
 
     #[test]

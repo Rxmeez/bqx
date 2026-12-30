@@ -670,25 +670,6 @@ impl Store {
         }
     }
 
-    /// Batches multiple cache writes into a single SQLite WAL transaction.
-    #[allow(dead_code)]
-    pub fn cache_put_many<T: serde::Serialize>(&mut self, entries: &[(String, T)]) {
-        if entries.is_empty() {
-            return;
-        }
-        let now = crate::util::now_ms();
-        let Ok(tx) = self.db.transaction() else { return };
-        {
-            let Ok(mut st) = tx.prepare_cached("INSERT OR REPLACE INTO cache VALUES(?1,?2,?3)") else { return };
-            for (k, v) in entries {
-                if let Ok(s) = serde_json::to_string(v) {
-                    let _ = st.execute(params![k, s, now]);
-                }
-            }
-        }
-        let _ = tx.commit();
-    }
-
     /// Accumulates saved scan bytes (from partition filters, AI optimizations, etc.) into `kv`.
     pub fn record_saving(&self, bytes: u64) -> Result<()> {
         if bytes == 0 {

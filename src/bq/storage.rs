@@ -30,9 +30,9 @@ async fn alive<T>(f: impl Future<Output = T>) -> Result<T> {
 
 /// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API,
 /// streaming raw Arrow `RecordBatch`es concurrently across up to 4 gRPC streams.
-/// The answer of a query comes in one when `ordered` is true, because several lose `order by`.
+/// They lose the order of the rows, so `ordered` asks for a single one.
 #[allow(clippy::too_many_arguments)]
-pub async fn read_table_batches_opts(
+pub async fn read_table_batches(
     http: &reqwest::Client,
     auth: &Arc<Auth>,
     endpoint: &str,
@@ -40,7 +40,6 @@ pub async fn read_table_batches_opts(
     table: &TableRef,
     selected_fields: &[String],
     limit: Option<u64>,
-    start_offset: u64,
     ordered: bool,
     mut on_batch: impl FnMut(Arc<Schema>, aa::RecordBatch) -> Result<()>,
 ) -> Result<u64> {
@@ -48,8 +47,7 @@ pub async fn read_table_batches_opts(
     let (token, resp) = loop {
         attempt += 1;
         let token = auth.token().await?;
-        // Single stream preserves `ORDER BY` and supports resuming from `start_offset`.
-        let max_streams = if ordered || start_offset > 0 || limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
+        let max_streams = if ordered || limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
         let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
         let rq = http
             .post(format!("{endpoint}{CREATE_SESSION}"))
@@ -95,10 +93,6 @@ pub async fn read_table_batches_opts(
     let concurrency = streams.len().min(4);
 
     let stop_prod = stop.clone();
-    if start_offset > 0 && streams.len() != 1 {
-        bail!("Storage Read API returned {} streams for offset read", streams.len());
-    }
-    let stream_offset = start_offset;
     let prod = tokio::spawn(async move {
         let mut tasks = futures::stream::iter(streams.into_iter().map(|stream_name| {
             let (http, endpoint, token, schema_bytes, tx, stop, seen) = (
@@ -114,7 +108,7 @@ pub async fn read_table_batches_opts(
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let res = read_one_stream(&http, &endpoint, &token, &stream_name, stream_offset, &schema_bytes, &tx, &stop, &seen, limit).await;
+                let res = read_one_stream(&http, &endpoint, &token, &stream_name, &schema_bytes, &tx, &stop, &seen, limit).await;
                 if let Err(e) = res {
                     stop.store(true, Ordering::Relaxed);
                     let _ = tx.send(Err(e)).await;
@@ -164,14 +158,13 @@ async fn read_one_stream(
     endpoint: &str,
     token: &str,
     stream_name: &str,
-    start_offset: u64,
     schema_bytes: &[u8],
     tx: &tokio::sync::mpsc::Sender<Result<(Arc<Schema>, aa::RecordBatch)>>,
     stop: &AtomicBool,
     seen: &AtomicU64,
     limit: Option<u64>,
 ) -> Result<()> {
-    let req = encode_read_rows(stream_name, start_offset);
+    let req = encode_read_rows(stream_name, 0);
     let rq = http
         .post(format!("{endpoint}{READ_ROWS}"))
         .bearer_auth(token)
@@ -257,26 +250,10 @@ pub async fn read_table(
     table: &TableRef,
     selected_fields: &[String],
     limit: Option<u64>,
-    on_batch: impl FnMut(Frame) -> Result<()>,
-) -> Result<u64> {
-    let ordered = table.dataset.starts_with('_');
-    read_table_opts(http, auth, endpoint, billing_project, table, selected_fields, limit, 0, ordered, on_batch).await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn read_table_opts(
-    http: &reqwest::Client,
-    auth: &Arc<Auth>,
-    endpoint: &str,
-    billing_project: &str,
-    table: &TableRef,
-    selected_fields: &[String],
-    limit: Option<u64>,
-    start_offset: u64,
     ordered: bool,
     mut on_batch: impl FnMut(Frame) -> Result<()>,
 ) -> Result<u64> {
-    read_table_batches_opts(http, auth, endpoint, billing_project, table, selected_fields, limit, start_offset, ordered, |schema, batch| {
+    read_table_batches(http, auth, endpoint, billing_project, table, selected_fields, limit, ordered, |schema, batch| {
         let mut frame = crate::export::frame_from_arrow_schema(&schema);
         crate::export::append_arrow_batch(&mut frame, &batch);
         on_batch(frame)
@@ -545,8 +522,10 @@ pub mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A Storage Read API whose table counts from 0 in batches of `rows`. Each
-    /// answer takes `delay`, and later parts of the table come sooner.
+    /// A Storage Read API whose tables count from 0 in batches of `rows`. Each
+    /// answer takes `delay`, and later parts of the table come sooner. The
+    /// streams of a table called `broken` end halfway, `closed` has none. The
+    /// same rows also come as pages of JSON, as the answer of any job too.
     pub async fn mock(batches: usize, rows: usize, delay: Duration) -> String {
         let schema = Arc::new(Schema::new(vec![AField::new("id", DataType::Int64, true), AField::new("note", DataType::Utf8, true)]));
         let mut w = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
@@ -571,16 +550,27 @@ pub mod tests {
                 msg
             };
             // A stream is called `s<number>/<count>`; a session ends with how many are wanted.
-            let name = String::from_utf8_lossy(asked).split_once('s').and_then(|(_, n)| n.split_once('/').and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))));
+            let text = String::from_utf8_lossy(asked);
+            let name = text.split_once(['s', 'b']).and_then(|(_, n)| n.split_once('/').and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))));
             let Some((i, n)) = name.filter(|_| asked.len() < 20) else {
                 let n = *asked.last().unwrap();
                 let mut session = nested(5, &parts[0]);
-                (0..n).for_each(|i| session.extend(nested(10, format!("s{i}/{n}").as_bytes())));
-                return (0, grpc_frame(&session));
+                let kind = if text.contains("tables/broken") { 'b' } else { 's' };
+                (0..n).for_each(|i| session.extend(nested(10, format!("{kind}{i}/{n}").as_bytes())));
+                return (0, grpc_frame(&session), text.contains("tables/closed"));
             };
             let each = batches.div_ceil(n);
             parts[1..].iter().skip(i * each).take(each).for_each(|b| out.extend(grpc_frame(&nested(4, b))));
-            (n - 1 - i, out)
+            (n - 1 - i, out, text.contains('b'))
+        };
+        let page = move |line: &str| {
+            let arg = |k: &str| line.split(['?', '&', ' ']).find_map(|x| x.strip_prefix(k)).and_then(|n| n.parse::<usize>().ok());
+            let (Some(from), Some(want)) = (arg("startindex="), arg("maxresults=")) else {
+                return r#"{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon","tableId":"t"}}}}"#.to_string();
+            };
+            let all = batches * rows;
+            let rows: Vec<_> = (from..all.min(from + want.min(20_000))).map(|i| format!(r#"{{"f":[{{"v":"{i}"}},{{"v":"a note about {i}"}}]}}"#)).collect();
+            format!(r#"{{"totalRows":"{all}","rows":[{}]}}"#, rows.join(","))
         };
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -593,10 +583,23 @@ pub mod tests {
                     while c.read_buf(&mut b).await.is_ok_and(|n| n > 0) {
                         let Some(p) = b.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) else { continue };
                         let head = String::from_utf8_lossy(&b[..p]).to_lowercase();
+                        if head.starts_with("get ") {
+                            let body = page(head.lines().next().unwrap());
+                            b.clear();
+                            _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+                            continue;
+                        }
                         let n: usize = head.split("content-length: ").nth(1).and_then(|s| s.lines().next()?.parse().ok()).unwrap();
                         if b.len() < p + n { continue }
-                        let (late, body) = answer(&b[p + 5..p + n]);
+                        let (late, body, broken) = answer(&b[p + 5..p + n]);
                         b.clear();
+                        if broken {
+                            // A session is refused, rows stop in the middle of a batch.
+                            let half = if body.len() < 5000 { 0 } else { body.len() / 2 + 7 };
+                            _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes()).await;
+                            _ = c.write_all(&body[..half]).await;
+                            return;
+                        }
                         tokio::time::sleep(delay + Duration::from_millis(late as u64 * 20)).await;
                         _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes()).await;
                         _ = c.write_all(&body).await;
@@ -608,19 +611,19 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn the_answer_of_a_query_keeps_its_order() {
+    async fn one_stream_keeps_the_order_and_several_lose_no_row() {
         let base = mock(40, 10, Duration::ZERO).await;
         let http = reqwest::Client::new();
         let auth = Arc::new(Auth::mock(http.clone(), vec![]));
-        for (dataset, ordered) in [("_anon", true), ("shop", false)] {
+        for ordered in [true, false] {
             let mut ids = vec![];
-            let table = TableRef::new("p", dataset, "t");
-            let n = read_table(&http, &auth, &base, "p", &table, &[], None, |f| {
+            let table = TableRef::new("p", "shop", "t");
+            let n = read_table(&http, &auth, &base, "p", &table, &[], None, ordered, |f| {
                 ids.extend((0..f.len).map(|r| f.cols[0].num(r).unwrap() as i64));
                 Ok(())
             });
             assert_eq!(n.await.unwrap(), 400);
-            assert_eq!(ids.is_sorted(), ordered, "{dataset}");
+            assert_eq!(ids.is_sorted(), ordered);
             ids.sort_unstable();
             assert!(ids.into_iter().eq(0..400), "every row once");
         }

@@ -1,8 +1,10 @@
 //! Derived sheets and column profiles.
-use super::frame::{Data, Frame, fmt_ts};
+use super::frame::{Col, Data, Frame, fmt_ts};
 use super::sheet::{Kind, Sheet};
-use super::{FxHashMap, FxHashSet};
+use super::{FxBuild, FxHashMap, FxHashSet};
 use crate::bq::types::{Field, Ty};
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
 fn key(f: &Frame, cols: &[usize], r: usize, buf: &mut String) {
@@ -17,56 +19,78 @@ fn key(f: &Frame, cols: &[usize], r: usize, buf: &mut String) {
     }
 }
 
-/// Counts occurrences per distinct key in parallel without allocating member row lists.
-fn par_counts<K>(rows: &[u32], key: impl Fn(usize) -> K + Sync) -> Vec<(u32, usize)>
-where
-    K: std::hash::Hash + Eq + Send,
-{
-    let nt = super::threads(rows.len());
-    if nt == 1 {
-        let mut idx: FxHashMap<K, usize> = FxHashMap::default();
-        let mut out: Vec<(u32, usize)> = vec![];
-        for &r in rows {
-            let k = key(r as usize);
-            match idx.get(&k) {
-                Some(&i) => out[i].1 += 1,
-                None => {
-                    idx.insert(k, out.len());
-                    out.push((r, 1));
-                }
+/// The first row and the number of rows for each distinct key, in no order.
+fn tally<K: Hash + Eq + Send>(rows: &[u32], key: impl Fn(usize) -> K + Sync) -> Vec<(u32, usize)> {
+    let parts = super::parts(rows.len());
+    let add = |all: &mut FxHashMap<K, (u32, usize)>, r: u32, n: usize| _ = all.entry(key(r as usize)).and_modify(|e| e.1 += n).or_insert((r, n));
+    // A look at some rows tells whether there are many different keys.
+    let sample: FxHashSet<K> = rows.iter().step_by(rows.len() / 4096 + 1).map(|&r| key(r as usize)).collect();
+    if parts.len() == 1 || sample.len() < 1000 {
+        let counted = super::par_map(parts, |p| {
+            let mut all = FxHashMap::default();
+            rows[p].iter().for_each(|&r| add(&mut all, r, 1));
+            all.into_values().collect::<Vec<_>>()
+        });
+        // Parts come in order, so the first row met is the first there is.
+        let mut all = FxHashMap::default();
+        counted.into_iter().flatten().for_each(|(r, n)| add(&mut all, r, n));
+        return all.into_values().collect();
+    }
+    // Many keys are dealt out by their hash, so that each thread counts some
+    // of them for all rows and there is no large table to put together.
+    const SHARES: usize = 64;
+    let dealt = super::par_map(parts, |p| {
+        let mut out: Vec<Vec<(u64, u32)>> = (0..SHARES).map(|_| Vec::with_capacity(p.len() / SHARES * 5 / 4)).collect();
+        for &r in &rows[p] {
+            let h = FxBuild::default().hash_one(key(r as usize));
+            out[(h >> 58) as usize].push((h, r));
+        }
+        out
+    });
+    let counted = super::par_map((0..SHARES).collect(), |i| {
+        let mut all: FxHashMap<u64, (u32, usize)> = FxHashMap::default();
+        all.reserve(dealt.iter().map(|d| d[i].len()).sum::<usize>() / 2);
+        // Different keys with the same hash, if that ever happens.
+        let mut odd: FxHashMap<K, (u32, usize)> = FxHashMap::default();
+        for &(h, r) in dealt.iter().flat_map(|d| &d[i]) {
+            match all.entry(h) {
+                Entry::Vacant(e) => _ = e.insert((r, 1)),
+                Entry::Occupied(mut e) if key(e.get().0 as usize) == key(r as usize) => e.get_mut().1 += 1,
+                Entry::Occupied(_) => add(&mut odd, r, 1),
             }
         }
-        out.sort_by_key(|g| std::cmp::Reverse(g.1));
-        return out;
-    }
-    let chunk = rows.len().div_ceil(nt);
-    let locals: Vec<FxHashMap<K, (u32, usize)>> = std::thread::scope(|sc| {
-        let key_ref = &key;
-        let jobs: Vec<_> = rows
-            .chunks(chunk)
-            .map(|ch| {
-                sc.spawn(move || {
-                    let mut map: FxHashMap<K, (u32, usize)> = FxHashMap::default();
-                    for &r in ch {
-                        map.entry(key_ref(r as usize))
-                            .and_modify(|e| e.1 += 1)
-                            .or_insert((r, 1));
-                    }
-                    map
-                })
-            })
-            .collect();
-        jobs.into_iter().map(|j| j.join().expect("freq worker does not panic")).collect()
+        all.into_values().chain(odd.into_values()).collect::<Vec<_>>()
     });
-    let mut merged: FxHashMap<K, (u32, usize)> = FxHashMap::default();
-    for map in locals {
-        for (k, (first, cnt)) in map {
-            merged.entry(k).and_modify(|e| e.1 += cnt).or_insert((first, cnt));
-        }
+    counted.concat()
+}
+
+/// The first row and the number of rows for each distinct value of a column.
+pub fn counts(col: &Col, rows: &[u32]) -> Vec<(u32, usize)> {
+    let some = |r: usize| !col.is_null(r);
+    match &col.data {
+        Data::Int(v) | Data::Ts(v) => tally(rows, |r| some(r).then(|| v[r])),
+        Data::Float(v) => tally(rows, |r| some(r).then(|| if v[r].is_nan() { f64::NAN.to_bits() } else { v[r].to_bits() })),
+        Data::Bool(v) => tally(rows, |r| some(r).then(|| v[r])),
+        Data::Text(t) => tally(rows, |r| some(r).then(|| t.bytes_at(r))),
     }
-    let mut out: Vec<(u32, usize)> = merged.into_values().collect();
-    out.sort_by_key(|g| std::cmp::Reverse(g.1));
-    out
+}
+
+/// The `n` most common of `all`, equal counts by value with nulls first.
+pub fn most_common(col: &Col, mut all: Vec<(u32, usize)>, n: usize) -> Vec<(u32, usize)> {
+    let cmp = |a: &(u32, usize), b: &(u32, usize)| b.1.cmp(&a.1).then_with(|| col.cmp(a.0 as usize, b.0 as usize, false));
+    let first = |mut some: Vec<(u32, usize)>| {
+        if n > 0 && some.len() > n {
+            some.select_nth_unstable_by(n - 1, cmp);
+        }
+        some.truncate(n);
+        some
+    };
+    if super::threads(all.len()) > 1 {
+        all = super::par_map(super::parts(all.len()), |p| first(all[p].to_vec())).concat();
+    }
+    all = first(all);
+    all.sort_unstable_by(cmp);
+    all
 }
 
 /// Single-pass parallel group-by aggregation: computes `(first_row, count, [(sum, non_null_cnt); nums.len()])`
@@ -204,7 +228,7 @@ where
             }
         }
     }
-    out.sort_by_key(|g| std::cmp::Reverse(g.count));
+    out.sort_unstable_by_key(|g| (std::cmp::Reverse(g.count), g.first));
     out
 }
 
@@ -288,7 +312,7 @@ fn par_group_multi(frame: &Frame, rows: &[u32], by: &[usize], nums: &[usize]) ->
             }
         }
     }
-    out.sort_by_key(|g| std::cmp::Reverse(g.count));
+    out.sort_unstable_by_key(|g| (std::cmp::Reverse(g.count), g.first));
     out
 }
 
@@ -296,13 +320,8 @@ fn par_group_multi(frame: &Frame, rows: &[u32], by: &[usize], nums: &[usize]) ->
 pub fn freq(s: &Sheet) -> Option<Sheet> {
     let c = s.src()?;
     let rows = s.target_rows();
-    let col = &s.frame.cols[c];
-    let g = match &col.data {
-        Data::Int(v) | Data::Ts(v) => par_counts(&rows, |r| (!col.is_null(r)).then(|| v[r])),
-        Data::Float(v) => par_counts(&rows, |r| (!col.is_null(r)).then(|| v[r].to_bits())),
-        Data::Bool(v) => par_counts(&rows, |r| (!col.is_null(r)).then(|| v[r])),
-        Data::Text(_) => par_counts(&rows, |r| col.str(r)),
-    };
+    let mut g = counts(&s.frame.cols[c], &rows);
+    super::par_sort(&mut g, |a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let total: usize = rows.len();
     let mut f = Frame::new(vec![s.frame.fields[c].clone(), Field::new("count", Ty::Int), Field::new("percent", Ty::Float), Field::new("share", Ty::String)]);
     let top = g.first().map_or(1, |x| x.1).max(1);
@@ -383,20 +402,10 @@ pub fn describe(s: &Sheet) -> Sheet {
     let mut f = Frame::new(names.iter().zip(tys).map(|(n, t)| Field::new(n, t)).collect());
     let rows = s.target_rows();
     let cols = s.visible_src();
-    let profiles: Vec<Profile> = if rows.len() >= 10_000 && cols.len() > 1 {
-        let frame = &s.frame;
-        let rows: &[u32] = &rows;
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(cols.len());
-        let chunk_len = cols.len().div_ceil(workers);
-        std::thread::scope(|sc| {
-            let jobs: Vec<_> = cols
-                .chunks(chunk_len)
-                .map(|chunk| sc.spawn(move || chunk.iter().map(|&c| profile(frame, c, rows)).collect::<Vec<_>>()))
-                .collect();
-            jobs.into_iter().flat_map(|j| j.join().expect("profile does not panic")).collect()
-        })
-    } else {
+    let profiles = if rows.len() < 10_000 {
         cols.iter().map(|&c| profile(&s.frame, c, &rows)).collect()
+    } else {
+        super::par_map(cols.clone(), |c| profile(&s.frame, c, &rows))
     };
     for (c, p) in cols.into_iter().zip(profiles) {
         let field = &s.frame.fields[c];
@@ -479,51 +488,64 @@ pub struct Profile {
     pub histogram: bool,
 }
 
+/// How many of the most common values a profile lists.
+const TOP: usize = 12;
+
+impl Profile {
+    /// Lists the most common values, each with its filter.
+    fn top(&mut self, mut all: Vec<(String, usize)>) {
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(TOP);
+        self.bin_filters = all.iter().map(|(val, _)| Some(ProfileBinFilter::Equals(val.clone()))).collect();
+        self.bins = all;
+    }
+}
+
 pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
     let col = &f.cols[c];
     let field = &f.fields[c];
     let mut p = Profile { rows: rows.len(), ..Default::default() };
     let is_ts = matches!(col.data, Data::Ts(_));
     if !field.repeated && (field.ty.numeric() || is_ts) {
-        let mut v: Vec<f64> = Vec::with_capacity(rows.len());
-        let mut seen: FxHashSet<u64> = FxHashSet::default();
-        let mut lo_row: Option<(usize, f64)> = None;
-        let mut hi_row: Option<(usize, f64)> = None;
-        let mut sum = 0.0f64;
-        let mut live = 0usize;
-        for &r in rows {
-            let r = r as usize;
-            if col.is_null(r) {
-                continue;
-            }
-            live += 1;
-            if let Some(x) = col.num(r)
-                && x.is_finite()
-            {
-                let bits = if x == 0.0 { 0u64 } else { x.to_bits() };
-                seen.insert(bits);
-                if lo_row.is_none_or(|(_, m)| x < m) {
-                    lo_row = Some((r, x));
-                }
-                if hi_row.is_none_or(|(_, m)| x > m) {
-                    hi_row = Some((r, x));
-                }
-                sum += x;
-                v.push(x);
-            }
+        #[derive(Default)]
+        struct Part {
+            v: Vec<f64>,
+            live: usize,
+            lo: Option<(usize, f64)>,
+            hi: Option<(usize, f64)>,
         }
+        let read = |p: std::ops::Range<usize>| {
+            let mut a = Part { v: Vec::with_capacity(p.len()), ..Default::default() };
+            for &r in &rows[p] {
+                let r = r as usize;
+                a.live += usize::from(!col.is_null(r));
+                if let Some(x) = col.num(r).filter(|x| x.is_finite()) {
+                    a.lo = a.lo.filter(|m| m.1 <= x).or(Some((r, x)));
+                    a.hi = a.hi.filter(|m| m.1 >= x).or(Some((r, x)));
+                    a.v.push(x);
+                }
+            }
+            a
+        };
+        let parts = super::par_map(super::parts(rows.len()), read);
+        let live: usize = parts.iter().map(|a| a.live).sum();
         p.nulls = rows.len() - live;
         if live == 0 {
             return p;
         }
+        let ends = |a: Option<(usize, f64)>, b: Option<(usize, f64)>, low: bool| match (a, b) {
+            (Some(a), Some(b)) => Some(if low && b.1 < a.1 || !low && b.1 > a.1 { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        let (lo_row, hi_row) = parts.iter().fold((None, None), |(lo, hi), a| (ends(lo, a.lo, true), ends(hi, a.hi, false)));
         if let (Some((lo, a)), Some((hi, b))) = (lo_row, hi_row) {
             p.min = f.text(c, lo);
             p.max = f.text(c, hi);
-            p.distinct = seen.len();
-            if v.is_empty() {
-                return p;
-            }
-            let n = v.len() as f64;
+            let mut v = parts.into_iter().map(|a| a.v).collect::<Vec<_>>().concat();
+            let (sum, n) = (v.iter().sum::<f64>(), v.len() as f64);
+            // In order, equal numbers stand together and the middle is known.
+            super::par_sort(&mut v, f64::total_cmp);
+            p.distinct = 1 + v.windows(2).filter(|w| w[0] != w[1]).count();
             if !is_ts {
                 p.min_num = Some(a);
                 p.max_num = Some(b);
@@ -531,18 +553,8 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
                 p.sum = Some(sum);
                 p.mean = Some(mean);
                 p.stddev = Some((v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt());
-                // O(N) median and p95 via quickselect instead of O(N log N) full sort.
-                let vlen = v.len();
-                let (left, &mut m2, _) = v.select_nth_unstable_by(vlen / 2, f64::total_cmp);
-                let m1 = if vlen % 2 == 1 {
-                    m2
-                } else {
-                    left.iter().copied().max_by(f64::total_cmp).unwrap_or(m2)
-                };
-                p.median = Some((m1 + m2) / 2.0);
-                let p95_idx = ((vlen.saturating_sub(1)) as f64 * 0.95).round() as usize;
-                let (_, &mut q95, _) = v.select_nth_unstable_by(p95_idx.min(vlen - 1), f64::total_cmp);
-                p.p95 = Some(q95);
+                p.median = Some((v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0);
+                p.p95 = Some(v[((v.len() - 1) as f64 * 0.95).round() as usize]);
             }
             // High-cardinality / continuous numbers (e.g. >12 distinct, or >=5 values
             // where >=80% are unique) read much better as a binned histogram than flat
@@ -551,10 +563,8 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
             if (p.distinct > 12 || high_card_continuous) && (b - a) > f64::EPSILON {
                 let nb = if p.distinct > 12 { 12 } else { 6 };
                 let step = (b - a) / nb as f64;
-                let mut bins = vec![0usize; nb];
-                for x in &v {
-                    bins[(((x - a) / step) as usize).min(nb - 1)] += 1;
-                }
+                let upto = |i: usize| v.partition_point(|x| (((x - a) / step) as usize).min(nb - 1) < i);
+                let bins: Vec<usize> = (0..nb).map(|i| upto(i + 1) - upto(i)).collect();
                 p.histogram = true;
                 for (i, &cnt) in bins.iter().enumerate() {
                     let x0 = a + step * i as f64;
@@ -576,52 +586,28 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
                 return p;
             }
         }
-        // Few distinct numeric values: fall through to top-values count using typed map.
-        let mut counts: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
-        for &r in rows {
-            let r = r as usize;
-            if let Some(x) = col.num(r) {
-                let bits = if x == 0.0 { 0u64 } else { x.to_bits() };
-                counts.entry(bits).and_modify(|e| e.1 += 1).or_insert((r, 1));
-            }
-        }
-        let mut top: Vec<(String, usize)> = counts.into_values().map(|(r, n)| (f.text(c, r), n)).collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        top.truncate(12);
-        p.bin_filters = top.iter().map(|(val, _)| Some(ProfileBinFilter::Equals(val.clone()))).collect();
-        p.bins = top;
+        // Few distinct numbers read best as they are.
+        let all = tally(rows, |r| col.num(r).map(|x| if x == 0.0 { 0 } else { x.to_bits() }));
+        let all = all.into_iter().filter(|x| col.num(x.0 as usize).is_some()).map(|(r, n)| (f.text(c, r as usize), n)).collect();
+        p.top(all);
         return p;
     }
 
-    // Text / Bool fast path: borrow `&str` with zero per-row String allocations.
     if let Data::Text(_) = &col.data {
-        let mut m: FxHashMap<&str, usize> = FxHashMap::default();
-        let mut lo: Option<&str> = None;
-        let mut hi: Option<&str> = None;
-        let mut live = 0usize;
-        for &r in rows {
-            let Some(s) = col.str(r as usize) else { continue };
-            live += 1;
-            if lo.is_none_or(|cur| s < cur) {
-                lo = Some(s);
-            }
-            if hi.is_none_or(|cur| s > cur) {
-                hi = Some(s);
-            }
-            *m.entry(s).or_insert(0) += 1;
-        }
-        p.nulls = rows.len() - live;
-        if live == 0 {
+        let all = counts(col, rows);
+        let live = all.iter().filter(|x| !col.is_null(x.0 as usize));
+        let seen = live.clone().map(|x| col.str(x.0 as usize).unwrap_or(""));
+        let Some(min) = seen.clone().min() else {
+            p.nulls = rows.len();
             return p;
-        }
-        p.min = lo.unwrap_or("").to_string();
-        p.max = hi.unwrap_or("").to_string();
-        p.distinct = m.len();
-        let mut top: Vec<(String, usize)> = m.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        top.truncate(12);
-        p.bin_filters = top.iter().map(|(val, _)| Some(ProfileBinFilter::Equals(val.clone()))).collect();
-        p.bins = top;
+        };
+        p.min = min.to_string();
+        p.max = seen.max().unwrap_or("").to_string();
+        p.distinct = live.clone().count();
+        p.nulls = rows.len() - live.map(|x| x.1).sum::<usize>();
+        // One more than shown, because a null may be among them.
+        let top = most_common(col, all, TOP + 1);
+        p.top(top.into_iter().filter(|x| !col.is_null(x.0 as usize)).map(|(r, n)| (f.text(c, r as usize), n)).collect());
         return p;
     }
 
@@ -653,9 +639,7 @@ pub fn profile(f: &Frame, c: usize, rows: &[u32]) -> Profile {
     if t_cnt > 0 {
         top.push(("true".to_string(), t_cnt));
     }
-    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    p.bin_filters = top.iter().map(|(val, _)| Some(ProfileBinFilter::Equals(val.clone()))).collect();
-    p.bins = top;
+    p.top(top);
     p
 }
 
@@ -712,6 +696,55 @@ mod tests {
         assert_eq!((p.min.as_str(), p.max.as_str(), p.median, p.distinct), ("1", "5", Some(2.5), 4));
         assert_eq!(describe(&s).frame.len, 3);
         assert_eq!(record(&s).unwrap().frame.len, 3);
+    }
+
+    #[test]
+    fn profiles_and_counts_on_threads_match_a_plain_count() {
+        use std::collections::BTreeMap;
+        for n in [40, 3_000, 60_001] {
+            let f = super::super::sheet::tests::odd_frame(n);
+            let rows: Vec<u32> = (0..n as u32).rev().filter(|r| r % 7 != 3).collect();
+            for c in 0..f.cols.len() {
+                let (col, p) = (&f.cols[c], profile(&f, c, &rows));
+                let mut seen: BTreeMap<Option<String>, (u32, usize)> = BTreeMap::new();
+                for &r in &rows {
+                    let v = (!col.is_null(r as usize)).then(|| f.text(c, r as usize));
+                    seen.entry(v).or_insert((r, 0)).1 += 1;
+                }
+                let mut got = counts(col, &rows);
+                let mut want: Vec<_> = seen.values().copied().collect();
+                got.sort();
+                want.sort();
+                assert_eq!(got, want, "counts of column {c} of {n}");
+                // Freq lists the same, most common first and ties as they come.
+                let mut s = Sheet::new("t", Kind::Data, Arc::new(f.clone()));
+                (s.rows, s.col) = (rows.clone(), c);
+                let list = freq(&s).unwrap().frame;
+                let of: Vec<usize> = (0..list.len).map(|i| list.cols[1].num(i).unwrap() as usize).collect();
+                assert!(of.is_sorted_by(|a, b| a >= b) && of.iter().sum::<usize>() == rows.len() && list.len == want.len());
+
+                assert_eq!(p.nulls, rows.iter().filter(|r| col.is_null(**r as usize)).count());
+                let mut nums: Vec<f64> = rows.iter().filter_map(|&r| col.num(r as usize)).filter(|x| x.is_finite()).collect();
+                if matches!(col.data, Data::Int(_) | Data::Float(_)) || f.numeric_text(c) {
+                    let mean = nums.iter().sum::<f64>() / nums.len() as f64;
+                    assert_eq!((p.min_num, p.max_num), (nums.iter().copied().reduce(f64::min), nums.iter().copied().reduce(f64::max)));
+                    assert_eq!(p.mean, Some(mean));
+                    nums.sort_by(f64::total_cmp);
+                    assert_eq!(p.median, Some((nums[(nums.len() - 1) / 2] + nums[nums.len() / 2]) / 2.0));
+                    nums.dedup();
+                    assert_eq!(p.distinct, nums.len());
+                    assert_eq!(p.bins.iter().map(|b| b.1).sum::<usize>(), if p.histogram { rows.iter().filter_map(|&r| col.num(r as usize)).filter(|x| x.is_finite()).count() } else { rows.iter().filter(|&&r| col.num(r as usize).is_some()).count() });
+                } else if matches!(col.data, Data::Text(_)) {
+                    seen.remove(&None);
+                    assert_eq!(p.distinct, seen.len());
+                    assert_eq!((Some(&Some(p.min.clone())), Some(&Some(p.max.clone()))), (seen.keys().next(), seen.keys().next_back()));
+                    let mut top: Vec<(String, usize)> = seen.into_iter().map(|(k, v)| (k.unwrap(), v.1)).collect();
+                    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    top.truncate(TOP);
+                    assert_eq!(p.bins, top);
+                }
+            }
+        }
     }
 
     #[test]

@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
 
 // ---- Query Cost / Partition Audit (`bqx dry-run --audit`) --------------
 
@@ -206,7 +205,7 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let opts = RunOpts {
             params: vec![],
             location: d.location.or_else(|| cfg.location.clone()),
@@ -383,7 +382,7 @@ pub fn run_ls(
 ) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         if jobs {
             let proj = resolve_project(project.or_else(|| target.map(String::from)), cfg)?;
             let (mut list, _) = bq.jobs(&proj, all_users, None, limit.clamp(1, 500) as u32).await?;
@@ -487,9 +486,10 @@ pub fn run_head(
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let want = rows.clamp(1, 10_000);
-        let (info, frame, total) = bq.table_with_rows(&tr, start_row, want).await?;
+        let (info, rows) = bq.table_with_rows(&tr, start_row, want).await?;
+        let (frame, total) = rows?;
         if as_json || format == OutFormat::Json {
             #[derive(Serialize)]
             struct HeadJsonOut<'a> {
@@ -559,7 +559,7 @@ pub fn run_show(
     let fallback_proj = resolve_project(project.clone(), cfg).ok();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         if is_job {
             let proj = fallback_proj.context("Job inspection needs --project or configured gcloud project")?;
             let jid = parse_job_id(target, &proj, location.as_deref().or(cfg.location.as_deref()));
@@ -721,7 +721,7 @@ pub fn run_cancel(cfg: &Config, raw_job: &str, project: Option<String>, location
     let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         bq.cancel(&jid).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "cancelled": jid.id, "project": jid.project, "location": jid.location}))?);
@@ -737,7 +737,7 @@ pub fn run_wait(cfg: &Config, raw_job: &str, project: Option<String>, location: 
     let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let mut job = bq.job(&jid).await?;
         if job.running() && job.kind == "QUERY" {
             let _ = bq.wait_done(&jid).await;
@@ -853,7 +853,7 @@ pub fn run_spend(
     let since_ms = util::now_ms().saturating_sub((days.max(1) as i64) * 86_400_000);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let mut all_jobs = vec![];
         let mut page = None;
         for _ in 0..8 {
@@ -939,7 +939,7 @@ pub fn run_load(
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let job = bq
             .load_file(&proj, &dest, file, disp, skip_rows, location.as_deref().or(cfg.location.as_deref()))
             .await?;
@@ -1008,7 +1008,7 @@ pub fn run_lineage(cfg: &Config, table: &str, project: Option<String>, days: u64
     let tr = parse_table_ref(table, Some(&proj))?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let lin = bq.table_lineage(&proj, &tr, days).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "lineage": lin}))?);
@@ -1154,7 +1154,7 @@ pub fn run_dashboard_snapshot(
         .context("No Google Cloud project set in dashboard TOML, --project, or config")?;
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::for_command()?, cfg, &def, &proj, max_usd, yes).await })?;
+    let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::new()?, cfg, &def, &proj, max_usd, yes).await })?;
 
     let refs: Vec<Option<&crate::grid::frame::Frame>> = frames.iter().map(|f| f.as_ref()).collect();
     let md = crate::dashboard::snapshot_markdown(&def, &refs);
@@ -1206,7 +1206,7 @@ pub fn run_schema_diff(
     let tb = parse_table_ref(b, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let (ia, ib) = tokio::try_join!(bq.table(&ta), bq.table(&tb))?;
         let diff = crate::bq::schema_diff::diff_tables(&ia, &ib);
         let equal = diff.is_schema_equal();
@@ -1332,6 +1332,7 @@ complete -F _bqx_completions bqx
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Arc;
     use crate::bq::types::{Field, Ty};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1608,7 +1609,8 @@ pub(crate) mod tests {
 
         // Schema + sample RTT (real codepath used by run_schema / run_head / run_profile)
         let t = std::time::Instant::now();
-        let (_info, _sf, _) = bq.table_with_rows(&tr, 0, 5).await.unwrap();
+        let (_info, rows) = bq.table_with_rows(&tr, 0, 5).await.unwrap();
+        assert_eq!(rows.unwrap().0.len, 5);
         eprintln!("BENCH|schema_plus_sample_ms|{:.3}", t.elapsed().as_secs_f64() * 1000.0);
     }
 

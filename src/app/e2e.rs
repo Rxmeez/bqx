@@ -846,11 +846,11 @@ fn perf_v37_app() {
         let mut f = Frame::new((0..15).map(|i| Field::new(&format!("col_{i}"), if i % 2 == 0 { Ty::Int } else { Ty::String })).collect());
         f.reserve(1000);
         for row in 0..1000 {
-            for col in 0..15 {
-                if col % 2 == 0 {
-                    f.cols[col].push_int(row as i64);
+            for (i, col) in f.cols.iter_mut().enumerate() {
+                if i % 2 == 0 {
+                    col.push_int(row as i64);
                 } else {
-                    f.cols[col].push_str("sample_text_val");
+                    col.push_str("sample_text_val");
                 }
             }
         }
@@ -5213,6 +5213,52 @@ fn many_rows_are_profiled_behind_the_screen() {
     assert!(r.screen().contains("counting"));
     wait_for(&mut r, |a| { let g = a.grid().unwrap(); g.profile.as_ref().map(|p| p.0) == g.profile_key() });
     assert_eq!(r.app.grid().unwrap().profile.as_ref().unwrap().1.rows, 2);
+}
+
+/// What is on screen are the first rows of an answer. More rows must follow
+/// them, whether the query sorts or not, and also under a slice.
+#[test]
+fn loading_everything_keeps_the_rows_in_place() {
+    use crate::export::{Format, read_file};
+    let mut r = Rig::new(120, 30);
+    let base = r._rt.block_on(crate::bq::storage::tests::mock(300, 400, Duration::ZERO));
+    let dir = tempfile::tempdir().unwrap();
+    let ids = |f: &Frame| (0..f.len).map(|r| f.cols[0].num(r).unwrap() as u64).collect::<Vec<_>>();
+    // The first page, then all rows by one stream; most of them, then the rest by pages.
+    for (sql, have, sorted) in [("select * from t", 500, false), ("select * from t order by id", 500, true), ("select * from t", 90_000, false)] {
+        r.app.act(Action::NewTab);
+        r.app.bq = Client::with_mock(&base, vec![], 0);
+        (r.app.cfg.storage_read_api, r.app.cfg.autoload_rows) = (true, 1);
+        r.app.update(Msg::Input(Event::Paste(sql.into())));
+        r.dry(10, vec![]);
+        r.app.run(true);
+        let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+        let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
+        (0..have).for_each(|i| {
+            f.cols[0].push_int(i);
+            f.cols[1].push_str(&format!("a note about {i}"));
+        });
+        f.len = have as usize;
+        let job = JobId { project: "p".into(), id: format!("j{have}{sorted}"), location: "EU".into() };
+        r.app.update(Msg::First { tab, run, job, res: Ok(FirstPage { frame: f, total: 120_000, affected: None }) });
+        r.app.load_rows(tab, u64::MAX);
+        wait_for(&mut r, |a| !a.grid().unwrap().loading);
+        let g = r.app.grid().unwrap();
+        assert!(g.complete() && ids(&g.top().frame).into_iter().eq(0..120_000), "{sql} from {have}");
+        // A file may have the rows of an unsorted query in any order.
+        for slice in [false, true] {
+            if slice {
+                r.app.grid().unwrap().remote = Some(crate::grid::remote::Remote::new(crate::bq::client::Source::Job(JobId::default())));
+            }
+            let path = dir.path().join("all.parquet");
+            r.app.export(Format::Parquet, true, path.clone());
+            wait_for(&mut r, |a| a.exporting.is_none());
+            let mut got = ids(&read_file(&path).unwrap());
+            assert_eq!(got.is_sorted(), sorted || slice, "{sql}");
+            got.sort_unstable();
+            assert!(got.into_iter().eq(0..120_000));
+        }
+    }
 }
 
 #[test]

@@ -3,10 +3,11 @@
 //! cursor, the scroll, the filters and the sorts stay as they are.
 use super::frame::{Col, Data, Frame};
 use super::sheet::{Filter, Kind, Op, Sheet};
-use super::{FxHashMap, FxHashSet, FxHasher};
+use super::{FxHashMap, FxHashSet, FxHasher, par_map, parts};
 use crate::bq::types::{Field, Ty, Unit};
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// One of the two results.
@@ -161,9 +162,9 @@ fn same(a: &Frame, ca: usize, i: usize, b: &Frame, cb: usize, j: usize) -> bool 
 
 /// One hash per row of a column. `text` makes columns of two types comparable.
 fn hashes(c: &Col, n: usize, text: bool) -> Vec<u64> {
-    let mut buf = String::new();
-    (0..n)
-        .map(|r| {
+    let part = |rows: Range<usize>| {
+        let mut buf = String::new();
+        let one = |r| {
             if c.is_null(r) {
                 return 1;
             }
@@ -178,8 +179,10 @@ fn hashes(c: &Col, n: usize, text: bool) -> Vec<u64> {
                 }
             }
             h.finish()
-        })
-        .collect()
+        };
+        rows.map(one).collect::<Vec<u64>>()
+    };
+    par_map(parts(n), part).concat()
 }
 
 fn mix(into: &mut [u64], with: &[u64]) {
@@ -246,7 +249,8 @@ impl Match<'_> {
         let few = self.a.len.min(self.b.len).max(1) as f64;
         // Share of rows that find a partner, when the keys are unique.
         let shared = |k: &Keys| -> Option<f64> {
-            let (x, y) = (unique(&k[0])?, unique(&k[1])?);
+            let mut sets = par_map(vec![&k[0], &k[1]], |k| unique(k)).into_iter();
+            let (x, y) = (sets.next()??, sets.next()??);
             Some(x.iter().filter(|v| y.contains(v)).count() as f64 / few)
         };
         let mut best: Option<(f64, Vec<usize>, Keys)> = None;
@@ -400,8 +404,6 @@ pub fn compare(old: &Side, new: &Side, pins: &[String]) -> Result<Sheet, String>
     what.unit = Unit::Change;
     let (wide, high) = (b.fields.len(), a.fields.len());
     let fields = [what].into_iter().chain(b.fields.iter().cloned()).chain(a.fields.iter().cloned()).collect();
-    let mut f = Frame::new(fields);
-    f.reserve(rows.len());
     d.cols.push(Place { old: None, twin: None, hot: false });
     d.cols.extend((0..wide).map(|_| Place { old: Some(false), twin: None, hot: false }));
     d.cols.extend((0..high).map(|_| Place { old: Some(true), twin: None, hot: false }));
@@ -409,56 +411,66 @@ pub fn compare(old: &Side, new: &Side, pins: &[String]) -> Result<Sheet, String>
         d.cols[1 + j].twin = Some(1 + wide + i);
         d.cols[1 + wide + i].twin = Some(1 + j);
     }
-    for &(i, j) in &rows {
-        let word = match (i, j) {
-            (None, _) => {
-                d.added += 1;
-                "added"
-            }
-            (_, None) => {
-                d.removed += 1;
-                "removed"
-            }
-            (Some(i), Some(j)) => {
-                let mut diff = false;
-                for &(ca, cb) in &m.both {
-                    if !same(a, ca, i as usize, b, cb, j as usize) {
-                        diff = true;
-                        d.cols[1 + cb].hot = true;
-                        d.cols[1 + wide + ca].hot = true;
+    // What happened to each row, and which columns differ somewhere.
+    let both = &m.both;
+    let looked = par_map(parts(rows.len()), |p| {
+        let mut hot = vec![false; both.len()];
+        let words: Vec<&str> = rows[p]
+            .iter()
+            .map(|&(i, j)| match (i, j) {
+                (None, _) => "added",
+                (_, None) => "removed",
+                (Some(i), Some(j)) => {
+                    let mut diff = false;
+                    for (&(ca, cb), hot) in both.iter().zip(&mut hot) {
+                        let other = !same(a, ca, i as usize, b, cb, j as usize);
+                        (diff, *hot) = (diff | other, *hot | other);
                     }
+                    if diff { "changed" } else { "same" }
                 }
-                if diff { d.changed += 1 } else { d.same += 1 }
-                if diff { "changed" } else { "same" }
-            }
-        };
-        f.cols[0].push_str(word);
+            })
+            .collect();
+        (words, hot)
+    });
+    let mut change = Col::new(Ty::String, false);
+    change.reserve_exact(rows.len(), rows.len() * 7);
+    for (words, hot) in looked {
+        for (&(ca, cb), _) in both.iter().zip(hot).filter(|x| x.1) {
+            d.cols[1 + cb].hot = true;
+            d.cols[1 + wide + ca].hot = true;
+        }
+        for w in words {
+            *match w {
+                "added" => &mut d.added,
+                "removed" => &mut d.removed,
+                "changed" => &mut d.changed,
+                _ => &mut d.same,
+            } += 1;
+            change.push_str(w);
+        }
     }
     // A key names its row on both sides, also when only one has the row.
-    let fill = |j: usize, i: Option<usize>| i.is_some_and(|i| key.iter().any(|&k| m.both[k] == (i, j)));
-    for j in 0..wide {
-        let i = d.cols[1 + j].twin.map(|t| t - 1 - wide);
-        let fill = fill(j, i);
+    let fill = |j: usize, i: usize| key.iter().any(|&k| both[k] == (i, j));
+    let cols = par_map((0..wide + high).collect(), |c| {
+        // The column of its own side, and the one that can stand in for it.
+        let twin = d.cols[1 + c].twin.map(|t| t - 1);
+        let (own, other, new) = match c.checked_sub(wide) {
+            None => (&b.cols[c], twin.map(|t| t - wide).filter(|&i| fill(c, i)).map(|i| &a.cols[i]), true),
+            Some(i) => (&a.cols[i], twin.filter(|&j| fill(j, i)).map(|j| &b.cols[j]), false),
+        };
+        let f = if new { &b.fields[c] } else { &a.fields[c - wide] };
+        let mut col = Col::new(f.ty, f.repeated);
         for &(ra, rb) in &rows {
-            match (rb, ra, i) {
-                (Some(r), ..) => f.cols[1 + j].push_from(&b.cols[j], r as usize),
-                (None, Some(r), Some(i)) if fill => f.cols[1 + j].push_from(&a.cols[i], r as usize),
-                _ => f.cols[1 + j].push_null(),
+            let (mine, theirs) = if new { (rb, ra) } else { (ra, rb) };
+            match (mine, theirs, other) {
+                (Some(r), ..) => col.push_from(own, r as usize),
+                (None, Some(r), Some(other)) => col.push_from(other, r as usize),
+                _ => col.push_null(),
             }
         }
-    }
-    for i in 0..high {
-        let j = d.cols[1 + wide + i].twin.map(|t| t - 1);
-        let fill = j.is_some_and(|j| fill(j, Some(i)));
-        for &(ra, rb) in &rows {
-            match (ra, rb, j) {
-                (Some(r), ..) => f.cols[1 + wide + i].push_from(&a.cols[i], r as usize),
-                (None, Some(r), Some(j)) if fill => f.cols[1 + wide + i].push_from(&b.cols[j], r as usize),
-                _ => f.cols[1 + wide + i].push_null(),
-            }
-        }
-    }
-    f.len = rows.len();
+        col
+    });
+    let f = Frame { fields, cols: [change].into_iter().chain(cols).collect(), len: rows.len() };
 
     let differs = d.differs();
     let keys: Vec<usize> = if d.by == By::Whole { vec![] } else { key.iter().map(|&k| 1 + m.both[k].1).collect() };

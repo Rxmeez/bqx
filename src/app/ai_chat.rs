@@ -16,7 +16,6 @@ use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 fn default_auto_apply() -> bool {
     true
@@ -520,25 +519,9 @@ impl App {
             let every: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
             let reads: Vec<_> = every
                 .iter()
-                .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none())
-                .filter_map(|t| {
-                    let i = infos[t].clone();
-                    let str_fields = crate::values::string_fields(&i);
-                    (!str_fields.is_empty()).then(|| (t, i, str_fields))
-                })
+                .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none() && !crate::values::string_fields(&infos[*t]).is_empty())
                 .take(8)
-                .map(|(t, i, str_fields)| {
-                    let (bq, t, name) = (bq.clone(), t.clone(), t.sql(&project));
-                    async move {
-                        let sel: String = str_fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(",");
-                        let fields = Arc::new(str_fields);
-                        let parts = futures::future::join_all(
-                            crate::values::places(i.rows).into_iter().map(|(at, n)| bq.page_selected(&t, &fields, &sel, at, n)),
-                        );
-                        let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
-                        Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
-                    }
-                })
+                .map(|t| super::work::sample_values(bq.clone(), t.clone(), infos[t].clone(), t.sql(&project), 5))
                 .collect();
             let mut reads = futures::stream::iter(reads).buffer_unordered(8);
             while let Some(r) = reads.next().await {

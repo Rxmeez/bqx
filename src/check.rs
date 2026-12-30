@@ -210,7 +210,7 @@ pub fn run_check(
     let loc = location.or(suite.location.clone()).or_else(|| cfg.location.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    rt.block_on(async move { check(&Client::for_command()?, cfg, &suite, &proj, loc, max_usd, dry_run_only, yes, allow_write, as_json).await })
+    rt.block_on(async move { check(&Client::new()?, cfg, &suite, &proj, loc, max_usd, dry_run_only, yes, allow_write, as_json).await })
 }
 
 /// A table, its assertions as SQL with the names of its columns, and what that reads.

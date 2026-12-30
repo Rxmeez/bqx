@@ -75,13 +75,13 @@ impl Kept {
     }
 }
 
-/// Tells logins apart. Only for credentials whose entire identity lives in the
-/// JSON file (`authorized_user` and `service_account`): other kinds depend on
-/// gcloud config, env vars, or host metadata, so their tokens are never shared.
+/// Tells logins apart. Only for a login that is all in its file: the others
+/// also depend on the settings of gcloud, on variables or on the machine, and a
+/// token must never be used for somebody else.
 fn fingerprint(adc: &Path) -> Option<String> {
     let text = std::fs::read(adc).ok()?;
     let kind = serde_json::from_slice::<Adc>(&text).ok()?.kind;
-    matches!(kind.as_str(), "authorized_user" | "service_account").then(|| format!("{:x}", Sha256::digest(&text)))
+    (kind == "authorized_user").then(|| format!("{:x}", Sha256::digest(&text)))
 }
 
 pub struct Auth {
@@ -376,14 +376,13 @@ mod tests {
         std::fs::remove_file(&adc).unwrap();
         command("f");
         assert!(!path.exists());
-        // Service accounts share cached tokens keyed to the credential file hash.
-        login("service_account", "sa-key-1");
-        assert_eq!(command("sa1").token().await.unwrap(), "sa1");
-        assert_eq!(command("sa2").token().await.unwrap(), "sa1");
-
-        // Who this is depends on more than the file.
-        login("external_account", "");
-        assert_eq!(command("g").token().await.unwrap(), "g");
+        // Who this is depends on more than the file: gcloud makes the token of a
+        // service account, and its settings can name another one to act as.
+        for kind in ["external_account", "service_account"] {
+            login(kind, "");
+            assert_eq!(command("g").token().await.unwrap(), "g");
+            assert_eq!(command("h").token().await.unwrap(), "h");
+        }
         assert!(!path.exists());
 
         // Too old, from a clock that was wrong, or not ours.

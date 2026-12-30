@@ -80,6 +80,9 @@ pub struct Client {
     stored: Arc<Mutex<HashMap<String, TableRef>>>,
 }
 
+/// Where a page starts, its rows with the number of all rows, and whether it is the last.
+pub type Page = (u64, Result<(Frame, u64)>, bool);
+
 /// Anything whose rows can be paged for free.
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -217,18 +220,12 @@ fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::
 }
 
 impl Client {
-    /// Standard client for TUI and CLI commands: reuses the short-lived on-disk
-    /// Google access token when the ADC login file matches.
+    /// Shares its access token with other runs of bqx (see `Auth::sharing`).
     pub fn new() -> Result<Self> {
         Self::open(true)
     }
 
-    /// Alias for single-shot CLI commands (shares the short-lived Google token).
-    pub fn for_command() -> Result<Self> {
-        Self::open(true)
-    }
-
-    /// Uncached client for `bqx doctor`, which must verify the live Google login itself.
+    /// Asks for a token of its own, which tells whether the login still works.
     pub fn live_check() -> Result<Self> {
         Self::open(false)
     }
@@ -559,19 +556,18 @@ impl Client {
     }
 
     async fn page_json(&self, src: &Source, start: u64, want: u64) -> Result<bytes::Bytes> {
-        self.page_json_selected(src, None, start, want).await
+        self.page_json_of(src, "", start, want).await
     }
 
-    async fn page_json_selected(&self, src: &Source, selected_fields: Option<&str>, start: u64, want: u64) -> Result<bytes::Bytes> {
+    /// `only` names columns, separated by commas; none means all.
+    async fn page_json_of(&self, src: &Source, only: &str, start: u64, want: u64) -> Result<bytes::Bytes> {
         let mut q = vec![
             ("startIndex", start.to_string()),
             ("maxResults", want.to_string()),
             ("formatOptions.useInt64Timestamp", "true".into()),
         ];
-        if let Some(sf) = selected_fields
-            && !sf.is_empty()
-        {
-            q.push(("selectedFields", sf.to_string()));
+        if !only.is_empty() {
+            q.push(("selectedFields", only.to_string()));
         }
         let path = match src {
             Source::Job(j) => {
@@ -584,10 +580,13 @@ impl Client {
         self.call(Method::GET, &path, &q, None).await
     }
 
-    /// Reads only `selected_fields` of a table (using `tabledata.list?selectedFields=...`).
-    pub async fn page_selected(&self, r: &TableRef, fields: &Arc<Vec<Field>>, selected_fields: &str, start: u64, want: u64) -> Result<(Frame, u64)> {
-        let b = self.page_json_selected(&Source::Table(r.clone()), Some(selected_fields), start, want).await?;
-        decode(b, fields.clone()).await
+    /// Rows of a table with some of its columns only, which leaves the big ones
+    /// out. All columns come when the names of `some` do not fit into an address.
+    pub async fn page_of(&self, t: &TableRef, all: &[Field], some: &[Field], start: u64, want: u64) -> Result<Frame> {
+        let only = some.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(",");
+        let (only, fields) = if only.len() > 4_000 { ("", all) } else { (only.as_str(), some) };
+        let b = self.page_json_of(&Source::Table(t.clone()), only, start, want).await?;
+        Ok(decode(b, Arc::new(fields.to_vec())).await?.0)
     }
 
     /// Asks once for rows `[start, start+want)`. BigQuery ends a response at
@@ -596,16 +595,19 @@ impl Client {
         decode(self.page_json(src, start, want).await?, fields.clone()).await
     }
 
-    /// Ordered stream of row pages across `[from, to)`, up to six requests in flight.
-    /// BigQuery caps each REST response at 10 MB; if a page returns fewer rows than asked,
-    /// the gap is re-queued and subsequent request sizes adapt automatically.
-    pub fn rows_stream(&self, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, (u64, Result<(Frame, u64)>, bool)> {
+    /// Ordered stream of row pages, six requests in flight. BigQuery ends a
+    /// response at 10 MB. What a page of wide rows did bring is passed on at once,
+    /// and the rest is asked for in pieces of that size, side by side.
+    pub fn rows_stream(&self, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
         const FLIGHTS: usize = 6;
         const PAGE: u64 = 20_000;
         struct State<F> {
+            /// Rows nobody asked for yet, as start and end.
             todo: BTreeMap<u64, u64>,
             flying: FuturesUnordered<F>,
+            /// Answers that wait for an earlier one.
             done: BTreeMap<u64, Result<(Frame, u64)>>,
+            /// The next row to pass on, and how many to ask for at once.
             at: u64,
             step: u64,
         }
@@ -684,26 +686,26 @@ impl Client {
         Ok((out, total))
     }
 
-    /// Fetches table metadata AND the first `want` rows starting at `start` in 1 round trip.
-    pub async fn table_with_rows(&self, r: &TableRef, start: u64, want: u64) -> Result<(TableInfo, Frame, u64)> {
+    /// What is known about a table and `want` of its rows, both asked for at the
+    /// same time. Views have no rows that could be read for free.
+    pub async fn table_with_rows(&self, r: &TableRef, start: u64, want: u64) -> Result<(TableInfo, Result<(Frame, u64)>)> {
         let src = Source::Table(r.clone());
         let (info_res, page_res) = tokio::join!(self.table(r), self.page_json(&src, start, want));
         let info = info_res?;
-        anyhow::ensure!(
-            info.previewable(),
-            "{} is a {} and cannot be previewed for free; use `bqx query`",
-            r.full(),
-            info.kind
-        );
-        let fields = Arc::new(info.fields.clone());
-        let (mut frame, mut total) = decode(page_res?, fields.clone()).await?;
-        let got = frame.len as u64;
-        if got > 0 && got < want && start + got < total {
-            let (more, t) = self.rows(&src, &fields, start + got, want - got).await?;
-            total = total.max(t);
-            frame.append(more);
-        }
-        Ok((info, frame, total))
+        let rows = async {
+            anyhow::ensure!(info.previewable(), "{} is a {} and cannot be previewed for free; use `bqx query`", r.full(), info.kind);
+            let fields = Arc::new(info.fields.clone());
+            let (mut frame, mut total) = decode(page_res?, fields.clone()).await?;
+            let got = frame.len as u64;
+            if got > 0 && got < want && start + got < total {
+                let (more, t) = self.rows(&src, &fields, start + got, want - got).await?;
+                total = total.max(t);
+                frame.append(more);
+            }
+            Ok((frame, total))
+        };
+        let rows = rows.await;
+        Ok((info, rows))
     }
 
     /// The first rows of a table. When its columns are not known yet, they are
@@ -728,7 +730,7 @@ impl Client {
             // Omit unbounded `statistics.query.timeline` while keeping queryPlan/stages.
             (
                 "fields",
-                "jobReference,status,user_email,configuration,statistics(creationTime,startTime,endTime,totalBytesProcessed,totalSlotMs,\
+                "jobReference,status,user_email,configuration,statistics(creationTime,startTime,endTime,totalBytesProcessed,totalSlotMs,numChildJobs,\
                  query(statementType,totalBytesBilled,totalSlotMs,cacheHit,referencedTables,queryPlan))"
                     .into(),
             ),
@@ -1152,17 +1154,16 @@ impl Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn read_table_storage_opts(
+    pub async fn read_table_storage(
         &self,
         billing: &str,
         table: &TableRef,
         selected_fields: &[String],
         limit: Option<u64>,
-        start_offset: u64,
         ordered: bool,
         on_batch: impl FnMut(Frame) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table_opts(
+        super::storage::read_table(
             self.stream_client(),
             &self.auth,
             &self.storage_base,
@@ -1170,7 +1171,6 @@ impl Client {
             table,
             selected_fields,
             limit,
-            start_offset,
             ordered,
             on_batch,
         )
@@ -1178,17 +1178,16 @@ impl Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn read_table_storage_batches_opts(
+    pub async fn read_table_storage_batches(
         &self,
         billing: &str,
         table: &TableRef,
         selected_fields: &[String],
         limit: Option<u64>,
-        start_offset: u64,
         ordered: bool,
         on_batch: impl FnMut(Arc<arrow_schema::Schema>, arrow_array::RecordBatch) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table_batches_opts(
+        super::storage::read_table_batches(
             self.stream_client(),
             &self.auth,
             &self.storage_base,
@@ -1196,7 +1195,6 @@ impl Client {
             table,
             selected_fields,
             limit,
-            start_offset,
             ordered,
             on_batch,
         )
@@ -1502,6 +1500,8 @@ pub mod tests {
         let bq = Client::with_mock(&base, vec![], RESUMABLE_THRESHOLD);
         let j = JobId { project: "p".into(), id: "j1".into(), location: "EU".into() };
         bq.job(&j).await.unwrap();
+        // `Job::from_api` needs it to know a script, and the answer has only what was named.
+        assert!(seen.lock().unwrap()[0].0.contains("numChildJobs"));
         for _ in 0..2 {
             assert_eq!(bq.clone().stored(&Source::Job(j.clone())).await.unwrap(), Some(TableRef::new("p", "_a", "r")));
         }

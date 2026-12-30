@@ -1,9 +1,12 @@
 //! A sheet is a view over a shared frame: row order, filters, column layout and
 //! a cursor. Derived sheets (frequency, group, describe) own a new frame.
-use super::frame::Frame;
+use super::expr::{Memo, MiniRegex};
+use super::frame::{Col, Data, Frame, write_ts};
+use super::{FxHashMap, FxHashSet, par_map, parts};
 use crate::bq::types::{Field, Ty};
-use crate::util::{contains_ci, width};
-use std::collections::HashSet;
+use crate::util::{Needle, width};
+use std::cmp::Ordering;
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,128 +100,145 @@ impl Filter {
         crate::util::fit(&format!("{}{rest}", crate::util::fit_mid(n, room)), w)
     }
 
-    /// Compiles the filter into a `Sync`, allocation-free per-row matcher.
-    fn compile<'a>(&'a self, f: &'a Frame) -> CompiledFilter<'a> {
-        let col = &f.cols[self.col];
-        let numeric = f.fields[self.col].ty.numeric() && !f.fields[self.col].repeated;
-        let clean_num = numeric.then(|| self.val.replace(',', ""));
-        let num_i64 = clean_num.as_deref().and_then(|s| s.parse::<i64>().ok());
-        let num_f64 = clean_num.as_deref().and_then(|s| s.parse::<f64>().ok());
-        let regex = matches!(self.op, Op::Regex | Op::NotRegex)
-            .then(|| super::expr::MiniRegex::compile(&self.val).ok())
-            .flatten();
-        let (one_of, include_null) = match &self.op {
-            Op::OneOf { vals, include_null } => (vals.iter().cloned().collect::<HashSet<String>>(), *include_null),
-            _ => (HashSet::new(), false),
+    /// The filter with all that is worked out once for all rows.
+    fn ready<'a>(&'a self, f: &'a Frame) -> Ready<'a> {
+        let (col, field) = (&f.cols[self.col], &f.fields[self.col]);
+        let number = if field.ty.numeric() && !field.repeated { self.val.replace(',', "") } else { String::new() };
+        let one_of = match &self.op {
+            Op::OneOf { vals, .. } => vals.iter().map(String::as_str).collect(),
+            _ => FxHashSet::default(),
         };
-        CompiledFilter {
+        Ready {
             col,
-            op: self.op.clone(),
+            op: &self.op,
             val: &self.val,
-            lower: self.val.to_lowercase(),
-            num_i64,
-            num_f64,
-            regex,
+            needle: Needle::new(&self.val),
+            int: number.parse().ok(),
+            num: number.parse().ok(),
+            times: matches!(col.data, Data::Ts(_)).then(|| moments(&self.val)),
+            regex: matches!(self.op, Op::Regex | Op::NotRegex).then(|| MiniRegex::compile(&self.val).ok()).flatten(),
             one_of,
-            include_null,
         }
     }
 }
 
-struct CompiledFilter<'a> {
-    col: &'a super::frame::Col,
-    op: Op,
+/// The years 0 to 9999, in which times sort like their text does.
+const TIMES: Range<i64> = -62_167_219_200_000_000..253_402_300_800_000_000;
+
+/// The first moment whose text is not below `val`, and the first above it.
+fn moments(val: &str) -> (i64, i64) {
+    let first = |after: Ordering| {
+        let (mut lo, mut hi, mut buf) = (TIMES.start, TIMES.end, String::new());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            buf.clear();
+            write_ts(mid, &mut buf);
+            if buf.as_str().cmp(val) < after { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    };
+    (first(Ordering::Equal), first(Ordering::Greater))
+}
+
+struct Ready<'a> {
+    col: &'a Col,
+    op: &'a Op,
     val: &'a str,
-    lower: String,
-    num_i64: Option<i64>,
-    num_f64: Option<f64>,
-    regex: Option<super::expr::MiniRegex>,
-    one_of: HashSet<String>,
-    include_null: bool,
+    needle: Needle,
+    int: Option<i64>,
+    num: Option<f64>,
+    times: Option<(i64, i64)>,
+    regex: Option<MiniRegex>,
+    one_of: FxHashSet<&'a str>,
 }
 
-impl CompiledFilter<'_> {
-    #[inline]
-    fn ord(&self, r: usize, buf: &mut String) -> Option<std::cmp::Ordering> {
-        use super::frame::Data;
-        if self.col.is_null(r) {
-            return None;
-        }
-        match (&self.col.data, self.num_i64, self.num_f64) {
-            (Data::Int(v), Some(n), _) => Some(v[r].cmp(&n)),
-            (Data::Int(v), None, Some(n)) => (v[r] as f64).partial_cmp(&n),
-            (Data::Float(v), _, Some(n)) => v[r].partial_cmp(&n),
-            (_, _, Some(n)) => self.col.num(r).and_then(|x| x.partial_cmp(&n)),
-            (Data::Text(t), _, None) => Some(t.get(r).cmp(self.val)),
-            _ => {
-                buf.clear();
-                self.col.write(r, buf);
-                Some(buf.as_str().cmp(self.val))
-            }
-        }
-    }
-
-    #[inline]
-    fn has(&self, r: usize, buf: &mut String) -> bool {
-        match self.col.str(r) {
-            Some(s) => contains_ci(s, &self.lower),
-            None => {
-                if self.col.is_null(r) {
-                    return false;
-                }
-                buf.clear();
-                self.col.write(r, buf);
-                contains_ci(buf, &self.lower)
-            }
-        }
-    }
-
-    #[inline]
-    fn has_re(&self, r: usize, buf: &mut String) -> bool {
-        let Some(re) = &self.regex else { return false };
-        match self.col.str(r) {
-            Some(s) => re.is_match(s),
-            None => {
-                if self.col.is_null(r) {
-                    return false;
-                }
-                buf.clear();
-                self.col.write(r, buf);
-                re.is_match(buf)
-            }
-        }
-    }
-
-    #[inline]
-    fn matches(&self, r: usize, buf: &mut String) -> bool {
+impl Ready<'_> {
+    /// Keeps the rows that pass, in their order.
+    fn keep(&self, rows: &mut Vec<u32>) {
+        let (col, mut memo) = (self.col, Memo::default());
         match self.op {
-            Op::Contains => self.has(r, buf),
-            Op::NotContains => !self.has(r, buf),
-            Op::Regex => self.has_re(r, buf),
-            Op::NotRegex => !self.has_re(r, buf),
-            Op::Null => self.col.is_null(r),
-            Op::NotNull => !self.col.is_null(r),
-            Op::OneOf { .. } => {
-                if self.col.is_null(r) {
-                    return self.include_null;
-                }
-                if let Some(s) = self.col.str(r) {
-                    self.one_of.contains(s)
-                } else {
-                    buf.clear();
-                    self.col.write(r, buf);
-                    self.one_of.contains(buf.as_str())
-                }
+            Op::Null => rows.retain(|&r| col.is_null(r as usize)),
+            Op::NotNull => rows.retain(|&r| !col.is_null(r as usize)),
+            Op::Contains => self.by_text(rows, |s| s.is_some_and(|s| self.needle.is_in(s))),
+            Op::NotContains => self.by_text(rows, |s| !s.is_some_and(|s| self.needle.is_in(s))),
+            Op::Regex | Op::NotRegex => {
+                let yes = *self.op == Op::Regex;
+                self.by_text(rows, |s| s.zip(self.regex.as_ref()).is_some_and(|(s, re)| re.is_match(s, &mut memo)) == yes)
             }
-            Op::Eq => self.ord(r, buf).is_some_and(|o| o.is_eq()),
+            Op::OneOf { include_null, .. } => self.by_text(rows, |s| s.map_or(*include_null, |s| self.one_of.contains(s))),
+            Op::Eq => self.by_order(rows, [false, true, false], false),
             // Rows with a null are kept: "not this value" should not hide them.
-            Op::Ne => !self.ord(r, buf).is_some_and(|o| o.is_eq()),
-            Op::Lt => self.ord(r, buf).is_some_and(|o| o.is_lt()),
-            Op::Le => self.ord(r, buf).is_some_and(|o| o.is_le()),
-            Op::Gt => self.ord(r, buf).is_some_and(|o| o.is_gt()),
-            Op::Ge => self.ord(r, buf).is_some_and(|o| o.is_ge()),
+            Op::Ne => self.by_order(rows, [true, false, true], true),
+            Op::Lt => self.by_order(rows, [true, false, false], false),
+            Op::Le => self.by_order(rows, [true, true, false], false),
+            Op::Gt => self.by_order(rows, [false, false, true], false),
+            Op::Ge => self.by_order(rows, [false, true, true], false),
         }
     }
+
+    /// `ok` sees the text of a cell, or `None` for a null.
+    fn by_text(&self, rows: &mut Vec<u32>, mut ok: impl FnMut(Option<&str>) -> bool) {
+        let (col, mut buf) = (self.col, String::new());
+        rows.retain(|&r| {
+            let r = r as usize;
+            if col.is_null(r) || matches!(col.data, Data::Text(_)) {
+                return ok(col.str(r));
+            }
+            buf.clear();
+            col.write(r, &mut buf);
+            ok(Some(&buf))
+        });
+    }
+
+    /// `pass` says whether values below, equal to and above the filter's stay,
+    /// `other` whether nulls and all that cannot be compared do.
+    fn by_order(&self, rows: &mut Vec<u32>, pass: [bool; 3], other: bool) {
+        let col = self.col;
+        // A loop for each type: this is what most filters on many rows are.
+        macro_rules! each {
+            ($r:ident => $cmp:expr) => {
+                rows.retain(|&r| {
+                    let $r = r as usize;
+                    let o: Option<Ordering> = if col.is_null($r) { None } else { $cmp };
+                    o.map_or(other, |o| pass[(o as i8 + 1) as usize])
+                })
+            };
+        }
+        let mut buf = String::new();
+        match (&col.data, self.int, self.num, self.times) {
+            (Data::Int(v), Some(n), ..) => each!(r => Some(v[r].cmp(&n))),
+            (Data::Int(v), _, Some(n), _) => each!(r => (v[r] as f64).partial_cmp(&n)),
+            (Data::Float(v), _, Some(n), _) => each!(r => v[r].partial_cmp(&n)),
+            (_, _, Some(n), _) => each!(r => col.num(r).and_then(|x| x.partial_cmp(&n))),
+            (Data::Text(t), ..) => each!(r => Some(t.bytes_at(r).cmp(self.val.as_bytes()))),
+            (Data::Ts(v), .., Some((from, to))) => each!(r => Some(match v[r] {
+                t if !TIMES.contains(&t) => {
+                    buf.clear();
+                    write_ts(t, &mut buf);
+                    buf.as_str().cmp(self.val)
+                }
+                t if t < from => Ordering::Less,
+                t if t < to => Ordering::Equal,
+                _ => Ordering::Greater,
+            })),
+            _ => each!(r => {
+                buf.clear();
+                col.write(r, &mut buf);
+                Some(buf.as_str().cmp(self.val))
+            }),
+        }
+    }
+}
+
+/// The rows that pass all filters, in their order. `rows` gives a part of them.
+fn passing(f: &Frame, filters: &[Filter], n: usize, rows: impl Fn(Range<usize>) -> Vec<u32> + Sync) -> Vec<u32> {
+    let tests: Vec<_> = filters.iter().map(|x| x.ready(f)).collect();
+    let mut kept = par_map(parts(n), |p| {
+        let mut rows = rows(p);
+        tests.iter().for_each(|t| t.keep(&mut rows));
+        rows
+    });
+    if kept.len() == 1 { kept.remove(0) } else { kept.concat() }
 }
 
 #[derive(Clone, Debug)]
@@ -241,45 +261,29 @@ pub enum Kind {
     Record,
 }
 
-/// How two rows compare under a list of sorts. Pre-parses NUMERIC text columns
-/// once in O(N) instead of parsing floats twice per O(N log N) comparison.
-fn order<'a>(f: &'a Frame, sorts: &[(usize, bool)]) -> impl Fn(&u32, &u32) -> std::cmp::Ordering + Sync + use<'a> {
-    let keys: Vec<_> = sorts
-        .iter()
-        .map(|&(c, d)| {
-            let col = &f.cols[c];
-            let parsed = f
-                .numeric_text(c)
-                .then(|| (0..f.len).map(|r| col.num(r).unwrap_or(f64::NAN)).collect::<Vec<f64>>());
-            (col, d, parsed)
-        })
-        .collect();
+/// How two rows compare under a list of sorts.
+fn order<'a>(f: &'a Frame, sorts: &[(usize, bool)]) -> impl Fn(&u32, &u32) -> Ordering + Sync + use<'a> {
+    let keys: Vec<_> = sorts.iter().map(|&(c, desc)| (&f.cols[c], desc, f.numeric_text(c))).collect();
     move |&a, &b| {
-        let (ai, bi) = (a as usize, b as usize);
-        for (c, desc, parsed) in &keys {
-            let o = match parsed {
-                Some(nums) => match (c.is_null(ai), c.is_null(bi)) {
-                    (true, true) => std::cmp::Ordering::Equal,
-                    (true, false) => std::cmp::Ordering::Less,
-                    (false, true) => std::cmp::Ordering::Greater,
-                    (false, false) => nums[ai].total_cmp(&nums[bi]),
-                },
-                None => c.cmp(ai, bi, false),
-            };
-            let o = if *desc { o.reverse() } else { o };
-            if o.is_ne() {
-                return o;
-            }
-        }
-        std::cmp::Ordering::Equal
+        let each = keys.iter().map(|(c, desc, numeric)| {
+            let o = c.cmp(a as usize, b as usize, *numeric);
+            if *desc { o.reverse() } else { o }
+        });
+        each.into_iter().find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
     }
+}
+
+/// Sorts rows that are in the order of the frame. Each sort keeps the order of
+/// equal rows, so the most important one goes last.
+fn arrange(rows: &mut Vec<u32>, f: &Frame, sorts: &[(usize, bool)]) {
+    sorts.iter().rev().for_each(|&(c, desc)| super::sort_by_col(rows, f, c, desc));
 }
 
 #[derive(Clone, Debug)]
 struct View {
     /// The rows as they were, when sorting them again would take a while, and
     /// how many the frame had then.
-    rows: Option<(Vec<u32>, usize)>,
+    rows: Option<(Arc<Vec<u32>>, usize)>,
     filters: Vec<Filter>,
     sorts: Vec<(usize, bool)>,
     row: usize,
@@ -329,18 +333,19 @@ pub struct Sheet {
     pub chart: Option<Box<super::chart::Chart>>,
     /// Subtle numeric heatmap cell shading + 1-row header distribution sparklines.
     pub heatmap: bool,
-    /// Cached `(sheet.version, per-column stats)` so 60 FPS heatmap draws are O(1).
-    heat_cache: Option<(u64, Vec<Option<ColHeat>>)>,
+    /// The heat of the columns that were on screen, and the version it is of.
+    heats: (u64, FxHashMap<usize, Option<ColHeat>>),
+    /// The rows `extend_visual` selected last, and the version it was in.
+    swept: Option<(u64, usize, usize)>,
 }
 
 /// The range of a column's finite numbers and how they spread over it.
-fn heat(col: &super::frame::Col, rows: &[u32], threads: usize) -> Option<ColHeat> {
-    let parts = || rows.chunks(rows.len().div_ceil(threads).max(1)).collect::<Vec<_>>();
-    let each = |rows: &[u32], f: &mut dyn FnMut(f64)| rows.iter().filter_map(|&r| col.num(r as usize)).filter(|v| v.is_finite()).for_each(f);
+fn heat(col: &Col, rows: &[u32]) -> Option<ColHeat> {
+    let each = |p: Range<usize>, f: &mut dyn FnMut(f64)| rows[p].iter().filter_map(|&r| col.num(r as usize)).filter(|v| v.is_finite()).for_each(f);
     let none = (f64::INFINITY, f64::NEG_INFINITY, 0u32);
-    let ranges = super::par_map(parts(), |rows| {
+    let ranges = par_map(parts(rows.len()), |p| {
         let mut x = none;
-        each(rows, &mut |v| x = (x.0.min(v), x.1.max(v), x.2 + 1));
+        each(p, &mut |v| x = (x.0.min(v), x.1.max(v), x.2 + 1));
         x
     });
     let (min, max, count) = ranges.into_iter().fold(none, |a, b| (a.0.min(b.0), a.1.max(b.1), a.2 + b.2));
@@ -349,9 +354,9 @@ fn heat(col: &super::frame::Col, rows: &[u32], threads: usize) -> Option<ColHeat
     }
     let (mut bins, span) = ([0u32; 8], max - min);
     if span > 0.0 {
-        let counts = super::par_map(parts(), |rows| {
+        let counts = par_map(parts(rows.len()), |p| {
             let mut bins = [0u32; 8];
-            each(rows, &mut |v| bins[(((v - min) / span) * 7.999).floor().clamp(0.0, 7.0) as usize] += 1);
+            each(p, &mut |v| bins[(((v - min) / span) * 7.999).floor().clamp(0.0, 7.0) as usize] += 1);
             bins
         });
         counts.iter().for_each(|c| bins.iter_mut().zip(c).for_each(|(a, b)| *a += b));
@@ -387,33 +392,29 @@ impl Sheet {
             diff: None,
             chart: None,
             heatmap: false,
-            heat_cache: None,
+            heats: Default::default(),
+            swept: None,
         };
         s.autosize();
         s
     }
 
-    /// Recomputes per-numeric-column min/max and 8-bin sparkline histograms
-    /// whenever `self.version` changes (O(1) on subsequent frames).
-    pub fn ensure_heatmap(&mut self) {
-        if self.heat_cache.as_ref().is_some_and(|(v, _)| *v == self.version) {
-            return;
+    /// The spread of the numbers in a column, worked out when it is first drawn.
+    pub fn heat(&mut self, src: usize) -> Option<ColHeat> {
+        if self.heats.0 != self.version {
+            self.heats = (self.version, FxHashMap::default());
         }
-        let f = &*self.frame;
-        let cols: Vec<usize> = (0..f.fields.len()).filter(|&c| f.fields[c].ty.numeric() && !f.fields[c].repeated).collect();
-        let mut stats = vec![None; f.fields.len()];
-        // Many columns are shared out among the threads, else the rows of each.
-        let heats = if cols.len() < super::cores() {
-            cols.iter().map(|&c| heat(&f.cols[c], &self.rows, super::threads(self.rows.len()))).collect()
-        } else {
-            super::par_map(cols.clone(), |c| heat(&f.cols[c], &self.rows, 1))
-        };
-        cols.into_iter().zip(heats).for_each(|(c, h)| stats[c] = h);
-        self.heat_cache = Some((self.version, stats));
+        let f = &self.frame.fields[src];
+        let (col, rows) = (&self.frame.cols[src], &self.rows);
+        self.heats.1.entry(src).or_insert_with(|| if f.ty.numeric() && !f.repeated { heat(col, rows) } else { None }).clone()
     }
 
-    pub fn col_heat(&self, src: usize) -> Option<&ColHeat> {
-        self.heat_cache.as_ref().and_then(|(_, v)| v.get(src)).and_then(|o| o.as_ref())
+    /// Notes a change to the order of the rows, which leaves the heat as it is.
+    fn reordered(&mut self) {
+        self.version += 1;
+        if self.heats.0 == self.version - 1 {
+            self.heats.0 = self.version;
+        }
     }
 
     /// Number of interactive transformations (filters, sorts, hidden columns)
@@ -483,7 +484,7 @@ impl Sheet {
         let mut buf = String::new();
         let body = self.rows.iter().take(sample).map(|&r| {
             buf.clear();
-            if let Some(t) = f.cols[src].num(r as usize).and_then(|n| f.fields[src].unit.write(n)) {
+            if let Some(t) = f.with_unit(src, r as usize) {
                 return crate::util::width(&t);
             }
             f.cols[src].write(r as usize, &mut buf);
@@ -563,98 +564,15 @@ impl Sheet {
     }
 
     fn matching(&self, from: usize) -> Vec<u32> {
-        let f = &*self.frame;
-        if self.filters.is_empty() {
-            return (from..f.len).map(|r| r as u32).collect();
-        }
-        let preds: Vec<_> = self.filters.iter().map(|x| x.compile(f)).collect();
-        let total = f.len.saturating_sub(from);
-        let nt = super::threads(total);
-        if nt == 1 {
-            let mut buf = String::new();
-            return (from..f.len).filter(|&r| preds.iter().all(|p| p.matches(r, &mut buf))).map(|r| r as u32).collect();
-        }
-        let chunk = total.div_ceil(nt);
-        // Fast path for a single numeric equality/range filter (the most common 1M-row filter).
-        if let [p] = preds.as_slice()
-            && !p.col.has_nulls()
-            && let (super::frame::Data::Int(vals), Some(n)) = (&p.col.data, p.num_i64)
-            && matches!(p.op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge)
-        {
-            let op = p.op.clone();
-            let parts: Vec<Vec<u32>> = std::thread::scope(|s| {
-                let jobs: Vec<_> = (0..nt)
-                    .map(|t| {
-                        let a = from + t * chunk;
-                        let z = (a + chunk).min(f.len);
-                        let op = op.clone();
-                        s.spawn(move || {
-                            let mut out = Vec::with_capacity((z - a) / 8);
-                            let slice = &vals[a..z];
-                            let base = a as u32;
-                            match op {
-                                Op::Eq => { for (i, &v) in slice.iter().enumerate() { if v == n { out.push(base + i as u32); } } }
-                                Op::Ne => { for (i, &v) in slice.iter().enumerate() { if v != n { out.push(base + i as u32); } } }
-                                Op::Lt => { for (i, &v) in slice.iter().enumerate() { if v < n { out.push(base + i as u32); } } }
-                                Op::Le => { for (i, &v) in slice.iter().enumerate() { if v <= n { out.push(base + i as u32); } } }
-                                Op::Gt => { for (i, &v) in slice.iter().enumerate() { if v > n { out.push(base + i as u32); } } }
-                                Op::Ge => { for (i, &v) in slice.iter().enumerate() { if v >= n { out.push(base + i as u32); } } }
-                                _ => {}
-                            }
-                            out
-                        })
-                    })
-                    .collect();
-                jobs.into_iter().map(|j| j.join().expect("filter scan does not panic")).collect()
-            });
-            let cap: usize = parts.iter().map(Vec::len).sum();
-            let mut out = Vec::with_capacity(cap);
-            for p in parts {
-                out.extend(p);
-            }
-            return out;
-        }
-        let parts: Vec<Vec<u32>> = std::thread::scope(|s| {
-            let jobs: Vec<_> = (0..nt)
-                .map(|t| {
-                    let a = from + t * chunk;
-                    let z = (a + chunk).min(f.len);
-                    let preds = &preds;
-                    s.spawn(move || {
-                        let mut buf = String::new();
-                        let mut out = Vec::with_capacity((z - a) / 8);
-                        if let [p] = preds.as_slice() {
-                            for r in a..z {
-                                if p.matches(r, &mut buf) {
-                                    out.push(r as u32);
-                                }
-                            }
-                        } else {
-                            for r in a..z {
-                                if preds.iter().all(|p| p.matches(r, &mut buf)) {
-                                    out.push(r as u32);
-                                }
-                            }
-                        }
-                        out
-                    })
-                })
-                .collect();
-            jobs.into_iter().map(|j| j.join().expect("filter scan does not panic")).collect()
-        });
-        let cap: usize = parts.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(cap);
-        for p in parts {
-            out.extend(p);
-        }
-        out
+        let row = |i: usize| (from + i) as u32;
+        passing(&self.frame, &self.filters, self.frame.len - from.min(self.frame.len), |p| (row(p.start)..row(p.end)).collect())
     }
 
     /// Puts new rows where the sort wants them, keeping the cursor on its row.
     fn insert(&mut self, mut new: Vec<u32>) {
         let f = self.frame.clone();
         let cmp = order(&f, &self.sorts);
-        super::par_sort(&mut new, &cmp);
+        arrange(&mut new, &f, &self.sorts);
         let old = std::mem::take(&mut self.rows);
         let mut out = Vec::with_capacity(old.len() + new.len());
         let (mut from, mut shift) = (0, 0);
@@ -673,20 +591,22 @@ impl Sheet {
 
     /// Takes over the filters, sorts and rows of a copy that was rearranged.
     pub fn adopt(&mut self, s: Self) {
+        self.version += 1;
+        self.heats = (if s.heats.0 == s.version { self.version } else { s.heats.0 }, s.heats.1);
         (self.filters, self.sorts, self.back) = (s.filters, s.sorts, s.back);
         (self.rows, self.row, self.top, self.visual) = (s.rows, s.row, s.top, None);
-        self.version += 1;
     }
 
     /// Recomputes rows from filters and sorts, keeping the cursor on its row.
     pub fn rebuild(&mut self) {
         let keep = self.cur();
         self.rows = self.matching(0);
+        arrange(&mut self.rows, &self.frame, &self.sorts);
+        self.settle(keep);
+    }
+
+    fn settle(&mut self, keep: Option<usize>) {
         self.visual = None;
-        let f = self.frame.clone();
-        if !self.sorts.is_empty() {
-            super::par_sort(&mut self.rows, &order(&f, &self.sorts));
-        }
         self.row = keep.and_then(|k| self.rows.iter().position(|&r| r as usize == k)).unwrap_or(0);
         self.version += 1;
     }
@@ -702,16 +622,23 @@ impl Sheet {
         } else {
             self.sorts.push((c, desc));
         }
-        self.rebuild();
-        self.row = 0;
-        self.top = 0;
+        // The same rows pass the filters. Equal ones go in the order of the frame.
+        if !self.rows.is_sorted() {
+            let mut here = vec![false; self.frame.len];
+            self.rows.iter().for_each(|&r| here[r as usize] = true);
+            self.rows.clear();
+            self.rows.extend((0..self.frame.len as u32).filter(|&r| here[r as usize]));
+        }
+        arrange(&mut self.rows, &self.frame, &self.sorts);
+        (self.visual, self.row, self.top) = (None, 0, 0);
+        self.reordered();
     }
 
     /// Remembers the view before a step. Sorts in a row count as one.
     pub fn mark(&mut self, sort: bool) {
         const MAX_UNDO: usize = 32;
         if !(sort && self.back.last().is_some_and(|v| v.sort)) {
-            let rows = (!self.sorts.is_empty() && self.frame.len >= super::BIG).then(|| (self.rows.clone(), self.frame.len));
+            let rows = (!self.sorts.is_empty() && self.frame.len >= super::BIG).then(|| (Arc::new(self.rows.clone()), self.frame.len));
             self.back.push(View { rows, filters: self.filters.clone(), sorts: self.sorts.clone(), row: self.row, top: self.top, sort });
             if self.back.len() > MAX_UNDO {
                 self.back.remove(0);
@@ -729,7 +656,7 @@ impl Sheet {
         (self.filters, self.sorts) = (v.filters, v.sorts);
         match v.rows.filter(|r| r.1 == self.frame.len) {
             Some((rows, _)) => {
-                self.rows = rows;
+                self.rows = Arc::unwrap_or_clone(rows);
                 self.visual = None;
                 self.version += 1;
             }
@@ -742,8 +669,11 @@ impl Sheet {
 
     pub fn add_filter(&mut self, f: Filter) {
         if !self.filters.contains(&f) {
+            let keep = self.cur();
+            // What an earlier filter hid stays hidden, and the order stays too.
+            self.rows = passing(&self.frame, std::slice::from_ref(&f), self.rows.len(), |p| self.rows[p].to_vec());
             self.filters.push(f);
-            self.rebuild();
+            self.settle(keep);
         }
     }
 
@@ -836,13 +766,13 @@ impl Sheet {
         if self.search.is_empty() || n == 0 {
             return false;
         }
-        let needle = self.search.to_lowercase();
+        let needle = Needle::new(&self.search);
         let vis = self.visible();
         // Prefer the current column, then look across the row.
         let cols: Vec<_> = (0..vis.len())
             .map(|k| (self.col + k) % vis.len())
             .map(|ci| (ci, &self.frame.cols[self.cols[vis[ci]].src]))
-            .filter(|(_, c)| c.may_contain(&needle))
+            .filter(|(_, c)| c.may_contain(needle.lower()))
             .collect();
         let row_at = |step: usize| if back { (self.row + n - step % n) % n } else { (self.row + step) % n };
         let scan = |steps: std::ops::Range<usize>| {
@@ -850,11 +780,12 @@ impl Sheet {
             steps.into_iter().find_map(|step| {
                 let r = self.rows[row_at(step)] as usize;
                 let hit = cols.iter().find(|(_, c)| match c.str(r) {
-                    Some(s) => contains_ci(s, &needle),
+                    Some(s) => needle.is_in(s),
+                    None if c.is_null(r) => false,
                     None => {
                         buf.clear();
                         c.write(r, &mut buf);
-                        contains_ci(&buf, &needle)
+                        needle.is_in(&buf)
                     }
                 });
                 hit.map(|h| (step, h.0))
@@ -883,10 +814,18 @@ impl Sheet {
     }
 
     pub fn extend_visual(&mut self) {
-        if let Some(a) = self.visual {
-            let (a, z) = (a.min(self.row), a.max(self.row));
-            self.selected = self.rows.iter().take(z + 1).skip(a).copied().collect();
+        let Some(v) = self.visual.filter(|_| !self.rows.is_empty()) else { return };
+        let last = self.rows.len() - 1;
+        let (a, z) = (v.min(self.row).min(last), v.max(self.row).min(last));
+        // Holding a key down moves one end by one row, however many are selected.
+        match self.swept {
+            Some((version, from, to)) if version == self.version && self.selected.len() == to + 1 - from && a.max(from) <= z.min(to) => {
+                self.rows[from..a.max(from)].iter().chain(&self.rows[z.min(to) + 1..=to]).for_each(|r| _ = self.selected.remove(r));
+                self.selected.extend(self.rows[a..from.max(a)].iter().chain(&self.rows[to.min(z) + 1..=z]));
+            }
+            _ => self.selected = self.rows[a..=z].iter().copied().collect(),
         }
+        self.swept = Some((self.version, a, z));
     }
 
     /// Selects every visible row, or clears the selection if there is one.
@@ -974,13 +913,16 @@ impl Sheet {
         let cw = |i: usize| self.cols[v[i]].width as usize + 2;
         let pin_w: usize = (0..pinned).map(cw).sum();
         self.left = self.left.max(pinned);
-        if self.col < pinned {
+        // A file still being read has no columns yet.
+        if self.col < pinned || v.is_empty() {
             return;
         }
         if self.col < self.left {
             self.left = self.col;
         }
-        while self.left < self.col && pin_w + (self.left..=self.col).map(cw).sum::<usize>() > w {
+        let mut need = pin_w + (self.left..=self.col).map(cw).sum::<usize>();
+        while self.left < self.col && need > w {
+            need -= cw(self.left);
             self.left += 1;
         }
     }
@@ -1098,7 +1040,7 @@ pub mod tests {
                 let n = s.rows.len();
                 let want = (usize::from(!include)..=n).find_map(|step| {
                     let i = if back { (row + n - step % n) % n } else { (row + step) % n };
-                    let c = (0..5).map(|k| (col + k) % 5).find(|c| contains_ci(&s.frame.text(vis[*c], s.rows[i] as usize), &text.to_lowercase()))?;
+                    let c = (0..5).map(|k| (col + k) % 5).find(|c| crate::util::contains_ci(&s.frame.text(vis[*c], s.rows[i] as usize), &text.to_lowercase()))?;
                     Some((i, c))
                 });
                 (s.row, s.col, s.search) = (row, col, text.into());
@@ -1106,6 +1048,155 @@ pub mod tests {
                 assert_eq!((s.row, s.col), want.unwrap_or((row, col)), "{text} back {back} from {row}");
             }
         }
+    }
+
+    /// Values of every type with nulls, ties and all that sorts oddly.
+    pub fn odd_frame(n: usize) -> Frame {
+        let tys = [Ty::Int, Ty::Float, Ty::Numeric, Ty::Timestamp, Ty::Bool, Ty::String, Ty::String, Ty::Date];
+        let mut f = Frame::new(tys.iter().enumerate().map(|(i, t)| Field::new(&format!("c{i}"), *t)).collect());
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let texts = ["", "a", "a\0", "a\0b", "abcdefgh", "abcdefgh\0", "abcdefghi", "ABCDEFGHij", "é", "zebra", "abcdefg"];
+        for _ in 0..n {
+            f.cols[0].push_int([i64::MIN, -5, 0, 7, 300, i64::MAX][rnd(6)] / (1 + rnd(3) as i64));
+            f.cols[1].push_float([f64::NAN, -f64::NAN, 0.0, -0.0, 1.5, -2.25, f64::INFINITY, f64::NEG_INFINITY][rnd(8)]);
+            f.cols[2].push_str(["10", "9", "-3.5", "1e3", "oops", "100000"][rnd(6)]);
+            f.cols[3].push_int([0, 1_000_000, 1_500_000, 1_500_001, -1, 86_400_000_000 * 20_000, i64::MIN, i64::MAX, 253_402_300_800_000_000][rnd(9)]);
+            f.cols[4].push_str(["true", "false"][rnd(2)]);
+            f.cols[5].push_str(texts[rnd(texts.len())]);
+            if rnd(4) == 0 { f.cols[6].push_null() } else { f.cols[6].push_str(&format!("customer_{:06}", rnd(500))) }
+            if rnd(9) == 0 { f.cols[7].push_null() } else { f.cols[7].push_str(&format!("2026-0{}-1{}", 1 + rnd(9), rnd(10))) }
+            f.len += 1;
+        }
+        f
+    }
+
+    #[test]
+    fn sorting_by_keys_agrees_with_comparing_cells() {
+        for n in [300, 70_001] {
+            let f = Arc::new(odd_frame(n));
+            let mut sorts: Vec<Vec<(usize, bool)>> = (0..8).flat_map(|c| [vec![(c, false)], vec![(c, true)]]).collect();
+            sorts.extend([vec![(4, true), (6, false), (0, true)], vec![(5, false), (5, true)], vec![(7, true), (2, false)]]);
+            for keys in sorts {
+                let mut s = Sheet::new("t", Kind::Data, f.clone());
+                s.add_filter(Filter::parse(0, "!=0").unwrap());
+                let mut want = s.rows.clone();
+                want.sort_by(order(&f, &keys));
+                for &(c, desc) in &keys {
+                    s.goto_src(c);
+                    s.sort(desc, true);
+                }
+                if keys[0].0 != keys.last().unwrap().0 || keys.len() == 1 {
+                    assert_eq!(s.rows, want, "{keys:?} on {n}");
+                }
+                let (sorted, sorts) = (s.rows.clone(), s.sorts.clone());
+                s.rebuild();
+                assert_eq!(s.rows, sorted, "{keys:?} again");
+                // Clearing the sort brings back the order of the frame.
+                (s.sorts, s.col) = (vec![sorts[0]], sorts[0].0);
+                s.sort(sorts[0].1, false);
+                assert!(s.sorts.is_empty() && s.rows.is_sorted());
+            }
+        }
+    }
+
+    /// A filter as it is defined, one cell at a time.
+    fn passes(f: &Frame, x: &Filter, r: usize) -> bool {
+        let (col, numeric) = (&f.cols[x.col], f.fields[x.col].ty.numeric());
+        let (null, text) = (col.is_null(r), f.text(x.col, r));
+        let has = || !null && crate::util::contains_ci(&text, &x.val.to_lowercase());
+        let hit = || !null && MiniRegex::compile(&x.val).is_ok_and(|re| re.is_match(&text, &mut Memo::default()));
+        let num = numeric.then(|| x.val.replace(',', "").parse::<f64>().ok()).flatten();
+        let ord = match (null, num) {
+            (true, _) => None,
+            (_, Some(n)) => col.num(r).and_then(|v| v.partial_cmp(&n)),
+            _ => Some(text.as_str().cmp(&x.val)),
+        };
+        match &x.op {
+            Op::Contains => has(),
+            Op::NotContains => !has(),
+            Op::Regex => hit(),
+            Op::NotRegex => !hit(),
+            Op::Null => null,
+            Op::NotNull => !null,
+            Op::OneOf { vals, include_null } => if null { *include_null } else { vals.contains(&text) },
+            Op::Eq => ord == Some(Ordering::Equal),
+            Op::Ne => ord != Some(Ordering::Equal),
+            Op::Lt => ord == Some(Ordering::Less),
+            Op::Le => ord.is_some_and(Ordering::is_le),
+            Op::Gt => ord == Some(Ordering::Greater),
+            Op::Ge => ord.is_some_and(Ordering::is_ge),
+        }
+    }
+
+    #[test]
+    fn filters_keep_what_their_definition_says() {
+        let f = Arc::new(odd_frame(3_000));
+        let mut filters = vec![];
+        for (col, vals) in [
+            (0, &["7", "2.5", "-5", "x", "1,000"][..]),
+            (1, &["1.5", "0", "nan", "inf"]),
+            (2, &["9", "1000", "-3.5", "oops"]),
+            (3, &["1970", "1970-01-01 00:00:01", "1970-01-01 00:00:01.5", "1970-01-01 00:00:01.500", "2024-10-04", "", "zzz", "-292"]),
+            (4, &["true", "t"]),
+            (5, &["a", "abcdefgh", "É", ""]),
+            (6, &["customer_000123", "customer_0003"]),
+            (7, &["2026-05", "2026-05-12"]),
+        ] {
+            for val in vals {
+                for op in [Op::Contains, Op::NotContains, Op::Regex, Op::NotRegex, Op::Null, Op::NotNull, Op::Eq, Op::Ne, Op::Lt, Op::Le, Op::Gt, Op::Ge] {
+                    filters.push(Filter { col, op, val: val.to_string() });
+                }
+                filters.push(Filter { col, op: Op::OneOf { vals: vec![val.to_string(), "300".into()], include_null: val.len() % 2 == 0 }, val: String::new() });
+            }
+        }
+        for (i, x) in filters.iter().enumerate() {
+            let want: Vec<u32> = (0..f.len).filter(|&r| passes(&f, x, r)).map(|r| r as u32).collect();
+            let mut s = Sheet::new("t", Kind::Data, f.clone());
+            s.add_filter(x.clone());
+            assert_eq!(s.rows, want, "{x:?}");
+            // One more filter on a sorted sheet, and the same from scratch.
+            let y = &filters[(i * 7 + 3) % filters.len()];
+            s.goto_src(5);
+            s.sort(true, false);
+            s.add_filter(y.clone());
+            let mut want: Vec<u32> = want.into_iter().filter(|&r| passes(&f, y, r as usize)).collect();
+            want.sort_by(order(&f, &[(5, true)]));
+            assert_eq!(s.rows, want, "{x:?} and {y:?}");
+            s.rebuild();
+            assert_eq!(s.rows, want, "{x:?} and {y:?} again");
+        }
+    }
+
+    #[test]
+    fn sweeping_a_selection_selects_what_lies_between() {
+        let mut s = Sheet::new("t", Kind::Data, Arc::new(odd_frame(60)));
+        s.row = 30;
+        s.toggle_visual();
+        for row in [30, 31, 35, 29, 10, 12, 45, 59, 0, 30] {
+            s.row = row;
+            s.extend_visual();
+            let mut got: Vec<u32> = s.selected.iter().copied().collect();
+            got.sort();
+            assert_eq!(got, (row.min(30) as u32..=row.max(30) as u32).collect::<Vec<_>>());
+        }
+        // Something else was selected in between, and the rows moved.
+        s.toggle_select();
+        s.toggle_select();
+        s.sort(true, false);
+        s.visual = Some(3);
+        s.row = 5;
+        s.extend_visual();
+        let mut want = s.rows[3..=5].to_vec();
+        let mut got: Vec<u32> = s.selected.iter().copied().collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -1118,13 +1209,12 @@ pub mod tests {
         }
         f.len = 80_000;
         let mut s = Sheet::new("t", Kind::Data, Arc::new(f));
-        s.ensure_heatmap();
-        let h = s.col_heat(0).unwrap();
+        let h = s.heat(0).unwrap();
         assert_eq!((h.min, h.max, h.bins.iter().sum::<u32>()), (0.0, 799.0, 80_000));
         assert!(h.bins.iter().all(|b| (9_900..=10_100).contains(b)), "{:?}", h.bins);
-        let h = s.col_heat(1).unwrap();
+        let h = s.heat(1).unwrap();
         assert_eq!((h.min, h.max, h.bins.iter().sum::<u32>()), (0.5, 7.5, 72_000));
-        assert_eq!(s.col_heat(2).unwrap().bins, [0, 0, 0, 0, 80_000, 0, 0, 0]);
+        assert_eq!(s.heat(2).unwrap().bins, [0, 0, 0, 0, 80_000, 0, 0, 0]);
     }
 
     #[test]

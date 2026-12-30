@@ -314,7 +314,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let max_gb = exec.max_gb.unwrap_or(cfg.max_gb_billed);
         let opts = RunOpts {
             params: exec.params,
@@ -524,18 +524,11 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
         let fields = Arc::new(first.frame.fields.clone());
         let total = first.total;
         let cap = exec.limit.map_or(total, |l| l.min(total));
-        let ordered = has_outer_order_by(&exec.sql);
+        let ordered = crate::sql::ordered(&exec.sql);
 
         // Structured JSON mode (`--json` or `--format=json` or `--profile`).
         if exec.json || exec.format == OutFormat::Json || exec.profile {
-            let mut full = first.frame;
-            if let Some(lim) = exec.limit
-                && full.len as u64 > lim
-            {
-                let cols: Vec<usize> = (0..full.cols.len()).collect();
-                let rows: Vec<u32> = (0..lim as u32).collect();
-                full = full.take(&cols, &rows);
-            }
+            let mut full = first.frame.head(cap);
             let src = Source::Job(job);
             if (full.len as u64) < cap {
                 let want_storage = (exec.storage_api || cfg.storage_read_api) && (cap - full.len as u64) >= 40_000;
@@ -545,7 +538,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 {
                     let mut sf = Frame::new((*fields).clone());
                     let res = bq
-                        .read_table_storage_opts(&project, &dest, &[], exec.limit, 0, ordered, |batch| {
+                        .read_table_storage(&project, &dest, &[], exec.limit, ordered, |batch| {
                             sf.append(batch);
                             Ok(())
                         })
@@ -630,67 +623,17 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     OutFormat::Parquet => Format::Parquet,
                     OutFormat::Tsv | OutFormat::Json => unreachable!(),
                 };
-                if use_storage && let Ok(Some(dest)) = bq.stored(&src).await {
-                    if fmt == Format::Parquet {
-                        // Pipeline Arrow RecordBatch streaming with Snappy Parquet encoding on a blocking thread.
-                        let (btx, brx) = std::sync::mpsc::sync_channel::<(Arc<arrow_schema::Schema>, arrow_array::RecordBatch)>(8);
-                        let p2 = path.clone();
-                        let writer_task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                            let mut pw: Option<Writer> = None;
-                            while let Ok((schema, batch)) = brx.recv() {
-                                let w = match pw.as_mut() {
-                                    Some(w) => w,
-                                    None => pw.insert(Writer::create_parquet_arrow(&p2, schema)?),
-                                };
-                                w.write_arrow_batch(&batch)?;
-                            }
-                            if let Some(w) = pw {
-                                w.finish()?;
-                            }
-                            Ok(())
-                        });
-                        let res = bq
-                            .read_table_storage_batches_opts(&project, &dest, &[], exec.limit, 0, ordered, |schema, batch| {
-                                btx.send((schema, batch)).map_err(|_| anyhow::anyhow!("Parquet writer stopped"))
-                            })
-                            .await;
-                        drop(btx);
-                        if res.is_ok() {
-                            writer_task.await??;
-                            return Ok(());
-                        }
-                    } else {
-                        let (ftx, frx) = std::sync::mpsc::sync_channel::<Frame>(8);
-                        let p2 = path.clone();
-                        let fields2 = fields.clone();
-                        let writer_task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                            let mut w = Writer::create(&p2, fmt, &fields2)?;
-                            while let Ok(f) = frx.recv() {
-                                w.write(&f)?;
-                            }
-                            w.finish()
-                        });
-                        let res = bq
-                            .read_table_storage_opts(&project, &dest, &[], exec.limit, 0, ordered, |f| {
-                                ftx.send(f).map_err(|_| anyhow::anyhow!("Writer stopped"))
-                            })
-                            .await;
-                        drop(ftx);
-                        if res.is_ok() {
-                            writer_task.await??;
-                            return Ok(());
-                        }
-                    }
+                if use_storage
+                    && let Ok(Some(dest)) = bq.stored(&src).await
+                    && crate::export::stream(&bq, &project, &dest, exec.limit, ordered, &path, fmt, &fields, |_| {}).await.is_ok()
+                {
+                    return Ok(());
                 }
                 let mut w = Writer::create(&path, fmt, &fields)?;
-                let mut have = first.frame.len as u64;
-                if have > cap {
-                    let cols: Vec<usize> = (0..first.frame.cols.len()).collect();
-                    let rows: Vec<u32> = (0..cap as u32).collect();
-                    w.write(&first.frame.take(&cols, &rows))?;
-                    have = cap;
-                } else if have > 0 {
-                    w.write(&first.frame)?;
+                let head = first.frame.head(cap);
+                let have = head.len as u64;
+                if have > 0 {
+                    w.write(&head)?;
                 }
                 if have < cap {
                     let mut stream = bq.rows_stream(src, fields.clone(), have, cap);
@@ -709,71 +652,13 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     Some(p) => Box::new(std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(p)?)),
                     None => Box::new(std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock())),
                 };
-                write_header(&mut out, &fields, exec.format)?;
-                if use_storage && let Ok(Some(dest)) = bq.stored(&src).await {
-                    let res = bq
-                        .read_table_storage_opts(&project, &dest, &[], exec.limit, 0, ordered, |f| write_stream_rows(&mut out, &f, exec.format))
-                        .await;
-                    if res.is_ok() {
-                        out.flush()?;
-                        return Ok(());
-                    }
-                }
-                let mut have = first.frame.len as u64;
-                if have > cap {
-                    let cols: Vec<usize> = (0..first.frame.cols.len()).collect();
-                    let rows: Vec<u32> = (0..cap as u32).collect();
-                    write_stream_rows(&mut out, &first.frame.take(&cols, &rows), exec.format)?;
-                    have = cap;
-                } else if have > 0 {
-                    write_stream_rows(&mut out, &first.frame, exec.format)?;
-                }
-                if have < cap {
-                    let mut stream = bq.rows_stream(src, fields.clone(), have, cap);
-                    while let Some((_, res, _)) = stream.next().await {
-                        let (f, _) = res?;
-                        if f.len == 0 {
-                            break;
-                        }
-                        write_stream_rows(&mut out, &f, exec.format)?;
-                    }
-                }
+                let stream = use_storage.then_some(project.as_str());
+                text_rows(&bq, stream, src, first.frame.head(cap), cap, ordered, &mut out, exec.format).await?;
                 out.flush()?;
             }
         }
         Ok(())
     })
-}
-
-/// True when `sql` has a top-level `ORDER BY` clause (outside parentheses).
-pub fn has_outer_order_by(sql: &str) -> bool {
-    let toks = crate::sql::lex(sql);
-    let mut depth = 0i32;
-    let mut prev_order = false;
-    for t in &toks {
-        if t.kind == crate::sql::Kind::Comment {
-            continue;
-        }
-        let w = t.text(sql);
-        match w {
-            "(" | "[" => {
-                depth += 1;
-                prev_order = false;
-            }
-            ")" | "]" => {
-                depth = (depth - 1).max(0);
-                prev_order = false;
-            }
-            _ if depth == 0 => {
-                if prev_order && w.eq_ignore_ascii_case("BY") {
-                    return true;
-                }
-                prev_order = w.eq_ignore_ascii_case("ORDER");
-            }
-            _ => prev_order = false,
-        }
-    }
-    false
 }
 
 // ---- `bqx schema` ------------------------------------------------------
@@ -783,12 +668,10 @@ pub fn run_schema(cfg: &Config, table: &str, project: Option<String>, sample: u6
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let (info, sample_frame) = if sample > 0 {
-            match bq.table_with_rows(&tr, 0, sample.min(500)).await {
-                Ok((info, frame, _)) => (info, Some(frame)),
-                Err(_) => (bq.table(&tr).await?, None),
-            }
+            let (info, rows) = bq.table_with_rows(&tr, 0, sample.min(500)).await?;
+            (info, rows.ok().map(|r| r.0))
         } else {
             (bq.table(&tr).await?, None)
         };
@@ -866,9 +749,10 @@ pub fn run_profile(cfg: &Config, table: &str, project: Option<String>, sample: u
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let want = sample.clamp(1, 5_000);
-        let (info, frame, total) = bq.table_with_rows(&tr, 0, want).await?;
+        let (info, rows) = bq.table_with_rows(&tr, 0, want).await?;
+        let (frame, total) = rows?;
         let cols = profile_frame(&frame);
         if as_json {
             let payload = json!({
@@ -955,7 +839,7 @@ pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usiz
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         if let Ok(live) = rt.block_on(async {
             use futures::stream::{self, StreamExt};
-            let bq = Client::for_command()?;
+            let bq = Client::new()?;
             let dss = bq.datasets_limit(&p, Some(20)).await?;
             let fetched: Vec<_> = stream::iter(dss.into_iter().map(|d| {
                 let bq = bq.clone();
@@ -1082,7 +966,7 @@ pub fn run_dashboard_validate(cfg: &Config, path: &Path, project: Option<String>
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let report = rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let today = chrono::Utc::now().date_naive();
         let usd = cfg.usd_per_tib;
         let loc = cfg.location.clone();
@@ -1489,6 +1373,41 @@ pub fn run_skill(install: bool, target: Option<&str>, dir: Option<&Path>) -> Res
 
 // ---- Row Writers -------------------------------------------------------
 
+/// Writes `cap` rows of an answer that begins with `head` as text. `stream` is
+/// the project that asks for them with the Storage Read API.
+#[allow(clippy::too_many_arguments)]
+async fn text_rows(bq: &Client, stream: Option<&str>, src: Source, head: Frame, cap: u64, ordered: bool, out: &mut dyn Write, format: OutFormat) -> Result<()> {
+    let fields = Arc::new(head.fields.clone());
+    write_header(out, &fields, format)?;
+    let mut have = 0;
+    if let Some(project) = stream
+        && let Ok(Some(table)) = bq.stored(&src).await
+    {
+        let write = |f: Frame| write_stream_rows(out, &f, format).map(|()| have += f.len as u64);
+        match bq.read_table_storage(project, &table, &[], Some(cap), ordered, write).await {
+            Ok(_) => return Ok(()),
+            // What is written stays written, and nobody knows which rows are missing.
+            Err(e) if have > 0 && !ordered => return Err(e.context(format!("The answer broke off after {have} rows"))),
+            Err(_) => {}
+        }
+    }
+    if have == 0 && head.len > 0 {
+        write_stream_rows(out, &head, format)?;
+        have = head.len as u64;
+    }
+    if have < cap {
+        let mut pages = bq.rows_stream(src, fields, have, cap);
+        while let Some((_, res, _)) = pages.next().await {
+            let (f, _) = res?;
+            if f.len == 0 {
+                break;
+            }
+            write_stream_rows(out, &f, format)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_header(out: &mut dyn Write, fields: &[Field], fmt: OutFormat) -> Result<()> {
     match fmt {
         OutFormat::Csv => {
@@ -1563,6 +1482,27 @@ pub fn write_guard_violation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream that breaks off must neither repeat nor lose a row.
+    #[tokio::test]
+    async fn printed_rows_survive_a_broken_stream() {
+        let base = crate::bq::storage::tests::mock(100, 700, std::time::Duration::ZERO).await;
+        let bq = Client::with_mock(&base, vec![], u64::MAX);
+        let all: String = std::iter::once("id\tnote\n".to_string()).chain((0..70_000).map(|i| format!("{i}\ta note about {i}\n"))).collect();
+        for (table, ordered, stream) in [("t", true, true), ("broken", true, true), ("closed", true, true), ("closed", false, true), ("t", false, false)] {
+            let src = Source::Table(TableRef::new("p", "d", table));
+            let fields = Arc::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
+            let (head, _) = bq.rows(&src, &fields, 0, 1000).await.unwrap();
+            let mut out = vec![];
+            text_rows(&bq, stream.then_some("p"), src, head, 70_000, ordered, &mut out, OutFormat::Tsv).await.unwrap();
+            assert!(String::from_utf8(out).unwrap() == all, "{table} {ordered} {stream}");
+        }
+        // Without an order there is no telling which rows are missing.
+        let src = Source::Table(TableRef::new("p", "d", "broken"));
+        let head = Frame::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
+        let e = text_rows(&bq, Some("p"), src, head, 70_000, false, &mut vec![], OutFormat::Tsv).await.unwrap_err();
+        assert!(e.to_string().starts_with("The answer broke off after "), "{e}");
+    }
 
     #[test]
     fn parses_formats_params_and_table_refs() {
