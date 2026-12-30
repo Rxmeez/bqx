@@ -1,0 +1,31 @@
+select
+  n as id,
+  mod(n * 7919, 100003) - 50000 as i,
+  if(mod(n, 11) = 0, null, n / 7) as f,
+  if(mod(n, 13) = 0, null, cast(n as numeric) / 8) as num,
+  cast(n as bignumeric) * bignumeric '1000000000000.000000000001' as big,
+  mod(n, 3) = 0 as b,
+  if(mod(n, 17) = 0, null, concat('Zeile ', cast(n as string), if(mod(n, 5) = 0, ' ü,"✓"\n2', ''))) as s,
+  if(mod(n, 19) = 0, '', 'x') as empty,
+  sha1(cast(n as string)) as bin,
+  d, dt, t,
+  if(mod(n, 23) = 0, null, ts) as ts,
+  j, g, iv,
+  if(mod(n, 29) = 0, null, range(d, if(mod(n, 7) = 0, null, date '9999-01-01'))) as r,
+  range(if(mod(n, 5) = 0, null, dt), datetime '9999-01-01') as rdt,
+  range(if(mod(n, 5) = 0, null, ts), if(mod(n, 7) = 0, null, timestamp '9999-01-01')) as rts,
+  if(mod(n, 4) = 0, [], [n, n + 1]) as arr,
+  [n / 7, n * 1e20, n * 1e-9, cast(n as float64), if(mod(n, 2) = 0, cast('nan' as float64), cast('-inf' as float64))] as floats,
+  [struct(n as k, 'v' as v, [d] as ds), struct(n + 1, null, [])] as list,
+  struct(d, dt, t, ts, j, g, iv, n / 3 as f, cast(n as numeric) / 8 as num, b'\x00\xff' as bin, range(d, null) as r, range(ts, null) as rts,
+    if(mod(n, 2) = 0, null, struct(true as c, [ts] as x)) as deep, if(mod(n, 2) = 0, null, 'a "b"') as s) as st
+from unnest(generate_array(0, @thousands - 1)) a, unnest(generate_array(1, 1000)) b, unnest([a * 1000 + b]) n,
+  unnest([struct(
+    date_add(date '1969-06-01', interval mod(n, 40000) day) as d,
+    datetime_add(datetime '1999-12-31 23:59:59', interval case mod(n, 3) when 0 then n * 1000000 when 1 then n * 1000 else n end microsecond) as dt,
+    time_add(time '00:00:00', interval case mod(n, 3) when 0 then n * 1000000 when 1 then n * 1000 else n * 1000003 end microsecond) as t,
+    timestamp_micros(1700000000000000 + case mod(n, 3) when 0 then n * 1000000 when 1 then n * 1000 else n * 1234567 end) as ts,
+    to_json(struct(n as a, 'q' as b, n / 7 as c)) as j,
+    st_geogpoint(mod(n, 360) - 180, mod(n, 180) - 90) as g,
+    make_interval(month => mod(n, 50) - 25, day => mod(n, 100) - 50) + make_interval(second => mod(n, 9000) - 4500) + (timestamp_micros(n) - timestamp_micros(0)) as iv)])
+order by mod(n * 7919, 1000003), n

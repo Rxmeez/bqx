@@ -457,24 +457,13 @@ impl App {
             if try_storage {
                 let table = bq.stored(&src).await.ok().flatten();
                 if let Some(table) = table {
-                    let expected = crate::grid::frame::Frame::new((*fields).clone());
                     let mut delivered = 0u64;
-                    let mut compat_checked = false;
                     let tx_s = tx.clone();
                     // Answers lie in hidden datasets. The rows on screen are the first ones
                     // of theirs and have to stay that, whatever the query looks like.
                     let ordered = matches!(src, Source::Job(_)) || table.dataset.starts_with('_');
                     let res = bq
-                        .read_table_storage(&billing, &table, &[], (to < total).then_some(to), ordered, |f| {
-                            if !compat_checked {
-                                let ok = f.cols.len() == expected.cols.len()
-                                    && f.cols
-                                        .iter()
-                                        .zip(&expected.cols)
-                                        .all(|(a, b)| std::mem::discriminant(&a.data) == std::mem::discriminant(&b.data));
-                                anyhow::ensure!(ok, "Storage API schema differs from REST frame");
-                                compat_checked = true;
-                            }
+                        .read_table_storage(&billing, &table, &fields, (to < total).then_some(to), ordered, |f| {
                             let got = f.len as u64;
                             if got > 0 {
                                 let (reset, start) = (delivered == 0, delivered);

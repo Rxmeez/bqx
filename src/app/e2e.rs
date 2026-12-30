@@ -5287,7 +5287,9 @@ fn loading_everything_keeps_the_rows_in_place() {
         r.dry(10, vec![]);
         r.app.run(true);
         let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
-        let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
+        // Only BigQuery knows that this text is JSON, the stream does not say so.
+        let fields = vec![Field { description: "counts".into(), ..Field::new("id", Ty::Int) }, Field::new("note", Ty::Json)];
+        let mut f = Frame::new(fields.clone());
         (0..have).for_each(|i| {
             f.cols[0].push_int(i);
             f.cols[1].push_str(&format!("a note about {i}"));
@@ -5299,6 +5301,7 @@ fn loading_everything_keeps_the_rows_in_place() {
         wait_for(&mut r, |a| !a.grid().unwrap().loading);
         let g = r.app.grid().unwrap();
         assert!(g.complete() && ids(&g.top().frame).into_iter().eq(0..120_000), "{sql} from {have}");
+        assert_eq!(g.top().frame.fields, fields, "loading must not change the columns");
         // A file may have the rows of an unsorted query in any order.
         for slice in [false, true] {
             if slice {

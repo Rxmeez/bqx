@@ -878,7 +878,7 @@ impl Sheet {
     pub fn expand_struct(&mut self) -> bool {
         let Some(c) = self.src() else { return false };
         let f = self.frame.fields[c].clone();
-        if f.repeated || f.ty != Ty::Record {
+        if f.repeated || f.ty != Ty::Record || f.fields.is_empty() {
             return false;
         }
         let frame = Arc::make_mut(&mut self.frame);
@@ -1242,6 +1242,10 @@ pub mod tests {
         assert_eq!(s.visible_src(), [1, 2]);
         assert_eq!(s.frame.text(1, 0), "4");
         assert!(s.frame.cols[2].is_null(1));
+        // Nobody knows what is in this one, so it stays as it is.
+        let mut s = Sheet::new("t", Kind::Data, Arc::new(Frame::new(vec![Field::new("r", Ty::Record)])));
+        assert!(!s.expand_struct());
+        assert_eq!(s.visible_src(), [0]);
     }
 
     #[test]

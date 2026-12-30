@@ -398,7 +398,15 @@ impl<'de> Visitor<'de> for NestedSeed<'_> {
 fn write_nested_str(f: &Field, s: &str, out: &mut String) {
     match f.ty {
         Ty::Int | Ty::Bool | Ty::Json => out.push_str(s),
-        Ty::Float if s.parse::<f64>().is_ok_and(f64::is_finite) => out.push_str(s),
+        Ty::Float => match s.parse() {
+            Ok(v) => write_json_float(v, out),
+            Err(_) => quote(s, out),
+        },
+        Ty::Range => {
+            out.push('"');
+            write_range(s, out);
+            out.push('"');
+        }
         Ty::Timestamp => match s.parse::<i64>() {
             Ok(us) => {
                 out.push('"');
@@ -408,6 +416,31 @@ fn write_nested_str(f: &Field, s: &str, out: &mut String) {
             Err(_) => quote(s, out),
         },
         _ => quote(s, out),
+    }
+}
+
+/// A number inside of an array or a struct. JSON has no word for the others.
+pub fn write_json_float(v: f64, out: &mut String) {
+    use std::fmt::Write;
+    _ = match v {
+        _ if v.is_finite() => write!(out, "{v:?}"),
+        _ if v.is_nan() => write!(out, "\"NaN\""),
+        _ => write!(out, "\"{}Infinity\"", if v < 0.0 { "-" } else { "" }),
+    };
+}
+
+/// `[start, end)`. Timestamps come as microseconds, days and datetimes as text.
+fn write_range(s: &str, out: &mut String) {
+    let Some((a, b)) = s.strip_prefix('[').and_then(|s| s.strip_suffix(')')).and_then(|s| s.split_once(", ")) else {
+        return out.push_str(s);
+    };
+    for (before, x, after) in [("[", a, ", "), ("", b, ")")] {
+        out.push_str(before);
+        match x.parse() {
+            Ok(us) => write_ts(us, out),
+            Err(_) => out.push_str(x),
+        }
+        out.push_str(after);
     }
 }
 
@@ -696,6 +729,10 @@ pub fn decode_first_page(bytes: &[u8], project: &str) -> anyhow::Result<Started>
 fn push_scalar(field: &Field, col: &mut crate::grid::frame::Col, s: &str) {
     if field.repeated || field.ty == Ty::Record {
         col.push_str(s);
+    } else if field.ty == Ty::Range {
+        let mut text = String::new();
+        write_range(s, &mut text);
+        col.push_str(&text);
     } else {
         col.push_api(s);
     }
@@ -708,6 +745,19 @@ fn quote(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_and_nested_numbers_are_readable() {
+        let list = Field { repeated: true, ..Field::new("f", Ty::Float) };
+        let ranges = Field { repeated: true, ..Field::new("rs", Ty::Range) };
+        let body = r#"{"totalRows":"1","rows":[{"f":[{"v":"[1704067200000000, UNBOUNDED)"},{"v":"[2024-01-01, 2024-02-01)"},
+          {"v":[{"v":"1.0"},{"v":"1.0E300"},{"v":"-Infinity"},{"v":"NaN"}]},{"v":[{"v":"[UNBOUNDED, 500000)"}]}]}]}"#;
+        let (f, _) = decode_rows_page(body.as_bytes(), &[Field::new("a", Ty::Range), Field::new("b", Ty::Range), list, ranges]).unwrap();
+        assert_eq!(f.text(0, 0), "[2024-01-01 00:00:00, UNBOUNDED)");
+        assert_eq!(f.text(1, 0), "[2024-01-01, 2024-02-01)");
+        assert_eq!(f.text(2, 0), r#"[1.0,1e300,"-Infinity","NaN"]"#);
+        assert_eq!(f.text(3, 0), r#"["[UNBOUNDED, 1970-01-01 00:00:00.500)"]"#);
+    }
 
     #[test]
     fn decodes_scalars_nulls_and_nested() {

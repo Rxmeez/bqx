@@ -115,6 +115,7 @@ and leave the code simpler than you found it. Keep this file true.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId` and `materialize` attaches a client `jobId`, so retries cannot execute writes twice.
 - Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http`. A stream starts at row 0 or not at all: larger offsets are undefined for a new session, so the rest of a half-loaded result comes in REST pages. The answer of a query (a hidden dataset, `_..`) is read in one stream, or its `order by` is lost. Exports of the app and the CLI go through `export::stream`, which waits for its writer before it falls back to pages.
+- Arrow does not tell JSON from text, a range from a struct or what a struct holds, so `storage::read_table` takes the fields of the query. A value must read the same whether it came in a stream or a page (`export::write_plain`, `decode::write_json_float`), or two equal results differ. `live_rows` checks every type against BigQuery, free; run it after any change to either decoder. The mock server knows two types only.
 - `stream_http` has no read timeout: reqwest counts that from the start of an upload and would end it. `storage::alive` ends silent streams instead.
 - `read_only_guard` (`RO` badge in top bar) is enforced across Editor, Dashboards, Widget Studio, Filter `options_sql`, Verify Refactor (which dry-runs both sides before `no_cache = true`), `bqx load`, and `bqx check`.
 - `Store::init` enforces `user_version <= SCHEMA_VERSION` and prunes SQLite `cache` rows older than 30 days; `config.toml` writes go through atomic temp-file + `rename`; `Sheet::mark` caps undo depth at 32; `ops::describe` bounds worker threads to `min(cpus, 8)`; and AI CLI providers use async `tokio::process::Command` with `kill_on_drop(true)`.
@@ -127,6 +128,7 @@ cargo test --release perf -- --ignored --nocapture     # timings on 1M rows
 cargo test vim_parity -- --ignored --nocapture         # vim mode against the real vim
 # Drafts of several models, judged by the rows they return; free. Run nothing else on the GPU.
 BQX_PROJECT=.. MODELS=a,b cargo test --release model_check -- --ignored --nocapture
+BQX_PROJECT=.. cargo test --release live_rows -- --ignored --nocapture   # streams against pages, free
 cargo build --release
 scripts/startup.py target/release/bqx                  # time to first frame, set BQX_HOME
 ```

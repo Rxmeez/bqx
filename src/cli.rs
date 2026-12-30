@@ -538,7 +538,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 {
                     let mut sf = Frame::new((*fields).clone());
                     let res = bq
-                        .read_table_storage(&project, &dest, &[], exec.limit, ordered, |batch| {
+                        .read_table_storage(&project, &dest, &fields, exec.limit, ordered, |batch| {
                             sf.append(batch);
                             Ok(())
                         })
@@ -1384,7 +1384,7 @@ async fn text_rows(bq: &Client, stream: Option<&str>, src: Source, head: Frame, 
         && let Ok(Some(table)) = bq.stored(&src).await
     {
         let write = |f: Frame| write_stream_rows(out, &f, format).map(|()| have += f.len as u64);
-        match bq.read_table_storage(project, &table, &[], Some(cap), ordered, write).await {
+        match bq.read_table_storage(project, &table, &fields, Some(cap), ordered, write).await {
             Ok(_) => return Ok(()),
             // What is written stays written, and nobody knows which rows are missing.
             Err(e) if have > 0 && !ordered => return Err(e.context(format!("The answer broke off after {have} rows"))),

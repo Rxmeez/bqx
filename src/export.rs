@@ -1,10 +1,12 @@
 //! Writing frames to CSV, Parquet and JSON Lines, and reading local files back.
 use crate::bq::Client;
+use crate::bq::decode::write_json_float;
 use crate::bq::types::{Field, TableRef, Ty};
 use crate::grid::frame::{Col, Data, Frame, day_of, moment_of, write_day, write_moment, write_ts};
 use crate::grid::par_map;
 use anyhow::{Context, Result, bail};
 use arrow_array as aa;
+use arrow_array::cast::AsArray;
 use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field as AField, Schema, TimeUnit};
 use parquet::arrow::ArrowWriter;
@@ -122,7 +124,7 @@ pub async fn stream(bq: &Client, billing: &str, table: &TableRef, limit: Option<
         Rows(Frame),
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    let (to, fields) = (path.to_path_buf(), fields.to_vec());
+    let (to, columns) = (path.to_path_buf(), fields.to_vec());
     let writing = tokio::task::spawn_blocking(move || {
         let (mut out, mut n) = (None, 0);
         for part in rx {
@@ -130,7 +132,7 @@ pub async fn stream(bq: &Client, billing: &str, table: &TableRef, limit: Option<
                 (Some(w), _) => w,
                 // Parquet takes the columns the way they come.
                 (none, Part::Arrow(schema, _)) => none.insert(Writer::create_parquet_arrow(&to, schema.clone())?),
-                (none, _) => none.insert(Writer::create(&to, format, &fields)?),
+                (none, _) => none.insert(Writer::create(&to, format, &columns)?),
             };
             n += match part {
                 Part::Arrow(_, b) => w.write_arrow_batch(&b).map(|()| b.num_rows())?,
@@ -140,14 +142,14 @@ pub async fn stream(bq: &Client, billing: &str, table: &TableRef, limit: Option<
         }
         match out {
             Some(w) => w.finish()?,
-            None => Writer::create(&to, format, &fields)?.finish()?,
+            None => Writer::create(&to, format, &columns)?.finish()?,
         }
         anyhow::Ok(n)
     });
     let send = |p| tx.send(p).map_err(|_| anyhow::anyhow!("The file cannot be written"));
     let read = match format {
-        Format::Parquet => bq.read_table_storage_batches(billing, table, &[], limit, ordered, |s, b| send(Part::Arrow(s, b))).await,
-        _ => bq.read_table_storage(billing, table, &[], limit, ordered, |f| send(Part::Rows(f))).await,
+        Format::Parquet => bq.read_table_storage_batches(billing, table, limit, ordered, |s, b| send(Part::Arrow(s, b))).await,
+        _ => bq.read_table_storage(billing, table, fields, limit, ordered, |f| send(Part::Rows(f))).await,
     };
     drop(tx);
     // Its own error says more than that of the stream it stopped.
@@ -801,18 +803,17 @@ fn read_parquet(path: &Path) -> Result<Frame> {
 
 /// Converts an Arrow schema into an empty `Frame` with matching BigQuery types.
 pub fn frame_from_arrow_schema(schema: &Schema) -> Frame {
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|af| {
-            let (ty, repeated) = bq_type_from_arrow(af.data_type());
-            let mut field = Field::new(af.name(), ty);
-            field.repeated = repeated;
-            field.required = !af.is_nullable();
-            field
-        })
-        .collect();
-    Frame::new(fields)
+    Frame::new(schema.fields().iter().map(|f| field_from_arrow(f)).collect())
+}
+
+fn field_from_arrow(af: &AField) -> Field {
+    let (ty, repeated) = bq_type_from_arrow(af.data_type());
+    let mut dt = af.data_type();
+    while let DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) = dt {
+        dt = f.data_type();
+    }
+    let fields = if let DataType::Struct(sub) = dt { sub.iter().map(|f| field_from_arrow(f)).collect() } else { vec![] };
+    Field { repeated, required: !af.is_nullable(), fields, ..Field::new(af.name(), ty) }
 }
 
 fn bq_type_from_arrow(dt: &DataType) -> (Ty, bool) {
@@ -828,6 +829,7 @@ fn bq_type_from_arrow(dt: &DataType) -> (Ty, bool) {
         DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => (Ty::Numeric, false),
         DataType::Binary | DataType::LargeBinary | DataType::FixedSizeBinary(_) => (Ty::Bytes, false),
         DataType::Struct(_) => (Ty::Record, false),
+        DataType::Interval(_) => (Ty::Interval, false),
         _ => (Ty::String, false),
     }
 }
@@ -844,7 +846,7 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
         if ci >= f.cols.len() {
             break;
         }
-        let dest = &mut f.cols[ci];
+        let (dest, field) = (&mut f.cols[ci], &f.fields[ci]);
         let a = col_arr.as_ref();
         match a.data_type() {
             DataType::Int64 => dest.extend_int(a.as_any().downcast_ref::<aa::Int64Array>().unwrap().values(), null_bits(a)),
@@ -894,12 +896,11 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
                 push_prim::<aa::types::Date64Type, _>(a, dest, |c, v| c.push_str(&(epoch + chrono::Duration::milliseconds(v)).to_string()));
             }
             DataType::Time64(TimeUnit::Microsecond) => {
-                // The time of a moment on the first day of 1970.
                 let mut buf = String::new();
                 push_prim::<aa::types::Time64MicrosecondType, _>(a, dest, |c, v| {
                     buf.clear();
-                    write_moment(v, 'T', &mut buf);
-                    if (0..86_400_000_000).contains(&v) { c.push_str(&buf[11..]) } else { c.push_int(v) }
+                    write_time(v, &mut buf);
+                    c.push_str(&buf);
                 });
             }
             DataType::Decimal128(_, scale) => {
@@ -942,12 +943,17 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
                 }
             }
             _ => {
+                let mut buf = String::new();
                 for r in 0..n {
                     if a.is_null(r) {
                         dest.push_null();
-                    } else {
-                        dest.push_str(&arrow_cell_json(a, r));
+                        continue;
                     }
+                    buf.clear();
+                    if field.repeated || !write_plain(a, Some(field), r, &mut buf) {
+                        write_arrow_json(a, Some(field), r, &mut buf);
+                    }
+                    dest.push_str(&buf);
                 }
             }
         }
@@ -997,12 +1003,6 @@ fn write_decimal(v: i128, scale: i8, out: &mut String) {
     }
 }
 
-fn fmt_decimal(v: i128, scale: i8) -> String {
-    let mut s = String::new();
-    write_decimal(v, scale, &mut s);
-    s
-}
-
 fn fmt_decimal256(v: impl std::fmt::Display, scale: i8) -> String {
     let raw = v.to_string();
     if scale <= 0 {
@@ -1024,121 +1024,143 @@ fn fmt_decimal256(v: impl std::fmt::Display, scale: i8) -> String {
     if f.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{f}") }
 }
 
-/// Fallback JSON formatter for nested Arrow types (List, Struct, Map, etc.).
-fn arrow_cell_json(a: &dyn aa::Array, r: usize) -> String {
-    use aa::Array;
-    use arrow_schema::TimeUnit;
-    if a.is_null(r) {
-        return "null".into();
-    }
+/// `09:30:00[.ffffff]`: the time of a moment on the first day of 1970.
+fn write_time(us: i64, out: &mut String) {
+    let at = out.len();
+    write_moment(us, 'T', out);
+    out.drain(at..at + 11);
+}
+
+/// `[-]years-months days [-]hours:minutes:seconds[.fff[fff]]`
+fn write_interval(v: aa::types::IntervalMonthDayNano, out: &mut String) {
+    use std::fmt::Write;
+    let sign = |minus| if minus { "-" } else { "" };
+    let (m, us) = (v.months.unsigned_abs(), (v.nanoseconds / 1000).unsigned_abs());
+    let (s, frac) = (us / 1_000_000, us % 1_000_000);
+    _ = write!(out, "{}{}-{} {} {}{}:{}:{}", sign(v.months < 0), m / 12, m % 12, v.days, sign(v.nanoseconds < 0), s / 3600, s / 60 % 60, s % 60);
+    _ = match frac {
+        0 => Ok(()),
+        _ if frac % 1000 == 0 => write!(out, ".{:03}", frac / 1000),
+        _ => write!(out, ".{frac:06}"),
+    };
+}
+
+/// Days, times, intervals and ranges the way the pages of BigQuery have them, so
+/// that rows are the same whichever way they came. `false` for any other type.
+fn write_plain(a: &dyn aa::Array, field: Option<&Field>, r: usize, out: &mut String) -> bool {
+    use aa::types::*;
     match a.data_type() {
-        DataType::List(_) => {
-            let l = a.as_any().downcast_ref::<aa::ListArray>().unwrap().value(r);
-            let items: Vec<String> = (0..l.len()).map(|i| arrow_cell_json(l.as_ref(), i)).collect();
-            format!("[{}]", items.join(","))
+        DataType::Date32 => write_day(i64::from(a.as_primitive::<Date32Type>().value(r)), out),
+        DataType::Date64 => write_day(a.as_primitive::<Date64Type>().value(r).div_euclid(86_400_000), out),
+        DataType::Timestamp(unit, zone) => {
+            let us = match unit {
+                TimeUnit::Second => a.as_primitive::<TimestampSecondType>().value(r) * 1_000_000,
+                TimeUnit::Millisecond => a.as_primitive::<TimestampMillisecondType>().value(r) * 1000,
+                TimeUnit::Microsecond => a.as_primitive::<TimestampMicrosecondType>().value(r),
+                TimeUnit::Nanosecond => a.as_primitive::<TimestampNanosecondType>().value(r) / 1000,
+            };
+            write_moment(us, if zone.is_some() { ' ' } else { 'T' }, out);
         }
-        DataType::LargeList(_) => {
-            let l = a.as_any().downcast_ref::<aa::LargeListArray>().unwrap().value(r);
-            let items: Vec<String> = (0..l.len()).map(|i| arrow_cell_json(l.as_ref(), i)).collect();
-            format!("[{}]", items.join(","))
+        DataType::Time64(TimeUnit::Microsecond) => write_time(a.as_primitive::<Time64MicrosecondType>().value(r), out),
+        DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => write_interval(a.as_primitive::<IntervalMonthDayNanoType>().value(r), out),
+        DataType::Struct(ends) if ends.len() == 2 && field.is_some_and(|f| f.ty == Ty::Range) => {
+            for (i, before) in ["[", ", "].into_iter().enumerate() {
+                out.push_str(before);
+                let end = a.as_struct().column(i);
+                if end.is_null(r) || !write_plain(end, None, r, out) {
+                    out.push_str("UNBOUNDED");
+                }
+            }
+            out.push(')');
         }
-        DataType::Struct(fields) => {
-            let s = a.as_any().downcast_ref::<aa::StructArray>().unwrap();
-            let parts: Vec<String> = fields
-                .iter()
-                .enumerate()
-                .map(|(i, f)| format!("{}:{}", serde_json::to_string(f.name()).unwrap_or_default(), arrow_cell_json(s.column(i).as_ref(), r)))
-                .collect();
-            format!("{{{}}}", parts.join(","))
+        _ => return false,
+    }
+    true
+}
+
+/// A value as JSON, arrays and structs with all that is in them. `field` tells
+/// what Arrow does not: which texts are JSON and which structs are ranges.
+fn write_arrow_json(a: &dyn aa::Array, field: Option<&Field>, r: usize, out: &mut String) {
+    use aa::Array;
+    use aa::types::*;
+    use base64::Engine;
+    use std::fmt::Write;
+    if a.is_null(r) {
+        return out.push_str("null");
+    }
+    let list = |l: aa::ArrayRef, out: &mut String| {
+        out.push('[');
+        for i in 0..l.len() {
+            out.push_str(if i > 0 { "," } else { "" });
+            write_arrow_json(&l, field, i, out);
+        }
+        out.push(']');
+    };
+    let quoted = |bytes: &[u8], out: &mut String| {
+        out.push('"');
+        base64::engine::general_purpose::STANDARD.encode_string(bytes, out);
+        out.push('"');
+    };
+    macro_rules! number {
+        ($t:ty) => {
+            _ = write!(out, "{}", a.as_primitive::<$t>().value(r))
+        };
+    }
+    let at = out.len();
+    out.push('"');
+    if write_plain(a, field, r, out) {
+        return out.push('"');
+    }
+    out.truncate(at);
+    let json = field.is_some_and(|f| f.ty == Ty::Json);
+    match a.data_type() {
+        DataType::List(_) => list(a.as_list::<i32>().value(r), out),
+        DataType::LargeList(_) => list(a.as_list::<i64>().value(r), out),
+        DataType::Struct(names) => {
+            for (i, (name, col)) in names.iter().zip(a.as_struct().columns()).enumerate() {
+                out.push(if i > 0 { ',' } else { '{' });
+                push_json_str(name.name(), out);
+                out.push(':');
+                write_arrow_json(col, field.and_then(|f| f.fields.get(i)), r, out);
+            }
+            out.push_str(if names.is_empty() { "{}" } else { "}" });
         }
         DataType::Map(_, _) => {
-            let m = a.as_any().downcast_ref::<aa::MapArray>().unwrap();
-            let entry = m.value(r);
-            let keys = entry.column(0);
-            let vals = entry.column(1);
-            let parts: Vec<String> = (0..entry.len())
-                .map(|i| format!("{}:{}", serde_json::to_string(&arrow_cell_json(keys.as_ref(), i)).unwrap_or_default(), arrow_cell_json(vals.as_ref(), i)))
-                .collect();
-            format!("{{{}}}", parts.join(","))
+            let m = a.as_map().value(r);
+            out.push('{');
+            for i in 0..m.len() {
+                out.push_str(if i > 0 { "," } else { "" });
+                let mut key = String::new();
+                write_arrow_json(m.column(0), None, i, &mut key);
+                push_json_str(&key, out);
+                out.push(':');
+                write_arrow_json(m.column(1), None, i, out);
+            }
+            out.push('}');
         }
-        DataType::Int8 => a.as_any().downcast_ref::<aa::Int8Array>().unwrap().value(r).to_string(),
-        DataType::Int16 => a.as_any().downcast_ref::<aa::Int16Array>().unwrap().value(r).to_string(),
-        DataType::Int32 => a.as_any().downcast_ref::<aa::Int32Array>().unwrap().value(r).to_string(),
-        DataType::Int64 => a.as_any().downcast_ref::<aa::Int64Array>().unwrap().value(r).to_string(),
-        DataType::UInt8 => a.as_any().downcast_ref::<aa::UInt8Array>().unwrap().value(r).to_string(),
-        DataType::UInt16 => a.as_any().downcast_ref::<aa::UInt16Array>().unwrap().value(r).to_string(),
-        DataType::UInt32 => a.as_any().downcast_ref::<aa::UInt32Array>().unwrap().value(r).to_string(),
-        DataType::UInt64 => a.as_any().downcast_ref::<aa::UInt64Array>().unwrap().value(r).to_string(),
-        DataType::Float32 => {
-            let v = a.as_any().downcast_ref::<aa::Float32Array>().unwrap().value(r);
-            if v.is_finite() { v.to_string() } else { serde_json::to_string(&v.to_string()).unwrap_or_default() }
-        }
-        DataType::Float64 => {
-            let v = a.as_any().downcast_ref::<aa::Float64Array>().unwrap().value(r);
-            if v.is_finite() { v.to_string() } else { serde_json::to_string(&v.to_string()).unwrap_or_default() }
-        }
-        DataType::Boolean => a.as_any().downcast_ref::<aa::BooleanArray>().unwrap().value(r).to_string(),
-        DataType::Utf8 => serde_json::to_string(a.as_any().downcast_ref::<aa::StringArray>().unwrap().value(r)).unwrap_or_default(),
-        DataType::LargeUtf8 => serde_json::to_string(a.as_any().downcast_ref::<aa::LargeStringArray>().unwrap().value(r)).unwrap_or_default(),
+        DataType::Int8 => number!(Int8Type),
+        DataType::Int16 => number!(Int16Type),
+        DataType::Int32 => number!(Int32Type),
+        DataType::Int64 => number!(Int64Type),
+        DataType::UInt8 => number!(UInt8Type),
+        DataType::UInt16 => number!(UInt16Type),
+        DataType::UInt32 => number!(UInt32Type),
+        DataType::UInt64 => number!(UInt64Type),
+        DataType::Float32 => write_json_float(f64::from(a.as_primitive::<Float32Type>().value(r)), out),
+        DataType::Float64 => write_json_float(a.as_primitive::<Float64Type>().value(r), out),
+        DataType::Boolean => out.push_str(if a.as_boolean().value(r) { "true" } else { "false" }),
+        DataType::Utf8 if json => out.push_str(a.as_string::<i32>().value(r)),
+        DataType::Utf8 => push_json_str(a.as_string::<i32>().value(r), out),
+        DataType::LargeUtf8 => push_json_str(a.as_string::<i64>().value(r), out),
         DataType::Decimal128(_, scale) => {
-            let v = a.as_any().downcast_ref::<aa::Decimal128Array>().unwrap().value(r);
-            serde_json::to_string(&fmt_decimal(v, *scale)).unwrap_or_default()
+            out.push('"');
+            write_decimal(a.as_primitive::<Decimal128Type>().value(r), *scale, out);
+            out.push('"');
         }
-        DataType::Decimal256(_, scale) => {
-            let v = a.as_any().downcast_ref::<aa::Decimal256Array>().unwrap().value(r);
-            serde_json::to_string(&fmt_decimal256(v, *scale)).unwrap_or_default()
-        }
-        DataType::Date32 => {
-            let days = a.as_any().downcast_ref::<aa::Date32Array>().unwrap().value(r);
-            let s = chrono::NaiveDate::from_num_days_from_ce_opt(days + 719_163)
-                .map_or_else(|| days.to_string(), |d| d.format("%Y-%m-%d").to_string());
-            serde_json::to_string(&s).unwrap_or_default()
-        }
-        DataType::Date64 => {
-            let ms = a.as_any().downcast_ref::<aa::Date64Array>().unwrap().value(r);
-            let s = chrono::DateTime::from_timestamp_millis(ms)
-                .map_or_else(|| ms.to_string(), |dt| dt.format("%Y-%m-%d").to_string());
-            serde_json::to_string(&s).unwrap_or_default()
-        }
-        DataType::Timestamp(unit, tz) => {
-            let us = match unit {
-                TimeUnit::Second => a.as_any().downcast_ref::<aa::TimestampSecondArray>().unwrap().value(r) * 1_000_000,
-                TimeUnit::Millisecond => a.as_any().downcast_ref::<aa::TimestampMillisecondArray>().unwrap().value(r) * 1_000,
-                TimeUnit::Microsecond => a.as_any().downcast_ref::<aa::TimestampMicrosecondArray>().unwrap().value(r),
-                TimeUnit::Nanosecond => a.as_any().downcast_ref::<aa::TimestampNanosecondArray>().unwrap().value(r) / 1_000,
-            };
-            let s = chrono::DateTime::from_timestamp_micros(us).map_or_else(
-                || us.to_string(),
-                |dt| {
-                    let suffix = if tz.is_some() { "Z" } else { "" };
-                    if dt.timestamp_subsec_micros() == 0 {
-                        format!("{}{suffix}", dt.format("%Y-%m-%d %H:%M:%S"))
-                    } else {
-                        format!("{}{suffix}", dt.format("%Y-%m-%d %H:%M:%S%.f"))
-                    }
-                },
-            );
-            serde_json::to_string(&s).unwrap_or_default()
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            let v = a.as_any().downcast_ref::<aa::Time64MicrosecondArray>().unwrap().value(r);
-            let secs = (v / 1_000_000) as u32;
-            let us = (v % 1_000_000) as u32;
-            let s = chrono::NaiveTime::from_num_seconds_from_midnight_opt(secs, us * 1000)
-                .map_or_else(|| v.to_string(), |t| if us == 0 { t.format("%H:%M:%S").to_string() } else { t.format("%H:%M:%S%.f").to_string() });
-            serde_json::to_string(&s).unwrap_or_default()
-        }
-        DataType::Binary => {
-            use base64::Engine;
-            let b = a.as_any().downcast_ref::<aa::BinaryArray>().unwrap().value(r);
-            serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(b)).unwrap_or_default()
-        }
-        DataType::LargeBinary => {
-            use base64::Engine;
-            let b = a.as_any().downcast_ref::<aa::LargeBinaryArray>().unwrap().value(r);
-            serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(b)).unwrap_or_default()
-        }
-        _ => serde_json::to_string(&format!("<{:?}>", a.data_type())).unwrap_or_else(|_| "\"\"".into()),
+        DataType::Decimal256(_, scale) => _ = write!(out, "\"{}\"", fmt_decimal256(a.as_primitive::<Decimal256Type>().value(r), *scale)),
+        DataType::Binary => quoted(a.as_binary::<i32>().value(r), out),
+        DataType::LargeBinary => quoted(a.as_binary::<i64>().value(r), out),
+        other => push_json_str(&format!("<{other:?}>"), out),
     }
 }
 
@@ -1454,7 +1476,11 @@ mod tests {
             for r in 0..f.len {
                 let mut want = (!f.cols[c].is_null(r)).then(|| f.text(c, r));
                 if f.fields[c].ty == Ty::Numeric {
-                    want = want.and_then(|s| decimal9(&s)).map(|v| fmt_decimal(v, 9));
+                    want = want.and_then(|s| decimal9(&s)).map(|v| {
+                        let mut s = String::new();
+                        write_decimal(v, 9, &mut s);
+                        s
+                    });
                 }
                 assert_eq!((!g.cols[c].is_null(r)).then(|| g.text(c, r)), want, "{r},{c}");
             }
@@ -1518,21 +1544,69 @@ mod tests {
     }
 
     #[test]
-    fn arrow_cell_json_handles_nested_temporal_and_decimals() {
-        let dates = Arc::new(aa::Date32Array::from(vec![Some(19782)])) as aa::ArrayRef; // 2024-02-29
-        let dec = Arc::new(aa::Decimal128Array::from(vec![Some(12345)]).with_precision_and_scale(10, 2).unwrap()) as aa::ArrayRef;
-        let ts = Arc::new(aa::TimestampMicrosecondArray::from(vec![Some(1_700_000_000_000_000i64)]).with_timezone("UTC")) as aa::ArrayRef;
-        let fields = vec![
-            Arc::new(AField::new("d", DataType::Date32, true)),
-            Arc::new(AField::new("amt", DataType::Decimal128(10, 2), true)),
-            Arc::new(AField::new("ts", DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())), true)),
+    fn structs_of_a_parquet_file_unfold() {
+        let ts: aa::ArrayRef = Arc::new(aa::TimestampMicrosecondArray::from(vec![1_700_000_000_120_000]).with_timezone("UTC"));
+        let half: aa::ArrayRef = Arc::new(aa::Float64Array::from(vec![0.5]));
+        let st: aa::ArrayRef = Arc::new(aa::StructArray::try_from(vec![("ts", ts), ("half", half)]).unwrap());
+        let batch = aa::RecordBatch::try_from_iter([("st", st)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.parquet");
+        let mut w = Writer::create_parquet_arrow(&path, batch.schema()).unwrap();
+        w.write_arrow_batch(&batch).unwrap();
+        w.finish().unwrap();
+        let mut s = crate::grid::sheet::Sheet::new("t", crate::grid::sheet::Kind::Data, Arc::new(read_file(&path).unwrap()));
+        assert!(s.expand_struct());
+        assert_eq!((s.frame.text(1, 0), s.frame.text(2, 0)), ("2023-11-14 22:13:20.120".into(), "0.5".into()));
+    }
+
+    /// The texts are what the pages of BigQuery have for these values.
+    #[test]
+    fn values_of_arrow_read_like_those_of_pages() {
+        use aa::Array;
+        use aa::types::IntervalMonthDayNano as Iv;
+        let us = |v: &[Option<i64>], zone: bool| -> aa::ArrayRef {
+            let a = aa::TimestampMicrosecondArray::from(v.to_vec());
+            if zone { Arc::new(a.with_timezone("UTC")) } else { Arc::new(a) }
+        };
+        let of = |cols: Vec<(&str, aa::ArrayRef)>| -> aa::ArrayRef { Arc::new(aa::StructArray::from(cols.into_iter().map(|(n, a)| (Arc::new(AField::new(n, a.data_type().clone(), true)), a)).collect::<Vec<_>>())) };
+        let sec = 1_000_000_000;
+        let cols: Vec<(&str, Ty, aa::ArrayRef)> = vec![
+            ("d", Ty::Date, Arc::new(aa::Date32Array::from(vec![19782, -719_162]))),
+            ("num", Ty::Numeric, Arc::new(aa::Decimal128Array::from(vec![12345, -5]).with_precision_and_scale(10, 2).unwrap())),
+            ("ts", Ty::Timestamp, us(&[Some(1_700_000_000_000_000), Some(1_700_000_000_120_000)], true)),
+            ("dt", Ty::Datetime, us(&[Some(1_700_000_000_000_000), Some(1_700_000_000_120_000)], false)),
+            ("t", Ty::Time, Arc::new(aa::Time64MicrosecondArray::from(vec![500_000, 11_045_000_000]))),
+            ("f", Ty::Float, Arc::new(aa::Float64Array::from(vec![1.0, f64::NEG_INFINITY]))),
+            ("js", Ty::Json, Arc::new(aa::StringArray::from(vec!["{\"a\":[1,2.0]}", "\"text\""]))),
+            ("s", Ty::String, Arc::new(aa::StringArray::from(vec!["{\"a\":1}", "\"text\""]))),
+            ("iv", Ty::Interval, Arc::new(aa::IntervalMonthDayNanoArray::from(vec![Iv::new(-14, -3, -(4 * 3600 + 5 * 60 + 6) * sec - 789_000_000), Iv::new(1, 0, 360_000 * sec + 1000)]))),
+            ("r", Ty::Range, of(vec![("start", us(&[Some(0), None], true)), ("end", us(&[None, Some(1)], true))])),
         ];
-        let st = aa::StructArray::new(fields.into(), vec![dates, dec, ts], None);
-        let j = arrow_cell_json(&st, 0);
-        let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_else(|e| panic!("invalid json `{j}`: {e}"));
-        assert_eq!(v["d"], "2024-02-29");
-        assert_eq!(v["amt"], "123.45");
-        assert_eq!(v["ts"], "2023-11-14 22:13:20Z");
+        let want = [
+            r#"{"d":"2024-02-29","num":"123.45","ts":"2023-11-14 22:13:20","dt":"2023-11-14T22:13:20","t":"00:00:00.500000","f":1.0,"js":{"a":[1,2.0]},"s":"{\"a\":1}","iv":"-1-2 -3 -4:5:6.789","r":"[1970-01-01 00:00:00, UNBOUNDED)"}"#,
+            r#"{"d":"0001-01-01","num":"-0.05","ts":"2023-11-14 22:13:20.120","dt":"2023-11-14T22:13:20.120000","t":"03:04:05","f":"-Infinity","js":"text","s":"\"text\"","iv":"0-1 0 100:0:0.000001","r":"[UNBOUNDED, 1970-01-01 00:00:00.000001)"}"#,
+        ];
+        let sub: Vec<Field> = cols.iter().map(|(n, ty, _)| Field::new(n, *ty)).collect();
+        let st = of(cols.iter().map(|(n, _, a)| (*n, a.clone())).collect());
+        let field = Field { fields: sub.clone(), ..Field::new("st", Ty::Record) };
+        let lists = aa::ListArray::new(Arc::new(AField::new_list_field(st.data_type().clone(), true)), OffsetBuffer::from_lengths([2, 0]), st.clone(), None);
+        for (r, want) in want.iter().enumerate() {
+            let mut out = String::new();
+            write_arrow_json(&st, Some(&field), r, &mut out);
+            assert_eq!(out, *want);
+        }
+        let mut out = String::new();
+        write_arrow_json(&lists, Some(&Field { repeated: true, ..field.clone() }), 0, &mut out);
+        assert_eq!(out, format!("[{}]", want.join(",")));
+        // Columns of their own have the same texts, without quotes.
+        let batch = aa::RecordBatch::try_from_iter(cols.iter().map(|(n, _, a)| (*n, a.clone()))).unwrap();
+        let mut f = Frame::new(sub);
+        append_arrow_batch(&mut f, &batch);
+        let row = |r| (0..f.cols.len()).map(|c| f.text(c, r)).collect::<Vec<_>>();
+        assert_eq!(row(1)[2..], ["2023-11-14 22:13:20.120", "2023-11-14T22:13:20.120000", "03:04:05", "-inf", "\"text\"", "\"text\"", "0-1 0 100:0:0.000001", "[UNBOUNDED, 1970-01-01 00:00:00.000001)"]);
+        // A file has no fields of BigQuery, but structs keep their columns.
+        let file = frame_from_arrow_schema(&Schema::new(vec![AField::new("st", lists.data_type().clone(), true)]));
+        assert!(file.fields[0].repeated && file.fields[0].ty == Ty::Record && file.fields[0].fields.len() == cols.len());
         assert_eq!(fmt_decimal256(-12345i128, 3), "-12.345");
         assert_eq!(fmt_decimal256(5i128, 4), "0.0005");
     }

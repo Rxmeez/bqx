@@ -673,12 +673,13 @@ pub fn write_day(day: i64, out: &mut String) {
 }
 
 /// A day and a time with `sep` between them, from microseconds since 1970, UTC.
+/// With a `T` it is a DATETIME, and part of a second has six digits, as BigQuery has it.
 /// Large results are full of these, and `chrono` takes five times as long.
 pub fn write_moment(us: i64, sep: char, out: &mut String) {
     use std::fmt::Write;
     let day = us.div_euclid(86_400_000_000);
     if civil(day).is_none() {
-        let frac = if us % 1_000_000 == 0 { "" } else { "%.f" };
+        let frac = if us % 1_000_000 == 0 { "" } else if sep == 'T' { "%.6f" } else { "%.f" };
         _ = match chrono::DateTime::from_timestamp_micros(us) {
             Some(t) => write!(out, "{}", t.format(&format!("%Y-%m-%d{sep}%H:%M:%S{frac}"))),
             None => write!(out, "{us}"),
@@ -695,7 +696,7 @@ pub fn write_moment(us: i64, sep: char, out: &mut String) {
     }
     if frac > 0 {
         out.push('.');
-        if frac % 1000 == 0 { digits(frac / 1000, 3, out) } else { digits(frac, 6, out) }
+        if frac % 1000 == 0 && sep != 'T' { digits(frac / 1000, 3, out) } else { digits(frac, 6, out) }
     }
 }
 
@@ -726,7 +727,8 @@ mod tests {
             for sep in [' ', 'T'] {
                 let want = match t {
                     Some(t) if us % 1_000_000 == 0 => t.format(&format!("%Y-%m-%d{sep}%H:%M:%S")).to_string(),
-                    Some(t) => t.format(&format!("%Y-%m-%d{sep}%H:%M:%S%.f")).to_string(),
+                    Some(t) if sep == 'T' => t.format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
+                    Some(t) => t.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
                     None => us.to_string(),
                 };
                 let mut got = String::new();
