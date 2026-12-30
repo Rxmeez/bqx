@@ -285,11 +285,8 @@ impl App {
                 if d.unknown || cost > max_usd {
                     anyhow::bail!("Filter query costs ~{}, above limit", util::usd(cost));
                 }
-                let s = bq.start(&project, &sql, &o_opts, 100).await?;
-                let f = match s.first {
-                    Some(p) => p.frame,
-                    None => bq.wait(&s.job, 100).await?.frame,
-                };
+                let (_, first) = bq.start_wait(&project, &sql, &o_opts, 100).await?;
+                let f = first.frame;
                 let mut vals = vec![];
                 if !f.cols.is_empty() {
                     for r in 0..f.len {

@@ -816,17 +816,9 @@ fn perf_v37_core() {
     {
         let f50k = f1m.take(&cols1m, &all1m[..50_000]);
         bench("cli_json_rows_50k", 3, &mut || {
-            let mut rows = Vec::with_capacity(f50k.len);
-            let mut buf = String::new();
-            for r in 0..f50k.len {
-                buf.clear();
-                export::write_json_row(&f50k, r, &mut buf);
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&buf) {
-                    rows.push(v);
-                }
-            }
-            let s = serde_json::to_string_pretty(&rows).unwrap();
-            assert!(!s.is_empty());
+            let mut out = Vec::with_capacity(f50k.len * 48);
+            serde_json::to_writer_pretty(&mut out, &crate::cli::FrameJsonRows::new(&f50k, None)).unwrap();
+            assert!(!out.is_empty());
         });
     }
 

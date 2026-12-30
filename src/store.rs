@@ -117,6 +117,14 @@ impl Store {
         Ok(db)
     }
 
+    /// Opens an existing `bqx.db` read-only without running WAL/DDL statements
+    /// (for read-only CLI commands like `search`, `doctor`, and `--audit`).
+    pub fn open_readonly(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join("bqx.db");
+        let db = Self::readonly(&path)?;
+        Ok(Self { db, path: Some(path) })
+    }
+
     /// Reads cached entries for `prefix` on a separate read-only connection
     /// (used by background startup preloading so the UI thread never blocks).
     pub fn cache_prefix_readonly<T: serde::de::DeserializeOwned>(path: &std::path::Path, prefix: &str) -> Vec<T> {
@@ -125,15 +133,29 @@ impl Store {
     }
 
     /// Deletes cached entries that nobody renewed for 30 days, to keep the file
-    /// small. Finding them reads all of the cache: not for the UI thread. It
-    /// does not lock the file while it looks.
+    /// small. Uses the `cache_at` index so the lookup is O(log N) instead of a
+    /// full-table scan, and batches deletes in transactions with `synchronous=NORMAL`.
     pub fn prune_cache(path: &std::path::Path) -> Result<usize> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_millis(500))?;
+        db.execute_batch("PRAGMA synchronous=NORMAL;")?;
         let cutoff = cache_cutoff();
         let old: Vec<String> = db.prepare("SELECT k FROM cache WHERE at < ?1")?.query_map([cutoff], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let mut st = db.prepare("DELETE FROM cache WHERE k = ?1 AND at < ?2")?;
-        old.iter().try_fold(0, |n, k| Ok(n + st.execute(params![k, cutoff])?))
+        if old.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0usize;
+        for chunk in old.chunks(500) {
+            let tx = db.transaction()?;
+            {
+                let mut st = tx.prepare_cached("DELETE FROM cache WHERE k = ?1 AND at < ?2")?;
+                for k in chunk {
+                    deleted += st.execute(params![k, cutoff])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(deleted)
     }
 
     #[cfg(test)]
@@ -156,7 +178,8 @@ impl Store {
              CREATE INDEX IF NOT EXISTS spend_at ON spend(at);
              CREATE TABLE IF NOT EXISTS tabs(pos INTEGER PRIMARY KEY, title TEXT, sql TEXT, cursor INTEGER, project TEXT);
              CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS cache(k TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS cache_at ON cache(at);",
         )?;
         let mut s = Self { db, path: None };
         s.migrate()?;
@@ -327,31 +350,28 @@ impl Store {
     /// inflate its run count.
     pub fn record(&self, h: &HistoryItem, imported: bool) -> Result<i64> {
         let from_bqx = if imported { i64::from(h.from_bqx) } else { 1 };
-        let sql = if imported {
-            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,from_bqx) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        let fp = fingerprint(&h.sql);
+        if imported {
+            let sql = "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,from_bqx) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(fp,project) DO UPDATE SET
                at=CASE WHEN excluded.at > history.at THEN excluded.at ELSE history.at END,
                ms=CASE WHEN excluded.at > history.at THEN excluded.ms ELSE history.ms END,
                bytes=CASE WHEN excluded.at > history.at THEN excluded.bytes ELSE history.bytes END,
                error=CASE WHEN excluded.at > history.at THEN excluded.error ELSE history.error END,
-               from_bqx=MAX(history.from_bqx, excluded.from_bqx)"
-        } else {
-            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,from_bqx) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(fp,project) DO UPDATE SET sql=excluded.sql, at=excluded.at, ms=excluded.ms, bytes=excluded.bytes,
-             rows=excluded.rows, error=excluded.error, runs=history.runs+1, from_bqx=1"
-        };
-        let fp = fingerprint(&h.sql);
-        self.db.prepare_cached(sql)?.execute(params![
-            fp, h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error, from_bqx
-        ])?;
-        if imported {
+               from_bqx=MAX(history.from_bqx, excluded.from_bqx)";
+            self.db
+                .prepare_cached(sql)?
+                .execute(params![fp, h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error, from_bqx])?;
             return Ok(0);
         }
+        let sql = "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,from_bqx) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(fp,project) DO UPDATE SET sql=excluded.sql, at=excluded.at, ms=excluded.ms, bytes=excluded.bytes,
+             rows=excluded.rows, error=excluded.error, runs=history.runs+1, from_bqx=1
+             RETURNING id";
         let id = self
             .db
-            .prepare_cached("SELECT id FROM history WHERE fp=?1 AND project=?2")?
-            .query_row(params![fp, h.project], |r| r.get(0))
-            .unwrap_or_else(|_| self.db.last_insert_rowid());
+            .prepare_cached(sql)?
+            .query_row(params![fp, h.project, h.sql.trim(), h.at, h.ms, h.bytes, h.rows, h.error, from_bqx], |r| r.get(0))?;
         Ok(id)
     }
 
@@ -363,12 +383,25 @@ impl Store {
             self.add_spend(job, *at, *bytes)?;
         }
         let mut out = Vec::with_capacity(items.len());
-        let mut get = self.db.prepare_cached(&format!("SELECT {COLUMNS} FROM history WHERE fp=?1 AND project=?2"))?;
+        let mut upsert = self.db.prepare_cached(&format!(
+            "INSERT INTO history(fp,project,sql,at,ms,bytes,rows,error,from_bqx) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(fp,project) DO UPDATE SET
+               at=CASE WHEN excluded.at > history.at THEN excluded.at ELSE history.at END,
+               ms=CASE WHEN excluded.at > history.at THEN excluded.ms ELSE history.ms END,
+               bytes=CASE WHEN excluded.at > history.at THEN excluded.bytes ELSE history.bytes END,
+               error=CASE WHEN excluded.at > history.at THEN excluded.error ELSE history.error END,
+               from_bqx=MAX(history.from_bqx, excluded.from_bqx)
+             RETURNING {COLUMNS}"
+        ))?;
         for i in items {
-            self.record(i, true)?;
-            out.push(get.query_row(params![fingerprint(&i.sql), i.project], read_item)?);
+            let fp = fingerprint(&i.sql);
+            let from_bqx = i64::from(i.from_bqx);
+            out.push(upsert.query_row(
+                params![fp, i.project, i.sql.trim(), i.at, i.ms, i.bytes, i.rows, i.error, from_bqx],
+                read_item,
+            )?);
         }
-        drop(get);
+        drop(upsert);
         tx.commit()?;
         Ok(out)
     }
@@ -637,6 +670,25 @@ impl Store {
         }
     }
 
+    /// Batches multiple cache writes into a single SQLite WAL transaction.
+    #[allow(dead_code)]
+    pub fn cache_put_many<T: serde::Serialize>(&mut self, entries: &[(String, T)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let now = crate::util::now_ms();
+        let Ok(tx) = self.db.transaction() else { return };
+        {
+            let Ok(mut st) = tx.prepare_cached("INSERT OR REPLACE INTO cache VALUES(?1,?2,?3)") else { return };
+            for (k, v) in entries {
+                if let Ok(s) = serde_json::to_string(v) {
+                    let _ = st.execute(params![k, s, now]);
+                }
+            }
+        }
+        let _ = tx.commit();
+    }
+
     /// Accumulates saved scan bytes (from partition filters, AI optimizations, etc.) into `kv`.
     pub fn record_saving(&self, bytes: u64) -> Result<()> {
         if bytes == 0 {
@@ -669,6 +721,10 @@ impl Store {
         let mut by_day: std::collections::HashMap<chrono::NaiveDate, u32> = std::collections::HashMap::new();
 
         // History is newest-first; walk oldest-first for zero-error streak accuracy.
+        // Only invoke `localtime_r` (`with_timezone(&Local)`) for entries within the
+        // 84-day heatmap window (+2-day timezone margin) instead of all 50k+ rows.
+        let today = chrono::Local::now().date_naive();
+        let cutoff_84d = crate::util::now_ms().saturating_sub(86 * 86_400_000);
         for h in history.iter().rev() {
             let runs = h.runs.max(1) as u64;
             total_runs += runs;
@@ -682,14 +738,15 @@ impl Store {
             if h.bytes > 0 {
                 scanned_bytes = scanned_bytes.saturating_add(h.bytes as u64);
             }
-            if let Some(dt) = chrono::DateTime::from_timestamp_millis(h.at) {
+            if h.at >= cutoff_84d
+                && let Some(dt) = chrono::DateTime::from_timestamp_millis(h.at)
+            {
                 let d = dt.with_timezone(&chrono::Local).date_naive();
                 *by_day.entry(d).or_insert(0) += runs as u32;
             }
         }
 
         // Build 12-week (84-day) daily counts ending today.
-        let today = chrono::Local::now().date_naive();
         let mut days = Vec::with_capacity(84);
         for offset in (0..84i64).rev() {
             let d = today - chrono::Duration::days(offset);

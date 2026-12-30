@@ -8,7 +8,6 @@ use super::overlay::Input;
 use super::state::*;
 use super::{App, Msg, Tone};
 use crate::ai::{self, ChatMsg};
-use crate::bq::client::Source;
 use crate::bq::types::*;
 use crate::util;
 use crate::values::Column;
@@ -522,12 +521,20 @@ impl App {
             let reads: Vec<_> = every
                 .iter()
                 .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none())
+                .filter_map(|t| {
+                    let i = infos[t].clone();
+                    let str_fields = crate::values::string_fields(&i);
+                    (!str_fields.is_empty()).then(|| (t, i, str_fields))
+                })
                 .take(8)
-                .map(|t| {
-                    let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
+                .map(|(t, i, str_fields)| {
+                    let (bq, t, name) = (bq.clone(), t.clone(), t.sql(&project));
                     async move {
-                        let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
-                        let parts = futures::future::join_all(crate::values::places(i.rows).into_iter().map(|(at, n)| bq.rows(&src, &fields, at, n)));
+                        let sel: String = str_fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(",");
+                        let fields = Arc::new(str_fields);
+                        let parts = futures::future::join_all(
+                            crate::values::places(i.rows).into_iter().map(|(at, n)| bq.page_selected(&t, &fields, &sel, at, n)),
+                        );
                         let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
                         Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
                     }

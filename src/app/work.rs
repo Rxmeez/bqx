@@ -10,9 +10,8 @@ use crate::bq::types::*;
 use crate::export::{Format, Writer};
 use crate::util;
 use crate::values::Column;
-use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -367,7 +366,10 @@ impl App {
             let waited = job.clone();
             let wait = bq.wait(&waited, FIRST_PAGE);
             tokio::pin!(wait);
-            let mut every = tokio::time::interval(Duration::from_millis(1200));
+            let mut every = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_millis(1200),
+                Duration::from_millis(1200),
+            );
             loop {
                 tokio::select! {
                     res = &mut wait => {
@@ -443,6 +445,10 @@ impl App {
         let storage_flag = self.storage_api_disabled.clone();
         let billing = self.bill_to();
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
+        let must_order = match &t.kind {
+            TabKind::Query(q) => crate::cli::has_outer_order_by(&q.sql),
+            _ => false,
+        };
         let Some(g) = t.grid() else { return };
         let (from, total) = (g.loaded(), g.total);
         let to = total.min(upto);
@@ -459,12 +465,18 @@ impl App {
                     let mut delivered = 0u64;
                     let mut compat_checked = false;
                     let tx_s = tx.clone();
-                    let row_limit = (to < total).then_some(to);
-                    // Storage Read API delivers rows across parallel stripes whose order need not match
-                    // REST `startIndex`. Replace the root sheet cleanly starting at row 0 on the first
-                    // Storage batch so rows are never duplicated or dropped.
+                    // When appending incrementally from `from` (or when `ORDER BY` matters), resume
+                    // a single ordered stream at `start_offset = from` so already-loaded rows aren't
+                    // discarded and re-downloaded. For large unordered loads from a small prefix,
+                    // parallel 4-stream reads from offset 0 are much faster and replace cleanly.
+                    let resume = from > 0 && (must_order || to.saturating_sub(from) <= from.saturating_mul(2));
+                    let (ordered, start_offset, row_limit, base_offset) = if resume {
+                        (true, from, (to < total).then_some(to - from), from)
+                    } else {
+                        (must_order, 0, (to < total).then_some(to), 0)
+                    };
                     let res = bq
-                        .read_table_storage(&billing, &table, &[], row_limit, |f| {
+                        .read_table_storage_opts(&billing, &table, &[], row_limit, start_offset, ordered, |f| {
                             if !compat_checked {
                                 let ok = f.cols.len() == expected.cols.len()
                                     && f.cols
@@ -476,10 +488,11 @@ impl App {
                             }
                             let got = f.len as u64;
                             if got > 0 {
-                                let reset = delivered == 0;
-                                let start = delivered;
+                                let reset = !resume && delivered == 0;
+                                let start = base_offset + delivered;
                                 delivered += got;
-                                tx_s.send(Msg::Rows { tab, gen_id, start, reset, res: Ok((f, total.max(delivered))), last: false })
+                                let seen_total = total.max(base_offset + delivered);
+                                tx_s.send(Msg::Rows { tab, gen_id, start, reset, res: Ok((f, seen_total)), last: false })
                                     .map_err(|_| anyhow::anyhow!("UI closed"))?;
                             }
                             Ok(())
@@ -487,7 +500,8 @@ impl App {
                         .await;
                     if res.is_ok() {
                         let empty = crate::grid::frame::Frame::new((*fields).clone());
-                        _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, reset: false, res: Ok((empty, total.max(delivered))), last: true });
+                        let end = base_offset + delivered;
+                        _ = tx.send(Msg::Rows { tab, gen_id, start: end, reset: false, res: Ok((empty, total.max(end))), last: true });
                         return;
                     }
                     // If the project lacks Storage Read API permissions/enablement, stop retrying it this session.
@@ -497,11 +511,9 @@ impl App {
                             storage_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    // Only fall back to REST `startIndex` when Storage API delivered zero rows (so we
-                    // never mix unordered Storage stripes with sequential REST offsets).
                     if delivered > 0 {
                         let err = res.err().unwrap_or_else(|| anyhow::anyhow!("Storage Read API interrupted"));
-                        _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, reset: false, res: Err(err), last: true });
+                        _ = tx.send(Msg::Rows { tab, gen_id, start: base_offset + delivered, reset: false, res: Err(err), last: true });
                         return;
                     }
                     rest_from = from;
@@ -585,6 +597,10 @@ impl App {
         let use_storage = self.cfg.storage_read_api && !self.storage_api_disabled.load(std::sync::atomic::Ordering::Relaxed);
         let billing = self.bill_to();
         let export_id = self.id();
+        let must_order = match &self.tab().kind {
+            TabKind::Query(q) => crate::cli::has_outer_order_by(&q.sql),
+            _ => false,
+        };
         let Some(g) = self.grid() else { return };
         let (src, fields, total) = (g.source.clone(), g.fields.clone(), g.total);
         if let (true, Some(src)) = (all, src) {
@@ -622,7 +638,7 @@ impl App {
                                     Ok(written)
                                 });
                                 let stream_res = bq
-                                    .read_table_storage_batches(&billing, &table, &[], None, |schema, batch| {
+                                    .read_table_storage_batches_opts(&billing, &table, &[], None, 0, must_order, |schema, batch| {
                                         btx.send((schema, batch)).map_err(|_| anyhow::anyhow!("Parquet writer stopped"))
                                     })
                                     .await;
@@ -638,26 +654,40 @@ impl App {
                                     (_, Err(e)) => Err(e.into()),
                                 }
                             } else {
-                                let tx2 = tx.clone();
-                                let mut cw = Writer::create(&path, format, &fields)?;
-                                let r = bq
-                                    .read_table_storage(&billing, &table, &[], None, |f| {
-                                        n += f.len as u64;
-                                        cw.write(&f)?;
-                                        _ = tx2.send(Msg::ExportProgress(export_id, n, total));
-                                        Ok(())
+                                // Pipeline CSV/JSONL Storage Read API writes onto a blocking thread so
+                                // gRPC streaming and parallel disk formatting overlap.
+                                let (ftx, frx) = std::sync::mpsc::sync_channel::<crate::grid::frame::Frame>(8);
+                                let (p2, f2, tx2) = (path.clone(), fields.clone(), tx.clone());
+                                let writer_task = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+                                    let mut cw = Writer::create(&p2, format, &f2)?;
+                                    let mut written = 0u64;
+                                    while let Ok(frame) = frx.recv() {
+                                        written += frame.len as u64;
+                                        cw.write(&frame)?;
+                                        _ = tx2.send(Msg::ExportProgress(export_id, written, total));
+                                    }
+                                    cw.finish()?;
+                                    Ok(written)
+                                });
+                                let stream_res = bq
+                                    .read_table_storage_opts(&billing, &table, &[], None, 0, must_order, |f| {
+                                        ftx.send(f).map_err(|_| anyhow::anyhow!("Export writer stopped"))
                                     })
                                     .await;
-                                if r.is_ok() {
-                                    w = Some(cw);
+                                drop(ftx);
+                                match (stream_res, writer_task.await) {
+                                    (Ok(_), Ok(Ok(written))) => {
+                                        n = written;
+                                        done_fast = true;
+                                        Ok(written)
+                                    }
+                                    (Err(e), _) => Err(e),
+                                    (_, Ok(Err(e))) => Err(e),
+                                    (_, Err(e)) => Err(e.into()),
                                 }
-                                r
                             };
                             if fast.is_ok() {
-                                if format == Format::Parquet {
-                                    return anyhow::Ok((path, n));
-                                }
-                                done_fast = true;
+                                return anyhow::Ok((path, n));
                             } else {
                                 // Fall back cleanly to REST pagination if Storage API isn't enabled/permitted.
                                 n = 0;
@@ -846,15 +876,28 @@ impl App {
             }
             // Rows are free to read and show how values are spelled.
             let every: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
-            let reads: Vec<_> = every.iter().filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none()).map(|t| {
-                let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
-                async move {
-                    let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
-                    let parts = futures::future::join_all(crate::values::places(i.rows).into_iter().map(|(at, n)| bq.rows(&src, &fields, at, n)));
-                    let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
-                    Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
-                }
-            }).collect();
+            let reads: Vec<_> = every
+                .iter()
+                .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none())
+                .filter_map(|t| {
+                    let i = infos[t].clone();
+                    let str_fields = crate::values::string_fields(&i);
+                    (!str_fields.is_empty()).then(|| (t, i, str_fields))
+                })
+                .take(8)
+                .map(|(t, i, str_fields)| {
+                    let (bq, t, name) = (bq.clone(), t.clone(), t.sql(&project));
+                    async move {
+                        let sel: String = str_fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(",");
+                        let fields = Arc::new(str_fields);
+                        let parts = futures::future::join_all(
+                            crate::values::places(i.rows).into_iter().map(|(at, n)| bq.page_selected(&t, &fields, &sel, at, n)),
+                        );
+                        let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
+                        Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
+                    }
+                })
+                .collect();
             let mut reads = futures::stream::iter(reads).buffer_unordered(8);
             while let Some(r) = reads.next().await {
                 if let Some((t, c)) = r {
@@ -1047,64 +1090,7 @@ type Page = (u64, anyhow::Result<(crate::grid::frame::Frame, u64)>, bool);
 /// response at 10 MB. What a page of wide rows did bring is passed on at once,
 /// and the rest is asked for in pieces of that size, side by side.
 pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
-    const FLIGHTS: usize = 6;
-    struct State<F> {
-        /// Rows nobody asked for yet, as start and end.
-        todo: BTreeMap<u64, u64>,
-        flying: FuturesUnordered<F>,
-        /// Answers that wait for an earlier one.
-        done: BTreeMap<u64, anyhow::Result<(crate::grid::frame::Frame, u64)>>,
-        /// The next row to pass on, and how many to ask for at once.
-        at: u64,
-        step: u64,
-    }
-    let ask = move |start: u64, n: u64| {
-        let (bq, src, fields) = (bq.clone(), src.clone(), fields.clone());
-        async move { (start, n, bq.page(&src, &fields, start, n).await) }
-    };
-    let state = State { todo: BTreeMap::from([(from, to)]), flying: FuturesUnordered::new(), done: BTreeMap::new(), at: from, step: PAGE };
-    futures::stream::unfold(state, move |mut s| {
-        let ask = ask.clone();
-        async move {
-            while s.at < to {
-                if let Some(res) = s.done.remove(&s.at) {
-                    let start = s.at;
-                    let (got, total) = res.as_ref().map_or((0, 0), |(f, total)| (f.len as u64, *total));
-                    s.at = if got == 0 || start + got >= total { to } else { start + got };
-                    let last = s.at >= to;
-                    return Some(((start, res, last), s));
-                }
-                // The next rows are always asked for, others only while few answers wait.
-                while s.flying.len() < FLIGHTS
-                    && let Some((start, end)) = s.todo.pop_first()
-                {
-                    if start != s.at && s.done.len() >= FLIGHTS {
-                        s.todo.insert(start, end);
-                        break;
-                    }
-                    let n = s.step.min(end - start);
-                    s.flying.push(ask(start, n));
-                    if start + n < end {
-                        s.todo.insert(start + n, end);
-                    }
-                }
-                let (start, n, res) = s.flying.next().await?;
-                if let Ok((f, total)) = &res {
-                    let got = f.len as u64;
-                    if got > 0 && got < n && start + got < *total {
-                        s.todo.insert(start + got, start + n);
-                        s.step = got;
-                    } else if n >= s.step {
-                        // Rows further on may be narrower.
-                        s.step = (s.step + s.step.div_ceil(4)).min(PAGE);
-                    }
-                }
-                s.done.insert(start, res);
-            }
-            None
-        }
-    })
-    .boxed()
+    bq.rows_stream(src, fields, from, to)
 }
 
 /// One line for a model: the table, its columns (including nested STRUCTs) and its partition.

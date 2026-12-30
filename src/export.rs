@@ -127,6 +127,27 @@ fn blocks(f: &Frame) -> Vec<Range<usize>> {
     (0..len).step_by(rows).map(|a| a..(a + rows).min(len)).collect()
 }
 
+/// Streams all rows of `f` as CSV (without header) directly into `out`.
+pub fn write_csv_rows(out: &mut dyn Write, f: &Frame) -> Result<()> {
+    for round in blocks(f).chunks(crate::grid::cores() * 2) {
+        for text in crate::grid::par_map(round.to_vec(), |r| csv_lines(f, r)) {
+            out.write_all(&text?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Streams all rows of `f` as JSON Lines directly into `out`.
+pub fn write_jsonl_rows(out: &mut dyn Write, f: &Frame) -> Result<()> {
+    let keys = precompute_json_keys(&f.fields);
+    for round in blocks(f).chunks(crate::grid::cores() * 2) {
+        for text in crate::grid::par_map(round.to_vec(), |r| json_lines(f, r, &keys)) {
+            out.write_all(&text?)?;
+        }
+    }
+    Ok(())
+}
+
 fn csv_lines(f: &Frame, rows: Range<usize>) -> Result<Vec<u8>> {
     let mut w = csv::Writer::from_writer(Vec::with_capacity(rows.len() * f.cols.len() * 8));
     let mut cell = String::new();

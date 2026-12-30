@@ -30,9 +30,9 @@ async fn alive<T>(f: impl Future<Output = T>) -> Result<T> {
 
 /// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API,
 /// streaming raw Arrow `RecordBatch`es concurrently across up to 4 gRPC streams.
-/// The answer of a query comes in one, because several lose its `order by`.
+/// The answer of a query comes in one when `ordered` is true, because several lose `order by`.
 #[allow(clippy::too_many_arguments)]
-pub async fn read_table_batches(
+pub async fn read_table_batches_opts(
     http: &reqwest::Client,
     auth: &Arc<Auth>,
     endpoint: &str,
@@ -40,14 +40,16 @@ pub async fn read_table_batches(
     table: &TableRef,
     selected_fields: &[String],
     limit: Option<u64>,
+    start_offset: u64,
+    ordered: bool,
     mut on_batch: impl FnMut(Arc<Schema>, aa::RecordBatch) -> Result<()>,
 ) -> Result<u64> {
     let mut attempt = 0;
     let (token, resp) = loop {
         attempt += 1;
         let token = auth.token().await?;
-        // BigQuery keeps answers in hidden datasets, whose names start with `_`.
-        let max_streams = if table.dataset.starts_with('_') || limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
+        // Single stream preserves `ORDER BY` and supports resuming from `start_offset`.
+        let max_streams = if ordered || start_offset > 0 || limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
         let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
         let rq = http
             .post(format!("{endpoint}{CREATE_SESSION}"))
@@ -93,6 +95,10 @@ pub async fn read_table_batches(
     let concurrency = streams.len().min(4);
 
     let stop_prod = stop.clone();
+    if start_offset > 0 && streams.len() != 1 {
+        bail!("Storage Read API returned {} streams for offset read", streams.len());
+    }
+    let stream_offset = start_offset;
     let prod = tokio::spawn(async move {
         let mut tasks = futures::stream::iter(streams.into_iter().map(|stream_name| {
             let (http, endpoint, token, schema_bytes, tx, stop, seen) = (
@@ -108,7 +114,7 @@ pub async fn read_table_batches(
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let res = read_one_stream(&http, &endpoint, &token, &stream_name, &schema_bytes, &tx, &stop, &seen, limit).await;
+                let res = read_one_stream(&http, &endpoint, &token, &stream_name, stream_offset, &schema_bytes, &tx, &stop, &seen, limit).await;
                 if let Err(e) = res {
                     stop.store(true, Ordering::Relaxed);
                     let _ = tx.send(Err(e)).await;
@@ -158,13 +164,14 @@ async fn read_one_stream(
     endpoint: &str,
     token: &str,
     stream_name: &str,
+    start_offset: u64,
     schema_bytes: &[u8],
     tx: &tokio::sync::mpsc::Sender<Result<(Arc<Schema>, aa::RecordBatch)>>,
     stop: &AtomicBool,
     seen: &AtomicU64,
     limit: Option<u64>,
 ) -> Result<()> {
-    let req = encode_read_rows(stream_name, 0);
+    let req = encode_read_rows(stream_name, start_offset);
     let rq = http
         .post(format!("{endpoint}{READ_ROWS}"))
         .bearer_auth(token)
@@ -205,7 +212,7 @@ async fn read_one_stream(
             if buf.len() < 5 + len {
                 break;
             }
-            let frame_bytes = buf.split_to(5 + len);
+            let frame_bytes = buf.split_to(5 + len).freeze();
             if compressed != 0 {
                 bail!("Storage Read API: compressed gRPC frames are not supported");
             }
@@ -213,9 +220,9 @@ async fn read_one_stream(
             if batch_slice.is_empty() {
                 continue;
             }
-            let mut bb = aa::builder::BufferBuilder::<u8>::new(batch_slice.len());
-            bb.append_slice(batch_slice);
-            let mut bbuf = bb.finish();
+            // Zero-copy slice into `frame_bytes` avoids copying every Arrow IPC batch.
+            let off = batch_slice.as_ptr() as usize - frame_bytes.as_ptr() as usize;
+            let mut bbuf = arrow_buffer::Buffer::from(frame_bytes.slice(off..off + batch_slice.len()));
             while !bbuf.is_empty() {
                 if let Some(batch) = decoder.decode(&mut bbuf).context("Storage Read API: failed to decode Arrow batch")? {
                     let rows = batch.num_rows() as u64;
@@ -250,9 +257,26 @@ pub async fn read_table(
     table: &TableRef,
     selected_fields: &[String],
     limit: Option<u64>,
+    on_batch: impl FnMut(Frame) -> Result<()>,
+) -> Result<u64> {
+    let ordered = table.dataset.starts_with('_');
+    read_table_opts(http, auth, endpoint, billing_project, table, selected_fields, limit, 0, ordered, on_batch).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn read_table_opts(
+    http: &reqwest::Client,
+    auth: &Arc<Auth>,
+    endpoint: &str,
+    billing_project: &str,
+    table: &TableRef,
+    selected_fields: &[String],
+    limit: Option<u64>,
+    start_offset: u64,
+    ordered: bool,
     mut on_batch: impl FnMut(Frame) -> Result<()>,
 ) -> Result<u64> {
-    read_table_batches(http, auth, endpoint, billing_project, table, selected_fields, limit, |schema, batch| {
+    read_table_batches_opts(http, auth, endpoint, billing_project, table, selected_fields, limit, start_offset, ordered, |schema, batch| {
         let mut frame = crate::export::frame_from_arrow_schema(&schema);
         crate::export::append_arrow_batch(&mut frame, &batch);
         on_batch(frame)
@@ -383,19 +407,23 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire: u32) -> Result<()> {
 /// - read_session (2):
 ///   - data_format (3): `2` (ARROW)
 ///   - table (6): `projects/{p}/datasets/{d}/tables/{t}`
-///   - read_options (7): repeated `selected_fields` (1)
+///   - read_options (7):
+///     - repeated `selected_fields` (1)
+///     - `arrow_serialization_options` (3): `buffer_compression` (2) = `1` (LZ4_FRAME)
 /// - max_stream_count (3): `streams`
 fn encode_create_session(billing: &str, table: &TableRef, selected_fields: &[String], max_streams: u32) -> Vec<u8> {
     let mut session = Vec::new();
     pb_int(&mut session, 3, 2); // DataFormat::ARROW = 2
     pb_string(&mut session, 6, &format!("projects/{}/datasets/{}/tables/{}", table.project, table.dataset, table.table));
-    if !selected_fields.is_empty() {
-        let mut opts = Vec::new();
-        for f in selected_fields {
-            pb_string(&mut opts, 1, f);
-        }
-        pb_bytes(&mut session, 7, &opts);
+    let mut opts = Vec::new();
+    for f in selected_fields {
+        pb_string(&mut opts, 1, f);
     }
+    // Request LZ4_FRAME Arrow IPC buffer compression (3-6x smaller WAN transfers).
+    let mut arrow_opts = Vec::new();
+    pb_int(&mut arrow_opts, 2, 1); // ArrowSerializationOptions.buffer_compression = LZ4_FRAME (1)
+    pb_bytes(&mut opts, 3, &arrow_opts);
+    pb_bytes(&mut session, 7, &opts);
     let mut req = Vec::new();
     pb_string(&mut req, 1, &format!("projects/{billing}"));
     pb_bytes(&mut req, 2, &session);
@@ -603,6 +631,14 @@ pub mod tests {
         let req = encode_create_session("bill", &TableRef::new("p", "d", "t"), &["id".into()], 2);
         let framed = grpc_frame(&req);
         assert_eq!(unwrap_grpc_frame(&framed), Some(req.as_slice()));
+        // Verify LZ4_FRAME (arrow_serialization_options field 3 -> buffer_compression field 2 = 1)
+        // is encoded and max_stream_count (field 3 = 2) stays at the tail.
+        assert_eq!(req[req.len() - 2..], [(3 << 3), 2]);
+        assert!(req.windows(4).any(|w| w == [(3 << 3) | 2, 2, (2 << 3), 1]), "missing LZ4_FRAME compression option");
+
+        let rr = encode_read_rows("s0", 1234);
+        assert!(rr.windows(2).any(|w| w[0] == (2 << 3)), "offset field must be encoded when > 0");
+        assert_eq!(encode_read_rows("s0", 0).len(), 4);
 
         // Synthesize a ReadSession protobuf with arrow_schema + 1 stream.
         let mut schema_msg = vec![];

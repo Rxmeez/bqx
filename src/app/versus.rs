@@ -320,14 +320,10 @@ impl App {
                 let (bq, project, opts) = (bq.clone(), project.clone(), opts.clone());
                 async move {
                     let t0 = std::time::Instant::now();
-                    let s = bq.start(&project, &sql, &opts, 5_000).await?;
-                    let first = match s.first {
-                        Some(p) => p,
-                        None => bq.wait(&s.job, 5_000).await?,
-                    };
+                    let (job, first) = bq.start_wait(&project, &sql, &opts, 5_000).await?;
                     let ms = t0.elapsed().as_millis() as i64;
                     let billed = bq
-                        .job(&s.job)
+                        .job(&job)
                         .await
                         .ok()
                         .map(|j| j.billed.max(0) as u64)

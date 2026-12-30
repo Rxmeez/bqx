@@ -382,9 +382,11 @@ impl App {
         if let Some(idx) = s.edit_idx {
             let tab = self.tab().id;
             let mut cache_key = None;
+            let mut sql_changed = false;
             if let Some(d) = self.active_dash()
                 && idx < d.def.widgets.len()
             {
+                sql_changed = d.def.widgets[idx].sql != wdef.sql;
                 d.def.widgets[idx] = wdef.clone();
                 if let Some(f) = &frame {
                     d.widgets[idx].frame = Some(f.clone());
@@ -398,7 +400,9 @@ impl App {
                 self.store.cache_put(&k, &FrameSnap::from_frame(f, now));
             }
             self.save_active_dash();
-            self.dash_dry_all(tab);
+            if sql_changed {
+                self.dash_dry_one(tab, idx);
+            }
             self.toast(Tone::Good, format!("Updated widget \"{}\"", wdef.title));
             return;
         }
