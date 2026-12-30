@@ -851,6 +851,9 @@ impl App {
             self.toast(Tone::Warn, format!("{} is not signed in — press s or Enter to run `{login}`", active_p.badge()));
             return false;
         }
+        if self.ask_to_switch(then) {
+            return false;
+        }
         if let Some(key) = self.ai_remote_key()
             && self.ai.confirmed_remote.as_deref() != Some(key.as_str())
         {

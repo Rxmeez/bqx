@@ -65,6 +65,8 @@ pub struct AiSession {
     pub models: Vec<String>,
     /// Auto-detected AI providers available on this machine.
     pub detected: Vec<crate::ai::DetectedProvider>,
+    /// What is left of the subscriptions.
+    pub limits: super::ai_usage::Limits,
     pub work: Option<AiWork>,
     /// Hosted provider key (`provider:url`) the user explicitly approved sending schemas to.
     pub confirmed_remote: Option<String>,
@@ -74,7 +76,7 @@ pub struct AiSession {
 
 impl AiSession {
     pub fn new(client: crate::ai::Ai) -> Self {
-        Self { client, ready: false, ask_ready: false, want: None, models: vec![], detected: vec![], work: None, confirmed_remote: None, pending_dash_prompt: None }
+        Self { client, ready: false, ask_ready: false, want: None, models: vec![], detected: vec![], limits: Default::default(), work: None, confirmed_remote: None, pending_dash_prompt: None }
     }
 }
 

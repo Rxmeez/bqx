@@ -83,6 +83,9 @@ impl App {
             K::Char('s') if ctrl => Some(Action::Save),
             // Terminals without the kitty protocol send Ctrl+Enter as Ctrl+J.
             K::Char('j') if ctrl => Some(Action::Run),
+            // macOS and some terminals open their own menu for Ctrl+Shift+Enter.
+            // Terminals without the kitty protocol send Ctrl+] as Ctrl+5.
+            K::Char(']' | '5') if ctrl => Some(Action::RunCte),
             K::Enter if (ctrl || alt) && shift => Some(Action::RunCte),
             K::Enter if ctrl || alt => Some(Action::Run),
             K::F(5) => Some(Action::Run),
@@ -452,7 +455,7 @@ impl App {
 
     pub fn act(&mut self, a: Action) {
         use Action as A;
-        if !matches!(a, A::Palette | A::Help | A::Tutorial | A::Quit | A::FocusExplorer | A::FocusEditor | A::FocusResults | A::CycleFocus | A::NextTab | A::PrevTab | A::ForceRun | A::ForceDashRefresh | A::ConfirmRemoteAi | A::Menu) {
+        if !matches!(a, A::Palette | A::Help | A::Tutorial | A::Quit | A::FocusExplorer | A::FocusEditor | A::FocusResults | A::CycleFocus | A::NextTab | A::PrevTab | A::ForceRun | A::ForceDashRefresh | A::ConfirmRemoteAi | A::SwitchAi | A::Menu) {
             self.recent_actions.retain(|&x| x != a);
             self.recent_actions.insert(0, a);
             self.recent_actions.truncate(4);
@@ -691,6 +694,7 @@ impl App {
                     self.act(a);
                 }
             }
+            A::SwitchAi => self.switch_ai(),
             A::AiProvider => self.open_ai_provider_picker(),
             A::AiDashboard => self.open_ai_dashboard(false),
             A::Dashboards => self.open_dashboards_picker(),

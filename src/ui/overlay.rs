@@ -544,7 +544,11 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
             app.pointer.hits.push((Rect { x: r.x + 2, y: r.bottom() - 2, width: 14, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             app.pointer.hits.push((Rect { x: r.x + 18, y: r.bottom() - 2, width: 12, height: 1 }, Hit::Press(KeyCode::Esc, KeyModifiers::NONE)));
-            let verb = if *yes == crate::app::action::Action::ConfirmRemoteAi { " approve   " } else { " run it   " };
+            let verb = match yes {
+                crate::app::action::Action::ConfirmRemoteAi => " approve   ",
+                crate::app::action::Action::SwitchAi => " switch   ",
+                _ => " run it   ",
+            };
             runs(b, r.x + 2, r.bottom() - 2, r.right(), &[(" Enter ", t.bold(t.bg).bg(t.warn)), (verb, t.s(t.dim)), (" Esc ", t.s(t.text).bg(t.panel)), (" cancel", t.s(t.dim))]);
             None
         }

@@ -90,6 +90,8 @@ pub enum Action {
     ExternalEditor,
     /// Confirm sending SQL/schemas to a non-local AI endpoint.
     ConfirmRemoteAi,
+    /// Go on with another AI provider, as the limit of this one is reached.
+    SwitchAi,
     /// Open or create a disposable mini-dashboard.
     Dashboards,
     /// Switch, create, rename, or delete named workspaces (tab groups).
@@ -174,7 +176,7 @@ pub const SPECS: &[Spec] = &[
     s(A::AiDashboard, "AI: Create mini-dashboard (blueprint preview)", "", "ad", "Navigate"),
     s(A::AiProvider, "AI: Switch provider (Claude, Codex, Ollama…)", "", "ap", "App"),
     s(A::Format, "Format SQL", "Alt+F / F8", "qf", "Query"),
-    s(A::RunCte, "Preview CTE under cursor (LIMIT 1000)", "Ctrl+Shift+Enter", "qC", "Query"),
+    s(A::RunCte, "Preview CTE under cursor (LIMIT 1000)", "Ctrl+]", "qC", "Query"),
     s(A::ExpandStar, "Expand SELECT * into columns", "F9", "qe", "Query"),
     s(A::OpenTableAtCursor, "Open table under cursor", "gd / F4", "qt", "Query"),
     s(A::Save, "Save query with a name", "Ctrl+S", "qs", "Query"),
@@ -261,7 +263,7 @@ impl Action {
             A::Workspaces => "workspace workspaces tab group session switch context project",
             A::Tutorial => "walkthrough onboarding guide learn tour intro help sandbox",
             A::SetupWizard => "setup wizard onboarding first run welcome gcloud ai provider theme vim",
-            A::AiProvider => "ai provider claude codex antigravity gemini ollama openai anthropic model connect login switch",
+            A::AiProvider => "ai provider claude codex antigravity gemini ollama openai anthropic model connect login switch usage limit quota credits left weekly session",
         A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",
             A::AddPartitionFilter => "partition filter where date timestamp scan cost cheaper",
             A::EditParams => "parameters params query template form variables",

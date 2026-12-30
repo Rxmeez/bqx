@@ -4,8 +4,10 @@
 //! default; hosted providers require an explicit session confirmation.
 pub mod blueprint;
 pub mod providers;
+pub mod usage;
 pub use blueprint::*;
 pub use providers::*;
+pub use usage::*;
 
 use crate::values::{self, Column};
 use anyhow::{Context, Result, bail};
@@ -697,7 +699,7 @@ How bqx works with your reply:
 - bqx automatically fetches real table schemas and sampled column values via free BigQuery metadata APIs, and validates your SQL with a $0 BigQuery dry-run before showing it to the user.
 - NEVER write INFORMATION_SCHEMA, SHOW, or DESCRIBE queries to explore tables or columns unless the user explicitly asks for schema/table metadata — always write the final analytical query directly from the schemas provided.
 - Read-only SELECT guardrail: NEVER write DELETE, TRUNCATE, DROP, ALTER, INSERT, UPDATE, MERGE, or CREATE statements unless the user explicitly asks for a write or DDL operation — default strictly to read-only SELECT queries.
-- Work in steps: one CTE per step in a `with` clause, each selecting from the one before by the names it gave (bqx users can preview any individual CTE under the cursor with Ctrl+Shift+Enter).
+- Work in steps: one CTE per step in a `with` clause, each selecting from the one before by the names it gave (bqx users can preview any individual CTE under the cursor with Ctrl+]).
 - When the user asks for a reusable/parameterized query or mentions @parameters, use BigQuery `@param` syntax (bqx detects @params automatically in its interactive parameter bar).
 Rules that are easy to get wrong in BigQuery:
 - A window function cannot be nested in another one or in an aggregate. Compute it in a CTE, then aggregate in the next.
@@ -942,7 +944,7 @@ How bqx works with your reply:
 - NEVER write INFORMATION_SCHEMA, SHOW, or DESCRIBE queries to explore tables or columns unless the user explicitly asks for schema metadata.
 - Read-only SELECT guardrail: NEVER write DELETE, TRUNCATE, DROP, ALTER, INSERT, UPDATE, MERGE, or CREATE statements unless the user explicitly asks for a write/DDL operation.
 - Use only the tables and columns given. Quote table names with backticks exactly as given. Filter on the partition column when present.
-- Work in steps: one CTE per step in a `with` clause (bqx users can preview any CTE under the cursor with Ctrl+Shift+Enter). Use `@param` for reusable parameters.
+- Work in steps: one CTE per step in a `with` clause (bqx users can preview any CTE under the cursor with Ctrl+]). Use `@param` for reusable parameters.
 - BigQuery rules: never nest window functions or put them inside aggregates (use CTEs); every selected column is aggregated or in group by; use approx_quantiles(x, 100)[offset(50)] for median, qualify for window filters, date_diff(later, earlier, day), safe_divide(a, b), and never name a CTE after one of its columns.";
 
 /// Result of one multi-turn AI chat exchange.
@@ -1489,7 +1491,7 @@ mod tests {
     fn system_prompt_teaches_bqx_and_forbids_unrequested_metadata_probes() {
         assert!(SYSTEM.contains("bqx"), "SYSTEM should explain bqx environment");
         assert!(SYSTEM.contains("INFORMATION_SCHEMA"), "SYSTEM should forbid unrequested INFORMATION_SCHEMA probes");
-        assert!(SYSTEM.contains("Ctrl+Shift+Enter"), "SYSTEM should mention CTE preview workflow");
+        assert!(SYSTEM.contains("Ctrl+]"), "SYSTEM should mention CTE preview workflow");
         assert!(SYSTEM.contains("@param"), "SYSTEM should mention @param bar support");
     }
 
