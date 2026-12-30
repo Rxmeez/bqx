@@ -294,7 +294,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         Overlay::Picker(p) => picker(b, area, app, &t, p),
         Overlay::Prompt { kind, title, hint, input } => {
             if *kind == PromptKind::Ask {
-                let w = area.width.saturating_sub(8).clamp(64, 96);
+                let w = area.width.saturating_sub(8).clamp(50, 96).min(area.width.saturating_sub(2));
                 let field_w = w.saturating_sub(6) as usize;
                 let (lines, _) = input.wrap_lines(field_w);
                 let max_h = (area.height / 3).clamp(3, 8) as usize;
@@ -590,7 +590,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         Overlay::Cell(cv) => {
             if cv.has_tree() {
-                let w = (area.width * 76 / 100).clamp(64, 118);
+                let w = (area.width * 76 / 100).clamp(50, 118).min(area.width.saturating_sub(2));
                 let h = (cv.view.len() as u16 + 10).clamp(15, area.height.saturating_sub(4).min(32));
                 let r = card(b, area, &t, w, h);
                 app.pointer.hits.push((r, Hit::Card));
@@ -746,7 +746,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             None
         }
         Overlay::Facet(st) => {
-            let w = area.width.saturating_sub(8).clamp(58, 92);
+            let w = area.width.saturating_sub(8).clamp(48, 92).min(area.width.saturating_sub(2));
             let h = (st.entries.len() as u16 + 8).clamp(14, area.height.saturating_sub(4).min(28));
             let r = card(b, area, &t, w, h);
             app.pointer.hits.push((r, Hit::Card));
@@ -1226,7 +1226,7 @@ fn script_jobs(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut cra
 
 /// Renders the BigQuery Savings Vault & 12-week GitHub-style query activity heatmap (`Space u $`).
 fn draw_vault(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, v: &crate::store::VaultStats) {
-    let w = area.width.saturating_sub(6).clamp(64, 92);
+    let w = area.width.saturating_sub(6).clamp(50, 92).min(area.width.saturating_sub(2));
     let h = 23u16.min(area.height.saturating_sub(2));
     if w < 46 || h < 14 {
         return;

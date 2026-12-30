@@ -491,7 +491,50 @@ impl App {
                     self.do_cancel();
                 }
             }
-            A::Quit => self.quit = true,
+            A::Quit => {
+                let mut reasons = vec![];
+                let dirty_files: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .filter_map(|t| match &t.kind {
+                        TabKind::Query(q) if q.file_path.is_some() && q.saved_version.is_some_and(|v| v != q.ed.version) => Some(t.title.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !dirty_files.is_empty() {
+                    reasons.push(format!("Unsaved file changes in: {}", dirty_files.join(", ")));
+                }
+                if self.exporting.is_some() {
+                    reasons.push("An export is currently writing to disk (quitting will leave a partial file).".into());
+                }
+                let running_q = self
+                    .tabs
+                    .iter()
+                    .filter(|t| matches!(&t.kind, TabKind::Query(q) if matches!(q.state, RunState::Running { .. })))
+                    .count();
+                if running_q > 0 {
+                    reasons.push(format!("{running_q} BigQuery {} still running.", if running_q == 1 { "query is" } else { "queries are" }));
+                }
+                if reasons.is_empty() {
+                    self.quit = true;
+                } else {
+                    self.overlay = Some(Overlay::Confirm { title: "Quit bqx?".into(), body: reasons, yes: Action::ForceQuit });
+                }
+            }
+            A::ForceQuit => self.quit = true,
+            A::ConfirmDeleteWidget => {
+                if let Some(d) = self.active_dash()
+                    && !d.def.widgets.is_empty()
+                {
+                    let i = d.sel.min(d.def.widgets.len() - 1);
+                    let title = d.def.widgets.remove(i).title;
+                    d.widgets.remove(i);
+                    d.sel = d.sel.min(d.def.widgets.len().saturating_sub(1));
+                    self.save_active_dash();
+                    self.toast(Tone::Info, format!("Removed widget \"{title}\""));
+                }
+            }
+            A::ConfirmClearAiChat => self.clear_ai_thread(),
             A::Palette => self.omni("", false),
             A::Projects => {
                 let items = self.project_items();
@@ -782,6 +825,9 @@ impl App {
             A::Columns => {
                 self.layout.show_columns = !self.layout.show_columns;
                 self.store.set("columns", if self.layout.show_columns { "1" } else { "0" });
+                if self.layout.show_columns && self.layout.area.width > 0 && self.layout.area.width < 100 {
+                    self.toast(Tone::Info, "Schema sidebar needs ≥ 100 columns — widen terminal to display it");
+                }
             }
             A::Next => self.do_next(),
             A::WebConsole => self.open_web(),

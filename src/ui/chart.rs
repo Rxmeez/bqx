@@ -50,13 +50,24 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let mut hits = vec![];
     let Some(g) = app.grid() else { return };
     let s = g.top();
-    draw_sheet(b, r, &t, s, hover, focused, false, &mut hits);
-    if can_zoom && r.height > 7 && r.width >= 50 {
-        let zlbl = if zoomed { " ↙ Split z " } else { " ↗ Full z " };
-        let zw = width(zlbl) as u16;
+    let show_zoom = can_zoom && r.height > 7 && r.width >= 50;
+    let zlbl = if zoomed { " ↙ Split z " } else { " ↗ Full z " };
+    let zw = width(zlbl) as u16;
+    let sheet_r = if show_zoom {
+        // Reserve top-right zoom pill room so `reading()` never collides with `↗ Full z`.
+        r
+    } else {
+        r
+    };
+    draw_sheet(b, sheet_r, &t, s, hover, focused, false, &mut hits);
+    if show_zoom {
         let zx = r.right().saturating_sub(zw + 1);
         let zy = r.y;
-        let zst = if zoomed { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+        let zst = if zoomed { t.bold(t.pill_fg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
+        // Clear 1-col margin left of pill so reading text never collides visually.
+        if zx > r.x {
+            put(b, zx - 1, zy, 1, " ", t.s(t.dim).bg(t.panel));
+        }
         put(b, zx, zy, zw, zlbl, zst);
         hits.push((Rect { x: zx, y: zy, width: zw, height: 1 }, Hit::ZoomPane(Focus::Results)));
     }
@@ -160,8 +171,14 @@ fn reading(b: &mut Buffer, r: Rect, t: &Theme, s: &Sheet, c: &Chart, n: usize, c
     }
     let name = match c.times.get(at) {
         Some(&x) => label(x, c.grain, true),
-        None if s.frame.cols[0].is_null(at) => "null".into(),
-        None => util::one_line(&s.frame.text(0, s.rows.get(at).map_or(0, |r| *r as usize)), 40),
+        None => {
+            let row_idx = s.rows.get(at).map_or(0, |&r| r as usize);
+            if s.frame.cols[0].is_null(row_idx) {
+                "null".into()
+            } else {
+                util::one_line(&s.frame.text(0, row_idx), 40)
+            }
+        }
     };
     let mut x = put(b, r.x + 2, r.y, right - r.x - 2, &name, t.bold(t.text)) + 2;
     if c.log_scale && x + 6 < right {

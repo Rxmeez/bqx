@@ -143,7 +143,7 @@ impl App {
             Focus::Results => match &self.tab().kind {
                 TabKind::Jobs(_) => self.jobs_key(k),
                 TabKind::Table(t) => {
-                    if t.page == TablePage::Preview && !matches!(k.code, K::Tab | K::BackTab | K::Char('1'..='3')) {
+                    if t.page == TablePage::Preview && !matches!(k.code, K::Tab | K::BackTab | K::Char('1'..='4')) {
                         self.grid_key(k)
                     } else {
                         self.table_key(k)

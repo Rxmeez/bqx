@@ -74,6 +74,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
         for (n, l) in wrap(&e, body.width as usize - 4).iter().enumerate() {
             put(b, body.x + 2, body.y + 1 + n as u16, body.width - 3, l, t.s(t.bad));
         }
+        app.pointer.hits.extend(hits);
         return;
     }
     let list_h = if zoom { body.height } else { (body.height * 55 / 100).max(4) };

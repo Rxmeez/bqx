@@ -464,10 +464,19 @@ impl App {
 
     pub fn close_tab(&mut self) {
         if let TabKind::Query(q) = &self.tabs[self.active].kind
-            && !q.ed.text().trim().is_empty()
+            && (!q.ed.text().trim().is_empty() || !q.ai_thread.turns.is_empty())
         {
             let t = &self.tabs[self.active];
-            self.closed.push(SavedTab { title: t.title.clone(), sql: q.ed.text().into(), cursor: q.ed.cur, project: q.project.clone(), ..Default::default() });
+            let ai_thread = serde_json::to_string(&q.ai_thread).unwrap_or_default();
+            self.closed.push(SavedTab {
+                title: t.title.clone(),
+                sql: q.ed.text().into(),
+                cursor: q.ed.cur,
+                project: q.project.clone(),
+                path: q.file_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                ai_thread,
+                ..Default::default()
+            });
         }
         self.do_cancel();
         self.tabs.remove(self.active);

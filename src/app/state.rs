@@ -436,6 +436,8 @@ pub struct QueryTab {
     pub active_child: Option<usize>,
     /// Linked `.sql` file on disk, when opened from or saved to `queries_dir`.
     pub file_path: Option<std::path::PathBuf>,
+    /// Editor `version` at last save/load of `file_path` (for dirty `●` indicator & quit guard).
+    pub saved_version: Option<u64>,
     /// The query that followed this one last time.
     pub follow: Option<String>,
     /// Active bottom-pane view: `Results` (grid/chart/error), `Ai` (multi-turn thread), or `Plan`.

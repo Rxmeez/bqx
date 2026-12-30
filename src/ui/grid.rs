@@ -605,12 +605,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             ax += pw + 1;
         }
         let more_lbl = if hidden > 0 { format!("⋯ +{hidden}") } else { "⋯ More".into() };
-        let mpw = (width(&more_lbl) + 2 + if show_keys { 2 } else { 0 }) as u16;
+        let mpw = (width(&more_lbl) + 2) as u16;
         if ax + mpw <= facts_left {
-            let mut px = put(b, ax, r.y, mpw, &format!(" {more_lbl}"), t.s(if hidden > 0 { t.accent2 } else { t.dim }).bg(t.panel));
-            if show_keys {
-                px = put(b, px, r.y, facts_left.saturating_sub(px), " m", t.s(t.accent).bg(t.panel));
-            }
+            let px = put(b, ax, r.y, mpw, &format!(" {more_lbl}"), t.s(if hidden > 0 { t.accent2 } else { t.dim }).bg(t.panel));
             put(b, px, r.y, 1, " ", t.s(t.dim).bg(t.panel));
             chips.push((Rect { x: ax, y: r.y, width: mpw, height: 1 }, Hit::PaneMenu(Focus::Results)));
         }
@@ -670,29 +667,30 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         app.pointer.hits.extend(chips);
         return super::chart::draw(b, body, app, focused);
     }
-    // Optional 1-line inline cell preview ("formula bar") when the active cell is
-    // truncated, multi-line, or nested JSON/STRUCT/ARRAY, with a hairline divider
-    // so it reads as part of the grid rather than stacking onto the status bar.
-    let mut formula_bar: Option<(String, String, String)> = None;
-    let formula_sep = body.height >= 9;
-    if s_kind == SheetKind::Data && body.height >= 7 && body.width >= 48 {
+    // Fixed 1-row inline cell preview footer on Data grids so navigating onto
+    // truncated/JSON cells never bounces the viewport vertically (zero-jitter HUD).
+    let mut formula_bar: Option<(String, String, String, bool)> = None;
+    let reserve_footer = s_kind == SheetKind::Data && body.height >= 8 && body.width >= 48;
+    if reserve_footer {
         let s = g.top();
         if let Some(&row_idx) = s.rows.get(s.row)
             && let Some(src) = s.src()
             && let Some(f) = s.frame.fields.get(src)
         {
+            let col_name = s.name(src).to_string();
             let col = &s.frame.cols[src];
-            if !col.is_null(row_idx as usize) {
+            if col.is_null(row_idx as usize) {
+                formula_bar = Some((col_name, f.type_label(), "null".into(), false));
+            } else {
                 let mut raw = String::new();
                 col.write(row_idx as usize, &mut raw);
                 let col_w = s.visible().get(s.col).map_or(24usize, |&ci| s.cols[ci].width as usize);
                 let nested = matches!(f.ty, Ty::Json | Ty::Record) || f.repeated;
-                if nested || raw.contains('\n') || width(&raw) > col_w {
-                    formula_bar = Some((f.name.clone(), f.type_label(), raw));
-                    body.height -= 1 + u16::from(formula_sep);
-                }
+                let expanded = nested || raw.contains('\n') || width(&raw) > col_w;
+                formula_bar = Some((col_name, f.type_label(), raw, expanded));
             }
         }
+        body.height -= 1;
     }
     // Off by default so query columns get full width; toggle anytime with `i` or `Profile i`.
     let show_profile = !plain && r.width > 70 && want.unwrap_or(false);
@@ -705,38 +703,33 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     app.layout.profiling = on;
     app.pointer.hits.extend(chips);
     table(b, body, app, focused);
-    if let Some((col_name, ty_lbl, raw)) = formula_bar {
-        if formula_sep {
-            let sy = body.bottom();
-            for cx in (r.x + 1)..r.right().saturating_sub(1) {
-                put(b, cx, sy, 1, "─", t.s(t.border));
-            }
-        }
-        let fy = body.bottom() + u16::from(formula_sep);
+    if let Some((col_name, ty_lbl, raw, expanded)) = formula_bar {
+        let fy = body.bottom();
         let fr = Rect { x: r.x, y: fy, width: r.width, height: 1 };
-        fill(b, fr, t.panel);
+        let fbg = if expanded { t.raised } else { t.panel };
+        fill(b, fr, fbg);
         let mut fright = fr.right().saturating_sub(2);
         let copy_btn = " y copy ";
         let cw = width(copy_btn) as u16;
         if fright > fr.x + cw + 28 {
-            let cx = put_right(b, fr.x + 20, fright, fy, copy_btn, t.s(t.dim).bg(t.panel));
+            let cx = put_right(b, fr.x + 20, fright, fy, copy_btn, t.s(t.dim).bg(fbg));
             app.pointer.hits.push((Rect { x: cx, y: fy, width: cw, height: 1 }, Hit::CopyText(raw.clone())));
             fright = cx.saturating_sub(1);
         }
         let insp_btn = " Enter inspect ";
         let iw = width(insp_btn) as u16;
         if fright > fr.x + iw + 24 {
-            let ix = put_right(b, fr.x + 16, fright, fy, insp_btn, t.s(t.accent).bg(t.panel));
+            let ix = put_right(b, fr.x + 16, fright, fy, insp_btn, t.s(if expanded { t.accent } else { t.faint }).bg(fbg));
             app.pointer.hits.push((Rect { x: ix, y: fy, width: iw, height: 1 }, Hit::Press(KeyCode::Enter, KeyModifiers::NONE)));
             fright = ix.saturating_sub(1);
         }
-        put(b, fr.x + 1, fy, 1, "▎", t.s(t.accent2).bg(t.panel));
+        put(b, fr.x + 1, fy, 1, "▎", t.s(if expanded { t.accent2 } else { t.border }).bg(fbg));
         let tag = format!(" {} ({}) ", util::fit(&col_name, 16), ty_lbl.to_lowercase());
-        let fx = put(b, fr.x + 2, fy, fright.saturating_sub(fr.x + 2), &tag, t.bold(t.accent2).bg(t.panel));
+        let fx = put(b, fr.x + 2, fy, fright.saturating_sub(fr.x + 2), &tag, if expanded { t.bold(t.accent2).bg(fbg) } else { t.s(t.dim).bg(fbg) });
         let preview_w = fright.saturating_sub(fx + 1) as usize;
         if preview_w >= 6 {
             let single = util::one_line(&raw, preview_w);
-            put(b, fx + 1, fy, preview_w as u16, &single, t.s(t.text).bg(t.panel));
+            put(b, fx + 1, fy, preview_w as u16, &single, t.s(if expanded { t.text } else { t.faint }).bg(fbg));
         }
     }
 }
