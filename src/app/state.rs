@@ -466,6 +466,7 @@ pub struct TableTab {
     pub r: TableRef,
     pub page: TablePage,
     pub grid: Option<Grid>,
+    pub preview_gen_id: u64,
     pub error: Option<String>,
     pub lineage: Option<Result<crate::bq::client::TableLineage, String>>,
     pub lineage_loading: bool,

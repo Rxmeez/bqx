@@ -152,15 +152,21 @@ impl App {
             return;
         }
         let bq = self.bq.clone();
+        let run = self.q_by(tab).map_or(0, |q| q.run_id);
         let job_id = child.id.clone();
         self.toast(Tone::Info, format!("Loading statement #{}…", idx + 1));
         self.spawn(|tx| async move {
             let res = bq.wait(&job_id, FIRST_PAGE).await;
-            _ = tx.send(Msg::ChildResult { tab, idx, job: child, res });
+            _ = tx.send(Msg::ChildResult { tab, run, idx, job: child, res });
         });
     }
 
-    pub(super) fn got_child_result(&mut self, tab: u64, idx: usize, job: Job, res: anyhow::Result<FirstPage>) {
+    pub(super) fn got_child_result(&mut self, tab: u64, run: u64, idx: usize, job: Job, res: anyhow::Result<FirstPage>) {
+        if let Some(q) = self.q_by(tab)
+            && q.run_id != run
+        {
+            return;
+        }
         match res {
             Ok(p) if !p.frame.fields.is_empty() => {
                 let run = self.id();

@@ -258,6 +258,15 @@ impl App {
             }
             return;
         }
+        let read_only = self.cfg.read_only_guard;
+        if read_only
+            && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sql, "")
+        {
+            if let Some(Overlay::DashFilter(o)) = &mut self.overlay {
+                o.error = Some(format!("Filter options_sql blocked by read_only_guard ({})", ops.join(", ")));
+            }
+            return;
+        }
         if let Some(Overlay::DashFilter(o)) = &mut self.overlay {
             o.loading_choices = true;
             o.error = None;
@@ -267,6 +276,11 @@ impl App {
         self.spawn(|tx| async move {
             let res = async {
                 let d = bq.dry_run(&project, &sql, &o_opts).await?;
+                if read_only
+                    && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sql, &d.statement)
+                {
+                    anyhow::bail!("Filter options_sql blocked by read_only_guard ({})", ops.join(", "));
+                }
                 let cost = util::cost(d.bytes, usd_per_tib);
                 if d.unknown || cost > max_usd {
                     anyhow::bail!("Filter query costs ~{}, above limit", util::usd(cost));

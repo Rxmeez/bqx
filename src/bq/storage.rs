@@ -12,6 +12,7 @@ use arrow_array as aa;
 use arrow_schema::Schema;
 use bytes::BytesMut;
 use futures::StreamExt;
+use http_body_util::BodyExt;
 #[cfg(test)]
 use std::io::Cursor;
 use std::sync::Arc;
@@ -32,20 +33,40 @@ pub async fn read_table_batches(
     limit: Option<u64>,
     mut on_batch: impl FnMut(Arc<Schema>, aa::RecordBatch) -> Result<()>,
 ) -> Result<u64> {
-    let token = auth.token().await?;
-    let max_streams = if limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
-    let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
-    let resp = http
-        .post(format!("{ENDPOINT}{CREATE_SESSION}"))
-        .bearer_auth(&token)
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .body(grpc_frame(&req_bytes))
-        .send()
-        .await
-        .context("Storage Read API: CreateReadSession failed")?;
+    let mut attempt = 0;
+    let (token, resp) = loop {
+        attempt += 1;
+        let token = auth.token().await?;
+        let max_streams = if limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
+        let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
+        let resp = http
+            .post(format!("{ENDPOINT}{CREATE_SESSION}"))
+            .bearer_auth(&token)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(grpc_frame(&req_bytes))
+            .send()
+            .await
+            .context("Storage Read API: CreateReadSession failed")?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 {
+            auth.invalidate().await;
+            continue;
+        }
+        break (token, resp);
+    };
     check_grpc_http(&resp)?;
-    let body = resp.bytes().await?;
+    let http_resp: http::Response<reqwest::Body> = resp.into();
+    let mut create_body = http_resp.into_body();
+    let mut body = BytesMut::new();
+    while let Some(frame) = create_body.frame().await {
+        let frame = frame.context("Storage Read API: CreateReadSession stream error")?;
+        if let Some(data) = frame.data_ref() {
+            body.extend_from_slice(data);
+        }
+        if let Some(trailers) = frame.trailers_ref() {
+            check_grpc_headers(trailers)?;
+        }
+    }
     let payload = unwrap_grpc_frame(&body).context("Storage Read API: invalid CreateReadSession frame")?;
     let session = decode_read_session(payload)?;
     if session.streams.is_empty() || session.arrow_schema.is_empty() {
@@ -154,13 +175,18 @@ async fn read_one_stream(
     }
 
     let mut buf = BytesMut::with_capacity(256 * 1024);
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    let http_resp: http::Response<reqwest::Body> = resp.into();
+    let mut body = http_resp.into_body();
+    while let Some(frame) = body.frame().await {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let chunk = chunk?;
-        buf.extend_from_slice(&chunk);
+        let frame = frame.context("Storage Read API: ReadRows stream error")?;
+        if let Some(trailers) = frame.trailers_ref() {
+            check_grpc_headers(trailers)?;
+        }
+        let Some(chunk) = frame.data_ref() else { continue };
+        buf.extend_from_slice(chunk);
         while buf.len() >= 5 {
             let compressed = buf[0];
             let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
@@ -195,6 +221,9 @@ async fn read_one_stream(
             }
         }
     }
+    if !buf.is_empty() && !stop.load(Ordering::Relaxed) {
+        bail!("Storage Read API: stream ended mid-frame ({} trailing bytes)", buf.len());
+    }
     Ok(())
 }
 
@@ -221,10 +250,14 @@ fn check_grpc_http(resp: &reqwest::Response) -> Result<()> {
     if !resp.status().is_success() {
         bail!("Storage Read API returned HTTP {}", resp.status());
     }
-    if let Some(st) = resp.headers().get("grpc-status").and_then(|v| v.to_str().ok())
+    check_grpc_headers(resp.headers())
+}
+
+fn check_grpc_headers(headers: &http::HeaderMap) -> Result<()> {
+    if let Some(st) = headers.get("grpc-status").and_then(|v| v.to_str().ok())
         && st != "0"
     {
-        let msg = resp.headers().get("grpc-message").and_then(|v| v.to_str().ok()).unwrap_or("gRPC error");
+        let msg = headers.get("grpc-message").and_then(|v| v.to_str().ok()).unwrap_or("gRPC error");
         bail!("Storage Read API error ({st}): {msg}");
     }
     Ok(())

@@ -359,9 +359,28 @@ impl App {
 
     pub(crate) fn dash_refresh_one(&mut self, tab: u64, idx: usize) {
         let fallback_proj = self.project.clone();
+        let read_only = self.cfg.read_only_guard;
         let Some(d) = self.dash_by(tab) else { return };
         let Some(wdef) = d.def.widgets.get(idx).cloned() else { return };
         if wdef.sql.trim().is_empty() {
+            return;
+        }
+        if read_only
+            && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&wdef.sql, "")
+        {
+            if let Some(d) = self.dash_by(tab)
+                && let Some(w) = d.widgets.get_mut(idx)
+            {
+                w.running = false;
+                w.error = Some(format!(
+                    "Blocked by read_only_guard ({}). Dashboards only execute read-only SELECT queries.",
+                    ops.join(", ")
+                ));
+            }
+            self.toast(
+                Tone::Warn,
+                format!("Widget '{}' blocked by read_only_guard ({})", wdef.title, ops.join(", ")),
+            );
             return;
         }
         let project = if d.def.project.is_empty() { fallback_proj } else { d.def.project.clone() };

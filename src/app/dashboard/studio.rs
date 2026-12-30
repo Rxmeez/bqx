@@ -278,10 +278,21 @@ impl App {
     }
 
     fn studio_run_preview(&mut self) {
+        let read_only = self.cfg.read_only_guard;
+        let dash_project = self.active_dash().map(|d| d.def.project.clone()).unwrap_or_default();
         let Some(Overlay::WidgetStudio(s)) = &mut self.overlay else { return };
         let sql = s.ed.text().trim().to_string();
         if sql.is_empty() {
             s.error = Some("Enter SQL first, then press F5 / Ctrl+Enter to preview".into());
+            return;
+        }
+        if read_only
+            && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sql, "")
+        {
+            s.error = Some(format!(
+                "Blocked by read_only_guard ({}). Widget Studio previews only allow read-only SELECT queries.",
+                ops.join(", ")
+            ));
             return;
         }
         let range = s.date_range.clone();
@@ -292,7 +303,7 @@ impl App {
             s.running = true;
             s.error = None;
         }
-        let project = self.project.clone();
+        let project = if dash_project.is_empty() { self.project.clone() } else { dash_project };
         let today = chrono::Utc::now().date_naive();
         let params = dashboard::bind_params(&sql, &range, &filters, today);
         let o = self.opts(params);
@@ -302,6 +313,14 @@ impl App {
         self.spawn(|tx| async move {
             let res = async {
                 let dry = bq.dry_run(&project, &sql, &o).await?;
+                if read_only
+                    && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sql, &dry.statement)
+                {
+                    anyhow::bail!(
+                        "Preview blocked by read_only_guard ({}). Widget Studio only allows read-only SELECT queries.",
+                        ops.join(", ")
+                    );
+                }
                 let cost = util::cost(dry.bytes, usd_per_tib);
                 if dry.unknown || cost > max_usd {
                     anyhow::bail!(

@@ -98,11 +98,24 @@ impl Ai {
     }
 
     fn auth(&self, rq: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let fallback = if self.url.contains("api.openai.com") { "OPENAI_API_KEY" } else { "" };
+        let base = self.openai_base();
+        let fallback = if base.contains("api.openai.com") { "OPENAI_API_KEY" } else { "" };
         if let Some(key) = self.resolve_key(fallback) {
             return rq.bearer_auth(key);
         }
         rq
+    }
+
+    pub fn effective_url(&self) -> String {
+        match self.provider {
+            Provider::OpenAi => self.openai_base(),
+            Provider::Anthropic => self.anthropic_url(),
+            _ => self.url.clone(),
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.provider.is_local(&self.effective_url())
     }
 
     fn openai_base(&self) -> String {
@@ -322,6 +335,13 @@ impl Ai {
                     "options": {"temperature": temperature, "num_ctx": 12288},
                 });
                 let mut r = self.http.post(format!("{}/api/chat", self.url)).timeout(Duration::from_secs(180)).json(&body).send().await?;
+                if !r.status().is_success() {
+                    let st = r.status();
+                    let txt = r.text().await.unwrap_or_default();
+                    let v: Value = serde_json::from_str(&txt).unwrap_or_default();
+                    let msg = v["error"].as_str().unwrap_or(&txt);
+                    bail!("Ollama ({st}): {}", msg.trim());
+                }
                 let (mut out, mut buf) = (String::new(), Vec::new());
                 while let Some(b) = r.chunk().await? {
                     buf.extend_from_slice(&b);
@@ -352,16 +372,18 @@ impl Ai {
                 for msg in messages {
                     msgs.push(json!({"role": msg.role, "content": msg.content}));
                 }
+                let ml = m.to_ascii_lowercase();
+                let is_reasoning = ml.starts_with("o1") || ml.starts_with("o3") || ml.starts_with("o4") || ml.starts_with("gpt-5");
                 let mut body = json!({
                     "model": m,
                     "stream": true,
-                    "temperature": temperature,
                     "messages": msgs,
                 });
-                let ml = m.to_ascii_lowercase();
-                if ml.starts_with("o1") || ml.starts_with("o3") || ml.starts_with("o4") || ml.starts_with("gpt-5") {
+                if is_reasoning {
                     let eff = if self.effort == Effort::Max { "high" } else { self.effort.id() };
                     body["reasoning_effort"] = eff.into();
+                } else {
+                    body["temperature"] = temperature.into();
                 }
                 let rq = self.auth(self.http.post(format!("{}/chat/completions", self.openai_base())).timeout(Duration::from_secs(180)).json(&body));
                 let mut r = rq.send().await?;

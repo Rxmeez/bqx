@@ -208,11 +208,10 @@ impl AiDashState {
 impl App {
     /// Unique approval key for any hosted/remote AI provider (`None` for local).
     pub fn ai_remote_key(&self) -> Option<String> {
-        let p = self.ai.client.provider();
-        if p.is_local(&self.cfg.ai.url) {
+        if self.ai.client.is_local() {
             None
         } else {
-            Some(format!("{}:{}", p.id(), self.cfg.ai.url))
+            Some(format!("{}:{}", self.ai.client.provider().id(), self.ai.client.effective_url()))
         }
     }
 

@@ -415,6 +415,7 @@ pub fn classify_write(sql: &str, dry_statement: &str) -> WriteKind {
     let mut paren: i32 = 0;
     let mut case_depth: i32 = 0;
     let mut at_start = true;
+    let mut in_proc = false;
     let mut i = 0usize;
 
     while i < toks.len() {
@@ -493,18 +494,28 @@ pub fn classify_write(sql: &str, dry_statement: &str) -> WriteKind {
                 continue;
             }
             if txt.eq_ignore_ascii_case("WITH") {
-                // Skip CTE definitions `WITH [RECURSIVE] name AS (...), ...` and inspect
-                // the actual statement verb that follows the CTE list.
+                // Skip CTE definitions `WITH [RECURSIVE] name AS [[NOT] MATERIALIZED] (...), ...`
+                // and inspect the actual statement verb that follows the CTE list.
                 let mut k = i + 1;
                 if toks.get(k).is_some_and(|x| x.is(sql, "RECURSIVE")) {
                     k += 1;
                 }
                 loop {
-                    if k + 2 >= toks.len() || !toks[k + 1].is(sql, "AS") || toks[k + 2].text(sql) != "(" {
+                    if k + 2 >= toks.len() || !toks[k + 1].is(sql, "AS") {
+                        break;
+                    }
+                    let mut open_idx = k + 2;
+                    if toks.get(open_idx).is_some_and(|x| x.is(sql, "NOT")) {
+                        open_idx += 1;
+                    }
+                    if toks.get(open_idx).is_some_and(|x| x.is(sql, "MATERIALIZED")) {
+                        open_idx += 1;
+                    }
+                    if toks.get(open_idx).is_none_or(|x| x.text(sql) != "(") {
                         break;
                     }
                     let mut d = 0i32;
-                    k += 2;
+                    k = open_idx;
                     while k < toks.len() {
                         match toks[k].text(sql) {
                             "(" | "[" => d += 1,
@@ -532,9 +543,19 @@ pub fn classify_write(sql: &str, dry_statement: &str) -> WriteKind {
             if txt.eq_ignore_ascii_case("BEGIN") {
                 // Procedural block start: keep scanning inside the block for inner ops.
                 push_op("BEGIN");
+                in_proc = true;
                 at_start = true;
                 i += 1;
                 continue;
+            }
+            if txt.eq_ignore_ascii_case("IF")
+                || txt.eq_ignore_ascii_case("WHILE")
+                || txt.eq_ignore_ascii_case("LOOP")
+                || txt.eq_ignore_ascii_case("REPEAT")
+                || txt.eq_ignore_ascii_case("FOR")
+                || txt.eq_ignore_ascii_case("MERGE")
+            {
+                in_proc = true;
             }
             if txt.eq_ignore_ascii_case("EXECUTE") && toks.get(i + 1).is_some_and(|x| x.is(sql, "IMMEDIATE")) {
                 push_op("EXECUTE IMMEDIATE");
@@ -555,7 +576,10 @@ pub fn classify_write(sql: &str, dry_statement: &str) -> WriteKind {
 
         // Inside a procedural block (outside `CASE ... END`), keywords like
         // `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT` introduce a nested statement.
-        if case_depth == 0
+        // Never trigger inside plain `SELECT` queries where `repeat`, `loop`, or `do`
+        // can appear as unreserved column names or aliases.
+        if in_proc
+            && case_depth == 0
             && (txt.eq_ignore_ascii_case("THEN")
                 || txt.eq_ignore_ascii_case("ELSE")
                 || txt.eq_ignore_ascii_case("DO")
@@ -654,6 +678,8 @@ mod tests {
         for q in [
             "SELECT 1",
             "  -- comment\n  SELECT id, delete_flag, update_time, REPLACE(name, 'a', 'b'), CASE WHEN x > 1 THEN created_at ELSE dropped_at END FROM `p.d.orders`",
+            "SELECT repeat AS is_repeat, o.loop, o.do FROM `p.d.orders` o",
+            "WITH a AS NOT MATERIALIZED (SELECT * FROM t), b AS MATERIALIZED (SELECT id FROM a) SELECT * FROM b",
             "WITH a AS (SELECT * FROM t), b AS (SELECT id FROM a) SELECT * FROM b",
             "(SELECT 1) UNION ALL (SELECT 2)",
             "FROM `p.d.orders` |> WHERE status = 'ok' |> SELECT COUNT(*)",

@@ -585,6 +585,10 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
                 let scale = *scale;
                 push_prim::<aa::types::Decimal128Type, _>(a, dest, |c, v| c.push_str(&fmt_decimal(v, scale)));
             }
+            DataType::Decimal256(_, scale) => {
+                let scale = *scale;
+                push_prim::<aa::types::Decimal256Type, _>(a, dest, |c, v| c.push_str(&fmt_decimal256(v, scale)));
+            }
             DataType::Binary => {
                 use base64::Engine;
                 let b = a.as_any().downcast_ref::<aa::BinaryArray>().unwrap();
@@ -655,8 +659,31 @@ fn fmt_decimal(v: i128, scale: i8) -> String {
     if f.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{f}") }
 }
 
+fn fmt_decimal256(v: impl std::fmt::Display, scale: i8) -> String {
+    let raw = v.to_string();
+    if scale <= 0 {
+        return raw;
+    }
+    let scale = scale as usize;
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(d) => ("-", d),
+        None => ("", raw.as_str()),
+    };
+    let (whole, frac) = if digits.len() <= scale {
+        let padded = format!("{digits:0>scale$}");
+        ("0".to_string(), padded)
+    } else {
+        let split = digits.len() - scale;
+        (digits[..split].to_string(), digits[split..].to_string())
+    };
+    let f = frac.trim_end_matches('0');
+    if f.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{f}") }
+}
+
 /// Fallback JSON formatter for nested Arrow types (List, Struct, Map, etc.).
 fn arrow_cell_json(a: &dyn aa::Array, r: usize) -> String {
+    use aa::Array;
+    use arrow_schema::TimeUnit;
     if a.is_null(r) {
         return "null".into();
     }
@@ -680,8 +707,28 @@ fn arrow_cell_json(a: &dyn aa::Array, r: usize) -> String {
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
-        DataType::Int64 => a.as_any().downcast_ref::<aa::Int64Array>().unwrap().value(r).to_string(),
+        DataType::Map(_, _) => {
+            let m = a.as_any().downcast_ref::<aa::MapArray>().unwrap();
+            let entry = m.value(r);
+            let keys = entry.column(0);
+            let vals = entry.column(1);
+            let parts: Vec<String> = (0..entry.len())
+                .map(|i| format!("{}:{}", serde_json::to_string(&arrow_cell_json(keys.as_ref(), i)).unwrap_or_default(), arrow_cell_json(vals.as_ref(), i)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        DataType::Int8 => a.as_any().downcast_ref::<aa::Int8Array>().unwrap().value(r).to_string(),
+        DataType::Int16 => a.as_any().downcast_ref::<aa::Int16Array>().unwrap().value(r).to_string(),
         DataType::Int32 => a.as_any().downcast_ref::<aa::Int32Array>().unwrap().value(r).to_string(),
+        DataType::Int64 => a.as_any().downcast_ref::<aa::Int64Array>().unwrap().value(r).to_string(),
+        DataType::UInt8 => a.as_any().downcast_ref::<aa::UInt8Array>().unwrap().value(r).to_string(),
+        DataType::UInt16 => a.as_any().downcast_ref::<aa::UInt16Array>().unwrap().value(r).to_string(),
+        DataType::UInt32 => a.as_any().downcast_ref::<aa::UInt32Array>().unwrap().value(r).to_string(),
+        DataType::UInt64 => a.as_any().downcast_ref::<aa::UInt64Array>().unwrap().value(r).to_string(),
+        DataType::Float32 => {
+            let v = a.as_any().downcast_ref::<aa::Float32Array>().unwrap().value(r);
+            if v.is_finite() { v.to_string() } else { serde_json::to_string(&v.to_string()).unwrap_or_default() }
+        }
         DataType::Float64 => {
             let v = a.as_any().downcast_ref::<aa::Float64Array>().unwrap().value(r);
             if v.is_finite() { v.to_string() } else { serde_json::to_string(&v.to_string()).unwrap_or_default() }
@@ -689,7 +736,65 @@ fn arrow_cell_json(a: &dyn aa::Array, r: usize) -> String {
         DataType::Boolean => a.as_any().downcast_ref::<aa::BooleanArray>().unwrap().value(r).to_string(),
         DataType::Utf8 => serde_json::to_string(a.as_any().downcast_ref::<aa::StringArray>().unwrap().value(r)).unwrap_or_default(),
         DataType::LargeUtf8 => serde_json::to_string(a.as_any().downcast_ref::<aa::LargeStringArray>().unwrap().value(r)).unwrap_or_default(),
-        _ => format!("{:?}", a.slice(r, 1)),
+        DataType::Decimal128(_, scale) => {
+            let v = a.as_any().downcast_ref::<aa::Decimal128Array>().unwrap().value(r);
+            serde_json::to_string(&fmt_decimal(v, *scale)).unwrap_or_default()
+        }
+        DataType::Decimal256(_, scale) => {
+            let v = a.as_any().downcast_ref::<aa::Decimal256Array>().unwrap().value(r);
+            serde_json::to_string(&fmt_decimal256(v, *scale)).unwrap_or_default()
+        }
+        DataType::Date32 => {
+            let days = a.as_any().downcast_ref::<aa::Date32Array>().unwrap().value(r);
+            let s = chrono::NaiveDate::from_num_days_from_ce_opt(days + 719_163)
+                .map_or_else(|| days.to_string(), |d| d.format("%Y-%m-%d").to_string());
+            serde_json::to_string(&s).unwrap_or_default()
+        }
+        DataType::Date64 => {
+            let ms = a.as_any().downcast_ref::<aa::Date64Array>().unwrap().value(r);
+            let s = chrono::DateTime::from_timestamp_millis(ms)
+                .map_or_else(|| ms.to_string(), |dt| dt.format("%Y-%m-%d").to_string());
+            serde_json::to_string(&s).unwrap_or_default()
+        }
+        DataType::Timestamp(unit, tz) => {
+            let us = match unit {
+                TimeUnit::Second => a.as_any().downcast_ref::<aa::TimestampSecondArray>().unwrap().value(r) * 1_000_000,
+                TimeUnit::Millisecond => a.as_any().downcast_ref::<aa::TimestampMillisecondArray>().unwrap().value(r) * 1_000,
+                TimeUnit::Microsecond => a.as_any().downcast_ref::<aa::TimestampMicrosecondArray>().unwrap().value(r),
+                TimeUnit::Nanosecond => a.as_any().downcast_ref::<aa::TimestampNanosecondArray>().unwrap().value(r) / 1_000,
+            };
+            let s = chrono::DateTime::from_timestamp_micros(us).map_or_else(
+                || us.to_string(),
+                |dt| {
+                    let suffix = if tz.is_some() { "Z" } else { "" };
+                    if dt.timestamp_subsec_micros() == 0 {
+                        format!("{}{suffix}", dt.format("%Y-%m-%d %H:%M:%S"))
+                    } else {
+                        format!("{}{suffix}", dt.format("%Y-%m-%d %H:%M:%S%.f"))
+                    }
+                },
+            );
+            serde_json::to_string(&s).unwrap_or_default()
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let v = a.as_any().downcast_ref::<aa::Time64MicrosecondArray>().unwrap().value(r);
+            let secs = (v / 1_000_000) as u32;
+            let us = (v % 1_000_000) as u32;
+            let s = chrono::NaiveTime::from_num_seconds_from_midnight_opt(secs, us * 1000)
+                .map_or_else(|| v.to_string(), |t| if us == 0 { t.format("%H:%M:%S").to_string() } else { t.format("%H:%M:%S%.f").to_string() });
+            serde_json::to_string(&s).unwrap_or_default()
+        }
+        DataType::Binary => {
+            use base64::Engine;
+            let b = a.as_any().downcast_ref::<aa::BinaryArray>().unwrap().value(r);
+            serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(b)).unwrap_or_default()
+        }
+        DataType::LargeBinary => {
+            use base64::Engine;
+            let b = a.as_any().downcast_ref::<aa::LargeBinaryArray>().unwrap().value(r);
+            serde_json::to_string(&base64::engine::general_purpose::STANDARD.encode(b)).unwrap_or_default()
+        }
+        _ => serde_json::to_string(&format!("<{:?}>", a.data_type())).unwrap_or_else(|_| "\"\"".into()),
     }
 }
 
@@ -880,5 +985,25 @@ mod tests {
         assert_eq!((l.len(), l.is_null(1), l.value(0).len(), l.value(2).len(), l.value(0).null_count()), (3, true, 3, 0, 1));
         let s = list_array(Ty::Date, [Some("[\"2026-01-31\"]")].into_iter());
         assert_eq!(s.data_type(), &DataType::List(Arc::new(AField::new_list_field(DataType::Utf8, true))));
+    }
+
+    #[test]
+    fn arrow_cell_json_handles_nested_temporal_and_decimals() {
+        let dates = Arc::new(aa::Date32Array::from(vec![Some(19782)])) as aa::ArrayRef; // 2024-02-29
+        let dec = Arc::new(aa::Decimal128Array::from(vec![Some(12345)]).with_precision_and_scale(10, 2).unwrap()) as aa::ArrayRef;
+        let ts = Arc::new(aa::TimestampMicrosecondArray::from(vec![Some(1_700_000_000_000_000i64)]).with_timezone("UTC")) as aa::ArrayRef;
+        let fields = vec![
+            Arc::new(AField::new("d", DataType::Date32, true)),
+            Arc::new(AField::new("amt", DataType::Decimal128(10, 2), true)),
+            Arc::new(AField::new("ts", DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())), true)),
+        ];
+        let st = aa::StructArray::new(fields.into(), vec![dates, dec, ts], None);
+        let j = arrow_cell_json(&st, 0);
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap_or_else(|e| panic!("invalid json `{j}`: {e}"));
+        assert_eq!(v["d"], "2024-02-29");
+        assert_eq!(v["amt"], "123.45");
+        assert_eq!(v["ts"], "2023-11-14 22:13:20Z");
+        assert_eq!(fmt_decimal256(-12345i128, 3), "-12.345");
+        assert_eq!(fmt_decimal256(5i128, 4), "0.0005");
     }
 }
