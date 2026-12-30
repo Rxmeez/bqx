@@ -49,7 +49,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/queries.rs` | saved `.sql` files under `queries_dir` (git-friendly snippet library) |
 | `src/sql/` | GoogleSQL lexer, scopes, completion, formatter, typo diagnostics & partition filter injection (`diag.rs`) |
 | `src/editor/` | text editor and vim mode |
-| `src/grid/` | columnar frames, sheets, frequency, group, describe, computed columns (`expr.rs`), Thompson NFA regex (`regex.rs`), log charts |
+| `src/grid/` | columnar frames, sheets, frequency, group, describe, computed columns and the regex engine (`expr.rs`), log charts |
 | `src/update.rs` | `bqx update`: downloads the newest verified release and never an older one, else builds `main` with cargo |
 | `src/notify.rs` | desktop notifications: through the terminal, else the system |
 | `src/ui/running.rs` | what a running query is doing: wave, stages, usual time |
@@ -78,6 +78,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Tables of projects with more than 60 datasets load on demand; search must work from dataset names alone.
 - `Sheet::mark` goes before every filter or sort; `Grid::trail` and `Grid::parent` are the way back: every step in the grid must be undone by `q`.
 - Editor rows are wrapped: map cells with `Editor::at_cell`, never `top + row`.
+- The text of the editor changes in `Editor::splice` only, which keeps lines, tokens and counts true by looking at the edit alone (`sql::relex` reads on until the tokens match the old ones). Many edits at once are one `replace_many`, never a loop of `replace`: each would look at everything behind it.
 - Vim: `src/editor/parity.txt` lists key sequences checked against the real vim. About 20 differ, mostly because the comparison sets `nosol` and counts all keys as one undo.
 - AI drafts see values of text columns with few of them, read for free from several places of a table (`values.rs`). A sample is never complete: a value the user named must survive (`faithful`), and may only be warned about. Real numbers for the wrong city are worse than an empty answer.
 - Visual block has no single range: use `Editor::block`, not `selection`.
@@ -95,6 +96,8 @@ and leave the code simpler than you found it. Keep this file true.
 - The answer to "how bright is your background" (OSC 11, theme `auto`) can take as long as a round trip and reaches crossterm as typed text. `theme::Answer` takes it out of the keys; never read the terminal anywhere but in `read_terminal`, and lend it to other programs through `lend`.
 - Settings live in the config file only, never in the store. A new one goes in `Config` and `SETTINGS`, and in `App::apply` if something is built from it. Write through `config::edit`, which keeps the user's comments.
 - Local files over 1 MB are read on another thread. Until `Msg::Opened` the tab holds a grid without columns (`Grid::reading`); keys are held for its rows.
+- `Catalog::names` is kept until `Catalog::changes` moves: count it up wherever `tables` or `usage` change.
+- Grouping and comparing trust a 64-bit `FxHasher` of our own; it must mix both halves of the product, or similar texts share a number. Prices (`dry_key`) use the standard hash.
 - Sorting 100,000 rows or more, or filtering them by a pattern, goes through `App::arrange`: the old view stays, and keys pressed meanwhile are held and replayed. Undo restores the rows kept in `View`, it does not sort again.
 - An animation must say that something changed, last 200 ms at most, only recolour what is already readable, and end at the next key. Start it with `App::show`, which respects the setting and terminals without true colour. When none runs, no timer may.
 - BigQuery updates the plan of a running job every few seconds at best, and many queries stay at 0 of 1 units until they end. Progress must look alive without claiming any.
@@ -108,10 +111,10 @@ and leave the code simpler than you found it. Keep this file true.
 - **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` (and create a `v0.X.0` release tag) ONLY for user-facing code/feature/fix changes** — do **not** bump the version or create a release tag for CI-only or docs-only changes.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
 - CLI commands with several requests overlap them (`check::AT_ONCE`). Nothing runs before all dry runs have answered and `cli_ops::cost_guard` agrees, results keep the order of the file, and as soon as one statement writes they run one at a time.
-- Commands that run once share an access token through `google-token.json` in the cache directory (`Client::for_command`): readable by its owner only, tied to the login file it came from, gone within the hour. `doctor` must not use it, or it would call a dead login valid, and neither does the app. Only for `authorized_user`: who the other kinds are also depends on gcloud's settings and on variables.
+- Commands and the app share an access token through `google-token.json` in the cache directory (`Client::new`): readable by its owner only, tied to the login file it came from, gone within the hour. What checks a login (`doctor`, the setup after signing in) must not use it, or it would call a dead login valid: `Client::live_check`. Only for `authorized_user`: who the other kinds are also depends on gcloud's settings and on variables.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId` and `materialize` attaches a client `jobId`, so retries cannot execute writes twice.
-- Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http`, and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows. The answer of a query (a hidden dataset, `_..`) is read in one stream, or its `order by` is lost.
+- Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http`. A stream starts at row 0 or not at all: larger offsets are undefined for a new session, so the rest of a half-loaded result comes in REST pages. The answer of a query (a hidden dataset, `_..`) is read in one stream, or its `order by` is lost. Exports of the app and the CLI go through `export::stream`, which waits for its writer before it falls back to pages.
 - `stream_http` has no read timeout: reqwest counts that from the start of an upload and would end it. `storage::alive` ends silent streams instead.
 - `read_only_guard` (`RO` badge in top bar) is enforced across Editor, Dashboards, Widget Studio, Filter `options_sql`, Verify Refactor (which dry-runs both sides before `no_cache = true`), `bqx load`, and `bqx check`.
 - `Store::init` enforces `user_version <= SCHEMA_VERSION` and prunes SQLite `cache` rows older than 30 days; `config.toml` writes go through atomic temp-file + `rename`; `Sheet::mark` caps undo depth at 32; `ops::describe` bounds worker threads to `min(cpus, 8)`; and AI CLI providers use async `tokio::process::Command` with `kill_on_drop(true)`.

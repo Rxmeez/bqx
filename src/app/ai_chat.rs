@@ -504,7 +504,7 @@ impl App {
                 let bq = bq.clone();
                 async move { super::work::fetch_table_or_shard(&bq, t).await }
             }))
-            .buffer_unordered(8);
+            .buffer_unordered(24);
             while let Some((i, orig, resolved)) = found.next().await {
                 if let Ok(i) = i {
                     let arc = Arc::new(i.clone());

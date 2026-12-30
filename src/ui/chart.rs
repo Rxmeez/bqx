@@ -405,36 +405,19 @@ fn over_time(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &mut Chart, n
         let thick = usize::from(n == 1 || len <= w);
         // The most important series comes first, so it is drawn last.
         for i in (0..n).rev() {
-            let mut draw = |a, z, who| {
+            let points = (0..len).filter_map(|p| {
+                let to = (dot(p).min(w * 2 - 1) as i64, level(value(s, i, p)?) as i64);
+                // A period that is not over looks like a fall, so it is faint.
+                Some((to, p > 0 && (c.partial.1 && p + 1 == len || c.partial.0 && p == 1)))
+            });
+            trace(points, |a, z, part| {
                 line(a, z, |x, y| {
                     for y in [y as usize, (y as usize + thick).min(dots - 1)] {
                         let e = &mut ink[y / 4 * w + x as usize / 2];
-                        *e = (e.0 | DOTS[x as usize % 2][y % 4], who);
+                        *e = (e.0 | DOTS[x as usize % 2][y % 4], if part { usize::MAX } else { i });
                     }
                 });
-            };
-            let mut last: Option<(i64, i64)> = None;
-            // Of many points one above the other, only the span is drawn.
-            let mut span = (0, 0);
-            for p in 0..len {
-                let Some(v) = value(s, i, p) else { continue };
-                let to = (dot(p).min(w * 2 - 1) as i64, level(v) as i64);
-                // A period that is not over looks like a fall, so it is faint.
-                let part = p > 0 && (c.partial.1 && p + 1 == len || c.partial.0 && p == 1);
-                if let Some((x, _)) = last {
-                    if x == to.0 && !part {
-                        span = (span.0.min(to.1), span.1.max(to.1));
-                        last = Some(to);
-                        continue;
-                    }
-                    draw((x, span.0), (x, span.1), i);
-                }
-                draw(last.unwrap_or(to), to, if part { usize::MAX } else { i });
-                (span, last) = ((to.1, to.1), Some(to));
-            }
-            if let Some((x, _)) = last.filter(|_| span.0 < span.1) {
-                draw((x, span.0), (x, span.1), i);
-            }
+            });
         }
         let floor = level(lo.max(0.0).min(hi)) / 4;
         for x in 0..w {
@@ -508,6 +491,28 @@ fn cell(parts: &[(i64, i64, Color)], from: i64, ground: Color) -> (Option<Style>
     }
     let next = here.get(1).map_or(ground, |p| p.2);
     (Some(Style::new().fg(first).bg(next)), share(&here[0]) as usize)
+}
+
+/// Joins points with lines. `true` marks a point whose line is kept apart. Of
+/// many points one above the other only the span is drawn, not each way back.
+fn trace(points: impl Iterator<Item = ((i64, i64), bool)>, mut draw: impl FnMut((i64, i64), (i64, i64), bool)) {
+    let mut last: Option<(i64, i64)> = None;
+    let mut span = (0, 0);
+    for (to, part) in points {
+        if let Some((x, _)) = last {
+            if x == to.0 && !part {
+                span = (span.0.min(to.1), span.1.max(to.1));
+                last = Some(to);
+                continue;
+            }
+            draw((x, span.0), (x, span.1), false);
+        }
+        draw(last.unwrap_or(to), to, part);
+        (span, last) = ((to.1, to.1), Some(to));
+    }
+    if let Some((x, _)) = last.filter(|_| span.0 < span.1) {
+        draw((x, span.0), (x, span.1), false);
+    }
 }
 
 fn line(a: (i64, i64), z: (i64, i64), mut f: impl FnMut(i64, i64)) {
@@ -787,6 +792,26 @@ impl Chart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ten thousand points on 300 columns: the shortcut leaves the same dots.
+    #[test]
+    fn crowded_lines_look_as_if_every_point_was_drawn() {
+        for n in [1i64, 2, 40, 300, 10_000] {
+            let points: Vec<_> = (0..n).map(|p| ((p * 299 / n.max(2), (p * p * 7919 + p * 31) % 180), p == n - 1 && n % 3 == 1)).collect();
+            let (mut all, mut few, mut lines) = (std::collections::HashSet::new(), std::collections::HashSet::new(), 0);
+            let mut last = None;
+            for &(to, _) in &points {
+                line(last.unwrap_or(to), to, |x, y| _ = all.insert((x, y)));
+                last = Some(to);
+            }
+            trace(points.into_iter(), |a, z, _| {
+                lines += 1;
+                line(a, z, |x, y| _ = few.insert((x, y)));
+            });
+            assert_eq!(all, few, "{n}");
+            assert!(lines <= 2 * n.min(300) + 1, "{n} points took {lines} lines");
+        }
+    }
 
     #[test]
     fn numbers_are_short_on_the_axis_and_exact_in_the_reading() {
