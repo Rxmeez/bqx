@@ -5552,13 +5552,18 @@ fn t1_unified_results_bar_and_interactive_profile_panel() {
         q.took = 310;
     }
     r.app.focus = Focus::Results;
-    r.app.layout.show_profile = Some(true);
 
-    // 1. Unfiltered T1: single unified Results row (zero 2nd toolbar row!), inline box-plot, p50/p95, clickable distribution!
+    // 0. Profile panel is OFF by default so columns get full horizontal width; `Profile i` button toggles it ON!
+    let s0 = r.screen();
+    assert!(!s0.contains("DISTRIBUTION") && !s0.contains("p50 / p95"), "profile panel must default to OFF:\n{s0}");
+    assert!(s0.contains("Profile i"), "expected clickable Profile i toggle on T1 bar:\n{s0}");
+    r.click(MouseButton::Left, &Hit::Do(Action::Profile));
+
+    // 1. T1 unified bar + Interactive Profile panel (now toggled ON): single unified row, inline box-plot, p50/p95, clickable distribution!
     let s1 = r.screen();
     let lines: Vec<&str> = s1.lines().collect();
     let res_row = lines.iter().position(|l| l.contains("RESULTS") && l.contains("Filter f")).expect("expected unified T1 row");
-    assert!(lines[res_row].contains("Chart t") && lines[res_row].contains("Heat H") && lines[res_row].contains("Export e") && lines[res_row].contains("⋯ More m") && lines[res_row].contains("↗ Full z"), "{}", lines[res_row]);
+    assert!(lines[res_row].contains("Chart t") && lines[res_row].contains("Heat H") && lines[res_row].contains("Profile i") && lines[res_row].contains("Export e") && lines[res_row].contains("⋯ More m") && lines[res_row].contains("↗ Full z"), "{}", lines[res_row]);
     assert!(lines[res_row + 1].contains("country") && lines[res_row + 1].contains("revenue"), "expected column headers immediately below T1 row (reclaiming +1 data row):\n{}\n{}", lines[res_row], lines[res_row + 1]);
     assert!(s1.contains("p50 / p95") && s1.contains("├") && s1.contains("●") && s1.contains("◆") && s1.contains("DISTRIBUTION") && s1.contains("click to filter"), "{s1}");
     dump_buf(&mut r, "01_t1_unfiltered_and_profile_boxplot");
@@ -5582,4 +5587,9 @@ fn t1_unified_results_bar_and_interactive_profile_panel() {
     let _ = r.screen();
     r.click(MouseButton::Left, &Hit::ProfileBin(0, 0));
     assert_eq!(r.app.q().unwrap().grid.as_mut().unwrap().top().rows.len(), 1);
+
+    // 5. Pressing `i` toggles the Profile panel cleanly back OFF!
+    r.typed("i");
+    let s5 = r.screen();
+    assert!(!s5.contains("TOP VALUES") && !s5.contains("DISTRIBUTION"), "pressing i must close profile panel:\n{s5}");
 }

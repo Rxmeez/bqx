@@ -569,10 +569,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         let mut ax = x;
         put(b, ax, r.y, 1, "│", t.s(t.border).bg(t.panel));
         ax += 2;
+        let profile_on = !plain && r.width > 70 && want.unwrap_or(false);
         let inline_items: &[(&str, &str, Hit)] = &[
             ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
             ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
             ("Heat", "H", Hit::Do(crate::app::Action::ToggleHeatmap)),
+            ("Profile", "i", Hit::Do(crate::app::Action::Profile)),
             ("Export", "e", Hit::Do(crate::app::Action::Export)),
         ];
         let more_reserve = if show_keys { 12u16 } else { 9u16 };
@@ -580,6 +582,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         let mut hidden = 0usize;
         for (label, key, hit) in inline_items {
             let is_heat_active = *label == "Heat" && heat_on;
+            let is_prof_active = *label == "Profile" && profile_on;
             let show_k = show_keys && !key.is_empty();
             let pw = (width(label) + 2 + if show_k { width(key) + 1 } else { 0 }) as u16;
             if hidden > 0 || ax + pw > items_right {
@@ -588,6 +591,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             }
             let (bg, fg, kg) = if is_heat_active {
                 (t.raised, t.bold(t.good).bg(t.raised), t.bold(t.good).bg(t.raised))
+            } else if is_prof_active {
+                (t.raised, t.bold(t.accent2).bg(t.raised), t.bold(t.accent2).bg(t.raised))
             } else {
                 (t.panel, t.s(t.dim).bg(t.panel), t.s(t.accent).bg(t.panel))
             };
@@ -689,11 +694,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
             }
         }
     }
-    let s = g.top();
-    // Unasked, the profile only takes space nothing else uses.
-    let taken: usize = s.visible().iter().map(|&i| s.cols[i].width as usize + 2).sum();
-    let spare = s.diff.is_none() && taken + 52 < r.width as usize && s.frame.len > 1 && s.frame.len <= 50_000 && r.height > 14;
-    let show_profile = !plain && r.width > 70 && want.unwrap_or(spare);
+    // Off by default so query columns get full width; toggle anytime with `i` or `Profile i`.
+    let show_profile = !plain && r.width > 70 && want.unwrap_or(false);
     if show_profile && s_kind == SheetKind::Data {
         let w = 38;
         body.width -= w;
@@ -860,7 +862,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         let tail = sort.clone().unwrap_or_else(|| icon.into());
         let nw = (w as usize).saturating_sub(width(&tail) + usize::from(!tail.is_empty()));
         // A short name matters more than the rank of its sort key.
-        let short = nw < width(s.name(cv.src)).min(3);
+        let short = nw < width(s.name(cv.src)).min(6);
         let tail = if short && sort.is_some() { tail.chars().take(1).collect() } else { tail };
         let nw = if short { (w as usize).saturating_sub(width(&tail) + 1) } else { nw };
         let nm = util::fit(s.name(cv.src), nw.max(1));

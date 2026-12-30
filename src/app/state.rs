@@ -19,7 +19,7 @@ pub struct Layout {
     pub zoom: bool,
     /// The explorer is a sidebar. Otherwise it floats while it has the focus.
     pub show_explorer: bool,
-    /// `None` shows the profile whenever the grid leaves room for it.
+    /// `None` keeps the column profile panel off by default until toggled (`i` / `Profile i`).
     pub show_profile: Option<bool>,
     /// Whether the last frame had a profile.
     pub profiling: bool,
