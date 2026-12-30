@@ -135,6 +135,32 @@ fn a_paste_is_priced_at_once_and_typing_when_it_stops() {
     assert_eq!(wait(&r), 0);
 }
 
+/// 120 datasets are read in three batches. One dataset nobody may read fails
+/// its batch, which must not cost the sizes of the others in it.
+#[test]
+fn sizes_survive_an_unreadable_dataset() {
+    let mut r = Rig::new(120, 40);
+    let (base, seen) = r._rt.block_on(crate::bq::client::tests::spawn_mock(|_, _, _, body| {
+        if body.contains(".d7.") {
+            return (403, vec![], r#"{"error":{"message":"Access Denied"}}"#.into());
+        }
+        let row = |d: &str| format!(r#"{{"f":[{{"v":"{d}"}},{{"v":"t"}},{{"v":"1"}},{{"v":"5"}},{{"v":"6"}},{{"v":"7"}}]}}"#);
+        let rows: Vec<_> = body.split("`p.").skip(1).map(|s| row(s.split('.').next().unwrap())).collect();
+        let field = |n: &str, t: &str| format!(r#"{{"name":"{n}","type":"{t}"}}"#);
+        let fields = [field("dataset_id", "STRING"), field("table_id", "STRING"), field("type", "INT64"), field("row_count", "INT64"), field("size_bytes", "INT64"), field("last_modified_time", "INT64")].join(",");
+        (200, vec![], format!(r#"{{"jobComplete":true,"totalRows":"{}","jobReference":{{"jobId":"j"}},"schema":{{"fields":[{fields}]}},"rows":[{}]}}"#, rows.len(), rows.join(",")))
+    }));
+    r.app.bq = Client::with_mock(&base, vec![], 0);
+    r.app.cat.datasets.insert("p".into(), (0..120).map(|i| Dataset { id: format!("d{i}"), location: "EU".into() }).collect());
+    r.app.index(vec!["p".into()], true);
+    let Msg::Sizes { rows, .. } = r._rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("something else arrived") };
+    let mut read: Vec<_> = rows.iter().filter(|(_, t)| (t.rows, t.bytes) == (5, 6)).map(|(d, _)| d.clone()).collect();
+    read.sort();
+    read.dedup();
+    assert_eq!((rows.len(), read.len()), (119, 119));
+    assert_eq!(seen.lock().unwrap().len(), 3 + 50);
+}
+
 #[test]
 fn stale_dry_runs_are_ignored() {
     let mut r = Rig::new(120, 40);

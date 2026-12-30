@@ -96,21 +96,21 @@ impl App {
                     for d in known.iter().chain(&fresh).flatten() {
                         at.entry(d.location.clone()).or_default().push(d.id.clone());
                     }
-                    let mut rows = vec![];
-                    for (loc, ids) in at {
-                        for ids in ids.chunks(50) {
-                            match bq.sizes(&billing, &project, &loc, ids).await {
-                                Ok(v) => rows.extend(v),
-                                // One unreadable dataset fails the whole batch.
-                                Err(_) if ids.len() > 1 => {
-                                    for d in ids {
-                                        rows.extend(bq.sizes(&billing, &project, &loc, std::slice::from_ref(d)).await.unwrap_or_default());
-                                    }
-                                }
-                                Err(_) => {}
+                    let (bq, billing, p) = (&bq, &billing, &project);
+                    let read = |(loc, ids): (String, Vec<String>)| async move {
+                        match bq.sizes(billing, p, &loc, &ids).await {
+                            Ok(v) => v,
+                            // One unreadable dataset fails its whole batch.
+                            Err(_) if ids.len() > 1 => {
+                                let loc = &loc;
+                                let one = |d: String| async move { bq.sizes(billing, p, loc, &[d]).await.unwrap_or_default() };
+                                futures::stream::iter(ids).map(one).buffer_unordered(8).concat().await
                             }
+                            Err(_) => vec![],
                         }
-                    }
+                    };
+                    let batches: Vec<_> = at.iter().flat_map(|(loc, ids)| ids.chunks(50).map(|ids| (loc.clone(), ids.to_vec()))).collect();
+                    let rows = futures::stream::iter(batches).map(read).buffer_unordered(4).concat().await;
                     _ = tx.send(Msg::Sizes { project, datasets: fresh, rows });
                 }
             };
