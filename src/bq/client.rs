@@ -176,22 +176,28 @@ fn params_json(ps: &[Param]) -> Value {
         .collect()
 }
 
+/// What both HTTP clients have in common. The windows are fixed because hyper's
+/// adaptive ones start at 64 KB on every connection, and large answers then
+/// wait several round trips for them to open. A connection that is silent under
+/// a request for `ping` has to answer within `pong`: after a laptop slept or
+/// changed its network, requests would otherwise keep going into the dead
+/// connection until each has timed out.
+fn settings(ping: Duration, pong: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
+        .pool_idle_timeout(Duration::from_secs(120))
+        .http2_initial_stream_window_size(8 << 20)
+        .http2_initial_connection_window_size(16 << 20)
+        .http2_keep_alive_interval(ping)
+        .http2_keep_alive_timeout(pong)
+}
+
 impl Client {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90))
-            .pool_idle_timeout(Duration::from_secs(120))
-            .http2_adaptive_window(true)
-            .build()?;
-        let stream_http = reqwest::Client::builder()
-            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
-            .pool_idle_timeout(Duration::from_secs(120))
-            .http2_adaptive_window(true)
-            .build()?;
+        let s = Duration::from_secs;
+        let http = settings(s(10), s(10)).connect_timeout(s(10)).timeout(s(90)).build()?;
+        // On a slow line a ping waits behind the megabytes of an upload.
+        let stream_http = settings(s(10), s(60)).connect_timeout(s(15)).read_timeout(s(60)).build()?;
         Ok(Self {
             auth: Arc::new(Auth::new(http.clone())),
             http,
@@ -1023,6 +1029,36 @@ mod tests {
         assert_eq!(labels["app"], "bqx");
         assert_eq!(labels["app_version"], label_value(env!("CARGO_PKG_VERSION")));
         assert!(labels["app_version"].as_str().unwrap().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'));
+    }
+
+    /// A server that never answers stands for a connection that died.
+    #[tokio::test]
+    async fn opens_wide_windows_and_replaces_a_dead_connection() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut bq = Client::with_mock(&format!("http://{}", l.local_addr().unwrap()), vec!["tok"], RESUMABLE_THRESHOLD);
+        bq.http = settings(Duration::from_millis(50), Duration::from_millis(50)).http2_prior_knowledge().build().unwrap();
+        let asking = tokio::spawn(async move { bq.projects().await.is_ok() });
+
+        let (mut dead, _) = l.accept().await.unwrap();
+        // The preface, then frames of: length (3 bytes), kind, flags, stream (4), content.
+        let mut preface = [0u8; 24];
+        dead.read_exact(&mut preface).await.unwrap();
+        let (mut stream, mut connection) = (0, 65_535);
+        while stream == 0 || connection == 65_535 {
+            let mut head = [0u8; 9];
+            dead.read_exact(&mut head).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+            dead.read_exact(&mut body).await.unwrap();
+            let n = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+            match head[3] {
+                4 => stream = body.chunks(6).find(|c| c[..2] == [0, 4]).map_or(65_535, |c| n(&c[2..])),
+                8 if head[5..] == [0; 4] => connection += n(&body),
+                _ => {}
+            }
+        }
+        assert!(stream >= 8 << 20 && connection >= 16 << 20, "stream {stream}, connection {connection}");
+        tokio::time::timeout(Duration::from_secs(5), l.accept()).await.expect("asks again on a new connection").unwrap();
+        asking.abort();
     }
 
     #[tokio::test]
