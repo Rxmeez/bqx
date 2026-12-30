@@ -1794,7 +1794,13 @@ fn settings_are_changed_in_the_app_and_kept_in_the_file() {
     r.app.config_file = Some(p.clone());
     r.app.act(Action::Config);
     let s = r.screen();
-    assert!(s.contains("Theme") && s.contains("midnight") && s.contains("Model for drafts"), "{s}");
+    assert!(s.contains("Theme") && s.contains("midnight") && s.contains("AI Assistant"), "{s}");
+    // Verify `/` live filter finds settings scrolled below the fold (`Model for drafts`), then Esc clears.
+    r.typed("/drafts");
+    let sf = r.screen();
+    assert!(sf.contains("Model for drafts"), "expected / filter to find Model for drafts:\n{sf}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("g");
     // The next theme, vim keys on, and a price limit typed in.
     r.typed("lj ");
     assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.vim), ("mocha", true));
@@ -4392,11 +4398,62 @@ fn ui_polish_context_badges_formula_bar_overflow_dry_err_jump_and_splitter_hover
     assert_eq!(r.app.focus, Focus::Editor);
     assert_eq!(r.app.q().unwrap().ed.cur, 14);
 
-    // 4. Toast anchors top-right (`y == 2`), never covering bottom data rows!
+    // 4. Toast anchors bottom-right above the status bar & Results footer, never covering SQL or headers!
     r.app.toast(Tone::Good, "Saved workspace");
     let _ = r.screen();
     let toast_r = r.app.pointer.hits.iter().find(|h| h.1 == Hit::Toast).unwrap().0;
-    assert_eq!(toast_r.y, 2, "expected non-blocking top-right toast at y=2, got {:?}", toast_r);
+    assert!(
+        toast_r.y >= 24 && toast_r.y < 29,
+        "expected non-blocking bottom-right toast above status bar, got {:?}",
+        toast_r
+    );
+}
+
+#[test]
+fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
+    // 1. Row-number gutter renders 2-digit rows (10, 11, 12) without clipping to `1`.
+    let mut r = Rig::new(120, 32);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    r.answer(12, 12);
+    r.app.focus = Focus::Results;
+    let s = r.screen();
+    assert!(s.contains(" 10 ") && s.contains(" 11 ") && s.contains(" 12 "), "expected unclipped 2-digit row numbers:\n{s}");
+
+    // 2. FILE tab supports toggling the Profile sidebar (`i` / `Profile i`).
+    let tmp = scratch("file_profile").with_extension("csv");
+    std::fs::write(&tmp, "country,revenue\nUS,100\nUK,200\nJP,300\n").unwrap();
+    r.app.open_file(&tmp).unwrap();
+    r.app.layout.show_profile = Some(true);
+    let sf = r.screen();
+    assert!(sf.contains("▌ FILE") && sf.contains("distinct"), "expected FILE tab header padding & working Profile sidebar:\n{sf}");
+    let _ = std::fs::remove_dir_all(tmp.parent().unwrap());
+
+    // 3. Local GCP auth errors hide `F Fix` and suppress duplicate toasts.
+    let mut r2 = Rig::new(120, 32);
+    let auth_err = "No Google credentials found. Run: gcloud auth application-default login";
+    if let Some(q) = r2.app.q() {
+        q.dry = Dry::Err(auth_err.into(), None);
+    }
+    r2.app.toast(Tone::Bad, auth_err);
+    let s2 = r2.screen();
+    assert!(!s2.contains("F Fix"), "auth error should not offer AI SQL Fix button:\n{s2}");
+    assert_eq!(s2.matches("No Google credentials found").count(), 1, "auth error should not render twice:\n{s2}");
+
+    // 4. Space Which-Key uses `Space` (not `␣`) and fits full labels without mid-word clipping.
+    r2.app.focus = Focus::Results;
+    r2.key(KeyCode::Char(' '), KeyModifiers::NONE);
+    let sw = r2.screen();
+    assert!(!sw.contains('␣') && sw.contains("Space"), "Which-Key should render Space instead of ␣:\n{sw}");
+    assert!(sw.contains("Named workspaces / tab groups"), "Which-Key should size columns to fit wide labels:\n{sw}");
+
+    // 5. Ctrl+K Command Palette renders `Space ` instead of `␣` and active scope pills.
+    r2.key(KeyCode::Esc, KeyModifiers::NONE);
+    r2.ctrl('k');
+    let sp = r2.screen();
+    assert!(!sp.contains('␣'), "Command Palette should not render ␣:\n{sp}");
+    assert!(sp.contains(" All ") && sp.contains("> commands"), "Command Palette should show scope pills:\n{sp}");
 }
 
 #[test]

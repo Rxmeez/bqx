@@ -3,6 +3,21 @@ use crate::app::Action;
 use crate::app::overlay::{Overlay, PromptKind};
 use crate::sql::complete::{ItemKind, signature_at};
 
+/// Returns true for local authentication or transport errors that AI SQL fixing
+/// cannot resolve (e.g. missing `gcloud auth` credentials or offline DNS errors).
+fn is_auth_or_net_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("no google credentials")
+        || low.contains("application-default login")
+        || low.contains("gcloud auth")
+        || low.contains("failed to refresh")
+        || low.contains("oauth")
+        || low.contains("connection refused")
+        || low.contains("dns error")
+        || low.contains("failed to lookup address")
+        || low.contains("timed out")
+}
+
 /// Finds the `(line_idx, byte_offset)` where `WITH <name> AS (` or `, <name> AS (`
 /// is defined in `sql`, for rendering a sticky CTE context header when scrolled deep.
 fn cte_def_location(sql: &str, name: &str) -> Option<(usize, usize)> {
@@ -543,11 +558,11 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
                 err_hits.push((Rect { x: cx, y: r.y, width: cw, height: 1 }, Hit::CopyText(full_err.clone())));
                 eright = cx.saturating_sub(1);
             }
-            if ai_on {
+            if ai_on && !is_auth_or_net_error(&full_err) {
                 let fix_lbl = " F Fix ";
                 let fw = width(fix_lbl) as u16;
                 if eright > x + fw + 18 {
-                    let fx = put_right(b, x + 16, eright, r.y, fix_lbl, t.bold(t.bg).bg(t.accent));
+                    let fx = put_right(b, x + 16, eright, r.y, fix_lbl, t.bold(t.pill_fg).bg(t.accent));
                     err_hits.push((Rect { x: fx, y: r.y, width: fw, height: 1 }, Hit::Do(Action::Fix)));
                     eright = fx.saturating_sub(1);
                 }

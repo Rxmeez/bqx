@@ -867,7 +867,7 @@ impl Overlay {
             Overlay::Cell(cv) if cv.searching => Some(&mut cv.filter),
             Overlay::Facet(st) => Some(&mut st.filter),
             Overlay::Help { filter, .. } => Some(filter),
-            Overlay::Settings(d) => d.edit.as_mut(),
+            Overlay::Settings(d) => d.edit.as_mut().or_else(|| d.filtering.then_some(&mut d.filter)),
             Overlay::SaveTable(s) => Some(&mut s.dest),
             Overlay::WidgetStudio(st) if st.editing_text => {
                 let rows = st.control_rows();

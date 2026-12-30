@@ -567,9 +567,11 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if want_inline_bar && facts_left > x + 12 {
         let show_keys = r.width >= 104;
         let mut ax = x;
-        put(b, ax, r.y, 1, "│", t.s(t.border).bg(t.panel));
+        let sep_col = if t.light { t.faint } else { t.border };
+        put(b, ax, r.y, 1, "│", t.s(sep_col).bg(t.panel));
         ax += 2;
-        let profile_on = !plain && r.width > 70 && want.unwrap_or(false);
+        let can_profile = r.width > 70;
+        let profile_on = can_profile && want.unwrap_or(false);
         let inline_items: &[(&str, &str, Hit)] = &[
             ("Filter", "f", Hit::PaneKey(Focus::Results, 'f')),
             ("Chart", "t", Hit::Do(crate::app::Action::Chart)),
@@ -581,6 +583,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         let items_right = facts_left.saturating_sub(more_reserve);
         let mut hidden = 0usize;
         for (label, key, hit) in inline_items {
+            if *label == "Profile" && !can_profile {
+                continue;
+            }
             let is_heat_active = *label == "Heat" && heat_on;
             let is_prof_active = *label == "Profile" && profile_on;
             let show_k = show_keys && !key.is_empty();
@@ -692,8 +697,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
         }
         body.height -= 1;
     }
-    // Off by default so query columns get full width; toggle anytime with `i` or `Profile i`.
-    let show_profile = !plain && r.width > 70 && want.unwrap_or(false);
+    // Off by default so query and file columns get full width; toggle anytime with `i` or `Profile i`.
+    let show_profile = r.width > 70 && want.unwrap_or(false);
     if show_profile && s_kind == SheetKind::Data {
         let w = 38;
         body.width -= w;
@@ -706,7 +711,13 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, name: &str, plain: bool) {
     if let Some((col_name, ty_lbl, raw, expanded)) = formula_bar {
         let fy = body.bottom();
         let fr = Rect { x: r.x, y: fy, width: r.width, height: 1 };
-        let fbg = if expanded { t.raised } else { t.panel };
+        let fbg = if expanded {
+            t.raised
+        } else if t.blends() {
+            fx::mix(t.panel, t.raised, 0.55)
+        } else {
+            t.raised
+        };
         fill(b, fr, fbg);
         let mut fright = fr.right().saturating_sub(2);
         let copy_btn = " y copy ";
@@ -795,15 +806,17 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         s.ensure_heatmap();
     }
     let header_h: u16 = 1 + u16::from(show_spark);
-    let gutter = (s.rows.len().max(1).to_string().len() as u16).max(2) + 2;
+    // Reserve 1 col for focus rail, digits.max(2) cols for row numbers, 1 col gutter gap, 1 col cell pad.
+    let gutter = (s.rows.len().max(1).to_string().len() as u16).max(2) + 3;
     let h = r.height.saturating_sub(header_h) as usize;
     let body_w = r.width.saturating_sub(gutter + 1);
     s.scroll(h, body_w as usize);
     let vis = s.visible();
     let pinned = vis.iter().filter(|&&i| s.cols[i].pinned).count();
     fill(b, Rect { height: 1, ..r }, t.raised);
+    let spark_bg = if t.blends() { fx::mix(t.panel, t.raised, 0.55) } else { t.raised };
     if show_spark {
-        fill(b, Rect { y: r.y + 1, height: 1, ..r }, t.panel);
+        fill(b, Rect { y: r.y + 1, height: 1, ..r }, spark_bg);
     }
     let search = s.search.to_lowercase();
     let mut x = r.x + gutter;
@@ -903,7 +916,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             let sw = width(&sp) as u16;
             if sw <= w {
                 let sx = x + w - sw;
-                put(b, sx, r.y + 1, sw, &sp, t.s(t.accent2).bg(t.panel));
+                put(b, sx, r.y + 1, sw, &sp, t.s(t.accent2).bg(spark_bg));
             }
         }
         // Cells
@@ -948,7 +961,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             let absent = s.diff.as_ref().is_some_and(|d| d.absent(&s.frame, cv.src, src));
             // A key stays readable where its row is missing; the rest is blank.
             if absent && (col.is_null(src) || s.diff.as_ref().is_some_and(|d| d.blank(cv.src))) {
-                let st = t.s(if hot { t.bg } else { t.faint });
+                let st = t.s(if hot { t.pill_fg } else { t.faint });
                 if numeric { put_right(b, x, x + w, y, "·", st) } else { put(b, x, y, w, "·", st) };
                 continue;
             }
@@ -965,7 +978,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
                 fx::glow(b, cell, t.accent2, if hot && copied > 0.0 { copied } else { copied_rows * 0.4 });
             }
             if col.is_null(src) {
-                let st = t.s(if hot { t.bg } else { mark.unwrap_or(t.faint) }).add_modifier(Modifier::ITALIC);
+                let st = t.s(if hot { t.pill_fg } else { mark.unwrap_or(t.faint) }).add_modifier(Modifier::ITALIC);
                 // In the table sheet a missing size has not arrived yet.
                 let word = if f.unit == crate::bq::types::Unit::Plain { "null" } else { "…" };
                 if numeric { put_right(b, x, x + w, y, word, st) } else { put(b, x, y, w, word, st) };
@@ -981,7 +994,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
                 buf.push('⏎');
             }
             let fg = if hot {
-                t.bg
+                t.pill_fg
             } else if f.unit == crate::bq::types::Unit::Change {
                 match buf.as_str() {
                     "added" => t.good,

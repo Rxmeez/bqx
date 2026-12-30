@@ -23,10 +23,26 @@ impl App {
         let Some(mut o) = self.overlay.take() else { return };
         if let Overlay::Settings(d) = &mut o
             && k.code == K::Esc
-            && d.edit.take().is_some()
         {
-            d.error = None;
-            return self.overlay = Some(o);
+            if d.edit.take().is_some() {
+                d.error = None;
+                return self.overlay = Some(o);
+            }
+            if d.filtering {
+                d.filtering = false;
+                if !d.filter.text.is_empty() {
+                    d.filter.text.clear();
+                    d.filter.cur = 0;
+                    d.top = 0;
+                }
+                return self.overlay = Some(o);
+            }
+            if !d.filter.text.is_empty() {
+                d.filter.text.clear();
+                d.filter.cur = 0;
+                d.top = 0;
+                return self.overlay = Some(o);
+            }
         }
         if let Overlay::WidgetStudio(st) = &mut o
             && k.code == K::Esc
@@ -350,7 +366,7 @@ impl App {
                     _ => {}
                 }
             }
-            Overlay::Settings(d) if d.edit.is_none() && k.code == K::Char('q') => return,
+            Overlay::Settings(d) if d.edit.is_none() && !d.filtering && k.code == K::Char('q') => return,
             Overlay::Settings(d) => self.settings_key(k, d),
             Overlay::Cheaper { sel } => {
                 let n = self.found().and_then(|f| f.list.as_ref()).map_or(0, |l| l.len());

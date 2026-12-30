@@ -86,7 +86,17 @@ impl App {
                     let n = p.view.len();
                     slide(&mut p.top, &mut p.sel, p.page, n);
                 }
-                Overlay::Settings(s) if s.edit.is_none() => s.sel = s.sel.saturating_add_signed(d.signum()).min(crate::config::SETTINGS.len() - 1),
+                Overlay::Settings(s) if s.edit.is_none() => {
+                    let vis = s.visible_indices();
+                    if !vis.is_empty() {
+                        let cur = vis.iter().position(|&i| i == s.sel).unwrap_or(0);
+                        let next = cur.saturating_add_signed(d.signum()).min(vis.len() - 1);
+                        s.sel = vis[next];
+                        if s.sel != 0 {
+                            s.preview_theme = false;
+                        }
+                    }
+                }
                 Overlay::Help { top, .. } => *top = top.saturating_add_signed(d),
                 Overlay::ApproveWrite { scroll, sql, .. } => {
                     let max_line = sql.lines().count().saturating_sub(1);
@@ -203,6 +213,10 @@ impl App {
                         // Single-click selects a setting so its description can be read first;
                         // clicking the already-selected row (or double-clicking) toggles/edits it.
                         Some(Overlay::Settings(d)) => {
+                            d.filtering = false;
+                            if i != 0 {
+                                d.preview_theme = false;
+                            }
                             if d.sel != i && !twice {
                                 d.sel = i;
                                 d.edit = None;

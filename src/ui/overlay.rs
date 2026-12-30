@@ -97,14 +97,23 @@ fn cheaper(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, sel: &mut usize
 fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate::app::settings::Dialog) -> Option<(u16, u16)> {
     use crate::config::{Kind, SETTINGS};
     enum Row {
+        Gap,
         Head(&'static str),
         Item(usize),
     }
-    let mut rows = Vec::with_capacity(SETTINGS.len() + 6);
+    let vis = d.visible_indices();
+    if !vis.is_empty() && !vis.contains(&d.sel) {
+        d.sel = vis[0];
+    }
+    let mut rows = Vec::with_capacity(vis.len() + 10);
     let mut last_sec = "";
     let mut sel_row = 0usize;
-    for (i, s) in SETTINGS.iter().enumerate() {
+    for &i in &vis {
+        let s = &SETTINGS[i];
         if s.section != last_sec {
+            if !rows.is_empty() {
+                rows.push(Row::Gap);
+            }
             rows.push(Row::Head(s.section));
             last_sec = s.section;
         }
@@ -114,22 +123,43 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
         rows.push(Row::Item(i));
     }
 
-    let r = card(b, area, t, 94, (rows.len() as u16 + 8).min(area.height.saturating_sub(2)));
+    let r = card(b, area, t, 94, (rows.len() as u16 + 10).min(area.height.saturating_sub(2)));
     let (x, right) = (r.x + 2, r.right() - 2);
     let mut hits = vec![(r, Hit::Card)];
     let e = put(b, x, r.y + 1, r.width - 4, "Settings", t.bold(t.text));
     let path = crate::config::config_path();
     let path = path.strip_prefix(dirs::home_dir().unwrap_or_default()).map_or_else(|_| path.display().to_string(), |p| format!("~/{}", p.display()));
-    put_right(b, e + 2, right, r.y + 1, &util::fit_mid(&path, right.saturating_sub(e + 2) as usize), t.s(t.faint));
-    let page = (r.height.saturating_sub(8) as usize).max(1);
+    let path_left = e + 4;
+    if right > path_left + 12 {
+        put_right(b, path_left, right, r.y + 1, &util::fit_mid(&path, right.saturating_sub(path_left) as usize), t.s(t.faint));
+    }
+    // Live `/` filter bar right under the header (matching `F1` Help & JSON Inspector).
+    let sr = Rect { x, y: r.y + 2, width: right.saturating_sub(x), height: 1 };
+    let mut caret = if d.filtering || !d.filter.text.is_empty() {
+        put(b, sr.x, sr.y, 1, "/", t.bold(t.accent));
+        let frect = Rect { x: sr.x + 2, width: sr.width.saturating_sub(2), ..sr };
+        let c = field(b, frect, t, &d.filter, d.filtering, &mut hits);
+        d.filtering.then_some(c)
+    } else {
+        put(b, sr.x, sr.y, sr.width, "Press / to filter settings (e.g. theme, cost, ai, vim)…", t.s(t.faint));
+        hits.push((sr, Hit::Press(KeyCode::Char('/'), KeyModifiers::NONE)));
+        None
+    };
+
+    let list_y = r.y + 4;
+    let page = (r.height.saturating_sub(9) as usize).max(1);
     // Keep the selected row (and its section heading if directly above) in view.
-    let anchor = if sel_row > 0 && matches!(rows[sel_row - 1], Row::Head(_)) { sel_row - 1 } else { sel_row };
-    d.top = d.top.clamp((sel_row + 1).saturating_sub(page), anchor);
+    let anchor = if sel_row > 0 && matches!(rows.get(sel_row - 1), Some(Row::Head(_))) { sel_row - 1 } else { sel_row };
+    let max_top = rows.len().saturating_sub(page);
+    d.top = d.top.clamp((sel_row + 1).saturating_sub(page), anchor).min(max_top);
     let defaults = crate::config::Config::default();
-    let mut caret = None;
+    if rows.is_empty() {
+        put(b, x + 1, list_y, right.saturating_sub(x + 1), "No matching settings — press Esc to clear filter", t.s(t.dim));
+    }
     for (row_off, row) in rows.iter().skip(d.top).take(page).enumerate() {
-        let y = r.y + 3 + row_off as u16;
+        let y = list_y + row_off as u16;
         match *row {
+            Row::Gap => {}
             Row::Head(sec) => {
                 let end = put(b, x, y, right.saturating_sub(x), sec, t.bold(t.accent2));
                 if end + 2 < right {
@@ -140,7 +170,7 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
             Row::Item(n) => {
                 let s = &SETTINGS[n];
                 let line = Rect { x: r.x + 1, y, width: r.width - 2, height: 1 };
-                let on = n == d.sel;
+                let on = n == d.sel && !d.filtering;
                 if on {
                     fill(b, line, t.sel);
                     put(b, line.x, y, 1, "▌", t.s(t.accent));
@@ -178,7 +208,7 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
             }
         }
     }
-    scrollbar(b, Rect { x: r.x, y: r.y + 3, width: r.width, height: page as u16 }, t, d.top, rows.len());
+    scrollbar(b, Rect { x: r.x, y: list_y, width: r.width, height: page as u16 }, t, d.top, rows.len());
     let s = &SETTINGS[d.sel];
     let y = r.bottom() - 4;
     let (l, st) = match &d.error {
@@ -191,11 +221,12 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
     for (i, l) in wrap(&l, r.width as usize - 4).iter().take(2).enumerate() {
         put(b, x, y + i as u16, r.width - 4, l, st);
     }
-    let keys: &[(&str, &str)] = match (d.edit.is_some(), s.kind) {
-        (true, _) => &[("Enter", "apply"), ("Esc", "cancel")],
-        (_, Kind::Bool | Kind::Choice(_)) => &[("Enter", "change"), ("r", "default"), ("y", "copy path"), ("Esc", "close")],
-        (_, Kind::Model) => &[("Enter", "type a name"), ("l", "next installed"), ("r", "default"), ("Esc", "close")],
-        _ => &[("Enter", "edit"), ("r", "default"), ("y", "copy path"), ("Esc", "close")],
+    let keys: &[(&str, &str)] = match (d.filtering, d.edit.is_some(), s.kind) {
+        (true, _, _) => &[("Enter", "done filtering"), ("↑/↓", "select"), ("Esc", "clear")],
+        (_, true, _) => &[("Enter", "apply"), ("Esc", "cancel")],
+        (_, _, Kind::Bool | Kind::Choice(_)) => &[("Enter", "change"), ("/", "filter"), ("r", "default"), ("y", "copy path"), ("Esc", "close")],
+        (_, _, Kind::Model) => &[("Enter", "type a name"), ("l", "next installed"), ("/", "filter"), ("r", "default"), ("Esc", "close")],
+        _ => &[("Enter", "edit"), ("/", "filter"), ("r", "default"), ("y", "copy path"), ("Esc", "close")],
     };
     let mut cx = x;
     for (k, l) in keys {
@@ -285,8 +316,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme;
     let mut o = app.overlay.take()?;
     let small = matches!(&o, Overlay::Prompt { kind: PromptKind::Find | PromptKind::Replace | PromptKind::SearchGrid | PromptKind::Filter | PromptKind::ComputeCol, .. });
-    // Live search and theme preview need the page behind them in full colour.
-    let live = small || matches!(&o, Overlay::Settings(d) if d.sel == 0) || matches!(&o, Overlay::Menu { .. }) || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
+    // Live search and active theme-cycling preview need the page behind them in full colour.
+    let live = small || matches!(&o, Overlay::Settings(d) if d.sel == 0 && d.preview_theme) || matches!(&o, Overlay::Menu { .. }) || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
     if !live {
         shade(b, &t);
     }
@@ -987,7 +1018,38 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         }
         sql_block(b, Rect { x, y, width: w, height: preview.bottom().saturating_sub(y) }, t, &crate::sql::readable(&h.sql, w as usize), 0);
     }
-    if !hint.is_empty() {
+    if p.kind == PickKind::Anything {
+        let fy = if r.height >= 9 { r.bottom() - 2 } else { r.bottom() - 1 };
+        let active_prefix = p.input.text.chars().next().filter(|c| matches!(c, '>' | '@' | '.' | '/' | '#'));
+        let scopes: &[(Option<char>, &str, &str)] = &[
+            (None, "", "All"),
+            (Some('>'), ">", "commands"),
+            (Some('@'), "@", "tables"),
+            (Some('.'), ".", "columns"),
+            (Some('/'), "/", "saved .sql"),
+            (Some('#'), "#", "past queries"),
+        ];
+        let mut sx = r.x + 2;
+        let sright = r.right().saturating_sub(2);
+        for &(ch, sym, lbl) in scopes {
+            let on = active_prefix == ch;
+            let text = if sym.is_empty() { format!(" {lbl} ") } else { format!(" {sym} {lbl} ") };
+            let sw = width(&text) as u16;
+            if sx + sw > sright {
+                break;
+            }
+            if on {
+                put(b, sx, fy, sw, &text, t.bold(t.pill_fg).bg(t.accent));
+            } else if sym.is_empty() {
+                put(b, sx, fy, sw, &text, t.s(t.dim).bg(t.panel));
+            } else {
+                let mut cx = put(b, sx, fy, 1, " ", Style::new().bg(t.panel));
+                cx = put(b, cx, fy, width(sym) as u16, sym, t.bold(t.accent).bg(t.panel));
+                put(b, cx, fy, sw.saturating_sub(1 + width(sym) as u16), &format!(" {lbl} "), t.s(t.dim).bg(t.panel));
+            }
+            sx += sw + 1;
+        }
+    } else if !hint.is_empty() {
         let fy = if r.height >= 9 { r.bottom() - 2 } else { r.bottom() - 1 };
         put(b, r.x + 2, fy, r.width - 4, hint, t.s(t.dim));
     }
@@ -1007,14 +1069,17 @@ fn help(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, top: &mut usize, f
 
     const CORE: &[(&str, &str)] = &[
         ("Ctrl+Enter / F5", "Run statement or selection"),
-        ("Ctrl+K", "Command palette & find anything (commands, tables, history)"),
+        ("Ctrl+K", "Command palette (commands, tables, SQL)"),
         ("Ctrl+E", "Explore projects, datasets, and tables"),
         ("Ctrl+R", "Search past queries"),
-        ("Esc", "Switch between SQL editor and Results grid"),
-        ("Right-click / ⋯", "Context menu for whatever is under the cursor"),
+        ("Esc", "Toggle between SQL editor & Results"),
+        ("Right-click / ⋯", "Context menu for item under cursor"),
         ("Space", "Guided leader menu (outside text entry)"),
         ("F1 / ?", "Open or close this searchable cheat sheet"),
     ];
+    let is_core_dup = |k: &str| {
+        matches!(k, "Ctrl+Enter / F5" | "Ctrl+K / Ctrl+Shift+P" | "Ctrl+E" | "Ctrl+R" | "F1 / ?" | "right click")
+    };
     let cur_group = match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => "Explorer",
         (Focus::Editor, _) => "Query",
@@ -1048,6 +1113,9 @@ fn help(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, top: &mut usize, f
             ("Dashboard", "{ / } / d", "Reorder widget / remove widget"),
         ]);
     for (g, k, d) in all {
+        if q.is_empty() && is_core_dup(k) {
+            continue;
+        }
         if !matches_q(g, k, d) {
             continue;
         }
@@ -1090,8 +1158,10 @@ fn help(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, top: &mut usize, f
                 if *head {
                     put(b, x, y, cw, k, t.bold(if k.starts_with("Start Here") { t.good } else { t.accent2 }));
                 } else {
-                    put(b, x, y, 19, k, t.s(t.accent));
-                    put(b, x + 20, y, cw - 21, &util::fit(d, cw as usize - 22), t.s(t.text));
+                    let kw = 22u16.min(cw.saturating_sub(10));
+                    put(b, x, y, kw, k, t.s(t.accent));
+                    let desc_w = cw.saturating_sub(kw + 2);
+                    put(b, x + kw + 1, y, desc_w, &util::fit(d, desc_w.saturating_sub(1) as usize), t.s(t.text));
                 }
             }
         }
