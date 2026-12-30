@@ -849,10 +849,8 @@ impl App {
             q.cte_override = None;
         }
         let key = dry_key(q);
-        let changed = key != q.dry_key;
-        if changed {
-            q.cte_override = None;
-            q.dry_key = dry_key(q);
+        if key != q.dry_key {
+            q.dry_key = if q.cte_override.take().is_some() { dry_key(q) } else { key };
             q.run_after_dry = false;
             let empty = q.statement_text().trim().trim_end_matches(';').is_empty();
             q.dry = if empty { Dry::Idle } else { Dry::Pending };
@@ -868,12 +866,12 @@ impl App {
         self.timers.ghost_at = None;
         let Some(q) = self.q() else { return };
         q.ghost = None;
-        let (stmt, cur) = (q.ed.statement(), q.ed.cur);
         if q.ed.selection().is_some() || !q.ed.vim.typing() || !q.at_line_end() {
             return;
         }
-        let text = q.ed.text().to_string();
-        if let Some(g) = self.history_ghost(&text, stmt.0.min(cur), cur) {
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return };
+        let (text, stmt, cur) = (q.ed.text(), q.ed.statement(), q.ed.cur);
+        if let Some(g) = self.history_ghost(text, stmt.0.min(cur), cur) {
             self.q().unwrap().ghost = Some((g, true));
         } else if self.ai.ready
             && self.cfg.ai.enabled
@@ -2243,6 +2241,9 @@ impl QueryTab {
 /// A statement begins with a keyword; anything else is a typo in progress, and
 /// a model would only build on it.
 fn starts_sane(stmt: &str) -> bool {
+    // The first word is enough; the rest may be thousands of lines.
+    let stmt = sql::skip_comments(stmt);
+    let stmt = &stmt[..stmt.floor_char_boundary(100)];
     sql::lex(stmt).iter().find(|t| t.kind != sql::Kind::Comment).is_some_and(|t| t.kind == sql::Kind::Keyword || t.text(stmt) == "(")
 }
 
@@ -2306,6 +2307,16 @@ fn prefix_end(full: &str, typed: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_needs_a_statement_to_continue() {
+        let long = format!("-- {}\n/* {} */\n", "note ".repeat(60), "more\n".repeat(60));
+        for (s, yes) in [("select a", true), ("(select a", true), ("selec", false), ("", false), ("-- select", false), ("  \n with a as", true)] {
+            assert_eq!(starts_sane(s), yes, "{s}");
+            assert_eq!(starts_sane(&format!("{long}{s}")), yes, "{s} after comments");
+        }
+        assert!(starts_sane(&format!("select '{}'", "é".repeat(300))));
+    }
 
     #[test]
     fn prefix_matching_ignores_layout() {

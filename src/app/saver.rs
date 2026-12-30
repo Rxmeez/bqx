@@ -91,10 +91,15 @@ impl App {
     pub(super) fn save_money(&mut self) {
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return };
         let Dry::Ok(d) = &q.dry else { return };
-        let (d, of) = (d.clone(), (q.dry_key, self.known(d, q.statement_text())));
-        if self.savings.of == of || d.statement != "SELECT" || d.unknown || d.bytes <= MIN_BILL {
+        if d.statement != "SELECT" || d.unknown || d.bytes <= MIN_BILL {
             return;
         }
+        let of = (q.dry_key, self.known(d, q.statement_text()));
+        if self.savings.of == of {
+            return;
+        }
+        // Asked with every message, so nothing is copied before this.
+        let d = d.clone();
         let (ideas, stars, notes) = self.ideas(&d);
         let same = self.savings.of.0 == of.0;
         let Some(q) = self.q() else { return };

@@ -18,23 +18,6 @@ fn is_auth_or_net_error(msg: &str) -> bool {
         || low.contains("timed out")
 }
 
-/// Finds the `(line_idx, byte_offset)` where `WITH <name> AS (` or `, <name> AS (`
-/// is defined in `sql`, for rendering a sticky CTE context header when scrolled deep.
-fn cte_def_location(sql: &str, name: &str) -> Option<(usize, usize)> {
-    let toks = crate::sql::lex(sql);
-    let code: Vec<_> = toks.into_iter().filter(|t| t.kind != Kind::Comment).collect();
-    for (i, tok) in code.iter().enumerate() {
-        if tok.text(sql).eq_ignore_ascii_case(name)
-            && code.get(i + 1).is_some_and(|n| n.text(sql).eq_ignore_ascii_case("as"))
-            && code.get(i + 2).is_some_and(|n| n.text(sql) == "(")
-        {
-            let line = sql[..tok.start].bytes().filter(|&b| b == b'\n').count();
-            return Some((line, tok.start));
-        }
-    }
-    None
-}
-
 pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let t = app.theme;
     let focused = app.focus == Focus::Editor;
@@ -54,9 +37,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         if q.ed.top == 0 || r.height < 8 {
             return None;
         }
-        let name = q.ed.cached_cte_name()?;
-        let (def_line, def_off) = cte_def_location(q.ed.text(), &name)?;
-        (def_line < q.ed.top).then_some((name, def_line, def_off))
+        let (name, def_off) = q.ed.cte()?;
+        let def_line = q.ed.line_of(def_off);
+        (def_line < q.ed.top).then(|| (name.to_string(), def_line, def_off))
     });
     let extra_top = u16::from(show_param_bar) + u16::from(sticky_cte.is_some());
     let body_top = r.y + 1 + extra_top;
@@ -112,16 +95,12 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let mut map = std::collections::HashMap::new();
         let tables = app.scope_tables();
         if !tables.is_empty() && body.width >= 54 {
-            let full_lower = app.q().map(|q| q.ed.text().to_ascii_lowercase()).unwrap_or_default();
-            let q_lines: Vec<String> = app
-                .q()
-                .map(|q| {
-                    let start = q.ed.top;
-                    let end = (start + body.height as usize + 2).min(q.ed.line_count());
-                    (start..end).map(|i| q.ed.text()[q.ed.line(i)].to_ascii_lowercase()).collect()
-                })
-                .unwrap_or_default();
-            let base_line = app.q().map_or(0, |q| q.ed.top);
+            let TabKind::Query(q) = &app.tabs[app.active].kind else { return None };
+            let has = |w: &str| crate::sql::find_ci(q.ed.text(), w).is_some();
+            let filtered = |col: &str| (has("where") || has(" on ")) && has(col);
+            let base_line = q.ed.top;
+            let end = (base_line + body.height as usize + 2).min(q.ed.line_count());
+            let q_lines: Vec<String> = (base_line..end).map(|i| q.ed.text()[q.ed.line(i)].to_ascii_lowercase()).collect();
             for tr in &tables {
                 let Some(info) = app.cat.infos.get(&app.cat.concrete(tr)) else { continue };
                 if info.bytes == 0 && info.partition.is_none() {
@@ -139,10 +118,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
                     let sz = if info.bytes > 0 { util::bytes(info.bytes) } else { "view".into() };
                     let (tag, tone) = match &info.partition {
                         Some((col, _)) => {
-                            let col_l = col.to_ascii_lowercase();
-                            let has_where = full_lower.contains("where") || full_lower.contains(" on ");
-                            let filtered = has_where && full_lower.contains(&col_l);
-                            if filtered {
+                            if filtered(col) {
                                 (format!("  {sz} · ✓ {col}"), 1u8)
                             } else {
                                 (format!("  {sz} · ! unpartitioned ({col})"), 2u8)
@@ -169,9 +145,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         header_hits.push((Rect { x: bx, y: r.y, width: width(l) as u16, height: 1 }, Hit::Do(a)));
         let mut rx = bx.saturating_sub(1);
         if !running
-            && let Some(cte_name) = q.ed.cached_cte_name()
+            && let Some((cte_name, _)) = q.ed.cte()
         {
-            let clbl = format!(" ↳ CTE: {} ", util::fit(&cte_name, 14));
+            let clbl = format!(" ↳ CTE: {} ", util::fit(cte_name, 14));
             let cw = width(&clbl) as u16;
             if rx >= x + cw + 6 {
                 let cx = put_right(b, x, rx, r.y, &clbl, t.bold(t.bg).bg(t.good));
@@ -215,7 +191,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
     }
     q.ed.scroll(body.height as usize, body.width as usize);
-    let stmt = q.ed.cached_statement();
+    let stmt = q.ed.statement();
     let multi = q.ed.semicolons() > 1 || stmt.1 + 1 < q.ed.text().trim_end().len();
     let ed = &q.ed;
     let block = ed.block();
@@ -427,8 +403,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
 /// The dry-run line: always says what the next run would cost.
 fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let usd = app.cfg.usd_per_tib;
-    let lint = app.lint();
-    let part_target = app.lint_target();
+    // Both are shown beside the price, so they wait for one.
+    let priced = app.q().is_some_and(|q| matches!(q.dry, Dry::Ok(_)));
+    let (lint, part_target) = if priced { (app.lint(), app.lint_target()) } else { (None, None) };
     let tab = app.tabs[app.active].id;
     let prov = app.ai.client.provider();
     let effort = app.ai.client.effort();

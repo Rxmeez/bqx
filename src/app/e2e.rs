@@ -286,15 +286,84 @@ fn survives_random_input() {
     }
 }
 
+fn time(name: &str, n: u32, mut f: impl FnMut()) {
+    let t = Instant::now();
+    (0..n).for_each(|_| f());
+    println!("{name:<44}{:>10.3} ms", t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
+}
+
+/// Keys and frames where the text, the tables in scope or the catalog are large.
+#[test]
+#[ignore = "prints timings"]
+fn perf_typing() {
+    let ctes = |n: usize, body: &str| {
+        let one = |i: usize| format!("c{i} as (\n{body}  from {}\n)", if i == 0 { "shop.orders".into() } else { format!("c{}", i - 1) });
+        format!("with {}\nselect  from c{}", (0..n).map(one).collect::<Vec<_>>().join(", "), n - 1)
+    };
+    let open = |sql: &str, at: usize| {
+        let mut r = Rig::new(200, 60);
+        r.app.update(Msg::Input(Event::Paste(sql.into())));
+        r.app.q().unwrap().ed.cur = at;
+        r.screen();
+        r
+    };
+    let model = "  select\n    day, -- of the order\n    country,\n    count(*) as orders,\n    sum(amount) as revenue\n";
+    let rest = "  where status != 'x' and amount > 0\n  group by 1, 2\n";
+    for lines in [1000, 5000, 20_000] {
+        let sql = ctes(lines / 10, model).replace("\n)", &format!("\n{rest})"));
+        let at = sql.len() / 2 + sql[sql.len() / 2..].find("and ").unwrap() + 4;
+        let mut r = open(&sql, at);
+        time(&format!("key and frame, {lines} lines of CTEs"), 50, || {
+            r.typed("a");
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+        });
+        time("  frame alone", 50, || _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap());
+    }
+    let sql = "select a.id,b.city from shop.orders a join shop.customers b on a.id=b.id where a.day>'2026-01-01' union all ".repeat(2800);
+    let mut r = open(&sql, sql.len() / 2 + sql[sql.len() / 2..].find("where ").unwrap() + 6);
+    time("key and frame, one line of 300 KB", 50, || {
+        r.typed("a");
+        r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    });
+    let sql = "select '\u{65e5}\u{672c}\u{8a9e} \u{1f469}\u{200d}\u{1f4bb}' as \u{540d}\u{524d} from shop.orders where city = 'M\u{fc}nchen';\n".repeat(5000);
+    let line = sql.len() / 5000;
+    let mut r = open(&sql, 2500 * line + sql.find("where ").unwrap() + 6);
+    time("key and frame, 5,000 lines of wide text", 50, || {
+        r.typed("a");
+        r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    });
+    for n in [3, 4, 5] {
+        let sql = ctes(n, &format!("  select\n    {}\n", (0..10).map(|i| format!("col_{i}")).collect::<Vec<_>>().join(", ")));
+        let mut r = open(&sql, sql.rfind("  from").unwrap() + 1);
+        time(&format!("key, {n} CTEs of 10 columns in a chain"), 5, || r.typed("c"));
+    }
+    let mut r = open("select * from shop.wide_a a join shop.wide_b b on ", 50);
+    for t in ["wide_a", "wide_b"] {
+        let t = TableRef::new("p", "shop", t);
+        let fields = (0..2000).map(|i| Field::new(&format!("{}_{i}", t.table), Ty::Int)).collect();
+        r.app.cat.infos.insert(t.clone(), Arc::new(TableInfo { r: t, fields, ..Default::default() }));
+    }
+    time("key, joining tables of 2,000 columns", 5, || r.typed("w"));
+    let mut r = open("select * from ", 14);
+    for d in 0..400 {
+        let ids = (0..500).map(|i| format!("{}_{d}_{i}", ["orders", "customers", "events", "sessions"][i % 4]));
+        r.app.cat.tables.insert(("p".into(), format!("dataset_{d}")), ids.map(|id| TableItem { id, kind: "TABLE".into(), ..Default::default() }).collect());
+    }
+    for k in ["o", "r", "d"] {
+        time(&format!("key `{k}`, 200,000 known tables"), 1, || r.typed(k));
+    }
+    let mut r = open(&ctes(500, model), 0);
+    let ed = &mut r.app.q().unwrap().ed;
+    (ed.vim.on, ed.vim.mode) = (true, crate::editor::vim::Mode::Normal);
+    r.ctrl('v');
+    r.typed("G");
+    time("indent a block of 4,000 lines", 1, || r.typed(">"));
+}
+
 /// `cargo test --release perf -- --ignored --nocapture`
 #[test]
 #[ignore = "prints timings"]
 fn perf() {
-    fn time(name: &str, n: u32, mut f: impl FnMut()) {
-        let t = Instant::now();
-        (0..n).for_each(|_| f());
-        println!("{name:<44}{:>10.3} ms", t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
-    }
     let mut r = Rig::new(200, 60);
     let big = "select a.id, count(*) as n, 'x' -- note\nfrom shop.orders a join shop.customers c on a.id = c.id\n".repeat(500);
     r.app.q().unwrap().ed.insert(&big);
@@ -5556,6 +5625,23 @@ fn ui_ux_polish_pack_glyphs_markdown_histogram_sticky_cte_and_osc11() {
     r.click(MouseButton::Left, &sticky_hit);
     let cur = r.app.q().unwrap().ed.cur;
     assert_eq!(r.app.q().unwrap().ed.line_of(cur), 0);
+}
+
+#[test]
+fn a_cte_header_leads_to_the_statement_under_the_cursor() {
+    let mut r = Rig::new(136, 36);
+    let one = |n: usize| format!("with daily as (\n  select\n{}    1\n  from shop.orders\n)\nselect * from daily;\n", format!("    {n},\n").repeat(40));
+    let sql = one(1) + &one(2);
+    r.app.q().unwrap().ed.set(&sql);
+    let second = sql.rfind("daily as").unwrap();
+    {
+        let ed = &mut r.app.q().unwrap().ed;
+        ed.cur = second + 200;
+        ed.top = ed.line_of(ed.cur) - 2;
+    }
+    let s = r.screen();
+    assert!(s.contains("WITH daily AS (") && s.contains("line 47 · click to jump"), "{s}");
+    assert!(r.app.pointer.hits.iter().any(|h| h.1 == Hit::JumpToOffset(second)), "the first statement has a CTE of the same name");
 }
 
 #[test]
