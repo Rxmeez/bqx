@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.38.0 — What Is Left of Your AI Plan
+- **Limits at a glance**: the bottom bar shows how much is left on the AI provider in use, and `Space a p` shows it for each one that is signed in, with the time it resets. This covers the 5-hour, weekly and monthly limits of Claude Code, Codex and Antigravity. The numbers come from their own usage commands: free, and without touching your credentials.
+- **An offer when nothing is left**: bqx names a better provider once 10% or less remains. When the limit is reached, `Enter` switches to the signed-in provider with most left and continues your request. Paid plans come before free ones, then Ollama; an API that charges by the request is never suggested.
+- **`Ctrl+]` previews the CTE under the cursor**: macOS and some terminals open a menu of their own for `Ctrl+Shift+Enter`, so the key never reached bqx. It still works where the terminal passes it on.
+
 ## v0.37.0 — Faster Exports, Large Results and Large Catalogs, and Correct Streamed Values
 Times are before → after on an Apple silicon laptop, medians of three runs unless they come from BigQuery itself.
 - **Exports from BigQuery**: 3 million rows arrive in about half the time (Parquet 8.0 → 3.7 s, CSV 7.6 → 3.7 s), because the rows are sent compressed and the file is written while they arrive. Where the Storage Read API is off, pages of wide rows come side by side (49 MB: 10.5 → 6.7 s).
