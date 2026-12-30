@@ -402,6 +402,44 @@ fn history_picker_follows_imports() {
 }
 
 #[test]
+fn forgetting_a_query_leaves_the_others_in_place() {
+    let mut r = Rig::new(140, 40);
+    let job = |sql: &str, created| Job { kind: "QUERY".into(), sql: sql.into(), created, ..Default::default() };
+    r.app.update(Msg::Imported("p".into(), vec![job("select secret from orders", 30), job("select one from orders", 20), job("select two from orders", 10)]));
+    r.ctrl('r');
+    r.ctrl('d');
+    let s = r.screen();
+    assert!(s.contains("2 / 2") && !s.contains("secret"), "{s}");
+    r.key(KeyCode::Down, KeyModifiers::NONE);
+    r.ctrl('s');
+    assert!(r.screen().contains("★"), "a star shows at once");
+    r.typed("\n");
+    assert_eq!(r.text(), "select two from orders");
+    r.ctrl('u');
+    r.ctrl('k');
+    r.typed("#secret");
+    assert!(r.screen().contains("Nothing matches"), "it stays forgotten");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("select sec");
+    assert!(r.app.q().unwrap().ghost.is_none(), "and is not predicted");
+}
+
+#[test]
+fn an_open_finder_shows_sizes_that_arrive() {
+    let mut r = Rig::new(140, 40);
+    let items = |ids: &[&str], rows| ids.iter().map(|t| TableItem { id: (*t).into(), kind: "TABLE".into(), rows, bytes: 1 << 30, modified: rows, ..Default::default() }).collect::<Vec<_>>();
+    r.ctrl('k');
+    r.typed("@customers");
+    assert!(!r.screen().contains("1.0 GB"));
+    // Another table comes first now; the line still means the same one.
+    r.app.update(Msg::Tables("p".into(), "shop".into(), Ok(items(&["a", "customers", "orders"], 4321))));
+    let s = r.screen();
+    assert!(s.lines().any(|l| l.contains("shop.customers") && l.contains("4,321 rows · 1.0 GB")), "{s}");
+    r.typed("\n");
+    assert!(matches!(&r.app.tab().kind, TabKind::Table(t) if t.r.table == "customers"));
+}
+
+#[test]
 fn history_search_prefers_whole_words() {
     let mut r = Rig::new(140, 40);
     let job = |sql: &str, created| Job { kind: "QUERY".into(), sql: sql.into(), created, ..Default::default() };
@@ -1294,7 +1332,7 @@ fn grid_keys_are_in_the_finder() {
         r.ctrl('k');
         r.typed(typed);
         let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
-        let i = p.current().unwrap();
+        let i = r.app.pick_item(p, p.current().unwrap());
         assert_eq!(crate::app::action::PANE_KEYS[i.id].1, key.to_string(), "{typed} found {}", i.label);
     }
     let mut r = Rig::with_rows(50);
@@ -1423,7 +1461,7 @@ fn everyday_phrases_find_their_command() {
         r.ctrl('k');
         r.typed(typed);
         let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
-        assert!(p.view.iter().take(3).map(|&i| &p.items[i]).any(|i| i.kind == PickKind::Commands && SPECS[i.id].action == want), "{typed}");
+        assert!(p.view.iter().take(3).map(|&i| r.app.pick_item(p, i)).any(|i| i.kind == PickKind::Commands && SPECS[i.id].action == want), "{typed}");
     }
 }
 
@@ -5945,4 +5983,17 @@ fn a_long_history_is_completed_after_the_first_frame() {
     r.app.record_run(HistoryItem { sql: "select 'just now'".into(), project: "p".into(), at: 1 << 40, ..Default::default() });
     r.app.update(Msg::History(late));
     assert_eq!((r.app.history.len(), r.app.history[0].sql.as_str()), (all.len() + 1, "select 'just now'"));
+
+    // Nor is a change to an old query that is not there yet, or a forgotten one.
+    let mut r = start();
+    r.app.record_run(HistoryItem { sql: old.into(), project: "p".into(), at: 1 << 41, ..Default::default() });
+    assert_eq!((r.app.history[0].sql.as_str(), r.app.history[0].runs), (old, 2));
+    let mut r = start();
+    let late = Store::history_readonly(&dir.path().join("bqx.db"));
+    r.ctrl('r');
+    r.typed("just now");
+    r.ctrl('d');
+    r.app.update(Msg::History(late));
+    assert!(!r.app.history.iter().any(|h| h.sql.contains("just now")) && r.app.history.len() == all.len());
+    assert_eq!(r.app.history.iter().map(|h| h.id).collect::<Vec<_>>(), r.app.store.history().unwrap().iter().map(|h| h.id).collect::<Vec<_>>());
 }

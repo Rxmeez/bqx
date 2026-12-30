@@ -196,49 +196,68 @@ pub fn pad(s: &str, w: usize) -> String {
 /// match, and earlier items win ties, so callers can pass items newest-first.
 pub struct Fuzzy {
     m: nucleo_matcher::Matcher,
-    buf: Vec<char>,
 }
 
 impl Default for Fuzzy {
     fn default() -> Self {
-        Self { m: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths()), buf: Vec::new() }
+        Self { m: nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT.match_paths()) }
     }
 }
 
 impl Fuzzy {
-    pub fn rank<'a>(&mut self, needle: &str, items: impl Iterator<Item = &'a str>) -> Vec<usize> {
+    /// Positions of the texts `0..n` that match, best first.
+    pub fn rank<'a>(&mut self, needle: &str, n: usize, text: impl Fn(usize) -> &'a str + Sync) -> Vec<usize> {
         use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
         let needle = needle.trim();
         if needle.is_empty() {
-            return items.enumerate().map(|(i, _)| i).collect();
+            return (0..n).collect();
         }
         let lower = needle.to_lowercase();
         let pat = Pattern::parse(needle, CaseMatching::Ignore, Normalization::Smart);
-        let mut hits: Vec<(u32, usize)> = Vec::new();
-        for (i, s) in items.enumerate() {
-            let hay = nucleo_matcher::Utf32Str::new(s, &mut self.buf);
-            if let Some(mut score) = pat.score(hay, &mut self.m) {
-                if contains_ci(s, &lower) {
-                    score += 10_000;
-                }
-                hits.push((score, i));
-            }
-        }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        hits.into_iter().map(|h| h.1).collect()
+        // Sorts like `(Reverse(score), position)`, but as one number.
+        let hits = |m: &mut nucleo_matcher::Matcher, range: std::ops::Range<usize>| {
+            let mut buf = Vec::new();
+            let mut v: Vec<u64> = range
+                .filter_map(|i| {
+                    let s = text(i);
+                    let score = pat.score(nucleo_matcher::Utf32Str::new(s, &mut buf), m)?;
+                    let score = if contains_ci(s, &lower) { score + 10_000 } else { score };
+                    Some(u64::from(!score) << 32 | i as u64)
+                })
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        // A big catalog is searched with every key, so all cores share the work.
+        const SHARE: usize = 5_000;
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8).min(n / SHARE + 1);
+        let mut all = if threads == 1 {
+            hits(&mut self.m, 0..n)
+        } else {
+            let part = n.div_ceil(threads);
+            std::thread::scope(|s| {
+                let hits = &hits;
+                let work: Vec<_> = (0..threads).map(|t| s.spawn(move || hits(&mut Self::default().m, t * part..n.min((t + 1) * part)))).collect();
+                work.into_iter().flat_map(|w| w.join().unwrap()).collect()
+            })
+        };
+        // Merges the sorted parts.
+        all.sort();
+        all.into_iter().map(|h| (h & u64::from(u32::MAX)) as usize).collect()
     }
 }
 
 /// Case-insensitive search; `lower` must already be lowercase.
 pub fn contains_ci(hay: &str, lower: &str) -> bool {
-    if lower.is_empty() {
-        return true;
+    if !lower.is_ascii() {
+        return hay.to_lowercase().contains(lower);
     }
-    if hay.is_ascii() && lower.is_ascii() {
-        let (h, n) = (hay.as_bytes(), lower.as_bytes());
-        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
-    }
-    hay.to_lowercase().contains(lower)
+    let (h, n) = (hay.as_bytes(), lower.as_bytes());
+    // Looks for the letter that is rarest in names and SQL, then around it.
+    const COMMON: &[u8] = b"etaosrnicdl_mup.fhgybwvkxjqz";
+    let Some((at, &c)) = n.iter().enumerate().max_by_key(|(_, c)| COMMON.iter().position(|x| x == *c).unwrap_or(16)) else { return true };
+    let Some(last) = h.len().checked_sub(n.len()) else { return false };
+    memchr::memchr2_iter(c.to_ascii_lowercase(), c.to_ascii_uppercase(), &h[at..=last + at]).any(|i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 /// Text on the system clipboard.
@@ -286,8 +305,31 @@ mod tests {
 
     #[test]
     fn fuzzy_prefers_substring_then_recency() {
-        let r = Fuzzy::default().rank("orders", ["o_r_d_e_r_s", "raw_orders", "orders"].into_iter());
+        let v = ["o_r_d_e_r_s", "raw_orders", "orders"];
+        let r = Fuzzy::default().rank("orders", v.len(), |i| v[i]);
         assert_eq!(r[0], 2.min(r[0]).max(1));
         assert_eq!(*r.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn fuzzy_ranks_many_like_few() {
+        let v: Vec<String> = (0..30_000).map(|i| format!("{}_{}", ["orders", "o_r_d_e_r_s", "customers", "raw.Orders"][i % 4], i * 7919 % 1000)).collect();
+        let mut f = Fuzzy::default();
+        for needle in ["ord", "orders 7", "zzz", ""] {
+            let all = f.rank(needle, v.len(), |i| &v[i]);
+            // Parts small enough for one thread, put together by hand.
+            let pat = nucleo_matcher::pattern::Pattern::parse(needle, nucleo_matcher::pattern::CaseMatching::Ignore, nucleo_matcher::pattern::Normalization::Smart);
+            let mut buf = vec![];
+            let mut want: Vec<(u32, usize)> = (0..v.len()).filter_map(|i| Some((pat.score(nucleo_matcher::Utf32Str::new(&v[i], &mut buf), &mut f.m)? + if v[i].to_lowercase().contains(needle) { 10_000 } else { 0 }, i))).collect();
+            want.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            assert_eq!(all, want.into_iter().map(|x| x.1).collect::<Vec<_>>(), "{needle}");
+        }
+    }
+
+    #[test]
+    fn contains_ignores_case() {
+        for (hay, lower, want) in [("Raw_ORDERS", "orders", true), ("orders", "raw_orders", false), ("", "", true), ("x", "", true), ("", "x", false), ("xxxY", "xy", true), ("día ORDERS €", "orders", true), ("DÍA", "día", true), ("€", "e", false), ("a.B-7", "b-7", true), ("abc", "BC", true)] {
+            assert_eq!(contains_ci(hay, lower), want, "{hay} {lower}");
+        }
     }
 }

@@ -246,17 +246,49 @@ impl App {
         items.extend(self.command_items());
         items.extend(self.tab_items().into_iter().filter(|i| i.id != self.active));
         items.extend(self.project_items());
-        items.extend(self.table_items());
+        let above = items.len();
         items.extend(self.dataset_items());
         items.extend(self.field_items());
         items.extend(self.dashboard_items());
         items.extend(self.saved_file_items());
-        items.extend(self.history_items());
-        self.pick(PickKind::Anything, items);
-        if let Some(Overlay::Picker(p)) = &mut self.overlay {
-            p.ex = ex;
-            p.input = Input::new(query);
-            p.refresh();
+        let offer = Offer { items, above, tables: self.cat.names(&self.project, true), past: self.past() };
+        let mut p = Picker::new(PickKind::Anything, offer, Input::new(query), &self.history);
+        p.ex = ex;
+        self.overlay = Some(Overlay::Picker(Box::new(p)));
+    }
+
+    /// Past queries that the filters of the history let through.
+    fn past(&self) -> Vec<usize> {
+        let ok = |h: &crate::store::HistoryItem| (self.hist_all || h.project == self.project) && (!self.hist_bqx_only || h.from_bqx);
+        (0..self.history.len()).filter(|&i| ok(&self.history[i])).collect()
+    }
+
+    /// A line of a picker, with everything that is shown of it.
+    pub fn pick_item(&self, p: &Picker, row: Row) -> PickItem {
+        match row {
+            Row::Item(i) => p.offer.items[i].clone(),
+            Row::Table(i) => {
+                let r = p.offer.tables.get(i);
+                let t = self.cat.listed(&r).unwrap_or_default();
+                let view = t.kind.contains("VIEW");
+                // Size and freshness tell similar names apart.
+                let mut right = vec![];
+                if view || t.modified == 0 {
+                    right.push(t.kind.to_lowercase().replace('_', " "));
+                } else {
+                    right.push(format!("{} rows · {}", util::short_count(t.rows as u64), util::bytes(t.bytes as u64)));
+                }
+                right.extend(t.partition.as_ref().map(|p| p.to_lowercase()));
+                if t.modified > 0 {
+                    right.push(util::ago(t.modified));
+                }
+                PickItem { also: "", label: p.offer.tables.label(i).into(), detail: p.offer.tables.full(i).into(), right: right.join(" · "), icon: if view { "◫" } else { "▦" }, id: i, kind: PickKind::Tables }
+            }
+            Row::Past(i) => {
+                let h = &self.history[i];
+                let icon = if h.starred { "★" } else if h.error.is_some() { "✗" } else if h.from_bqx { "✦" } else { "·" };
+                PickItem { also: "", label: past_label(h), detail: String::new(), right: util::ago(h.at), icon, id: i, kind: PickKind::History }
+            }
         }
     }
 
@@ -349,30 +381,6 @@ impl App {
             .collect()
     }
 
-    fn table_items(&self) -> Vec<PickItem> {
-        let mut all: Vec<_> = self.cat.each_listed().collect();
-        all.sort_by_cached_key(|(r, _)| (std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.project != self.project, r.full()));
-        all.into_iter()
-            .enumerate()
-            .map(|(id, (r, t))| {
-                // Size and freshness tell similar names apart.
-                let mut right = vec![];
-                if t.kind.contains("VIEW") || t.modified == 0 {
-                    right.push(t.kind.to_lowercase().replace('_', " "));
-                } else {
-                    right.push(format!("{} rows · {}", util::short_count(t.rows as u64), util::bytes(t.bytes as u64)));
-                }
-                right.extend(t.partition.as_ref().map(|p| p.to_lowercase()));
-                if t.modified > 0 {
-                    right.push(util::ago(t.modified));
-                }
-                let own = r.project == self.project;
-                let label = if own { format!("{}.{}", r.dataset, r.table) } else { r.full() };
-                PickItem { also: "", label, detail: r.full(), right: right.join(" · "), icon: if t.kind.contains("VIEW") { "◫" } else { "▦" }, id, kind: PickKind::Tables }
-            })
-            .collect()
-    }
-
     fn dataset_items(&self) -> Vec<PickItem> {
         let mut all: Vec<_> = self.cat.datasets.iter().flat_map(|(p, v)| v.iter().map(move |d| (*p != self.project, p, &d.id))).collect();
         all.sort();
@@ -436,26 +444,6 @@ impl App {
                 icon: "◇",
                 id,
                 kind: PickKind::Files,
-            })
-            .collect()
-    }
-
-    fn history_items(&self) -> Vec<PickItem> {
-        self.history
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| (self.hist_all || h.project == self.project) && (!self.hist_bqx_only || h.from_bqx))
-            .map(|(id, h)| {
-                let sql = util::one_line(crate::sql::skip_comments(&h.sql), 4000);
-                PickItem {
-                    also: "",
-                    label: h.name.as_ref().map_or_else(|| sql.clone(), |n| format!("{n} · {sql}")),
-                    detail: String::new(),
-                    right: util::ago(h.at),
-                    icon: if h.starred { "★" } else if h.error.is_some() { "✗" } else if h.from_bqx { "✦" } else { "·" },
-                    id,
-                    kind: PickKind::History,
-                }
             })
             .collect()
     }
@@ -540,10 +528,7 @@ impl App {
                 let items = self.project_items();
                 self.pick(PickKind::Projects, items);
             }
-            A::FindTable => {
-                let items = self.table_items();
-                self.pick(PickKind::Tables, items);
-            }
+            A::FindTable => self.offer(PickKind::Tables, Offer { tables: self.cat.names(&self.project, true), ..Default::default() }, ""),
             A::History => self.history_picker(""),
             A::TabList => {
                 let items = self.tab_items();
@@ -911,7 +896,11 @@ impl App {
     }
 
     pub(crate) fn pick(&mut self, kind: PickKind, items: Vec<PickItem>) {
-        self.overlay = Some(Overlay::Picker(Box::new(Picker::new(kind, items))));
+        self.offer(kind, Offer { items, ..Default::default() }, "");
+    }
+
+    fn offer(&mut self, kind: PickKind, offer: Offer, query: &str) {
+        self.overlay = Some(Overlay::Picker(Box::new(Picker::new(kind, offer, Input::new(query), &self.history))));
     }
 
     pub(crate) fn prompt(&mut self, kind: PromptKind, title: &str, hint: &'static str, text: impl Into<String>) {
@@ -919,14 +908,7 @@ impl App {
     }
 
     pub(crate) fn history_picker(&mut self, query: &str) {
-        let items = self.history_items();
-        self.pick(PickKind::History, items);
-        if let Some(Overlay::Picker(p)) = &mut self.overlay
-            && !query.is_empty()
-        {
-            p.input = Input::new(query);
-            p.refresh();
-        }
+        self.offer(PickKind::History, Offer { past: self.past(), ..Default::default() }, query);
     }
 
     fn refresh(&mut self) {

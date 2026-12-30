@@ -63,6 +63,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Late answers: every reply carries a tab id plus `dry_key`, `run_id`, `gen_id` or
   `version`. Check it before applying, or a stale answer overwrites a new one.
 - Pickers point into `App` lists by index. Rebuild an open picker when its list changes.
+- A picker holds `Row`s, not items: 200,000 tables are searched with every key and thirty lines are drawn. Text for a line is made in `App::pick_item` only, and lists of tables come from `Catalog::each`, which does not sort them all.
 - Operations on half-loaded results are wrong. Go through `App::slice`, never straight to `ops`.
 - Generated SQL needs a live check: reserved words and types only fail in BigQuery.
 - `__TABLES__` is free but is a query job; `INFORMATION_SCHEMA` bills at least 10 MB.

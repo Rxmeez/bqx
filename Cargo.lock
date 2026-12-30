@@ -295,6 +295,7 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
+ "memchr",
  "mimalloc",
  "nucleo-matcher",
  "parquet",

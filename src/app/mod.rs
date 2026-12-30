@@ -751,27 +751,47 @@ impl App {
     }
 
     fn set_history(&mut self, new: Vec<HistoryItem>) {
+        let chosen = self.chosen_past();
         self.history_partial = false;
-        let old = std::mem::replace(&mut self.history, new);
-        // An open picker refers to history by position.
-        if let Some(Overlay::Picker(p)) = &self.overlay
-            && matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything)
-        {
-            let all = p.kind == overlay::PickKind::Anything;
-            let ex = p.ex;
-            let chosen = p.current().filter(|i| i.kind == overlay::PickKind::History).map(|i| old[i.id].sql.clone());
-            let (query, sel) = (p.input.clone(), p.sel);
-            if all { self.omni("", ex) } else { self.history_picker("") }
-            if let Some(Overlay::Picker(p)) = &mut self.overlay {
-                p.input = query;
-                p.refresh();
-                if chosen.is_none() {
-                    p.sel = sel.min(p.view.len().saturating_sub(1));
-                }
-                let same = |i: &overlay::PickItem| i.kind == overlay::PickKind::History && Some(&self.history[i.id].sql) == chosen.as_ref();
-                if let Some(at) = p.view.iter().position(|&v| same(&p.items[v])) {
-                    p.sel = at;
-                }
+        self.history = new;
+        self.repick(chosen);
+    }
+
+    /// Before anything changes an entry: the one it means may not have been
+    /// read yet, and the answer on its way would undo the change.
+    fn whole_history(&mut self) {
+        if self.history_partial {
+            self.reload_history();
+        }
+    }
+
+    /// The query on the cursor of an open picker, by its id in the store.
+    fn chosen_past(&self) -> Option<i64> {
+        let Some(Overlay::Picker(p)) = &self.overlay else { return None };
+        match p.current() {
+            Some(overlay::Row::Past(i)) => self.history.get(i).map(|h| h.id),
+            _ => None,
+        }
+    }
+
+    /// An open picker refers to history by position, so it starts over when
+    /// that changes. The search and the cursor stay.
+    fn repick(&mut self, chosen: Option<i64>) {
+        let Some(Overlay::Picker(p)) = &self.overlay else { return };
+        let (query, sel, ex) = (p.input.clone(), p.sel, p.ex);
+        match p.kind {
+            overlay::PickKind::Anything => self.omni(&query.text, ex),
+            overlay::PickKind::History => self.history_picker(&query.text),
+            _ => return,
+        }
+        if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            p.input = query;
+            if chosen.is_none() {
+                p.sel = sel.min(p.view.len().saturating_sub(1));
+            }
+            let same = |r: &overlay::Row| matches!(r, overlay::Row::Past(i) if Some(self.history[*i].id) == chosen);
+            if let Some(at) = p.view.iter().position(same) {
+                p.sel = at;
             }
         }
     }
@@ -1830,15 +1850,10 @@ impl App {
                     out.extend(ts.into_iter().flat_map(|t| catalog::fold_shards(t)).map(|t| Node::Table(TableRef::new(p, d, &t.id), t.into_owned(), false)));
                 }
             }
-            let mut all: Vec<_> = self.cat.each_listed().filter(|(r, _)| !nested.contains(&(&r.project, &r.dataset))).collect();
-            // The current project first, then the tables used most.
-            all.sort_by_cached_key(|(r, _)| (r.project != self.project, std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.full()));
-            let names: Vec<String> = all.iter().map(|(r, _)| format!("{}.{}", r.dataset, r.table)).collect();
-            let filter = self.explorer.filter.clone();
-            for i in self.explorer.fuzzy.rank(&filter, names.iter().map(String::as_str)).into_iter().take(500) {
-                let (r, t) = &all[i];
-                out.push(Node::Table(r.clone(), t.clone().into_owned(), true));
-            }
+            let names = self.cat.names(&self.project, false);
+            let found = self.explorer.fuzzy.rank(&self.explorer.filter, names.len(), |i| names.short(i));
+            let found = found.into_iter().map(|i| names.get(i)).filter(|r| !nested.contains(&(&r.project, &r.dataset)));
+            out.extend(found.take(500).filter_map(|r| Some(Node::Table(r.clone(), self.cat.listed(&r)?.into_owned(), true))));
         }
         let e = &mut self.explorer;
         e.nodes = out;
@@ -1870,11 +1885,13 @@ impl App {
         // What people ask first comes first: how big, how fresh, how used.
         let tys = [("table", Ty::String, Unit::Plain), ("dataset", Ty::String, Unit::Plain), ("size", Ty::Int, Unit::Bytes), ("rows", Ty::Int, Unit::Count), ("modified", Ty::Timestamp, Unit::Ago), ("used", Ty::Int, Unit::Count), ("project", Ty::String, Unit::Plain), ("type", Ty::String, Unit::Plain), ("partition", Ty::String, Unit::Plain)];
         let mut f = crate::grid::frame::Frame::new(tys.map(|(n, t, unit)| Field { unit, ..Field::new(n, t) }).into());
-        let mut all: Vec<_> = self.cat.each_listed().filter(|(r, _)| r.project != "bigquery-public-data").map(|(r, t)| (self.cat.usage.get(&r).copied().unwrap_or(0), r, t)).collect();
-        all.sort_by(|a, b| (b.1.project == self.project).cmp(&(a.1.project == self.project)).then(b.0.cmp(&a.0)).then_with(|| (&a.1.project, &a.1.dataset, &a.1.table).cmp(&(&b.1.project, &b.1.dataset, &b.1.table))));
-        for (used, r, t) in all {
-            f.cols[0].push_str(&r.table);
-            f.cols[1].push_str(&r.dataset);
+        self.cat.each(&self.project, false, |l| {
+            if l.project == "bigquery-public-data" {
+                return;
+            }
+            let t = &l.item;
+            f.cols[0].push_str(&t.id);
+            f.cols[1].push_str(l.dataset);
             if t.modified == 0 {
                 (2..5).for_each(|c| f.cols[c].push_null());
             } else {
@@ -1882,15 +1899,15 @@ impl App {
                 f.cols[3].push_int(t.rows);
                 f.cols[4].push_int(t.modified * 1000);
             }
-            f.cols[5].push_int(i64::from(used));
-            f.cols[6].push_str(&r.project);
+            f.cols[5].push_int(i64::from(l.used));
+            f.cols[6].push_str(l.project);
             f.cols[7].push_str(&t.kind.to_lowercase().replace('_', " "));
             match &t.partition {
                 Some(p) => f.cols[8].push_str(&p.to_lowercase()),
                 None => f.cols[8].push_str("–"),
             }
             f.len += 1;
-        }
+        });
         f
     }
 
