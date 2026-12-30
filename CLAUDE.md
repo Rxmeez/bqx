@@ -50,7 +50,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/sql/` | GoogleSQL lexer, scopes, completion, formatter, typo diagnostics & partition filter injection (`diag.rs`) |
 | `src/editor/` | text editor and vim mode |
 | `src/grid/` | columnar frames, sheets, frequency, group, describe, computed columns (`expr.rs`), Thompson NFA regex (`regex.rs`), log charts |
-| `src/update.rs` | `bqx update`: downloads verified release binaries, else builds `main` with cargo |
+| `src/update.rs` | `bqx update`: downloads the newest verified release and never an older one, else builds `main` with cargo |
 | `src/notify.rs` | desktop notifications: through the terminal, else the system |
 | `src/ui/running.rs` | what a running query is doing: wave, stages, usual time |
 | `src/ui/fx.rs` | short fades (`App::show`): price, new rows, comparison sides, copies |
@@ -104,7 +104,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Everything must work without AI (`No AI` mode) or without Ollama. Commands needing AI go through `App::need_ai`, which checks truthful CLI auth status (`Ready` / `NeedsLogin` / `Unavailable`) and opens the AI Connection Studio if sign-in is required.
 - AI work is one `App::ai.work` with an id; its messages carry that id. Cancelling aborts the task, which also stops the model. Non-local providers require explicit session confirmation (`App::ai.confirmed_remote`) before sending schemas or prompts.
 - **Docs & Skill Freshness Guard**: `cli::tests::docs_and_skill_stay_in_sync_with_cli` verifies that every CLI subcommand appears in `README.md`, `cli_ops::subcommand_help`, and `SKILL.md`, and that `CHANGELOG.md` has an entry for the current `Cargo.toml` version. Keep docs, `SKILL.md`, and `CHANGELOG.md` updated whenever adding commands or bumping versions.
-- `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
+- `bqx update` installs the newest version tag; up to 0.35 it installed the rolling `latest` build of `main`, which each version tag and a nightly run renew. Push to `main` only what builds and passes its tests, with `Cargo.lock`. After a release, run `bqx update` from an older version and look at what it says.
 - **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` (and create a `v0.X.0` release tag) ONLY for user-facing code/feature/fix changes** — do **not** bump the version or create a release tag for CI-only or docs-only changes.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
 - CLI commands with several requests overlap them (`check::AT_ONCE`). Nothing runs before all dry runs have answered and `cli_ops::cost_guard` agrees, results keep the order of the file, and as soon as one statement writes they run one at a time.

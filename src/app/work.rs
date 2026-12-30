@@ -1558,8 +1558,11 @@ mod tests {
             assert_eq!(last, next == ALL);
         }
         assert_eq!(next, ALL);
+        // At least 27: 20 for the wide rows and 7 for the others. Gaps add to that,
+        // and how many there are depends on the order in which answers come: 43
+        // when it is the order of the requests, 53 at most in 40,000 random ones.
         let n = seen.lock().unwrap().len();
-        assert!(n < 50, "{n} requests: 20 for the wide rows, 7 for the others, and some for gaps");
+        assert!(n <= 60, "{n} requests");
     }
 
     #[test]

@@ -43,8 +43,29 @@ fn already_at(installed_commit: &str, remote_commit: Option<&str>) -> bool {
 }
 
 fn version(of: &Path) -> Option<String> {
-    let o = Command::new(of).arg("--version").output().ok()?;
-    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    // A file just written is busy for a moment if another program starts meanwhile.
+    let o = (0..10).find_map(|_| match Command::new(of).arg("--version").output() {
+        Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            None
+        }
+        r => Some(r),
+    });
+    Some(String::from_utf8_lossy(&o?.ok()?.stdout).trim().to_string())
+}
+
+/// The number in `v0.35.0` or `bqx 0.35.0 (d906866, 2026-12-30)`.
+fn number(version: &str) -> Option<[u32; 3]> {
+    version.split_whitespace().find_map(|w| {
+        let mut n = w.trim_start_matches('v').split('.').map(|n| n.parse().ok());
+        let v = [n.next()??, n.next()??, n.next()??];
+        n.next().is_none().then_some(v)
+    })
+}
+
+/// Whether installing `offered` would be a step back from this version.
+fn is_older(offered: &str) -> bool {
+    number(offered).is_some_and(|n| Some(n) < number(env!("CARGO_PKG_VERSION")))
 }
 
 /// Parses a standard `sha256sum` file (`<hex>  <filename>`) for `asset`.
@@ -110,27 +131,31 @@ fn github_token() -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+#[derive(Debug, PartialEq)]
 enum ReleaseOutcome {
     UpToDate,
+    /// The newest release is older than this version.
+    Ahead { release: String },
     Available { tag: String, commit: Option<String> },
     Updated { tag: String, commit: Option<String> },
     Unavailable { had_token: bool },
 }
 
-/// Checks GitHub Releases (`tags/latest` rolling build first, then `releases/latest`)
-/// for a matching pre-built binary. When `check_only` is true, stops after checking.
-fn try_release(check_only: bool) -> Result<ReleaseOutcome> {
+/// Checks GitHub Releases for a pre-built binary for this machine and puts it in
+/// the place of `me`: the newest version, else the rolling build of `main`,
+/// which can be a day behind. Never installs an older version than this one.
+/// When `check_only` is true, stops after checking.
+fn try_release(api: &str, token: Option<String>, me: &Path, check_only: bool) -> Result<ReleaseOutcome> {
     let Some(target) = target_triple() else { return Ok(ReleaseOutcome::Unavailable { had_token: true }) };
     let Some(repo) = slug(REPO) else { return Ok(ReleaseOutcome::Unavailable { had_token: true }) };
     let asset = format!("bqx-{target}.tar.gz");
-    let token = github_token();
     let had_token = token.is_some();
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let info = rt.block_on(async {
         let http = reqwest::Client::builder().user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION"))).build().ok()?;
         let mut release: Option<serde_json::Value> = None;
-        for endpoint in [format!("https://api.github.com/repos/{repo}/releases/tags/latest"), format!("https://api.github.com/repos/{repo}/releases/latest")] {
+        for endpoint in [format!("{api}/repos/{repo}/releases/latest"), format!("{api}/repos/{repo}/releases/tags/latest")] {
             let mut rq = http.get(&endpoint).header("Accept", "application/vnd.github+json");
             if let Some(t) = &token {
                 rq = rq.bearer_auth(t);
@@ -182,7 +207,7 @@ fn try_release(check_only: bool) -> Result<ReleaseOutcome> {
             remote_commit = Some(c.to_string());
         }
 
-        if already_at(COMMIT, remote_commit.as_deref()) {
+        if already_at(COMMIT, remote_commit.as_deref()) || is_older(&tag) {
             return Some((tag, remote_commit, None));
         }
         if check_only {
@@ -198,7 +223,7 @@ fn try_release(check_only: bool) -> Result<ReleaseOutcome> {
         return Ok(ReleaseOutcome::Unavailable { had_token });
     };
     let Some(download) = download else {
-        return Ok(ReleaseOutcome::UpToDate);
+        return Ok(if is_older(&tag) { ReleaseOutcome::Ahead { release: tag } } else { ReleaseOutcome::UpToDate });
     };
     let Some((archive, sums)) = download else {
         return Ok(ReleaseOutcome::Available { tag, commit });
@@ -210,7 +235,6 @@ fn try_release(check_only: bool) -> Result<ReleaseOutcome> {
         bail!("SHA-256 mismatch for {asset}: expected {want}, got {got}");
     }
     let bin = extract_tar_gz_bin(&archive)?;
-    let me = std::env::current_exe()?;
     let tmp = me.with_extension("new");
     std::fs::write(&tmp, bin)?;
     #[cfg(unix)]
@@ -218,7 +242,13 @@ fn try_release(check_only: bool) -> Result<ReleaseOutcome> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
-    if let Err(e) = std::fs::rename(&tmp, &me) {
+    // Trust the program, not its tag. One that does not start here is no update either.
+    let offered = version(&tmp).filter(|v| number(v).is_some());
+    if offered.as_deref().is_none_or(is_older) {
+        let _ = std::fs::remove_file(&tmp);
+        return offered.map(|release| ReleaseOutcome::Ahead { release }).context("The program of the release does not start on this machine");
+    }
+    if let Err(e) = std::fs::rename(&tmp, me) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).context("Could not replace the installed bqx binary");
     }
@@ -228,9 +258,13 @@ fn try_release(check_only: bool) -> Result<ReleaseOutcome> {
 pub fn run(force_source: bool, check_only: bool) -> Result<()> {
     println!("Installed: bqx {}", env!("BQX_VERSION"));
     if !force_source {
-        match try_release(check_only) {
+        match try_release("https://api.github.com", github_token(), &std::env::current_exe()?, check_only) {
             Ok(ReleaseOutcome::UpToDate) => {
                 println!("Already up to date.");
+                return Ok(());
+            }
+            Ok(ReleaseOutcome::Ahead { release }) => {
+                println!("This version is newer than the latest release, {release}.");
                 return Ok(());
             }
             Ok(ReleaseOutcome::Available { tag, commit }) => {
@@ -339,5 +373,101 @@ mod tests {
         std::io::Write::write_all(&mut enc, &tar).unwrap();
         let gz = enc.finish().unwrap();
         assert_eq!(extract_tar_gz_bin(&gz).unwrap(), payload);
+    }
+
+    /// A `.tar.gz` with a `bqx` that only knows its version.
+    #[cfg(unix)]
+    fn release_of(says: &str) -> Vec<u8> {
+        let bin = format!("#!/bin/sh\necho '{says}'\n");
+        let mut tar = vec![0u8; 512];
+        tar[..3].copy_from_slice(b"bqx");
+        tar[124..136].copy_from_slice(format!("{:011o}\0", bin.len()).as_bytes());
+        tar.extend(bin.as_bytes());
+        tar.resize(2048, 0);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// GitHub with these releases: path below `releases/`, tag, what its `bqx` says.
+    #[cfg(unix)]
+    fn github(releases: &[(&str, &str, &str)]) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let asset = format!("bqx-{}.tar.gz", target_triple().unwrap());
+        let mut pages = vec![];
+        for (path, tag, says) in releases {
+            let gz = release_of(says);
+            let names = [asset.as_str(), "SHA256SUMS.txt", "COMMIT.txt"].map(|n| serde_json::json!({"name": n, "url": format!("{base}/{tag}/{n}")}));
+            pages.push((format!("/repos/{}/releases/{path}", slug(REPO).unwrap()), serde_json::json!({"tag_name": tag, "assets": names}).to_string().into_bytes()));
+            pages.push((format!("/{tag}/SHA256SUMS.txt"), format!("{}  {asset}\n", sha256_hex(&gz)).into_bytes()));
+            pages.push((format!("/{tag}/COMMIT.txt"), "f".repeat(40).into_bytes()));
+            pages.push((format!("/{tag}/{asset}"), gz));
+        }
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let (mut head, mut b) = (vec![], [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).is_ok_and(|n| n == 1) {
+                    head.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let page = pages.iter().find(|(p, _)| head.split(' ').nth(1) == Some(p));
+                let (status, body) = page.map_or(("404 Not Found", &[][..]), |(_, b)| ("200 OK", b));
+                _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                _ = s.write_all(body);
+            }
+        });
+        base
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_update_never_goes_back_to_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = dir.path().join("bqx");
+        // What it says, and the text of the installed program after it.
+        let update = |releases: &[(&str, &str, &str)], check_only: bool| {
+            std::fs::write(&me, "mine").unwrap();
+            let r = try_release(&github(releases), None, &me, check_only);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing stays behind");
+            (r, std::fs::read_to_string(&me).unwrap())
+        };
+        let (old, new) = (("tags/latest", "latest", "bqx 0.26.0 (1e8e548, 2026-12-29)"), ("latest", "v999.0.0", "bqx 999.0.0 (fffffff, 2030-01-01)"));
+
+        // The rolling build is of yesterday, and a version came out since.
+        let (r, bin) = update(&[old, new], false);
+        assert!(matches!(r.unwrap(), ReleaseOutcome::Updated { tag, .. } if tag == "v999.0.0"));
+        assert!(bin.contains("999.0.0"));
+        let (r, bin) = update(&[old, new], true);
+        assert!(matches!(r.unwrap(), ReleaseOutcome::Available { tag, .. } if tag == "v999.0.0"));
+        assert_eq!(bin, "mine");
+
+        // Only older ones, known by the tag or by the program alone.
+        for check_only in [false, true] {
+            let (r, bin) = update(&[("latest", "v0.9.0", "bqx 0.9.0")], check_only);
+            assert_eq!(r.unwrap(), ReleaseOutcome::Ahead { release: "v0.9.0".into() });
+            assert_eq!(bin, "mine");
+        }
+        let (r, bin) = update(&[old], false);
+        assert_eq!(r.unwrap(), ReleaseOutcome::Ahead { release: old.2.into() });
+        assert_eq!(bin, "mine");
+
+        // One that does not run here must not replace one that does.
+        let (r, bin) = update(&[("latest", "v999.0.0", "Exec format error")], false);
+        assert!(r.is_err());
+        assert_eq!(bin, "mine");
+    }
+
+    #[test]
+    fn versions_are_compared_as_numbers() {
+        assert_eq!(number("v0.35.0"), Some([0, 35, 0]));
+        assert_eq!(number("bqx 0.35.0 (d906866, 2026-12-30)"), Some([0, 35, 0]));
+        assert_eq!(number("latest"), None);
+        assert_eq!(number("bqx"), None);
+        assert!(number("0.9.0") < number("0.10.0"));
+        assert!(!is_older(env!("CARGO_PKG_VERSION")));
+        assert!(!is_older("latest"));
     }
 }
