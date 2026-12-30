@@ -49,6 +49,10 @@ pub struct DashboardTab {
     /// Last rendered total content height (rows), for scroll clamping.
     pub content_h: usize,
     pub view_h: usize,
+    /// Ids of the widgets to refresh as soon as all of them have a price.
+    waiting: Vec<String>,
+    /// Ids of the widgets that the open confirmation is about.
+    confirming: Vec<String>,
 }
 
 impl DashboardTab {
@@ -202,11 +206,12 @@ impl App {
             widgets.push(run);
         }
         let title = def.name.clone();
-        let d = DashboardTab { path, def, widgets, sel: 0, scroll: 0, zoomed: None, zoom_grid: None, content_h: 0, view_h: 20 };
+        let d = DashboardTab { path, def, widgets, sel: 0, scroll: 0, zoomed: None, zoom_grid: None, content_h: 0, view_h: 20, waiting: vec![], confirming: vec![] };
         let id = self.id();
         self.tabs.push(Tab { id, title, kind: TabKind::Dashboard(Box::new(d)) });
         self.switch(self.tabs.len() - 1);
         self.focus = Focus::Results;
+        self.dash_dry(id, |w| matches!(w.dry, Dry::Idle));
     }
 
     pub fn open_dashboard_path(&mut self, path: PathBuf) {
@@ -231,7 +236,7 @@ impl App {
             widgets.push(run);
         }
         let title = def.name.clone();
-        let mut d = DashboardTab { path, def, widgets, sel: 0, scroll: 0, zoomed: None, zoom_grid: None, content_h: 0, view_h: 20 };
+        let mut d = DashboardTab { path, def, widgets, sel: 0, scroll: 0, zoomed: None, zoom_grid: None, content_h: 0, view_h: 20, waiting: vec![], confirming: vec![] };
         for i in 0..d.widgets.len() {
             d.rebuild_widget(i);
         }
@@ -300,18 +305,24 @@ impl App {
     /// Runs free parallel dry runs for every widget on dashboard `tab` so the
     /// header always displays the exact combined cost before Refresh.
     pub(crate) fn dash_dry_all(&mut self, tab: u64) {
+        // A refresh that still waits was meant for what the dashboard was before.
+        if let Some(d) = self.dash_by(tab) {
+            d.waiting.clear();
+        }
+        self.dash_dry(tab, |_| true);
+    }
+
+    fn dash_dry(&mut self, tab: u64, which: impl Fn(&WidgetRun) -> bool) {
         let fallback_proj = self.project.clone();
         let Some(d) = self.dash_by(tab) else { return };
         let project = if d.def.project.is_empty() { fallback_proj } else { d.def.project.clone() };
         let range = d.def.date_range.clone();
         let filters = d.def.filters.clone();
-        let sqls: Vec<String> = d.def.widgets.iter().map(|w| w.sql.clone()).collect();
+        let priced = d.def.widgets.iter().zip(&d.widgets).enumerate();
+        let sqls: Vec<(usize, String)> = priced.filter(|(_, (def, w))| !def.sql.trim().is_empty() && which(w)).map(|(i, (def, _))| (i, def.sql.clone())).collect();
         let today = chrono::Utc::now().date_naive();
         let mut jobs = vec![];
-        for (idx, sql) in sqls.into_iter().enumerate() {
-            if sql.trim().is_empty() {
-                continue;
-            }
+        for (idx, sql) in sqls {
             let key = self.id();
             if let Some(d) = self.dash_by(tab)
                 && let Some(w) = d.widgets.get_mut(idx)
@@ -320,66 +331,111 @@ impl App {
                 w.dry = Dry::Pending;
             }
             let params = dashboard::bind_params(&sql, &range, &filters, today);
-            jobs.push((idx, key, sql, self.opts(params)));
+            jobs.push((key, sql, self.opts(params)));
         }
         let bq = self.bq.clone();
-        for (idx, key, sql, o) in jobs {
+        for (key, sql, o) in jobs {
             let (bq, project) = (bq.clone(), project.clone());
             self.spawn(|tx| async move {
                 let res = bq.dry_run(&project, &sql, &o).await;
-                _ = tx.send(Msg::DashDry { tab, idx, key, res });
+                _ = tx.send(Msg::DashDry { tab, key, res });
             });
         }
     }
 
-    pub(crate) fn got_dash_dry(&mut self, tab: u64, idx: usize, key: u64, res: anyhow::Result<DryRun>) {
+    pub(crate) fn got_dash_dry(&mut self, tab: u64, key: u64, res: anyhow::Result<DryRun>) {
         let Some(d) = self.dash_by(tab) else { return };
-        let Some(w) = d.widgets.get_mut(idx).filter(|w| w.dry_key == key) else { return };
+        // By key, because the widget may have moved meanwhile.
+        let Some(w) = d.widgets.iter_mut().find(|w| w.dry_key == key) else { return };
         w.dry = match res {
             Ok(dr) => Dry::Ok(Arc::new(dr)),
             Err(e) => Dry::Err(e.to_string(), None),
         };
+        self.dash_run_priced(tab);
     }
 
-    /// Refreshes all widgets on the active dashboard (cost-guarded!).
-    pub(crate) fn dash_refresh_all(&mut self, forced: bool) {
+    /// Refreshes all widgets of the active dashboard, or one. Nothing runs
+    /// before its price is known: `got_dash_dry` goes on when the last one is.
+    pub(crate) fn dash_refresh(&mut self, only: Option<usize>) {
         let tab = self.tab().id;
-        let (usd_per_tib, limit) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd);
         let Some(d) = self.active_dash() else { return };
         if d.def.widgets.is_empty() {
             return self.toast(Tone::Info, "Press + to add a widget first");
         }
-        let (bytes, unknown, _pending) = d.total_dry();
-        let n = d.def.widgets.len();
+        let asked: Vec<String> = d.def.widgets.iter().enumerate().filter(|(i, w)| only.is_none_or(|o| o == *i) && !w.sql.trim().is_empty()).map(|(_, w)| w.id.clone()).collect();
+        let keys: Vec<u64> = d.widgets.iter().zip(&d.def.widgets).filter(|(_, def)| asked.contains(&def.id)).map(|(w, _)| w.dry_key).collect();
+        // What could not be priced may only have been offline.
+        self.dash_dry(tab, |w| matches!(w.dry, Dry::Idle | Dry::Err(..)) && keys.contains(&w.dry_key));
+        if let Some(d) = self.dash_by(tab) {
+            d.waiting = asked;
+        }
+        self.dash_run_priced(tab);
+    }
+
+    /// Runs the widgets that wait for a refresh, once all of them have a price
+    /// and it is below the limit.
+    fn dash_run_priced(&mut self, tab: u64) {
+        let (usd_per_tib, limit) = (self.cfg.usd_per_tib, self.cfg.confirm_above_usd);
+        let active = self.tab().id == tab;
+        let Some(d) = self.dash_by(tab) else { return };
+        let mine: Vec<usize> = (0..d.widgets.len()).filter(|&i| d.waiting.contains(&d.def.widgets[i].id)).collect();
+        if mine.is_empty() || mine.iter().any(|&i| matches!(d.widgets[i].dry, Dry::Pending)) {
+            return;
+        }
+        let asked = std::mem::take(&mut d.waiting);
+        if !active {
+            return;
+        }
+        let (mut run, mut bytes, mut unknown) = (vec![], 0u64, false);
+        for i in mine {
+            let w = &mut d.widgets[i];
+            match &w.dry {
+                Dry::Ok(dry) => {
+                    bytes = bytes.saturating_add(dry.bytes);
+                    unknown |= dry.unknown;
+                    run.push(i);
+                }
+                Dry::Err(m, _) => w.error = Some(m.clone()),
+                Dry::Idle | Dry::Pending => {}
+            }
+        }
         let cost = util::cost(bytes, usd_per_tib);
-        if !forced && (unknown || cost > limit) {
+        if !run.is_empty() && (unknown || cost > limit) {
+            d.confirming = asked;
             let mut body = vec![];
             if unknown {
                 body.push("One or more widgets have unknown cost (scripts or dynamic SQL).".into());
             }
-            body.push(format!(
-                "Refreshing {n} widgets scans {} (~{}).",
-                util::bytes(bytes),
-                util::usd(cost)
-            ));
-            self.overlay = Some(Overlay::Confirm { title: "Refresh dashboard?".into(), body, yes: Action::ForceDashRefresh });
+            let what = if run.len() == 1 { "this widget".into() } else { format!("{} widgets", run.len()) };
+            body.push(format!("Refreshing {what} scans {} (~{}).", util::bytes(bytes), util::usd(cost)));
+            let title = if d.def.widgets.len() > 1 && run.len() == 1 { "Refresh widget?" } else { "Refresh dashboard?" };
+            self.overlay = Some(Overlay::Confirm { title: title.into(), body, yes: Action::ForceDashRefresh });
             return;
         }
-        for i in 0..n {
-            self.dash_refresh_one(tab, i);
+        for i in run {
+            self.dash_run(tab, i);
         }
     }
 
-    pub(crate) fn dash_refresh_one(&mut self, tab: u64, idx: usize) {
+    /// The user agreed to the price in the confirmation.
+    pub(crate) fn dash_run_confirmed(&mut self) {
+        let tab = self.tab().id;
+        let Some(d) = self.active_dash() else { return };
+        let ids = std::mem::take(&mut d.confirming);
+        let run: Vec<usize> = (0..d.widgets.len()).filter(|&i| ids.contains(&d.def.widgets[i].id) && matches!(d.widgets[i].dry, Dry::Ok(_))).collect();
+        for i in run {
+            self.dash_run(tab, i);
+        }
+    }
+
+    fn dash_run(&mut self, tab: u64, idx: usize) {
         let fallback_proj = self.project.clone();
         let read_only = self.cfg.read_only_guard;
         let Some(d) = self.dash_by(tab) else { return };
         let Some(wdef) = d.def.widgets.get(idx).cloned() else { return };
-        if wdef.sql.trim().is_empty() {
-            return;
-        }
+        let Dry::Ok(dry) = &d.widgets[idx].dry else { return };
         if read_only
-            && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&wdef.sql, "")
+            && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&wdef.sql, &dry.statement)
         {
             if let Some(d) = self.dash_by(tab)
                 && let Some(w) = d.widgets.get_mut(idx)
@@ -423,18 +479,20 @@ impl App {
             }
             .await;
             let took = started_at.elapsed().as_millis() as i64;
-            _ = tx.send(Msg::DashResult { tab, idx, run_id, took, res });
+            _ = tx.send(Msg::DashResult { tab, run_id, took, res });
         });
     }
 
-    pub(crate) fn got_dash_result(&mut self, tab: u64, idx: usize, run_id: u64, took: i64, res: anyhow::Result<(JobId, FirstPage)>) {
+    pub(crate) fn got_dash_result(&mut self, tab: u64, run_id: u64, took: i64, res: anyhow::Result<(JobId, FirstPage)>) {
         let now = util::now_ms();
+        // By run, because the widget may have moved meanwhile.
+        let Some(idx) = self.dash_by(tab).and_then(|d| d.widgets.iter().position(|w| w.run_id == run_id)) else { return };
         let cache_key = self.dash_by(tab).and_then(|d| {
             let wid = &d.def.widgets.get(idx)?.id;
             Some(dash_cache_key(&d.path, &d.def, wid))
         });
         let Some(d) = self.dash_by(tab) else { return };
-        let Some(w) = d.widgets.get_mut(idx).filter(|w| w.run_id == run_id) else { return };
+        let Some(w) = d.widgets.get_mut(idx) else { return };
         w.running = false;
         w.took = took;
         match res {
@@ -474,7 +532,6 @@ impl App {
             return self.grid_key(k);
         }
 
-        let tab = self.tab().id;
         let Some(d) = self.active_dash() else { return };
         let n = d.def.widgets.len();
         let ensure_visible = |d: &mut DashboardTab| {
@@ -514,10 +571,10 @@ impl App {
             }
             K::PageDown => d.scroll = (d.scroll + d.view_h.max(6)).min(d.content_h.saturating_sub(d.view_h)),
             K::PageUp => d.scroll = d.scroll.saturating_sub(d.view_h.max(6)),
-            K::Char('r') => self.dash_refresh_all(false),
+            K::Char('r') => self.dash_refresh(None),
             K::Char('R') if n > 0 => {
                 let i = d.sel;
-                self.dash_refresh_one(tab, i);
+                self.dash_refresh(Some(i));
             }
             K::Char('+') => self.open_widget_studio(None),
             K::Char('a') => self.open_ai_dashboard(true),

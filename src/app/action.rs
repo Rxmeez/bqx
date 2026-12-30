@@ -96,7 +96,7 @@ pub enum Action {
     Workspaces,
     /// Pin the active query/result/chart to a mini-dashboard via Widget Studio.
     PinToDashboard,
-    /// Confirmed refresh of all widgets on the active dashboard above cost limit.
+    /// Confirmed refresh of dashboard widgets above the cost limit.
     ForceDashRefresh,
     /// Launch the interactive walkthrough tutorial.
     Tutorial,

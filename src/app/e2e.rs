@@ -2759,7 +2759,7 @@ fn mini_dashboard_studio_multi_series_filters_and_manual_refresh() {
         TabKind::Dashboard(d) => d.widgets[0].dry_key,
         _ => 0,
     };
-    r.app.update(Msg::DashDry { tab: dash_tab, idx: 0, key: dkey, res: Ok(DryRun { bytes: 1 << 40, precise: true, statement: "SELECT".into(), ..Default::default() }) });
+    r.app.update(Msg::DashDry { tab: dash_tab, key: dkey, res: Ok(DryRun { bytes: 1 << 40, precise: true, statement: "SELECT".into(), ..Default::default() }) });
     r.typed("r");
     assert!(r.screen().contains("Refresh dashboard?"));
     r.key(KeyCode::Esc, KeyModifiers::NONE);
@@ -6073,4 +6073,79 @@ fn a_long_history_is_completed_after_the_first_frame() {
     r.app.record_run(HistoryItem { sql: "select 'just now'".into(), project: "p".into(), at: 1 << 40, ..Default::default() });
     r.app.update(Msg::History(late));
     assert_eq!((r.app.history.len(), r.app.history[0].sql.as_str()), (all.len() + 1, "select 'just now'"));
+}
+
+#[test]
+fn a_dashboard_runs_nothing_before_its_price_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = |r: &mut Rig| {
+        let widget = |id: &str, sql: &str| crate::dashboard::WidgetDef { id: id.into(), title: id.into(), sql: sql.into(), ..Default::default() };
+        let def = crate::dashboard::DashboardDef { name: "Sales".into(), project: "p".into(), widgets: vec![widget("w1", "select 1"), widget("w2", "select 2"), widget("w3", "delete from a.b where true")], ..Default::default() };
+        let p = dir.path().join("sales.toml");
+        crate::dashboard::save_at(&p, &def).unwrap();
+        r.app.open_dashboard_path(p);
+        r.app.tab().id
+    };
+    let price = |r: &mut Rig, id: &str, res: Result<u64, &str>| {
+        let tab = r.app.tab().id;
+        let d = r.app.active_dash().unwrap();
+        let i = d.def.widgets.iter().position(|w| w.id == id).unwrap();
+        let key = d.widgets[i].dry_key;
+        let res = res.map(|bytes| DryRun { bytes, precise: true, statement: if id == "w3" { "DELETE" } else { "SELECT" }.into(), ..Default::default() }).map_err(|e| anyhow::anyhow!("{e}"));
+        r.app.update(Msg::DashDry { tab, key, res });
+    };
+    let running = |r: &mut Rig| {
+        let d = r.app.active_dash().unwrap();
+        d.def.widgets.iter().zip(&d.widgets).filter(|(_, w)| w.running).map(|(d, _)| d.id.clone()).collect::<Vec<_>>()
+    };
+    const TIB: u64 = 1 << 40;
+
+    // One widget: `R` waits for its price and for nothing else.
+    let mut r = Rig::new(150, 42);
+    board(&mut r);
+    r.typed("R");
+    assert!(running(&mut r).is_empty(), "no price yet");
+    price(&mut r, "w2", Ok(10));
+    assert!(running(&mut r).is_empty(), "the price of another widget");
+    price(&mut r, "w1", Ok(10));
+    assert_eq!(running(&mut r), ["w1"]);
+
+    // An expensive one asks first, and only a yes runs it, and only that one.
+    let mut r = Rig::new(150, 42);
+    board(&mut r);
+    price(&mut r, "w1", Ok(TIB));
+    price(&mut r, "w2", Ok(TIB));
+    r.typed("R");
+    assert!(r.screen().contains("Refresh widget?") && running(&mut r).is_empty());
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    price(&mut r, "w3", Ok(0));
+    assert!(running(&mut r).is_empty() && r.app.overlay.is_none(), "a no is a no");
+    r.typed("R");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(running(&mut r), ["w1"]);
+
+    // All of them: the last price decides, wherever its card is by then.
+    let mut r = Rig::new(150, 42);
+    board(&mut r);
+    r.typed("r");
+    price(&mut r, "w2", Ok(TIB));
+    r.typed("}");
+    price(&mut r, "w1", Err("Unrecognized name: x"));
+    assert!(running(&mut r).is_empty() && r.app.overlay.is_none());
+    price(&mut r, "w3", Ok(0));
+    assert!(r.screen().contains("Refresh dashboard?"));
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(running(&mut r), ["w2"], "w1 has an error, and w3 writes");
+    let errors: Vec<_> = r.app.active_dash().unwrap().widgets.iter().map(|w| w.error.clone().unwrap_or_default()).collect();
+    assert!(errors[1].contains("Unrecognized name") && errors[2].contains("read_only_guard"), "{errors:?}");
+
+    // A changed filter takes back a refresh that still waits.
+    let mut r = Rig::new(150, 42);
+    let tab = board(&mut r);
+    r.typed("r");
+    r.app.dash_dry_all(tab);
+    for w in ["w1", "w2", "w3"] {
+        price(&mut r, w, Ok(10));
+    }
+    assert!(running(&mut r).is_empty());
 }

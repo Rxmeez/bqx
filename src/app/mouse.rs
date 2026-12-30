@@ -976,20 +976,19 @@ impl App {
                 self.focus = Focus::Results;
                 return self.set_page(p);
             }
-            Hit::DashRefresh => return self.dash_refresh_all(false),
+            Hit::DashRefresh => return self.dash_refresh(None),
             Hit::DashDate => return self.open_dash_filter(super::dashboard::FilterMode::Date),
             Hit::DashFilter(i) => return self.open_dash_filter(super::dashboard::FilterMode::Param(i)),
             Hit::DashAddFilter => return self.open_dash_filter(super::dashboard::FilterMode::AddNew),
             Hit::DashCardAct(i, act) => {
                 self.focus = Focus::Results;
-                let tab = self.tab().id;
                 if let Some(d) = self.active_dash() {
                     d.sel = i;
                 }
                 match act {
                     DashCardAct::MoveLeft => self.dash_move_widget(i, -1),
                     DashCardAct::MoveRight => self.dash_move_widget(i, 1),
-                    DashCardAct::Refresh => self.dash_refresh_one(tab, i),
+                    DashCardAct::Refresh => self.dash_refresh(Some(i)),
                     DashCardAct::Edit => self.open_widget_studio(Some(i)),
                     DashCardAct::Zoom => self.dash_zoom(i),
                 }

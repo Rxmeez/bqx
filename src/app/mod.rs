@@ -116,9 +116,9 @@ pub enum Msg {
     /// First page of a selected script child job.
     ChildResult { tab: u64, run: u64, idx: usize, job: Job, res: Result<FirstPage> },
     /// Dry run for one widget on a dashboard.
-    DashDry { tab: u64, idx: usize, key: u64, res: Result<DryRun> },
+    DashDry { tab: u64, key: u64, res: Result<DryRun> },
     /// Execution result for one widget on a dashboard.
-    DashResult { tab: u64, idx: usize, run_id: u64, took: i64, res: Result<(JobId, FirstPage)> },
+    DashResult { tab: u64, run_id: u64, took: i64, res: Result<(JobId, FirstPage)> },
     /// Live preview result inside the Widget Studio.
     StudioPreview { run_id: u64, res: Result<FirstPage> },
     /// Dropdown choices fetched by `options_sql` for a dashboard filter.
@@ -1493,8 +1493,8 @@ impl App {
             Msg::Materialized { dest, res } => self.materialized(dest, res),
             Msg::ChildJobs { tab, run, res } => self.got_child_jobs(tab, run, res),
             Msg::ChildResult { tab, run, idx, job, res } => self.got_child_result(tab, run, idx, job, res),
-            Msg::DashDry { tab, idx, key, res } => self.got_dash_dry(tab, idx, key, res),
-            Msg::DashResult { tab, idx, run_id, took, res } => self.got_dash_result(tab, idx, run_id, took, res),
+            Msg::DashDry { tab, key, res } => self.got_dash_dry(tab, key, res),
+            Msg::DashResult { tab, run_id, took, res } => self.got_dash_result(tab, run_id, took, res),
             Msg::StudioPreview { run_id, res } => self.got_studio_preview(run_id, res),
             Msg::DashFilterOptions { tab, idx, res } => self.got_dash_filter_options(tab, idx, res),
             // Anything that changed the history meanwhile has read all of it.

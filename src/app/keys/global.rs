@@ -711,7 +711,7 @@ impl App {
             A::Dashboards => self.open_dashboards_picker(),
             A::Workspaces => self.open_workspaces(),
             A::PinToDashboard => self.pin_to_dashboard(),
-            A::ForceDashRefresh => self.dash_refresh_all(true),
+            A::ForceDashRefresh => self.dash_run_confirmed(),
             // Before anything is typed, as it would be lost.
             A::Ask | A::Fix if !self.need_ai(a) => {}
             A::Ask => self.open_ai_pane(),
