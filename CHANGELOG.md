@@ -2,6 +2,12 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.39.0 — Sort by Several Columns
+- **`Alt+s` and `Alt+S` add a column to the sort**, ascending and descending. Columns count in the order you picked them, shown as `▲1` `▼2` in the headings. The other key turns a column round where it stands, and the same key again takes it out. `u` takes back the whole sort. On a Mac, Option works without any setting of the terminal.
+- **`s` and `S` sort by one column**, as before; the same key again turns the sort off. A click on a heading does the same: ascending, descending, off. A click with a key such as `Alt` held down keeps the other columns.
+- **Sorted results of BigQuery remember their columns**: a result too large to load showed no sort mark after BigQuery had sorted it, and a further column could replace that order instead of adding to it.
+- **Headings** keep their full name next to a sort mark when both just fit.
+
 ## v0.38.0 — What Is Left of Your AI Plan
 - **Limits at a glance**: the bottom bar shows how much is left on the AI provider in use, and `Space a p` shows it for each one that is signed in, with the time it resets. This covers the 5-hour, weekly and monthly limits of Claude Code, Codex and Antigravity. The numbers come from their own usage commands: free, and without touching your credentials.
 - **An offer when nothing is left**: bqx names a better provider once 10% or less remains. When the limit is reached, `Enter` switches to the signed-in provider with most left and continues your request. Paid plans come before free ones, then Ollama; an API that charges by the request is never suggested.

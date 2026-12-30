@@ -9,6 +9,16 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// What a sort key does to the order there is. True means descending.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sort {
+    /// This column after the others. The other way round it keeps its place,
+    /// and the same again takes it out.
+    Toggle(bool),
+    /// Only this column. The same again clears it.
+    Only(bool),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Contains,
@@ -611,17 +621,24 @@ impl Sheet {
         self.version += 1;
     }
 
-    /// Sorting the same column the same way again clears the sort.
-    pub fn sort(&mut self, desc: bool, add: bool) {
-        let Some(c) = self.src() else { return };
-        if !add {
-            let same = self.sorts == [(c, desc)];
-            self.sorts = if same { vec![] } else { vec![(c, desc)] };
-        } else if let Some(k) = self.sorts.iter_mut().find(|k| k.0 == c) {
-            k.1 = desc;
-        } else {
-            self.sorts.push((c, desc));
+    /// The sort keys after `by` on the column under the cursor.
+    pub fn keys_after(&self, by: Sort) -> Vec<(usize, bool)> {
+        let mut keys = self.sorts.clone();
+        let Some(c) = self.src() else { return keys };
+        // In a comparison both copies of a column share its mark.
+        let twin = self.diff.as_ref().and_then(|d| d.twin(c));
+        let at = keys.iter().position(|k| k.0 == c || Some(k.0) == twin);
+        match (by, at) {
+            (Sort::Only(desc), _) => keys = if keys == [(c, desc)] { vec![] } else { vec![(c, desc)] },
+            (Sort::Toggle(desc), None) => keys.push((c, desc)),
+            (Sort::Toggle(desc), Some(i)) if keys[i].1 == desc => _ = keys.remove(i),
+            (Sort::Toggle(desc), Some(i)) => keys[i].1 = desc,
         }
+        keys
+    }
+
+    pub fn sort(&mut self, by: Sort) {
+        self.sorts = self.keys_after(by);
         // The same rows pass the filters. Equal ones go in the order of the frame.
         if !self.rows.is_sorted() {
             let mut here = vec![false; self.frame.len];
@@ -975,9 +992,9 @@ pub mod tests {
     fn sorts_numeric_text_by_value_and_toggles_off() {
         let mut s = sample();
         s.col = 2;
-        s.sort(false, false);
+        s.sort(Sort::Only(false));
         assert_eq!(s.rows, [3, 1, 0, 2]);
-        s.sort(false, false);
+        s.sort(Sort::Only(false));
         assert_eq!(s.rows, [0, 1, 2, 3]);
     }
 
@@ -1005,7 +1022,7 @@ pub mod tests {
         s.append(page.clone());
         assert_eq!(s.rows, [0, 3, 4, 7]);
         s.col = 1;
-        s.sort(true, false);
+        s.sort(Sort::Only(true));
         s.append(page);
         assert_eq!(s.rows, [3, 7, 11, 0, 4, 8]);
     }
@@ -1033,7 +1050,7 @@ pub mod tests {
             f.len += 1;
         }
         let mut s = Sheet::new("t", Kind::Data, Arc::new(f));
-        s.sort(true, false);
+        s.sort(Sort::Only(true));
         for text in ["41999", "OSLO", "nan", "true", "2134-05", "4999.875", "-", "e", "rome x", "59999", ".001"] {
             for (back, include, row, col) in [(false, true, 0, 0), (false, false, 30_000, 2), (true, false, 100, 1), (true, true, 59_999, 4)] {
                 let vis = s.visible_src();
@@ -1089,7 +1106,7 @@ pub mod tests {
                 want.sort_by(order(&f, &keys));
                 for &(c, desc) in &keys {
                     s.goto_src(c);
-                    s.sort(desc, true);
+                    s.sort(Sort::Toggle(desc));
                 }
                 if keys[0].0 != keys.last().unwrap().0 || keys.len() == 1 {
                     assert_eq!(s.rows, want, "{keys:?} on {n}");
@@ -1099,7 +1116,7 @@ pub mod tests {
                 assert_eq!(s.rows, sorted, "{keys:?} again");
                 // Clearing the sort brings back the order of the frame.
                 (s.sorts, s.col) = (vec![sorts[0]], sorts[0].0);
-                s.sort(sorts[0].1, false);
+                s.sort(Sort::Only(sorts[0].1));
                 assert!(s.sorts.is_empty() && s.rows.is_sorted());
             }
         }
@@ -1163,7 +1180,7 @@ pub mod tests {
             // One more filter on a sorted sheet, and the same from scratch.
             let y = &filters[(i * 7 + 3) % filters.len()];
             s.goto_src(5);
-            s.sort(true, false);
+            s.sort(Sort::Only(true));
             s.add_filter(y.clone());
             let mut want: Vec<u32> = want.into_iter().filter(|&r| passes(&f, y, r as usize)).collect();
             want.sort_by(order(&f, &[(5, true)]));
@@ -1188,7 +1205,7 @@ pub mod tests {
         // Something else was selected in between, and the rows moved.
         s.toggle_select();
         s.toggle_select();
-        s.sort(true, false);
+        s.sort(Sort::Only(true));
         s.visual = Some(3);
         s.row = 5;
         s.extend_visual();

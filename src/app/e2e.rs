@@ -1,5 +1,6 @@
 //! Whole-app tests: real key events in, rendered screen out. No network.
 use super::*;
+use crate::grid::sheet::Sort;
 use crate::bq::client::FirstPage;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -2040,13 +2041,13 @@ fn work_without_a_price_asks_first() {
 
 #[test]
 fn grid_keys_are_in_the_finder() {
-    for (typed, key) in [("sort", 's'), ("filter column", 'f'), ("transpose", 'v'), ("undo", 'u'), ("pin", 'P'), ("hide column", 'x')] {
+    for (typed, key) in [("sort", 's'), ("filter column", 'f'), ("transpose", 'v'), ("undo", 'u'), ("unpin", 'P'), ("hide column", 'x')] {
         let mut r = Rig::with_rows(50);
         r.ctrl('k');
         r.typed(typed);
         let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
         let i = r.app.pick_item(p, p.current().unwrap());
-        assert_eq!(crate::app::action::PANE_KEYS[i.id].1, key.to_string(), "{typed} found {}", i.label);
+        assert_eq!((i.kind, i.right.as_str()), (overlay::PickKind::Keys, key.to_string().as_str()), "{typed} found {}", i.label);
     }
     let mut r = Rig::with_rows(50);
     r.app.focus = Focus::Editor;
@@ -2193,8 +2194,7 @@ fn equals_formats_the_statement_at_the_cursor() {
 #[test]
 fn a_second_sort_mark_leaves_the_name() {
     let mut r = Rig::with_rows(50);
-    r.typed("s");
-    r.typed("l");
+    r.typed("sl");
     r.key(KeyCode::Char('s'), KeyModifiers::ALT);
     let g = r.app.grid().unwrap();
     assert_eq!(g.top().sorts.len(), 2);
@@ -3829,7 +3829,7 @@ fn perf_bench() {
     let mut s = Sheet::new("t", Kind::Data, f100.clone());
     s.col = 5;
     let t0 = Instant::now();
-    s.sort(false, false);
+    s.sort(Sort::Only(false));
     eprintln!("BENCH numeric_sort_100k: {:.2}ms", t0.elapsed().as_secs_f64() * 1000.0);
 
     // 5. ops::describe (100k rows x 6 cols)
@@ -5989,7 +5989,7 @@ fn tui_delight_xray_selection_pill_heatmap_recipe_and_vault() {
     let mut sh = Sheet::new("results", Kind::Data, Arc::new(f));
     sh.add_filter(crate::grid::sheet::Filter::parse(2, ">20000").unwrap());
     sh.col = 2;
-    sh.sort(true, false);
+    sh.sort(Sort::Only(true));
     sh.heatmap = true;
     let tid = r.app.tab().id;
     let base_q = r.app.q().unwrap().ed.text().to_string();
@@ -7103,4 +7103,123 @@ fn ctrl_bracket_previews_the_cte_under_the_cursor() {
         r.ctrl(c);
         assert_eq!(r.app.q().unwrap().cte_override.as_ref().map(|(n, _)| n.as_str()), Some("a"), "Ctrl+{c}");
     }
+}
+
+/// Rows by kind and day, in no order.
+fn kinds() -> Frame {
+    let mut f = Frame::new(vec![Field::new("data_type", Ty::String), Field::new("day", Ty::Date), Field::new("n", Ty::Int)]);
+    for (n, (kind, day)) in [("text", 2), ("date", 1), ("text", 3), ("date", 3), ("text", 1), ("date", 2)].into_iter().enumerate() {
+        f.cols[0].push_str(kind);
+        f.cols[1].push_str(&format!("2026-12-0{day}"));
+        f.cols[2].push_int(n as i64);
+        f.len += 1;
+    }
+    f
+}
+
+fn with_kinds() -> Rig {
+    let mut r = Rig::with_rows(1);
+    let tab = r.app.tab().id;
+    r.app.q().unwrap().grid = Some(Grid::new(Sheet::new("results", Kind::Data, Arc::new(kinds())), None, 6, tab));
+    r.app.focus = Focus::Results;
+    r
+}
+
+#[test]
+fn sorts_by_several_columns_in_the_order_they_were_picked() {
+    let mut r = with_kinds();
+    let add = |r: &mut Rig, c| r.key(KeyCode::Char(c), KeyModifiers::ALT);
+    let order = |r: &mut Rig| r.app.grid().unwrap().top().rows.clone();
+    r.typed("s");
+    assert_eq!(order(&mut r), [1, 3, 5, 0, 2, 4], "by kind; equal rows stay in their order");
+    r.typed("l");
+    add(&mut r, 's');
+    assert_eq!(order(&mut r), [1, 5, 3, 4, 0, 2], "then by day");
+    let s = r.screen();
+    assert!(s.contains("data_type▲1") && s.contains("day ▲2"), "{s}");
+    // The other key turns the second column round. The first keeps its place.
+    add(&mut r, 'S');
+    assert_eq!(order(&mut r), [3, 5, 1, 2, 0, 4]);
+    assert!(r.screen().contains("▼2"));
+    r.typed("h");
+    add(&mut r, 'S');
+    assert_eq!(order(&mut r), [2, 0, 4, 3, 5, 1], "turning the first round leaves it first");
+    // The same key again takes a column out, and the others close ranks.
+    add(&mut r, 'S');
+    assert_eq!(r.app.grid().unwrap().top().sorts, [(1, true)]);
+    r.typed("l");
+    add(&mut r, 'S');
+    assert_eq!(order(&mut r), [0, 1, 2, 3, 4, 5], "nothing is sorted any more");
+    // `u` takes back all of them at once.
+    r.typed("sh");
+    add(&mut r, 'S');
+    assert_eq!(r.app.grid().unwrap().top().sorts, [(1, false), (0, true)]);
+    r.typed("u");
+    assert!(r.app.grid().unwrap().top().sorts.is_empty());
+    // `s` and `S` alone sort by one column, whatever was sorted before. Again: off.
+    add(&mut r, 's');
+    r.typed("l");
+    add(&mut r, 's');
+    r.typed("s");
+    assert_eq!(r.app.grid().unwrap().top().sorts, [(1, false)]);
+    r.typed("S");
+    assert_eq!(r.app.grid().unwrap().top().sorts, [(1, true)]);
+    r.typed("S");
+    assert!(r.app.grid().unwrap().top().sorts.is_empty());
+    // The same two keys from a terminal with the kitty protocol, and from a Mac where Option types.
+    for (asc, desc, m) in [('s', 's', KeyModifiers::ALT), ('ß', 'Í', KeyModifiers::NONE)] {
+        r.typed("hs");
+        r.typed("l");
+        r.key(KeyCode::Char(asc), m);
+        assert_eq!(r.app.grid().unwrap().top().sorts, [(0, false), (1, false)]);
+        r.key(KeyCode::Char(desc), if m.is_empty() { m } else { m | KeyModifiers::SHIFT });
+        assert_eq!(r.app.grid().unwrap().top().sorts, [(0, false), (1, true)]);
+        r.typed("u");
+    }
+    // A click sorts by one column: ascending, descending, off. With a key held down the others stay.
+    let click = |r: &mut Rig, col, modifiers| {
+        r.screen();
+        let head = r.app.pointer.hits.iter().find(|h| h.1 == Hit::GridHead(col)).unwrap().0;
+        r.app.pointer = Default::default();
+        r.screen();
+        r.app.input(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: head.x + 1, row: head.y, modifiers }));
+        r.app.grid().unwrap().top().sorts.clone()
+    };
+    let none = KeyModifiers::NONE;
+    assert_eq!(click(&mut r, 0, none), [(0, false)]);
+    assert_eq!(click(&mut r, 0, none), [(0, true)]);
+    assert_eq!(click(&mut r, 1, KeyModifiers::ALT), [(0, true), (1, false)]);
+    assert_eq!(click(&mut r, 1, KeyModifiers::ALT), [(0, true), (1, true)]);
+    assert_eq!(click(&mut r, 1, none), [(1, false)]);
+    assert_eq!(click(&mut r, 1, none), [(1, true)]);
+    assert!(click(&mut r, 1, none).is_empty());
+}
+
+#[test]
+fn a_sort_in_bigquery_remembers_its_columns() {
+    let mut r = Rig::huge();
+    r.typed("ls\n");
+    r.price("select 1", 5);
+    r.sliced(rows(0, 500), 2_000_000_000);
+    let g = r.app.grid().unwrap();
+    g.loading = false;
+    assert_eq!(g.top().sorts, [(1, false)], "the rows came sorted by city");
+    assert_eq!(g.remote.as_ref().unwrap().order, ["`city`"]);
+    r.typed("h");
+    r.key(KeyCode::Char('s'), KeyModifiers::ALT);
+    assert!(r.screen().contains("city ↑, id ↑"), "the choice names both");
+    r.typed("\n");
+    r.price("select 2", 5);
+    r.sliced(rows(0, 500), 2_000_000_000);
+    let g = r.app.grid().unwrap();
+    g.loading = false;
+    assert_eq!(g.remote.as_ref().unwrap().order, ["`city`", "`id`"]);
+    assert_eq!(g.top().sorts, [(1, false), (0, false)]);
+    // Taking the first one out leaves the second.
+    r.typed("l");
+    r.key(KeyCode::Char('s'), KeyModifiers::ALT);
+    r.typed("\n");
+    r.price("select 3", 5);
+    r.sliced(rows(0, 500), 2_000_000_000);
+    assert_eq!(r.app.grid().unwrap().remote.as_ref().unwrap().order, ["`id`"]);
 }

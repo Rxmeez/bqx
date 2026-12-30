@@ -865,21 +865,24 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         };
         let hst = if on_col && focused { t.bold(t.accent) } else { t.bold(head) }.bg(t.raised);
         let tail = sort.clone().unwrap_or_else(|| icon.into());
-        let nw = (w as usize).saturating_sub(width(&tail) + usize::from(!tail.is_empty()));
+        // The space before the mark goes first when a name would not fit.
+        let gap = usize::from(!tail.is_empty() && width(s.name(cv.src)) + width(&tail) != w as usize);
+        let nw = (w as usize).saturating_sub(width(&tail) + gap);
         // A short name matters more than the rank of its sort key.
         let short = nw < width(s.name(cv.src)).min(6);
         let tail = if short && sort.is_some() { tail.chars().take(1).collect() } else { tail };
-        let nw = if short { (w as usize).saturating_sub(width(&tail) + 1) } else { nw };
+        let (nw, gap) = if short { ((w as usize).saturating_sub(width(&tail) + 1), 1) } else { (nw, gap) };
         let nm = util::fit(s.name(cv.src), nw.max(1));
         let tst = if sort.is_some() { t.s(t.accent2) } else { t.s(t.faint) }.bg(t.raised);
         if numeric {
             let nx = put_right(b, x, x + w, r.y, &nm, hst);
-            if nx > x + width(&tail) as u16 {
-                put(b, nx - 1 - width(&tail) as u16, r.y, 3, &tail, tst);
+            if nx >= x + (gap + width(&tail)) as u16 {
+                put(b, nx - (gap + width(&tail)) as u16, r.y, 3, &tail, tst);
             }
         } else {
             let e = put(b, x, r.y, w, &nm, hst);
-            put(b, e + 1, r.y, (x + w).saturating_sub(e + 1), &tail, tst);
+            let e = e + gap as u16;
+            put(b, e, r.y, (x + w).saturating_sub(e), &tail, tst);
         }
         let head_r = Rect { x, y: r.y, width: w + 1, height: 1 }.intersection(b.area);
         if !head_r.is_empty() {

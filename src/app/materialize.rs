@@ -127,6 +127,9 @@ impl App {
                     for f in &filters {
                         rem.filter(f, &fields);
                     }
+                    if !sorts.is_empty() {
+                        rem.order.clear();
+                    }
                     for &(c, desc) in &sorts {
                         rem.order.push(crate::grid::remote::order(&fields[c], desc));
                     }

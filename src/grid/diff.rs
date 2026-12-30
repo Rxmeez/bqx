@@ -749,7 +749,7 @@ mod tests {
         let b = side(SALES, &[&["Oslo", "8", "11"], &["Rome", "3", "21"]]);
         let mut s = compare(&a, &b, &[]).unwrap();
         s.goto_src(2);
-        s.sort(false, false);
+        s.sort(super::super::sheet::Sort::Only(false));
         assert_eq!(s.rows, [1, 0]);
         s.flip();
         assert_eq!(s.rows, [1, 0], "rows stay where they are");

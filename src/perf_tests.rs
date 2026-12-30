@@ -11,7 +11,7 @@ use crate::bq::types::{Field, Ty};
 use crate::editor::Editor;
 use crate::grid::frame::Frame;
 use crate::grid::ops;
-use crate::grid::sheet::{Filter, Kind as SheetKind, Op, Sheet};
+use crate::grid::sheet::{Filter, Kind as SheetKind, Op, Sheet, Sort};
 use crate::sql;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -159,7 +159,7 @@ fn perf_regression_grid_100k_rows_filter_sort_profile_render() {
 
     let t_sort = Instant::now();
     sheet.col = 4;
-    sheet.sort(true, false);
+    sheet.sort(Sort::Only(true));
     let sort_ms = t_sort.elapsed().as_secs_f64() * 1000.0;
 
     let t_prof = Instant::now();
@@ -325,7 +325,7 @@ fn perf_regression_grid_250k_rows_sort_and_undo_cap() {
 
     let t_sort = Instant::now();
     sheet.col = 4;
-    sheet.sort(false, false);
+    sheet.sort(Sort::Only(false));
     let sort_ms = t_sort.elapsed().as_secs_f64() * 1000.0;
 
     // Verify bounded undo stack (capped at 32 so 250k-1M row views cannot leak RAM).
@@ -438,7 +438,7 @@ fn perf_local() {
         s.col = at(col);
         time(name, &mut || {
             s.sorts.clear();
-            s.sort(true, false);
+            s.sort(Sort::Only(true));
         });
     }
     let mut s = new();
@@ -656,7 +656,7 @@ fn perf_v37_core() {
         let mut base = Sheet::new("t", SheetKind::Data, f1m.clone());
         base.add_filter(Filter::parse(0, "<500").unwrap());
         base.col = 5;
-        base.sort(true, false);
+        base.sort(Sort::Only(true));
         bench("filter_2nd_on_narrowed_sorted_1m", 5, &mut || {
             let mut s = base.clone();
             s.add_filter(Filter::parse(6, "=true").unwrap());
@@ -669,7 +669,7 @@ fn perf_v37_core() {
         s.col = col;
         bench(name, 3, &mut || {
             s.sorts.clear();
-            s.sort(true, false);
+            s.sort(Sort::Only(true));
         });
     }
     {
@@ -678,7 +678,7 @@ fn perf_v37_core() {
         bench("sort_after_heavy_regex_filter", 3, &mut || {
             let mut s = filtered.clone();
             s.col = 0;
-            s.sort(true, false);
+            s.sort(Sort::Only(true));
         });
     }
 
@@ -692,7 +692,7 @@ fn perf_v37_core() {
         bench("heatmap_after_sort_1m", 3, &mut || {
             s.col = 0;
             s.sorts.clear();
-            s.sort(true, false);
+            s.sort(Sort::Only(true));
             s.visible_src().into_iter().for_each(|c| _ = s.heat(c));
         });
     }
@@ -745,7 +745,7 @@ fn perf_v37_core() {
     {
         let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
         s.col = 0;
-        s.sort(true, false);
+        s.sort(Sort::Only(true));
         for _ in 0..32 {
             s.mark(false);
         }

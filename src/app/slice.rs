@@ -10,7 +10,7 @@ use crate::grid::BIG;
 use crate::grid::chart::{self, Spec};
 use crate::grid::ops;
 use crate::grid::remote::{self, Remote};
-use crate::grid::sheet::{Filter, Kind, Op, Sheet};
+use crate::grid::sheet::{Filter, Kind, Op, Sheet, Sort};
 use crate::ui::fx::What;
 use crate::util;
 use anyhow::Result;
@@ -21,8 +21,7 @@ use std::time::Instant;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slice {
     Filter(Vec<Filter>),
-    /// Descending, and whether to keep earlier sort keys.
-    Sort(bool, bool),
+    Sort(Sort),
     Freq,
     Group,
     Describe,
@@ -56,6 +55,8 @@ pub struct Slicing {
     pub cancel: bool,
     pub what: String,
     child: (Remote, String, Kind, bool),
+    /// The order of the rows to come, by the names of their columns.
+    sorts: Vec<(String, bool)>,
     chart: Option<Box<Spec>>,
 }
 
@@ -104,9 +105,9 @@ impl App {
                     v.iter().for_each(|f| s.add_filter(f.clone()));
                 });
             }
-            Slice::Sort(desc, add) => self.arrange(true, move |s| {
+            Slice::Sort(by) => self.arrange(true, move |s| {
                 s.mark(true);
-                s.sort(desc, add);
+                s.sort(by);
             }),
             Slice::Freq => self.derive_big(ops::freq),
             Slice::Group => self.derive_big(ops::group),
@@ -291,8 +292,11 @@ impl App {
         let (tab, key, project) = (self.tab().id, self.id(), self.bill_to());
         let Some(g) = self.grid() else { return };
         let (remote, title, kind) = plan(g, op);
+        let s = &g.sheets[0];
+        let sorts = if let Slice::Sort(by) = op { s.keys_after(*by) } else { s.sorts.clone() };
+        let sorts = sorts.into_iter().map(|(c, desc)| (s.frame.fields[c].name.clone(), desc)).collect();
         let cut = kind == Kind::Data && sql.ends_with(&format!("\nlimit {}", remote::TOP));
-        g.slicing = Some(Slicing { key, since: Instant::now(), job: None, cancel: false, what: title.clone(), child: (remote, title, kind, cut), chart: if let Slice::Chart(p) = op { Some(p.clone()) } else { None } });
+        g.slicing = Some(Slicing { key, since: Instant::now(), job: None, cancel: false, what: title.clone(), child: (remote, title, kind, cut), sorts, chart: if let Slice::Chart(p) = op { Some(p.clone()) } else { None } });
         let whole = matches!(op, Slice::Chart(_));
         self.focus = Focus::Results;
         let (bq, mut o) = (self.bq.clone(), self.opts(vec![]));
@@ -354,7 +358,7 @@ impl App {
         match res {
             Ok((job, p)) => {
                 let facts = format!("{}: {} row{}", s.what, util::short_count(p.total), if p.total == 1 { "" } else { "s" });
-                let (mut remote, title, kind, cut) = s.child;
+                let ((mut remote, title, kind, cut), sorts) = (s.child, s.sorts);
                 if let Some(spec) = s.chart {
                     let took = s.since.elapsed().as_millis() as i64;
                     let Some(sheet) = super::chart::from_sums(p.frame, &spec, &g.sheets[0]) else {
@@ -388,6 +392,9 @@ impl App {
                     if let Some(c) = f.fields.iter().position(|x| Some(&x.name) == at) {
                         s.goto_src(c);
                     }
+                    // The rows come sorted. The marks say so, and the next key adds to them.
+                    let keys = sorts.iter().map(|(n, desc)| Some((f.fields.iter().position(|x| x.name == *n)?, *desc)));
+                    s.sorts = keys.collect::<Option<_>>().unwrap_or_default();
                 }
                 child.took = s.since.elapsed().as_millis() as i64;
                 child.truncated = truncated;
@@ -505,7 +512,11 @@ fn describe(op: &Slice, s: &Sheet) -> String {
     let col = s.src().map(|c| s.frame.fields[c].name.clone()).unwrap_or_default();
     match op {
         Slice::Filter(v) => v.iter().map(|f| f.label(&s.frame)).collect::<Vec<_>>().join(", "),
-        Slice::Sort(desc, _) => format!("{col} {}", if *desc { "↓" } else { "↑" }),
+        Slice::Sort(by) => {
+            let keys = s.keys_after(*by).into_iter().map(|(c, desc)| format!("{} {}", s.frame.fields[c].name, if desc { "↓" } else { "↑" }));
+            let keys = keys.collect::<Vec<_>>().join(", ");
+            if keys.is_empty() { "unsorted".into() } else { keys }
+        }
         Slice::Freq => format!("freq {col}"),
         Slice::Group => format!("group {}", group_by(s).iter().map(|&c| s.frame.fields[c].name.as_str()).collect::<Vec<_>>().join(", ")),
         Slice::Describe => "describe".into(),
@@ -539,11 +550,12 @@ fn plan(g: &Grid, op: &Slice) -> (Remote, String, Kind) {
             v.iter().for_each(|f| r.filter(f, fields));
             Kind::Data
         }
-        Slice::Sort(desc, add) => {
-            if !add {
+        Slice::Sort(by) => {
+            // An order by a column that is not shown is known to `r` only.
+            if matches!(by, Sort::Only(_)) || !s.sorts.is_empty() {
                 r.order.clear();
             }
-            r.order.extend(s.src().map(|c| remote::order(&fields[c], *desc)));
+            r.order.extend(keys(&s.keys_after(*by)));
             Kind::Data
         }
         Slice::Again | Slice::Chart(_) => Kind::Data,
