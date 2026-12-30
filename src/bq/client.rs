@@ -184,7 +184,9 @@ fn params_json(ps: &[Param]) -> Value {
 /// answers then wait several round trips for them to open. A connection that is
 /// silent under a request has to answer a ping: after a laptop slept or changed
 /// its network, requests would otherwise keep going into the dead connection
-/// until each has timed out. `second` is shorter in tests.
+/// until each has timed out. BigQuery holds a long poll for 20 seconds, so a
+/// healthy one is never pinged; servers may refuse clients that ping a lot.
+/// `second` is shorter in tests.
 fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<(reqwest::Client, reqwest::Client)> {
     let common = |pong| {
         tweak(reqwest::Client::builder())
@@ -192,7 +194,7 @@ fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::
             .pool_idle_timeout(second * 120)
             .http2_initial_stream_window_size(8 << 20)
             .http2_initial_connection_window_size(16 << 20)
-            .http2_keep_alive_interval(second * 10)
+            .http2_keep_alive_interval(second * 25)
             .http2_keep_alive_timeout(second * pong)
     };
     let calls = common(10).connect_timeout(second * 10).timeout(second * 90).build()?;
