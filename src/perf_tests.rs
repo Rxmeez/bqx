@@ -517,3 +517,363 @@ fn perf_local() {
     }
     eprintln!("resident at the end {} MB", rss());
 }
+
+/// Comprehensive v0.37 before/after benchmark suite for core data, files, grid,
+/// search, regex, decode, and SQLite paths.
+///   cargo test --release perf_v37_core -- --ignored --nocapture
+#[test]
+#[ignore = "prints timings"]
+fn perf_v37_core() {
+    use crate::export::{self, Format};
+    use flate2::Compression;
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
+    use std::io::{Read, Write};
+
+    let bench = |name: &str, runs: usize, f: &mut dyn FnMut()| {
+        let mut ms = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t = Instant::now();
+            f();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("BENCH|{name}|{:.3}", ms[ms.len() / 2]);
+    };
+
+    // 1. Gzip inflate of a 10 MB synthetic BigQuery JSON payload
+    {
+        let row = r#"{"f":[{"v":"12345678"},{"v":"2026-12-30 12:34:56.789000"},{"v":"analytics_orders_prod"},{"v":"customer_segment_enterprise_emea"},{"v":"1492.75"},{"v":"true"}]},"#;
+        let mut raw = String::with_capacity(10_500_000);
+        raw.push_str(r#"{"totalRows":"60000","rows":["#);
+        while raw.len() < 10_000_000 {
+            raw.push_str(row);
+        }
+        raw.pop();
+        raw.push_str("]}");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+        let mut out = Vec::with_capacity(raw.len());
+        bench("gzip_inflate_10mb", 5, &mut || {
+            out.clear();
+            GzDecoder::new(gz.as_slice()).read_to_end(&mut out).unwrap();
+        });
+        assert_eq!(out.len(), raw.len());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 2. 1M typed rows: CSV/JSONL/Parquet export & read + copy + grid ops
+    let f1m = Arc::new(typed_frame(1_000_000));
+    let all1m: Vec<u32> = (0..f1m.len as u32).collect();
+    let cols1m: Vec<usize> = (0..f1m.cols.len()).collect();
+    let csv_path = dir.path().join("t1m.csv");
+    let jsonl_path = dir.path().join("t1m.jsonl");
+    let pq_path = dir.path().join("t1m.parquet");
+
+    bench("export_csv_1m_typed", 3, &mut || {
+        export::write_file(&csv_path, Format::Csv, &f1m).unwrap();
+    });
+    bench("read_csv_1m_typed", 3, &mut || {
+        let g = export::read_file(&csv_path).unwrap();
+        assert_eq!(g.len, 1_000_000);
+    });
+    bench("export_jsonl_1m_typed", 3, &mut || {
+        export::write_file(&jsonl_path, Format::Jsonl, &f1m).unwrap();
+    });
+    bench("export_parquet_1m_typed", 3, &mut || {
+        export::write_file(&pq_path, Format::Parquet, &f1m).unwrap();
+    });
+    bench("read_parquet_1m_typed", 3, &mut || {
+        let g = export::read_file(&pq_path).unwrap();
+        assert_eq!(g.len, 1_000_000);
+    });
+
+    let some100k = &all1m[..100_000];
+    let f100k = f1m.take(&cols1m, some100k);
+    bench("copy_100k_tsv", 3, &mut || _ = export::to_text(&f100k, "tsv"));
+    bench("copy_100k_csv", 3, &mut || _ = export::to_text(&f100k, "csv"));
+    bench("copy_100k_json", 3, &mut || _ = export::to_text(&f100k, "json"));
+    let f1m_code = f1m.take(&[7], &all1m);
+    bench("copy_1m_in", 3, &mut || _ = export::to_text(&f1m_code, "in"));
+    drop(f1m_code);
+
+    // 3. Search (`contains_ci`) & filters & regex
+    {
+        let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        s.search = "nothing like this".into();
+        bench("find_miss_1m_typed", 3, &mut || assert!(!s.find(false, true)));
+        s.search = "order id".into();
+        bench("find_miss_1m_space_needle", 3, &mut || assert!(!s.find(false, true)));
+    }
+    // 100k x 2KB text frame for regex + contains
+    let f_long = {
+        let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
+        f.reserve(100_000);
+        let chunk = "alpha beta gamma delta epsilon theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
+        let base = chunk.repeat(17); // ~2 KB
+        for i in 0..100_000 {
+            f.cols[0].push_int(i as i64);
+            if i == 99_999 {
+                let mut s = base.clone();
+                s.push_str("zeta endz");
+                f.cols[1].push_str(&s);
+            } else {
+                f.cols[1].push_str(&base);
+            }
+        }
+        f.len = 100_000;
+        Arc::new(f)
+    };
+    bench("filter_contains_100k_2kb", 3, &mut || {
+        let mut s = Sheet::new("t", SheetKind::Data, f_long.clone());
+        s.add_filter(Filter::parse(1, "order id").unwrap());
+    });
+    bench("filter_regex_open_100k_2kb", 3, &mut || {
+        let mut s = Sheet::new("t", SheetKind::Data, f_long.clone());
+        s.add_filter(Filter::parse(1, "~\\w+ \\w+z$").unwrap());
+        assert_eq!(s.rows.len(), 1);
+    });
+    bench("filter_regex_literal_100k_2kb", 3, &mut || {
+        let mut s = Sheet::new("t", SheetKind::Data, f_long.clone());
+        s.add_filter(Filter::parse(1, "~zeta endz").unwrap());
+        assert_eq!(s.rows.len(), 1);
+    });
+    bench("filter_ts_range_1m", 3, &mut || {
+        let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        s.add_filter(Filter::parse(1, ">=2026-09-01 00:00:00").unwrap());
+    });
+    bench("filter_stack_2nd_on_1m", 3, &mut || {
+        let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        s.add_filter(Filter::parse(0, "<500").unwrap());
+        let t0 = Instant::now();
+        s.add_filter(Filter::parse(6, "=true").unwrap());
+        let _ = t0.elapsed();
+    });
+    // Measure ONLY the 2nd stacked filter on an already-narrowed 1M sheet
+    {
+        let mut base = Sheet::new("t", SheetKind::Data, f1m.clone());
+        base.add_filter(Filter::parse(0, "<500").unwrap());
+        base.col = 5;
+        base.sort(true, false);
+        bench("filter_2nd_on_narrowed_sorted_1m", 5, &mut || {
+            let mut s = base.clone();
+            s.add_filter(Filter::parse(6, "=true").unwrap());
+        });
+    }
+
+    // 4. Sorting (including sorting after a heavy filter!)
+    for (name, col) in [("sort_1m_int", 0usize), ("sort_1m_float", 5), ("sort_1m_numeric_text", 4), ("sort_1m_text", 7)] {
+        let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        s.col = col;
+        bench(name, 3, &mut || {
+            s.sorts.clear();
+            s.sort(true, false);
+        });
+    }
+    {
+        let mut filtered = Sheet::new("t", SheetKind::Data, f_long.clone());
+        filtered.add_filter(Filter::parse(1, "~\\w+ \\w+z$").unwrap());
+        bench("sort_after_heavy_regex_filter", 3, &mut || {
+            let mut s = filtered.clone();
+            s.col = 0;
+            s.sort(true, false);
+        });
+    }
+
+    // 5. Heatmap (1M + after sort + 20k x 1000 wide)
+    {
+        let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        bench("heatmap_1m_typed", 3, &mut || {
+            s.version += 1;
+            s.ensure_heatmap();
+        });
+        bench("heatmap_after_sort_1m", 3, &mut || {
+            s.col = 0;
+            s.sorts.clear();
+            s.sort(true, false);
+            s.ensure_heatmap();
+        });
+    }
+    let f_wide = {
+        let fields: Vec<Field> = (0..1000)
+            .map(|c| Field::new(&format!("c{c}"), if c % 3 == 0 { Ty::String } else { Ty::Float }))
+            .collect();
+        let mut f = Frame::new(fields);
+        f.reserve(20_000);
+        for r in 0..20_000 {
+            for c in 0..1000 {
+                if c % 3 == 0 {
+                    f.cols[c].push_str("standard_val_payload");
+                } else {
+                    f.cols[c].push_float(((r * 17 + c) % 1000) as f64);
+                }
+            }
+        }
+        f.len = 20_000;
+        Arc::new(f)
+    };
+    bench("autosize_20k_x_1000", 3, &mut || {
+        let _ = Sheet::new("w", SheetKind::Data, f_wide.clone());
+    });
+    {
+        let mut sw = Sheet::new("w", SheetKind::Data, f_wide.clone());
+        sw.search = "nothing like this".into();
+        bench("find_miss_20k_x_1000", 3, &mut || assert!(!sw.find(false, true)));
+        bench("heatmap_20k_x_1000", 3, &mut || {
+            sw.version += 1;
+            sw.ensure_heatmap();
+        });
+        bench("scroll_to_end_1000_cols", 20, &mut || {
+            sw.left = 0;
+            sw.col = 999;
+            sw.scroll(40, 140);
+        });
+    }
+    drop(f_wide);
+
+    // 6. Facet, Profile, Describe, Sheet clone w/ 32 undos, Computed col, Visual select, Diff, Chart
+    {
+        let s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        bench("facet_1m_low_card", 3, &mut || _ = crate::app::facet::FacetState::from_sheet(&s, 6));
+        bench("facet_1m_high_card", 3, &mut || _ = crate::app::facet::FacetState::from_sheet(&s, 7));
+        bench("profile_1m_high_card_text", 3, &mut || _ = ops::profile(&f1m, 7, &all1m));
+        bench("describe_1m_typed", 3, &mut || _ = ops::describe(&s));
+    }
+    {
+        let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        s.col = 0;
+        s.sort(true, false);
+        for _ in 0..32 {
+            s.mark(false);
+        }
+        bench("sheet_clone_32_undos_1m", 3, &mut || _ = s.clone());
+    }
+    {
+        let base = Sheet::new("t", SheetKind::Data, f1m.clone());
+        let _extra_ref = base.frame.clone();
+        bench("computed_col_shared_frame_1m", 3, &mut || {
+            let mut s = base.clone();
+            let _ = s.add_computed_column("x = revenue * 2").unwrap();
+        });
+    }
+    {
+        let mut s = Sheet::new("t", SheetKind::Data, f1m.clone());
+        s.visual = Some(0);
+        s.row = 999_999;
+        bench("extend_visual_1m", 5, &mut || {
+            s.row = if s.row == 999_999 { 999_998 } else { 999_999 };
+            s.extend_visual();
+        });
+    }
+    {
+        let mut fa = Frame::new(vec![Field::new("id", Ty::Int), Field::new("day", Ty::Date), Field::new("city", Ty::String), Field::new("v", Ty::Float)]);
+        let mut fb = Frame::new(fa.fields.clone());
+        fa.reserve(500_000);
+        fb.reserve(500_000);
+        for i in 0..500_000i64 {
+            let day = format!("2026-{:02}-{:02}", i % 12 + 1, i % 28 + 1);
+            let city = ["Oslo", "Rome", "Paris", "Berlin", "Tokyo"][i as usize % 5];
+            fa.cols[0].push_int(i);
+            fa.cols[1].push_str(&day);
+            fa.cols[2].push_str(city);
+            fa.cols[3].push_float(i as f64 * 0.5);
+            fb.cols[0].push_int(i);
+            fb.cols[1].push_str(&day);
+            fb.cols[2].push_str(city);
+            fb.cols[3].push_float(if i % 100 == 0 { i as f64 * 0.5 + 1.0 } else { i as f64 * 0.5 });
+        }
+        fa.len = 500_000;
+        fb.len = 500_000;
+        let sa = crate::grid::diff::Side { name: "a".into(), frame: Arc::new(fa), total: 500_000 };
+        let sb = crate::grid::diff::Side { name: "b".into(), frame: Arc::new(fb), total: 500_000 };
+        bench("diff_compare_500k", 3, &mut || _ = crate::grid::diff::compare(&sa, &sb, &[]).unwrap());
+        let sc = Sheet::new("c", SheetKind::Data, sa.frame.clone());
+        let spec = crate::grid::chart::suggest(&sc).unwrap();
+        bench("chart_build_500k", 3, &mut || _ = crate::grid::chart::build(&sc, &spec).unwrap());
+    }
+
+    // 7. BigQuery decode (nested ARRAY<STRUCT>) + CLI JSON rows
+    {
+        let mut rec = Field::new("item", Ty::Record);
+        rec.repeated = true;
+        rec.fields = vec![Field::new("sku", Ty::String), Field::new("qty", Ty::Int), Field::new("price", Ty::Float)];
+        let fields = vec![Field::new("id", Ty::Int), rec];
+        let row = r#"{"f":[{"v":"42"},{"v":[{"v":{"f":[{"v":"SKU-100"},{"v":"3"},{"v":"19.99"}]}},{"v":{"f":[{"v":"SKU-200"},{"v":"1"},{"v":"49.50"}]}}]}]}"#;
+        let mut body = String::with_capacity(10_000 * row.len() + 64);
+        body.push_str(r#"{"totalRows":"10000","rows":["#);
+        for i in 0..10_000 {
+            if i > 0 { body.push(','); }
+            body.push_str(row);
+        }
+        body.push_str("]}");
+        bench("decode_nested_10k_rows", 5, &mut || {
+            let (f, _) = crate::bq::decode::decode_rows_page(body.as_bytes(), &fields).unwrap();
+            assert_eq!(f.len, 10_000);
+        });
+    }
+    {
+        let f50k = f1m.take(&cols1m, &all1m[..50_000]);
+        bench("cli_json_rows_50k", 3, &mut || {
+            let mut rows = Vec::with_capacity(f50k.len);
+            let mut buf = String::new();
+            for r in 0..f50k.len {
+                buf.clear();
+                export::write_json_row(&f50k, r, &mut buf);
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&buf) {
+                    rows.push(v);
+                }
+            }
+            let s = serde_json::to_string_pretty(&rows).unwrap();
+            assert!(!s.is_empty());
+        });
+    }
+
+    // 8. SQLite prune_cache (4,000 schemas ~35 MB), import (500 jobs), vault_stats (50k)
+    {
+        let db_dir = dir.path().join("db");
+        let mut store = crate::store::Store::open(&db_dir).unwrap();
+        let fields: Vec<Field> = (0..60).map(|i| Field::new(&format!("col_long_field_name_{i}"), Ty::String)).collect();
+        for i in 0..4_000 {
+            let r = crate::bq::types::TableRef::new("p", &format!("ds_{}", i / 100), &format!("tbl_{i}"));
+            let info = crate::bq::types::TableInfo { r: r.clone(), kind: "TABLE".into(), fields: fields.clone(), description: "x".repeat(500), ..Default::default() };
+            store.cache_put(&format!("ti/{}", r.full()), &info);
+        }
+        let db_path = store.path().unwrap().to_path_buf();
+        bench("store_prune_cache_4k_schemas", 5, &mut || {
+            assert_eq!(crate::store::Store::prune_cache(&db_path).unwrap(), 0);
+        });
+        let now = crate::util::now_ms();
+        let mut batch_id = 0usize;
+        bench("store_import_500_jobs", 3, &mut || {
+            batch_id += 1;
+            let items: Vec<_> = (0..500)
+                .map(|i| crate::store::HistoryItem {
+                    sql: format!("SELECT customer_id, sum(amount) FROM `p.mart.orders_{}` WHERE day = '2026-12-30' GROUP BY 1 -- {batch_id}_{i}", i % 50),
+                    project: "p".into(),
+                    at: now - i as i64 * 1000,
+                    bytes: 1 << 20,
+                    ..Default::default()
+                })
+                .collect();
+            let spend: Vec<_> = (0..500).map(|i| (format!("j_{batch_id}_{i}"), now - i as i64 * 1000, 1 << 20)).collect();
+            let _ = store.import(&items, &spend).unwrap();
+        });
+        let hist50k: Vec<_> = (0..50_000)
+            .map(|i| crate::store::HistoryItem {
+                id: i as i64,
+                sql: "SELECT 1".into(),
+                project: "p".into(),
+                at: now - i as i64 * 3_600_000, // spans ~5.7 years
+                runs: 1,
+                bytes: 1 << 20,
+                ..Default::default()
+            })
+            .collect();
+        let usage = std::collections::HashMap::new();
+        bench("store_vault_stats_50k", 5, &mut || {
+            let _ = store.vault_stats(&hist50k, &usage);
+        });
+    }
+}

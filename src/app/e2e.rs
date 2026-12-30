@@ -692,6 +692,325 @@ fn perf_heavy() {
     });
 }
 
+/// Comprehensive v0.37 before/after benchmark suite for Editor, SQL, UI, Pickers,
+/// Catalog, Startup, Mouse/Chart, and AI Chat paths.
+///   cargo test --release perf_v37_app -- --ignored --nocapture
+#[test]
+#[ignore = "prints timings"]
+fn perf_v37_app() {
+    let bench = |name: &str, runs: usize, f: &mut dyn FnMut()| {
+        let mut ms = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t = Instant::now();
+            f();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("BENCH|{name}|{:.3}", ms[ms.len() / 2]);
+    };
+
+    let ctes_leading_comma = |n: usize| {
+        let body = "  select\n    day\n    , country\n    , count(*) as orders\n    , sum(amount) as revenue\n  from {}\n  where status != 'x' and amount > 0\n  group by 1, 2\n";
+        let one = |i: usize| format!("c{i} as (\n{})", body.replace("{}", &if i == 0 { "shop.orders".into() } else { format!("c{}", i - 1) }));
+        format!("with {}\nselect * from c{}", (0..n).map(one).collect::<Vec<_>>().join(",\n"), n - 1)
+    };
+    let open = |sql: &str, at: usize| {
+        let mut r = Rig::new(200, 60);
+        r.app.update(Msg::Input(Event::Paste(sql.into())));
+        r.app.q().unwrap().ed.cur = at;
+        r.screen();
+        r
+    };
+
+    // 1. 20k lines: leading-comma key, Dry::Ok 60 frames, Schema sidebar, VisualBlock >,
+    //    selection mouse-move, cursor move + draw, Editor::find, Vim undo
+    let sql20k = ctes_leading_comma(2000);
+    let mid = sql20k.len() / 2;
+    let comma_at = mid + sql20k[mid..].find(", sum(amount)").unwrap() + 13;
+    {
+        let mut r = open(&sql20k, comma_at);
+        bench("editor_20k_leading_comma_key", 20, &mut || {
+            r.typed("a");
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+        });
+        // Dry::Ok frame draw (triggers lint + lint_target on partitioned table!)
+        r.dry(1 << 30, vec![]);
+        bench("editor_20k_dry_ok_60_frames", 5, &mut || {
+            for _ in 0..60 {
+                r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+            }
+        });
+        // Schema sidebar open on 20k lines
+        r.app.layout.show_columns = true;
+        bench("editor_20k_schema_sidebar_key", 15, &mut || {
+            r.typed("a");
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+        });
+        r.app.layout.show_columns = false;
+        // Cursor move + draw on 20k lines
+        bench("editor_20k_cursor_move_draw", 30, &mut || {
+            r.key(KeyCode::Down, KeyModifiers::NONE);
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+        });
+        // Selection + 200 mouse moves (tests target()->runnable() + think())
+        r.ctrl('a');
+        bench("editor_20k_sel_200_mouse_moves", 5, &mut || {
+            for i in 0..200u16 {
+                let ev = Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 10 + (i % 40),
+                    row: 5 + (i % 10),
+                    modifiers: KeyModifiers::NONE,
+                });
+                r.app.update(Msg::Input(ev));
+            }
+        });
+        // Editor::find on 20k lines
+        r.app.q().unwrap().ed.search = "revenue".into();
+        bench("editor_20k_find", 15, &mut || {
+            assert!(r.app.q().unwrap().ed.find(false, false));
+        });
+        // Vim undo on 20k lines
+        r.app.q().unwrap().ed.vim.on = true;
+        r.app.q().unwrap().ed.vim.mode = crate::editor::vim::Mode::Normal;
+        bench("editor_20k_vim_undo_redo", 10, &mut || {
+            r.typed("u");
+            r.ctrl('r');
+        });
+    }
+    {
+        let mut r = open(&sql20k, 0);
+        let ed = &mut r.app.q().unwrap().ed;
+        (ed.vim.on, ed.vim.mode) = (true, crate::editor::vim::Mode::Normal);
+        bench("editor_20k_visual_block_indent", 3, &mut || {
+            r.ctrl('v');
+            r.typed("G>");
+            r.typed("u");
+        });
+    }
+
+    // 2. 300 KB single-line query (key + frame)
+    {
+        let sql300 = "select a.id,b.city from shop.orders a join shop.customers b on a.id=b.id where a.day>'2026-01-01' union all ".repeat(2800);
+        let at = sql300.len() / 2 + sql300[sql300.len() / 2..].find("where ").unwrap() + 6;
+        let mut r = open(&sql300, at);
+        bench("editor_300kb_line_key_and_frame", 20, &mut || {
+            r.typed("a");
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+        });
+    }
+
+    // 3. 200k table completion
+    {
+        let mut r = open("select * from ", 14);
+        for d in 0..400 {
+            let ids = (0..500).map(|i| format!("{}_{d}_{i}", ["orders", "customers", "events", "sessions"][i % 4]));
+            r.app.cat.tables.insert(("p".into(), format!("dataset_{d}")), ids.map(|id| TableItem { id, kind: "TABLE".into(), ..Default::default() }).collect());
+        }
+        bench("complete_200k_tables_ord", 5, &mut || {
+            r.app.q().unwrap().ed.set("select * from ");
+            r.app.q().unwrap().ed.cur = 14;
+            r.typed("ord");
+        });
+    }
+
+    // 4. Chart 10,000-point hover 60 frames
+    {
+        let mut r = Rig::new(200, 60);
+        let mut f = Frame::new(vec![Field::new("ts", Ty::Timestamp), Field::new("val", Ty::Float)]);
+        f.reserve(10_000);
+        for i in 0..10_000i64 {
+            f.cols[0].push_int(1_700_000_000_000_000 + i * 3_600_000_000);
+            f.cols[1].push_float((i as f64).sin() * 100.0 + 200.0);
+        }
+        f.len = 10_000;
+        let s = Sheet::new("c", Kind::Data, Arc::new(f));
+        let mut spec = crate::grid::chart::suggest(&s).unwrap();
+        spec.grain = Some(crate::grid::chart::Grain::Hour);
+        let cs = crate::grid::chart::build(&s, &spec).unwrap();
+        r.app.q().unwrap().state = RunState::Done;
+        r.app.q().unwrap().grid = Some(Grid::new(cs, None, 10_000, 1));
+        r.app.focus = Focus::Results;
+        r.screen();
+        bench("chart_10k_hover_60_frames", 5, &mut || {
+            for i in 0..60u16 {
+                r.app.pointer.hover = Some((20 + i * 2, 35));
+                r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+            }
+        });
+    }
+
+    // 5. Grid 200 mouse moves across cells (latency + spurious redraw count!)
+    {
+        let mut r = Rig::new(200, 60);
+        let mut f = Frame::new((0..15).map(|i| Field::new(&format!("col_{i}"), if i % 2 == 0 { Ty::Int } else { Ty::String })).collect());
+        f.reserve(1000);
+        for row in 0..1000 {
+            for col in 0..15 {
+                if col % 2 == 0 {
+                    f.cols[col].push_int(row as i64);
+                } else {
+                    f.cols[col].push_str("sample_text_val");
+                }
+            }
+        }
+        f.len = 1000;
+        r.app.q().unwrap().state = RunState::Done;
+        r.app.q().unwrap().grid = Some(Grid::new(Sheet::new("g", Kind::Data, Arc::new(f)), None, 1000, 1));
+        r.app.focus = Focus::Results;
+        r.screen();
+        let mut redraws = 0usize;
+        bench("grid_200_mouse_moves", 5, &mut || {
+            redraws = 0;
+            for i in 0..200u16 {
+                r.app.redraw = false;
+                let ev = Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 12 + (i % 120),
+                    row: 28 + (i % 20),
+                    modifiers: KeyModifiers::NONE,
+                });
+                r.app.update(Msg::Input(ev));
+                if r.app.redraw {
+                    redraws += 1;
+                    r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+                }
+            }
+        });
+        eprintln!("BENCH|grid_200_mouse_moves_redraws|{redraws}");
+    }
+
+    // 6. AI Chat 15 turns (with thinking + expanded SQL diffs + live draft) 60 frames
+    {
+        let mut r = Rig::new(200, 60);
+        r.app.q().unwrap().bottom = BottomView::Ai;
+        let thought = "Analyzing partition pruning and join cardinality across historical partitions.\n".repeat(400);
+        let prev_sql = (0..60).map(|i| format!("  col_{i},")).collect::<Vec<_>>().join("\n");
+        let new_sql = (0..60).map(|i| format!("  col_{i} AS c_{i},")).collect::<Vec<_>>().join("\n");
+        for i in 0..15 {
+            r.app.q().unwrap().ai_thread.turns.push(crate::app::ai_chat::AiTurn {
+                user: format!("Optimize query turn {i} with partition filter and `date_trunc`"),
+                reply: "Here is the **optimized** query with `event_date >= CURRENT_DATE() - 7`:\n- Pruned partitions\n- Reduced scan by 94%".into(),
+                sql: Some(new_sql.clone()),
+                prev_sql: Some(prev_sql.clone()),
+                prev_bytes: Some(1 << 30),
+                new_bytes: Some(64 << 20),
+                bad: false,
+                applied: true,
+                thought: Some((1200, "Claude".into(), thought.clone())),
+                provider: "Claude".into(),
+                grounded: vec!["orders".into()],
+                note: None,
+                show_sql: i >= 12,
+                show_thought: i == 14,
+            });
+        }
+        r.app.q().unwrap().ai_thread.input = overlay::Input::new("now also group by country and channel");
+        r.screen();
+        bench("ai_chat_15_turns_60_frames", 5, &mut || {
+            for _ in 0..60 {
+                r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+            }
+        });
+    }
+
+    // 7. Heavy user (100 projects, 200k tables, 50k history, 2k files, 3k schemas, 40 tabs)
+    {
+        let h = Heavy { projects: 100, datasets: 50, tables: 40, queries: 50_000, tabs: 40, files: 2000, schemas: 3000 };
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = h.open(dir.path());
+        drop(r);
+        bench("heavy_app_new_start", 3, &mut || {
+            let r2 = h.start(dir.path());
+            drop(r2);
+        });
+        r = h.start(dir.path());
+        r.app.update(Msg::CachedSchemas(h.infos()));
+        r.app.whole_history();
+
+        // Start screen 60 frames on Idle tab with 50k history
+        r.ctrl('t');
+        bench("start_screen_60_frames_50k", 3, &mut || {
+            for _ in 0..60 {
+                r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+            }
+        });
+
+        // history_ghost on 50k history
+        r.app.q().unwrap().ed.set("SELECT a.customer_id");
+        r.app.q().unwrap().ed.cur = 20;
+        bench("history_ghost_50k_key", 10, &mut || {
+            r.typed(" ");
+            r.key(KeyCode::Backspace, KeyModifiers::NONE);
+        });
+
+        // Ctrl+K open & typing "sql" (O(N^2) `also` dedup!)
+        bench("ctrl_k_open_heavy", 3, &mut || {
+            r.ctrl('k');
+            r.key(KeyCode::Esc, KeyModifiers::NONE);
+        });
+        bench("ctrl_k_type_sql_2k_files", 3, &mut || {
+            r.ctrl('k');
+            r.typed("sql");
+            r.key(KeyCode::Esc, KeyModifiers::NONE);
+        });
+
+        // Explorer `/` typing "orders"
+        r.ctrl('e');
+        r.typed("/");
+        bench("explorer_filter_orders_200k", 3, &mut || {
+            r.app.explorer.filter.clear();
+            r.typed("orders");
+        });
+        r.key(KeyCode::Esc, KeyModifiers::NONE);
+        r.key(KeyCode::Esc, KeyModifiers::NONE);
+        r.app.focus = Focus::Editor;
+
+        // browse() open 200k tables
+        bench("browse_open_200k", 3, &mut || {
+            r.app.tabs.retain(|t| !matches!(t.kind, TabKind::Catalog(_)));
+            r.app.browse();
+        });
+        r.app.tabs.retain(|t| !matches!(t.kind, TabKind::Catalog(_)));
+        r.app.switch(0);
+
+        // rank_catalog_tables 200k
+        bench("rank_catalog_tables_200k", 3, &mut || {
+            let _ = crate::app::work::rank_catalog_tables(&r.app.cat, &r.app.project, "orders revenue customers", &[]);
+        });
+
+        // save_tabs with 40 tabs having AI threads
+        for tab in &mut r.app.tabs {
+            if let TabKind::Query(q) = &mut tab.kind {
+                for _i in 0..8 {
+                    q.ai_thread.turns.push(crate::app::ai_chat::AiTurn {
+                        user: "summarize daily revenue".into(),
+                        reply: "Done.".into(),
+                        sql: Some("SELECT 1".into()),
+                        prev_sql: None,
+                        prev_bytes: None,
+                        new_bytes: None,
+                        bad: false,
+                        applied: true,
+                        thought: Some((500, "Claude".into(), "reasoning step ".repeat(150))),
+                        provider: "Claude".into(),
+                        grounded: vec![],
+                        note: None,
+                        show_thought: false,
+                        show_sql: false,
+                    });
+                }
+            }
+        }
+        r.app.save_tabs();
+        r.typed("x");
+        bench("save_tabs_40_with_ai_threads", 5, &mut || {
+            r.typed("x");
+            r.app.save_tabs();
+        });
+    }
+}
+
 #[test]
 fn history_picker_follows_imports() {
     let mut r = Rig::new(140, 40);

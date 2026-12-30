@@ -1484,6 +1484,106 @@ pub(crate) mod tests {
         time!("dry-run --audit, 6 tables not cached", audit_query("select 1", &dry, &bq, 6.25, 1.0));
     }
 
+    /// Comprehensive v0.37 before/after network & CLI round-trip benchmark.
+    ///   cargo test --release perf_v37_net -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "prints timings"]
+    async fn perf_v37_net() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        // 1. Bimodal server: query 0 takes 400ms, others take 60ms -> exposes .buffered(6) HoL blocking
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut sock = BufReader::new(sock);
+                    let (mut first, mut len) = (String::new(), 0);
+                    if sock.read_line(&mut first).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut l = String::new();
+                        if sock.read_line(&mut l).await.unwrap_or(0) == 0 || l.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = sock.read_exact(&mut body).await;
+                    let body = String::from_utf8_lossy(&body);
+                    let delay = if body.contains("slow_0") { Duration::from_millis(400) } else { Duration::from_millis(60) };
+                    tokio::time::sleep(delay).await;
+                    let v = one_number(&first, 100, 1).to_string();
+                    let _ = sock
+                        .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{v}", v.len()).as_bytes())
+                        .await;
+                });
+            }
+        });
+        let bq_bimodal = Client::with_mock(&format!("http://{addr}"), vec![], u64::MAX);
+        let cfg = Config::default();
+        let mut sqls = vec!["select 0 as slow_0"];
+        sqls.extend(["select 1"; 11]);
+        let b_bimodal = board(&sqls);
+        let mut ms = vec![];
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let _ = snapshot(&bq_bimodal, &cfg, &b_bimodal, "p", None, true).await.unwrap();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("BENCH|bimodal_dashboard_12_widgets|{:.3}", ms[1]);
+
+        // 2. Paginated ls (20 pages x 100 tables), sequential rows (6 pages), schema+head RTTs
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_c = reqs.clone();
+        let (bq, _slow) = Slow::start(Duration::from_millis(60), move |l, _| {
+            reqs_c.fetch_add(1, Ordering::SeqCst);
+            let path = l.split([' ', '?']).nth(1).unwrap();
+            if path.ends_with("/tables") {
+                let page: usize = l.split("pageToken=p").nth(1).and_then(|s| s.split(['&', ' ']).next()?.parse().ok()).unwrap_or(0);
+                let tables: Vec<Value> = (0..100)
+                    .map(|i| json!({"tableReference": {"projectId": "p", "datasetId": "d", "tableId": format!("t_{page}_{i}")}, "type": "TABLE"}))
+                    .collect();
+                if page < 19 {
+                    json!({"tables": tables, "nextPageToken": format!("p{}", page + 1)})
+                } else {
+                    json!({"tables": tables})
+                }
+            } else if path.ends_with("/data") {
+                let start: u64 = l.split("startIndex=").nth(1).and_then(|s| s.split(['&', ' ']).next()?.parse().ok()).unwrap_or(0);
+                let rows: Vec<Value> = (0..100).map(|i| json!({"f": [{"v": (start + i).to_string()}]})).collect();
+                json!({"totalRows": "600", "rows": rows})
+            } else {
+                json!({"type": "TABLE", "numRows": "600", "schema": {"fields": [{"name": "id", "type": "INT64"}]}})
+            }
+        })
+        .await;
+
+        let t = std::time::Instant::now();
+        reqs.store(0, Ordering::SeqCst);
+        let mut ts = bq.tables("p", "d").await.unwrap();
+        ts.truncate(100);
+        eprintln!("BENCH|ls_20_pages_limit_100_ms|{:.3}", t.elapsed().as_secs_f64() * 1000.0);
+        eprintln!("BENCH|ls_20_pages_limit_100_reqs|{}", reqs.load(Ordering::SeqCst));
+
+        let tr = TableRef::new("p", "d", "t");
+        let fields = Arc::new(vec![Field::new("id", Ty::Int)]);
+        let t = std::time::Instant::now();
+        let (f, _) = bq.rows(&crate::bq::client::Source::Table(tr.clone()), &fields, 0, 600).await.unwrap();
+        assert_eq!(f.len, 600);
+        eprintln!("BENCH|client_rows_6_pages_ms|{:.3}", t.elapsed().as_secs_f64() * 1000.0);
+
+        // Schema + sample RTT (simulates run_schema / run_head / run_profile)
+        let t = std::time::Instant::now();
+        let info = bq.table(&tr).await.unwrap();
+        let _ = bq.rows(&crate::bq::client::Source::Table(tr.clone()), &Arc::new(info.fields.clone()), 0, 5).await.unwrap();
+        eprintln!("BENCH|schema_plus_sample_ms|{:.3}", t.elapsed().as_secs_f64() * 1000.0);
+    }
+
     #[test]
     fn audits_unfiltered_partition_and_select_star() {
         let tr = TableRef::new("p", "shop", "orders");
