@@ -4538,6 +4538,145 @@ fn ui_polish_context_badges_formula_bar_overflow_dry_err_jump_and_splitter_hover
     );
 }
 
+/// Hands the app its messages until one of them makes `done` true.
+fn wait_for(r: &mut Rig, done: impl Fn(&mut App) -> bool) {
+    while !done(&mut r.app) {
+        let m = r._rx.recv_timeout(Duration::from_secs(20)).expect("an answer in time");
+        r.app.update(m);
+    }
+}
+
+#[test]
+fn a_large_file_is_read_behind_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.csv");
+    let mut data = String::from("id,city\n");
+    (0..120_000).for_each(|i| data += &format!("{i},{}\n", ["Oslo", "Rome"][i % 2]));
+    std::fs::write(&path, &data).unwrap();
+    let mut r = Rig::new(120, 30);
+    r.app.open_file(&path).unwrap();
+    let s = r.screen();
+    assert!(s.contains("reading 1.") && s.contains("big.csv") && !s.contains("No rows"), "{s}");
+    // The keys are for the rows to come; exporting nothing is refused.
+    r.typed("jjj");
+    r.app.act(Action::Export);
+    assert!(r.app.overlay.is_none() && r.app.toast.as_ref().unwrap().text.contains("still being read"));
+    wait_for(&mut r, |a| !a.grid().unwrap().reading());
+    let s = r.screen();
+    assert!(s.contains("120,000 rows") && s.contains("Rome") && s.contains("4/120,000"), "{s}");
+    assert_eq!(r.app.grid().unwrap().source_file.as_deref(), Some(path.as_path()));
+
+    // Going back while it is being read closes the tab, and the late answer finds nobody.
+    let tabs = r.app.tabs.len();
+    r.app.open_file(&path).unwrap();
+    r.typed("q");
+    assert_eq!(r.app.tabs.len(), tabs);
+    let m = r._rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    r.app.update(m);
+    assert_eq!(r.app.tabs.len(), tabs);
+
+    // A mistake deep in the file closes the tab and says where it is.
+    let mut bad = data.into_bytes();
+    bad.extend(b"1,\xff\n");
+    std::fs::write(&path, &bad).unwrap();
+    r.app.open_file(&path).unwrap();
+    wait_for(&mut r, |a| a.tabs.len() == tabs);
+    assert!(r.app.toast.as_ref().unwrap().text.contains("120002"), "{}", r.app.toast.as_ref().unwrap().text);
+    // Files that cannot be opened at all are refused at once.
+    assert!(r.app.open_file(&dir.path().join("none.csv")).is_err());
+    assert!(r.app.open_file(&dir.path().join("x.doc")).is_err());
+}
+
+#[test]
+fn a_pattern_over_many_rows_filters_behind_the_screen() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    r.answer(120_000, 120_000);
+    r.app.focus = Focus::Results;
+    r.typed("lf~^o.*o$\n");
+    assert!(r.screen().contains("filtering 120,000 rows"));
+    // The keys pressed meanwhile are for the filtered rows.
+    r.typed("j");
+    wait_for(&mut r, |a| a.grid().unwrap().counting.is_none());
+    let s = r.app.grid().unwrap().top();
+    assert_eq!((s.rows.len(), s.row, s.rows[1]), (40_000, 1, 3));
+    r.typed("u");
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 120_000);
+}
+
+#[test]
+fn many_rows_are_profiled_behind_the_screen() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    r.answer(150_000, 150_000);
+    r.app.focus = Focus::Results;
+    r.typed("i");
+    let s = r.screen();
+    assert!(s.contains("counting 150,000 rows") && !s.contains("distinct"), "{s}");
+    // Moving on while it counts: only the column under the cursor is shown.
+    r.typed("l");
+    wait_for(&mut r, |a| a.grid().unwrap().profile.is_some());
+    let s = r.screen();
+    assert!(s.contains("distinct") && s.contains("100.0k") && !s.contains("counting"), "{s}");
+    let g = r.app.grid().unwrap();
+    assert_eq!((g.profile.as_ref().unwrap().1.distinct, g.profile.as_ref().unwrap().0), (2, g.profile_key().unwrap()));
+    // A selection has its own profile.
+    r.typed("Vj");
+    assert!(r.screen().contains("counting"));
+    wait_for(&mut r, |a| { let g = a.grid().unwrap(); g.profile.as_ref().map(|p| p.0) == g.profile_key() });
+    assert_eq!(r.app.grid().unwrap().profile.as_ref().unwrap().1.rows, 2);
+}
+
+#[test]
+fn an_export_of_many_rows_equals_one_row_after_the_other() {
+    use crate::export::{Format, Writer, read_file};
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("at", Ty::Timestamp), Field::new("no,te", Ty::String), Field::new("x", Ty::Float)]);
+    for i in 0..70_000i64 {
+        f.cols[0].push_int(i);
+        f.cols[1].push_int(i * 1_234_567_891);
+        if i % 7 == 0 { f.cols[2].push_null() } else { f.cols[2].push_str(["plain", "with, comma", "two\nlines", "\"said\"", "", "tab\there"][i as usize % 6]) }
+        f.cols[3].push_float(i as f64 / 3.0);
+    }
+    f.len = 70_000;
+    let mut r = Rig::new(120, 30);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f.clone(), total: 70_000, affected: None }) });
+    for (format, ext) in [(Format::Csv, "csv"), (Format::Jsonl, "jsonl"), (Format::Parquet, "parquet")] {
+        let (whole, single) = (dir.path().join(format!("whole.{ext}")), dir.path().join(format!("single.{ext}")));
+        r.app.export(format, false, whole.clone());
+        wait_for(&mut r, |a| a.exporting.is_none());
+        assert!(r.app.toast.as_ref().unwrap().text.contains("70,000"), "{}", r.app.toast.as_ref().unwrap().text);
+        if format == Format::Parquet {
+            let g = read_file(&whole).unwrap();
+            assert_eq!(g.len, f.len);
+            assert!((0..f.len).step_by(997).all(|r| (0..4).all(|c| g.text(c, r) == f.text(c, r) && g.cols[c].is_null(r) == f.cols[c].is_null(r))));
+            continue;
+        }
+        let mut w = Writer::create(&single, format, &f.fields).unwrap();
+        (0..f.len as u32).for_each(|r| w.write(&f.take(&[0, 1, 2, 3], &[r])).unwrap());
+        w.finish().unwrap();
+        assert!(std::fs::read(&whole).unwrap() == std::fs::read(&single).unwrap(), "{ext} differs");
+    }
+    // The clipboard has the same rows.
+    let csv = std::fs::read_to_string(dir.path().join("single.csv")).unwrap();
+    assert!(crate::export::to_text(&f, "csv") == csv);
+    let json = std::fs::read_to_string(dir.path().join("single.jsonl")).unwrap();
+    assert!(crate::export::to_text(&f, "json") == format!("[\n  {}\n]", json.trim_end().replace("}\n{", "},\n  {")));
+    let tsv = crate::export::to_text(&f, "tsv");
+    assert_eq!(tsv.lines().count(), 70_001);
+    assert_eq!(tsv.lines().nth(3).unwrap(), "2\t1970-01-01 00:41:09.135782\ttwo lines\t0.6666666666666666");
+    let md = crate::export::to_text(&f, "markdown");
+    assert!(md.starts_with("| id | at | no,te | x |\n| --- | --- | --- | --- |\n| 0 | 1970-01-01 00:00:00 |  | 0 |\n"), "{}", &md[..200]);
+}
+
 #[test]
 fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     // 1. Row-number gutter renders 2-digit rows (10, 11, 12) without clipping to `1`.

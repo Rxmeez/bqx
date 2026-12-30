@@ -7,6 +7,7 @@ use arrow_schema::{DataType, Field as AField, Schema, TimeUnit};
 use parquet::arrow::ArrowWriter;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,9 +30,9 @@ impl Format {
 }
 
 enum Sink {
-    Csv(Box<csv::Writer<File>>),
+    /// CSV, or JSON lines when the flag is set.
+    Text(BufWriter<File>, bool),
     Parquet(Box<ArrowWriter<File>>, Arc<Schema>),
-    Jsonl(BufWriter<File>),
 }
 
 /// Appends frames one page at a time, so memory stays flat for huge results.
@@ -39,7 +40,6 @@ pub struct Writer {
     sink: Sink,
     fields: Vec<Field>,
     json_keys: Vec<String>,
-    scratch: String,
 }
 
 impl Writer {
@@ -51,13 +51,15 @@ impl Writer {
         let mut json_keys = Vec::new();
         let sink = match format {
             Format::Csv => {
-                let mut w = csv::Writer::from_writer(file);
+                let mut w = csv::Writer::from_writer(vec![]);
                 w.write_record(fields.iter().map(|f| f.name.as_str()))?;
-                Sink::Csv(Box::new(w))
+                let mut out = BufWriter::with_capacity(64 * 1024, file);
+                out.write_all(&w.into_inner()?)?;
+                Sink::Text(out, false)
             }
             Format::Jsonl => {
                 json_keys = precompute_json_keys(fields);
-                Sink::Jsonl(BufWriter::with_capacity(64 * 1024, file))
+                Sink::Text(BufWriter::with_capacity(64 * 1024, file), true)
             }
             Format::Parquet => {
                 let schema = Arc::new(Schema::new(fields.iter().map(|f| AField::new(&f.name, arrow_type(f), true)).collect::<Vec<_>>()));
@@ -65,7 +67,7 @@ impl Writer {
                 Sink::Parquet(Box::new(ArrowWriter::try_new(file, schema.clone(), Some(props))?), schema)
             }
         };
-        Ok(Self { sink, fields: fields.to_vec(), json_keys, scratch: String::with_capacity(1024) })
+        Ok(Self { sink, fields: fields.to_vec(), json_keys })
     }
 
     /// Creates a Parquet writer directly from an Arrow schema (for zero-copy Storage API exports).
@@ -76,7 +78,7 @@ impl Writer {
         let file = File::create(path).with_context(|| format!("Cannot write {}", path.display()))?;
         let props = parquet::file::properties::WriterProperties::builder().set_compression(parquet::basic::Compression::SNAPPY).build();
         let w = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
-        Ok(Self { sink: Sink::Parquet(Box::new(w), schema), fields: vec![], json_keys: vec![], scratch: String::new() })
+        Ok(Self { sink: Sink::Parquet(Box::new(w), schema), fields: vec![], json_keys: vec![] })
     }
 
     /// Writes an Arrow `RecordBatch` straight to Parquet without converting through `Frame`.
@@ -92,22 +94,14 @@ impl Writer {
 
     pub fn write(&mut self, f: &Frame) -> Result<()> {
         match &mut self.sink {
-            Sink::Csv(w) => {
-                for r in 0..f.len {
-                    for c in &f.cols {
-                        self.scratch.clear();
-                        c.write(r, &mut self.scratch);
-                        w.write_field(&self.scratch)?;
+            Sink::Text(w, json) => {
+                let (json, keys) = (*json, &self.json_keys);
+                // Threads write the text of some rows each; a round of them at
+                // a time keeps the memory flat.
+                for round in blocks(f).chunks(crate::grid::cores() * 2) {
+                    for text in crate::grid::par_map(round.to_vec(), |r| if json { json_lines(f, r, keys) } else { csv_lines(f, r) }) {
+                        w.write_all(&text?)?;
                     }
-                    w.write_record(None::<&[u8]>)?;
-                }
-            }
-            Sink::Jsonl(w) => {
-                for r in 0..f.len {
-                    self.scratch.clear();
-                    write_json_row_keys(f, r, &self.json_keys, &mut self.scratch);
-                    self.scratch.push('\n');
-                    w.write_all(self.scratch.as_bytes())?;
                 }
             }
             Sink::Parquet(w, schema) => {
@@ -120,12 +114,40 @@ impl Writer {
 
     pub fn finish(self) -> Result<()> {
         match self.sink {
-            Sink::Csv(mut w) => w.flush()?,
-            Sink::Jsonl(mut w) => w.flush()?,
+            Sink::Text(mut w, _) => w.flush()?,
             Sink::Parquet(w, _) => _ = w.close()?,
         }
         Ok(())
     }
+}
+
+/// The rows of a frame in pieces that are worth a thread each.
+fn blocks(f: &Frame) -> Vec<Range<usize>> {
+    let (len, rows) = (f.len, (131_072 / f.cols.len().max(1)).clamp(16, 16_384));
+    (0..len).step_by(rows).map(|a| a..(a + rows).min(len)).collect()
+}
+
+fn csv_lines(f: &Frame, rows: Range<usize>) -> Result<Vec<u8>> {
+    let mut w = csv::Writer::from_writer(Vec::with_capacity(rows.len() * f.cols.len() * 8));
+    let mut cell = String::new();
+    for r in rows {
+        for c in &f.cols {
+            cell.clear();
+            c.write(r, &mut cell);
+            w.write_field(&cell)?;
+        }
+        w.write_record(None::<&[u8]>)?;
+    }
+    Ok(w.into_inner()?)
+}
+
+fn json_lines(f: &Frame, rows: Range<usize>, keys: &[String]) -> Result<Vec<u8>> {
+    let mut out = String::with_capacity(rows.len() * f.cols.len() * 16);
+    for r in rows {
+        write_json_row_keys(f, r, keys, &mut out);
+        out.push('\n');
+    }
+    Ok(out.into_bytes())
 }
 
 /// Appends `s` as a JSON-quoted string into `out` without intermediate allocations.
@@ -207,7 +229,6 @@ fn push_i64(n: i64, out: &mut String) {
 fn write_json_row_keys(f: &Frame, r: usize, keys: &[String], out: &mut String) {
     use std::fmt::Write;
     out.push('{');
-    let mut ts_buf = String::new();
     for (idx, (field, c)) in f.fields.iter().zip(&f.cols).enumerate() {
         if let Some(k) = keys.get(idx) {
             out.push_str(k);
@@ -242,9 +263,9 @@ fn write_json_row_keys(f: &Frame, r: usize, keys: &[String], out: &mut String) {
             }
             Data::Text(t) => push_json_str(t.get(r), out),
             Data::Ts(v) => {
-                ts_buf.clear();
-                ts_buf.push_str(&crate::grid::frame::fmt_ts(v[r]));
-                push_json_str(&ts_buf, out);
+                out.push('"');
+                crate::grid::frame::write_ts(v[r], out);
+                out.push('"');
             }
         }
     }
@@ -252,15 +273,9 @@ fn write_json_row_keys(f: &Frame, r: usize, keys: &[String], out: &mut String) {
 }
 
 /// Formats one row as a JSON object directly into `out` with zero per-cell heap allocations.
+/// Integers beyond 2^53 stay exact: they are written as JSON integers.
 pub fn write_json_row(f: &Frame, r: usize, out: &mut String) {
     write_json_row_keys(f, r, &[], out);
-}
-
-/// Integers beyond 2^53 stay exact: they are written as JSON integers.
-pub fn json_row(f: &Frame, r: usize) -> String {
-    let mut out = String::with_capacity(f.cols.len() * 24);
-    write_json_row(f, r, &mut out);
-    out
 }
 
 fn arrow_type(f: &Field) -> DataType {
@@ -390,84 +405,176 @@ fn decimal9(s: &str) -> Option<i128> {
     Some(if neg { -v } else { v })
 }
 
+#[cfg(test)]
 pub fn write_file(path: &Path, format: Format, f: &Frame) -> Result<()> {
     let mut w = Writer::create(path, format, &f.fields)?;
     w.write(f)?;
     w.finish()
 }
 
+/// The size of a file that `read_file` can read, by its name.
+pub fn readable(path: &Path) -> Result<u64> {
+    let ext = extension(path);
+    if !matches!(ext.as_str(), "csv" | "tsv" | "txt" | "parquet") {
+        bail!("Cannot open .{ext} files. Use .csv, .tsv or .parquet");
+    }
+    let file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    Ok(file.metadata()?.len())
+}
+
+fn extension(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase()
+}
+
 /// Opens a local CSV, TSV or Parquet file for `bqx file.parquet`.
 pub fn read_file(path: &Path) -> Result<Frame> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "csv" | "tsv" | "txt" => read_csv(path, if ext == "tsv" { b'\t' } else { b',' }),
+    readable(path)?;
+    match extension(path).as_str() {
+        "tsv" => read_csv(path, b'\t'),
         "parquet" => read_parquet(path),
-        _ => bail!("Cannot open .{ext} files. Use .csv, .tsv or .parquet"),
+        _ => read_csv(path, b','),
+    }
+}
+
+/// What a CSV column holds. A column is the widest kind among its values.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Empty,
+    Int,
+    Float,
+    Str,
+}
+
+impl Kind {
+    fn of(s: &str) -> Self {
+        // Codes like 007 are not numbers.
+        let plain = s.len() < 2 || !s.starts_with('0') || s.starts_with("0.");
+        match s {
+            _ if !plain => Self::Str,
+            _ if s.parse::<i64>().is_ok() => Self::Int,
+            _ if s.parse::<f64>().is_ok() => Self::Float,
+            _ => Self::Str,
+        }
     }
 }
 
 fn read_csv(path: &Path, delim: u8) -> Result<Frame> {
-    let mut rd = csv::ReaderBuilder::new().delimiter(delim).flexible(true).from_path(path).with_context(|| format!("Cannot open {}", path.display()))?;
-    let head = rd.headers()?.clone();
-    let rows: Vec<csv::StringRecord> = rd.records().collect::<Result<_, _>>()?;
-    #[derive(Clone, Copy, PartialEq)]
-    enum Kind {
-        Empty,
-        Int,
-        Float,
-        Str,
-    }
-    let plain = |s: &str| s.len() < 2 || !s.starts_with('0') || s.starts_with("0.");
-    let mut kinds = vec![Kind::Empty; head.len()];
-    for r in &rows {
-        for (i, k) in kinds.iter_mut().enumerate() {
-            if *k == Kind::Str {
-                continue;
-            }
-            let Some(s) = r.get(i).filter(|s| !s.is_empty()) else { continue };
-            *k = match *k {
-                Kind::Empty | Kind::Int if plain(s) && s.parse::<i64>().is_ok() => Kind::Int,
-                Kind::Empty | Kind::Int | Kind::Float if plain(s) && s.parse::<f64>().is_ok() => Kind::Float,
-                _ => Kind::Str,
-            };
-        }
-    }
-    let fields = head
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let ty = match kinds[i] {
-                Kind::Int => Ty::Int,
-                Kind::Float => Ty::Float,
-                Kind::Empty | Kind::Str => Ty::String,
-            };
-            Field::new(h, ty)
-        })
-        .collect();
-    let mut f = Frame::new(fields);
-    f.reserve(rows.len());
-    for r in &rows {
-        for (i, c) in f.cols.iter_mut().enumerate() {
-            match r.get(i) {
-                None | Some("") => c.push_null(),
-                Some(s) => c.push_api(s),
-            }
-        }
-    }
-    f.len = rows.len();
-    Ok(f)
+    let data = std::fs::read(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let cuts = csv_cuts(&data, (data.len() >> 20).clamp(1, crate::grid::cores()));
+    // A stray quote inside a value can put a cut in the middle of a row. That is
+    // noticed, and then the file is read in one piece; so is one with a mistake
+    // in it, to name the right line.
+    let parts = parse_csv(&data, delim, &cuts).or_else(|e| if cuts.len() > 1 { parse_csv(&data, delim, &[0]) } else { Err(e) })?;
+    // The text of the file is not needed while the parts are joined.
+    drop(data);
+    Ok(Frame::concat(parts))
 }
 
-fn read_parquet(path: &Path) -> Result<Frame> {
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    let file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-    let schema = builder.schema().clone();
-    let mut f = frame_from_arrow_schema(&schema);
-    let reader = builder.with_batch_size(8192).build()?;
-    for batch in reader {
-        append_arrow_batch(&mut f, &batch?);
+/// Where to cut a CSV file into about `n` pieces: after line breaks that are
+/// not inside quotes, if every quote opens or closes a value.
+fn csv_cuts(data: &[u8], n: usize) -> Vec<usize> {
+    let mut cuts = vec![0];
+    if n > 1 {
+        let step = data.len().div_ceil(n);
+        let quotes = crate::grid::par_map(data.chunks(step).collect(), |c: &[u8]| c.iter().filter(|b| **b == b'"').count());
+        let mut inside = false;
+        for (i, q) in quotes.iter().enumerate() {
+            inside ^= q % 2 == 1;
+            let (from, mut open) = (data.len().min((i + 1) * step), inside);
+            let line = data[from..].iter().position(|b| {
+                open ^= *b == b'"';
+                *b == b'\n' && !open
+            });
+            if let Some(at) = line.map(|k| from + k + 1).filter(|at| *at < data.len() && cuts.last() < Some(at)) {
+                cuts.push(at);
+            }
+        }
     }
+    cuts
+}
+
+/// Reads the pieces twice on several threads: for the types and sizes, then for
+/// the values, which so never move to a larger place.
+fn parse_csv(data: &[u8], delim: u8, cuts: &[usize]) -> Result<Vec<Frame>> {
+    let head = csv::ReaderBuilder::new().delimiter(delim).flexible(true).from_reader(data).headers()?.clone();
+    let ends = cuts[1..].iter().copied().chain([data.len()]);
+    let parts: Vec<(usize, usize)> = cuts.iter().copied().zip(ends).collect();
+    let seen = crate::grid::par_map(parts.clone(), |(a, z)| {
+        let mut cols = vec![(Kind::Empty, 0); head.len()];
+        let rows = csv_rows(data, delim, a, z, |r| {
+            for ((k, bytes), s) in cols.iter_mut().zip(r) {
+                *bytes += s.len();
+                if *k != Kind::Str && !s.is_empty() {
+                    *k = Kind::of(s).max(*k);
+                }
+            }
+        });
+        rows.map(|n| (cols, n))
+    });
+    let seen = seen.into_iter().collect::<Result<Vec<_>>>()?;
+    let ty = |i: usize| match seen.iter().map(|(c, _)| c[i].0).max() {
+        Some(Kind::Int) => Ty::Int,
+        Some(Kind::Float) => Ty::Float,
+        _ => Ty::String,
+    };
+    let empty = Frame::new(head.iter().enumerate().map(|(i, h)| Field::new(h, ty(i))).collect());
+    let frames = crate::grid::par_map(parts.into_iter().zip(&seen).collect(), |((a, z), (cols, rows))| {
+        let mut f = empty.clone();
+        f.cols.iter_mut().zip(cols).for_each(|(c, x)| c.reserve_exact(*rows, x.1));
+        f.len = csv_rows(data, delim, a, z, |r| {
+            for (i, c) in f.cols.iter_mut().enumerate() {
+                match r.get(i) {
+                    None | Some("") => c.push_null(),
+                    Some(s) => c.push_api(s),
+                }
+            }
+        })?;
+        anyhow::Ok(f)
+    });
+    frames.into_iter().collect()
+}
+
+/// Hands over the rows from `a` to `z` and counts them. Fails when no row ends
+/// at `z`.
+fn csv_rows(data: &[u8], delim: u8, a: usize, z: usize, mut row: impl FnMut(&csv::StringRecord)) -> Result<usize> {
+    // The reader would skip a byte order mark here, where it is part of a value.
+    anyhow::ensure!(a == 0 || !data[a..].starts_with(b"\xef\xbb\xbf"), "a piece starts with a byte order mark");
+    let mut rd = csv::ReaderBuilder::new().delimiter(delim).flexible(true).has_headers(a == 0).buffer_capacity(1 << 16).from_reader(&data[a..]);
+    if a == 0 {
+        rd.headers()?;
+    }
+    let (mut r, mut n) = (csv::StringRecord::new(), 0);
+    loop {
+        let at = a + rd.position().byte() as usize;
+        anyhow::ensure!(at <= z, "a row crosses a cut");
+        // Only the rest of a line break, or empty lines.
+        if data[at..z].iter().all(|b| matches!(b, b'\r' | b'\n')) || !rd.read_record(&mut r)? {
+            return Ok(n);
+        }
+        row(&r);
+        n += 1;
+    }
+}
+
+/// Reads the columns side by side, however the rows are grouped in the file.
+fn read_parquet(path: &Path) -> Result<Frame> {
+    use parquet::arrow::ProjectionMask;
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+    let open = || File::open(path).with_context(|| format!("Cannot open {}", path.display()));
+    let meta = ArrowReaderMetadata::load(&open()?, Default::default())?;
+    let mut f = frame_from_arrow_schema(meta.schema());
+    f.len = meta.metadata().file_metadata().num_rows() as usize;
+    let cols = crate::grid::par_map((0..f.fields.len()).collect(), |i| {
+        let mut one = Frame::new(vec![f.fields[i].clone()]);
+        let b = ParquetRecordBatchReaderBuilder::new_with_metadata(open()?, meta.clone());
+        let only = ProjectionMask::roots(b.parquet_schema(), [i]);
+        for batch in b.with_projection(only).with_batch_size(8192).build()? {
+            append_arrow_batch(&mut one, &batch?);
+        }
+        anyhow::ensure!(one.len == f.len, "Column {} has {} of {} rows", f.fields[i].name, one.len, f.len);
+        Ok(one.cols.remove(0))
+    });
+    f.cols = cols.into_iter().collect::<Result<_>>()?;
     Ok(f)
 }
 
@@ -550,12 +657,11 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
                 }
             }
             DataType::Timestamp(unit, None) => {
-                let push_dt = |c: &mut crate::grid::frame::Col, us: i64| {
-                    match chrono::DateTime::from_timestamp_micros(us) {
-                        Some(t) if us % 1_000_000 == 0 => c.push_str(&t.format("%Y-%m-%dT%H:%M:%S").to_string()),
-                        Some(t) => c.push_str(&t.format("%Y-%m-%dT%H:%M:%S%.f").to_string()),
-                        None => c.push_str(&us.to_string()),
-                    }
+                let mut buf = String::new();
+                let mut push_dt = |c: &mut crate::grid::frame::Col, us: i64| {
+                    buf.clear();
+                    crate::grid::frame::write_moment(us, 'T', &mut buf);
+                    c.push_str(&buf);
                 };
                 match unit {
                     TimeUnit::Second => push_prim::<aa::types::TimestampSecondType, _>(a, dest, |c, v| push_dt(c, v * 1_000_000)),
@@ -565,8 +671,12 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
                 }
             }
             DataType::Date32 => {
-                let epoch = chrono::NaiveDate::default();
-                push_prim::<aa::types::Date32Type, _>(a, dest, |c, v| c.push_str(&(epoch + chrono::Duration::days(i64::from(v))).to_string()));
+                let mut buf = String::new();
+                push_prim::<aa::types::Date32Type, _>(a, dest, |c, v| {
+                    buf.clear();
+                    crate::grid::frame::write_day(i64::from(v), &mut buf);
+                    c.push_str(&buf);
+                });
             }
             DataType::Date64 => {
                 let epoch = chrono::NaiveDate::default();
@@ -629,10 +739,10 @@ pub fn append_arrow_batch(f: &mut Frame, batch: &aa::RecordBatch) {
     f.len += n;
 }
 
-fn push_prim<T, F>(a: &dyn aa::Array, dest: &mut crate::grid::frame::Col, f: F)
+fn push_prim<T, F>(a: &dyn aa::Array, dest: &mut crate::grid::frame::Col, mut f: F)
 where
     T: aa::ArrowPrimitiveType,
-    F: Fn(&mut crate::grid::frame::Col, T::Native),
+    F: FnMut(&mut crate::grid::frame::Col, T::Native),
 {
     use aa::Array;
     let arr = a.as_any().downcast_ref::<aa::PrimitiveArray<T>>().unwrap();
@@ -800,19 +910,48 @@ fn arrow_cell_json(a: &dyn aa::Array, r: usize) -> String {
 
 /// Selection as text for the clipboard.
 pub fn to_text(f: &Frame, style: &str) -> String {
-    let cell = |c: usize, r: usize| if f.cols[c].is_null(r) { String::new() } else { f.text(c, r) };
     let names: Vec<_> = f.fields.iter().map(|x| x.name.clone()).collect();
     let nc = names.len();
-    match style {
-        "json" => format!("[\n  {}\n]", (0..f.len).map(|r| json_row(f, r)).collect::<Vec<_>>().join(",\n  ")),
-        "csv" => {
-            let mut w = csv::WriterBuilder::new().from_writer(vec![]);
-            let _ = w.write_record(&names);
-            for r in 0..f.len {
-                let row: Vec<String> = (0..nc).map(|c| cell(c, r)).collect();
-                let _ = w.write_record(&row);
+    // Every row on its own line, written by several threads when there are many.
+    let lines = |row: &(dyn Fn(usize, &mut String) + Sync)| {
+        let text = crate::grid::par_map(blocks(f), |rows| {
+            let mut out = String::with_capacity(rows.len() * nc * 8);
+            rows.for_each(|r| row(r, &mut out));
+            out
+        });
+        text.concat()
+    };
+    // Cells with a text for each character the format cannot hold.
+    let cells = |r: usize, between: &str, swap: &[(char, &str)], out: &mut String| {
+        for (i, c) in f.cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str(between);
             }
-            String::from_utf8(w.into_inner().unwrap_or_default()).unwrap_or_default()
+            match c.str(r) {
+                Some(s) if s.contains(|ch| swap.iter().any(|x| x.0 == ch)) => s.chars().for_each(|ch| match swap.iter().find(|x| x.0 == ch) {
+                    Some(x) => out.push_str(x.1),
+                    None => out.push(ch),
+                }),
+                Some(s) => out.push_str(s),
+                None => c.write(r, out),
+            }
+        }
+    };
+    match style {
+        "json" => {
+            let keys = precompute_json_keys(&f.fields);
+            let rows = lines(&|r, out| {
+                out.push_str(if r > 0 { ",\n  " } else { "" });
+                write_json_row_keys(f, r, &keys, out);
+            });
+            format!("[\n  {rows}\n]")
+        }
+        "csv" => {
+            let mut w = csv::Writer::from_writer(vec![]);
+            let _ = w.write_record(&names);
+            let mut out = w.into_inner().unwrap_or_default();
+            crate::grid::par_map(blocks(f), |rows| csv_lines(f, rows)).into_iter().flatten().for_each(|t| out.extend(t));
+            String::from_utf8(out).unwrap_or_default()
         }
         "unnest" => {
             let bq_lit = |c: usize, r: usize| -> String {
@@ -863,12 +1002,12 @@ pub fn to_text(f: &Frame, style: &str) -> String {
             format!("WITH slice AS (\n  SELECT * FROM UNNEST([\n{}\n  ])\n)\nSELECT * FROM slice\n", structs.join(",\n"))
         }
         "markdown" => {
-            let esc = |s: String| s.replace('|', "\\|").replace('\n', " ");
-            let mut s = format!("| {} |\n|{}\n", names.join(" | "), " --- |".repeat(nc));
-            for r in 0..f.len {
-                s += &format!("| {} |\n", (0..nc).map(|c| esc(cell(c, r))).collect::<Vec<_>>().join(" | "));
-            }
-            s
+            let head = format!("| {} |\n|{}\n", names.join(" | "), " --- |".repeat(nc));
+            head + &lines(&|r, out| {
+                out.push_str("| ");
+                cells(r, " | ", &[('|', "\\|"), ('\n', " ")], out);
+                out.push_str(" |\n");
+            })
         }
         // Ready to paste after WHERE x IN.
         "in" => {
@@ -910,12 +1049,12 @@ pub fn to_text(f: &Frame, style: &str) -> String {
             out
         }
         _ => {
-            let clean = |s: String| s.replace(['\t', '\n'], " ");
-            let mut s = names.join("\t") + "\n";
-            for r in 0..f.len {
-                s += &((0..nc).map(|c| clean(cell(c, r))).collect::<Vec<_>>().join("\t") + "\n");
-            }
-            s
+            names.join("\t")
+                + "\n"
+                + &lines(&|r, out| {
+                    cells(r, "\t", &[('\t', " "), ('\n', " ")], out);
+                    out.push('\n');
+                })
         }
     }
 }
@@ -961,10 +1100,93 @@ mod tests {
         assert_eq!(g.fields[0].ty, Ty::Int);
     }
 
+    /// The straightforward way: every row at once, one after the other.
+    fn read_csv_plainly(data: &[u8]) -> Result<Vec<Vec<Option<String>>>> {
+        let mut rd = csv::ReaderBuilder::new().flexible(true).from_reader(data);
+        let n = rd.headers()?.len();
+        rd.records().map(|r| r.map(|r| (0..n).map(|i| r.get(i).filter(|s| !s.is_empty()).map(str::to_string)).collect()).map_err(Into::into)).collect()
+    }
+
+    #[test]
+    fn csv_in_pieces_equals_csv_in_one() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        // Line breaks and quotes in values, stray quotes, short and long rows,
+        // empty lines, and a byte order mark in the middle.
+        let atoms = ["a", "7", "-1.5", "007", "", "\"x\"", "\"two\nlines\"", "\"say \"\"hi\"\"\n\"", "5\" pipe", "\"", "é", "\u{feff}b", "\"\"", "NaN"];
+        let (mut whole, mut cut) = (0, 0);
+        for round in 0..3000 {
+            // Rounds without stray quotes keep their cuts; the others may not.
+            let tidy = round % 2 == 0;
+            let mut s = String::from("a,b,c\n");
+            for _ in 0..rnd(30) {
+                for i in 0..rnd(5) {
+                    let mut a = atoms[rnd(atoms.len())];
+                    if tidy && matches!(a, "5\" pipe" | "\"" | "\u{feff}b") {
+                        a = "b";
+                    }
+                    s += if i > 0 { "," } else { "" };
+                    s += a;
+                }
+                s += ["\n", "\r\n", "\n\n"][rnd(3)];
+            }
+            let data = s.as_bytes();
+            let one = Frame::concat(parse_csv(data, b',', &[0]).unwrap());
+            let want = read_csv_plainly(data).unwrap();
+            assert_eq!(one.len, want.len(), "{s:?}");
+            for (r, row) in want.iter().enumerate() {
+                for (c, v) in row.iter().enumerate() {
+                    // Numbers are stored as numbers.
+                    let v = v.as_ref().map(|v| if one.fields[c].ty == Ty::String { v.clone() } else { v.parse::<f64>().unwrap().to_string() });
+                    assert_eq!((!one.cols[c].is_null(r)).then(|| one.text(c, r)), v, "{s:?} at {r},{c}");
+                }
+            }
+            let cuts = csv_cuts(data, 1 + rnd(6));
+            match parse_csv(data, b',', &cuts).map(Frame::concat) {
+                Ok(f) => {
+                    cut += usize::from(cuts.len() > 1);
+                    assert_eq!(f.len, one.len, "{s:?} {cuts:?}");
+                    for c in 0..3 {
+                        assert_eq!(f.fields[c].ty, one.fields[c].ty, "{s:?}");
+                        for r in 0..f.len {
+                            assert_eq!((f.cols[c].is_null(r), f.text(c, r)), (one.cols[c].is_null(r), one.text(c, r)), "{s:?} {cuts:?} at {r},{c}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    assert!(!tidy, "{e}: {s:?} {cuts:?}");
+                    whole += 1;
+                }
+            }
+        }
+        assert!(cut > 1000 && whole > 50, "both ways were taken: {cut} {whole}");
+    }
+
+    #[test]
+    fn a_broken_line_far_into_a_csv_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x.csv");
+        let mut data = b"a,b\n".to_vec();
+        for i in 0..400_000 {
+            data.extend(format!("{i},some text\n").bytes());
+        }
+        data.extend(b"1,\xff\n");
+        std::fs::write(&p, &data).unwrap();
+        let e = read_file(&p).unwrap_err().to_string();
+        assert!(e.contains("line: 400002") || e.contains("line 400002"), "{e}");
+    }
+
     #[test]
     fn json_and_text() {
         let f = frame();
-        assert!(json_row(&f, 0).contains("9007199254740993"));
+        let mut row = String::new();
+        write_json_row(&f, 0, &mut row);
+        assert!(row.contains("9007199254740993") && row.contains("\"c3\":\"2023-11-14 22:13:20.123456\""), "{row}");
         let mut s = Frame::new(vec![Field::new("n", Ty::String)]);
         ["a", "o'k", "a"].iter().for_each(|v| s.cols[0].push_str(v));
         s.len = 3;

@@ -695,8 +695,20 @@ impl App {
         self.exporting = Some((0, rows.len() as u64));
         let tx = self.tx.clone();
         self.rt.spawn_blocking(move || {
-            let f = frame.take(&cols, &rows);
-            let res = crate::export::write_file(&path, format, &f).map(|()| (path, f.len as u64));
+            // In parts, so that there is never a second copy of all the rows.
+            let write = || {
+                let fields: Vec<_> = cols.iter().map(|&c| frame.fields[c].clone()).collect();
+                let mut w = Writer::create(&path, format, &fields)?;
+                let mut n = 0;
+                for part in rows.chunks(1 << 18) {
+                    w.write(&frame.take(&cols, part))?;
+                    n += part.len() as u64;
+                    _ = tx.send(Msg::ExportProgress(export_id, n, rows.len() as u64));
+                }
+                w.finish()?;
+                anyhow::Ok(n)
+            };
+            let res = write().map(|n| (path.clone(), n));
             _ = tx.send(Msg::ExportDone(export_id, res));
         });
     }
