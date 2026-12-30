@@ -2055,7 +2055,7 @@ impl App {
         let tab_id = self.tabs[self.active].id;
         let infos_len = self.cat.infos.len();
         let (ver, stmt) = match &mut self.tabs[self.active].kind {
-            TabKind::Query(q) => (q.ed.version, q.ed.cached_statement()),
+            TabKind::Query(q) => (q.ed.version, q.ed.statement()),
             _ => return vec![],
         };
         if let Some(c) = &self.scope_cache

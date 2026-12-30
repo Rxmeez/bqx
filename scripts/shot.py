@@ -9,12 +9,18 @@ Each STEP is one of:
     until:TEXT    wait (up to 8s) until TEXT is on screen
     shot:NAME     write OUT_DIR/NAME.png and NAME.txt
 
-Options come from the environment: SIZE=160x45, BQX=target/debug/bqx, ARGS="".
+Options come from the environment: SIZE=160x45, BQX=target/debug/bqx, ARGS="",
+BQX_HOME (a scratch directory), LOGIN=1 to let the app use your Google login.
 """
 import fcntl, os, pty, re, select, struct, sys, termios, time
 import pyte
 from PIL import Image, ImageDraw, ImageFont
 
+if "BQX_HOME" not in os.environ:
+    sys.exit("Set BQX_HOME to a scratch directory first")
+# The app must not find the login of whoever runs this, unless LOGIN=1 asks for it.
+NO_LOGIN = {} if os.environ.get("LOGIN") else {"HOME": os.environ["BQX_HOME"], "CLOUDSDK_CONFIG": os.environ["BQX_HOME"] + "/none",
+                                               "GOOGLE_APPLICATION_CREDENTIALS": os.environ["BQX_HOME"] + "/none.json"}
 COLS, ROWS = map(int, os.environ.get("SIZE", "160x45").split("x"))
 KEYS = {"enter": "\r", "esc": "\x1b", "tab": "\t", "btab": "\x1b[Z", "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C",
         "left": "\x1b[D", "home": "\x1b[H", "end": "\x1b[F", "pgup": "\x1b[5~", "pgdn": "\x1b[6~", "del": "\x1b[3~", "bs": "\x7f",
@@ -48,7 +54,7 @@ class App:
         self.stream = pyte.ByteStream(self.screen)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            os.environ.update(TERM="xterm-256color", COLORTERM="truecolor")
+            os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", **NO_LOGIN)
             exe = os.environ.get("BQX", "target/debug/bqx")
             os.execv(exe, [exe, *os.environ.get("ARGS", "").split()])
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))

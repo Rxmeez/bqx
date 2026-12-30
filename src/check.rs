@@ -208,10 +208,9 @@ pub fn run_check(
         .filter(|p| !p.is_empty())
         .context("No Google Cloud project set in checks.toml, --project, or config")?;
     let loc = location.or(suite.location.clone()).or_else(|| cfg.location.clone());
-    let limit = max_usd.unwrap_or(cfg.confirm_above_usd);
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    rt.block_on(async move { check(&Client::new()?, cfg, &suite, &proj, loc, limit, dry_run_only, yes, allow_write, as_json).await })
+    rt.block_on(async move { check(&Client::new()?, cfg, &suite, &proj, loc, max_usd, dry_run_only, yes, allow_write, as_json).await })
 }
 
 /// A table, its assertions as SQL with the names of its columns, and what that reads.
@@ -227,7 +226,7 @@ async fn check(
     suite: &CheckSuite,
     proj: &str,
     loc: Option<String>,
-    limit: f64,
+    max_usd: Option<f64>,
     dry_run_only: bool,
     yes: bool,
     allow_write: bool,
@@ -247,11 +246,11 @@ async fn check(
         .map(async |tc| {
             let tr = parse_table_ref(&tc.table_ref, Some(proj))?;
             let sql_opt = build_table_sql(&tr.full(), tc);
-            let bytes = match &sql_opt {
-                Some((sql, _)) => bq.dry_run(proj, sql, &base_opts).await?.bytes,
-                None => 0,
+            let dry = match &sql_opt {
+                Some((sql, _)) => bq.dry_run(proj, sql, &base_opts).await?,
+                None => Default::default(),
             };
-            anyhow::Ok((tc, tr, sql_opt, bytes))
+            anyhow::Ok(((tc, tr, sql_opt, dry.bytes), dry.unknown))
         })
         .buffered(AT_ONCE)
         .try_collect::<Vec<_>>();
@@ -270,15 +269,20 @@ async fn check(
         .map(async |sc| {
             guard(sc, "")?;
             let dry = bq.dry_run(proj, &sc.sql, &base_opts).await?;
-            anyhow::Ok((sc, dry.bytes, guard(sc, &dry.statement)?))
+            anyhow::Ok(((sc, dry.bytes, guard(sc, &dry.statement)?), dry.unknown))
         })
         .buffered(AT_ONCE)
         .try_collect::<Vec<_>>();
     let (table_plans, sql_plans) = futures::join!(table_plans, sql_plans);
     let (table_plans, sql_plans) = (table_plans?, sql_plans?);
+    let unknown = table_plans.iter().any(|x| x.1) || sql_plans.iter().any(|x| x.1);
+    let table_plans: Vec<TablePlan> = table_plans.into_iter().map(|x| x.0).collect();
+    let sql_plans: Vec<_> = sql_plans.into_iter().map(|x| x.0).collect();
 
     let total_bytes: u64 = table_plans.iter().map(|x| x.3).sum::<u64>() + sql_plans.iter().map(|x| x.1).sum::<u64>();
     let total_usd = util::cost(total_bytes, usd);
+    // Never show what nobody knows as `$0`.
+    let price = if unknown { "unknown cost".into() } else { format!("{} · ~{}", util::bytes(total_bytes), util::usd(total_usd)) };
 
     if dry_run_only {
         if as_json {
@@ -291,29 +295,21 @@ async fn check(
                     "sql_checks": sql_plans.len(),
                     "total_bytes": total_bytes,
                     "estimated_usd": (total_usd * 1_000_000.0).round() / 1_000_000.0,
-                    "within_limit": total_usd <= limit,
+                    "unknown_cost": unknown,
+                    "within_limit": !unknown && total_usd <= max_usd.unwrap_or(cfg.confirm_above_usd),
                 }))?
             );
         } else {
             println!(
-                "Dry-run OK: {} table suite(s), {} SQL check(s) · total scan {} (~{})",
+                "Dry-run OK: {} table suite(s), {} SQL check(s) · {price}",
                 table_plans.len(),
-                sql_plans.len(),
-                util::bytes(total_bytes),
-                util::usd(total_usd)
+                sql_plans.len()
             );
         }
         return Ok(());
     }
 
-    if !yes && total_usd > limit {
-        bail!(
-            "Check suite scans {} (~{}), above limit {}. Pass --max-usd or --yes to run",
-            util::bytes(total_bytes),
-            util::usd(total_usd),
-            util::usd(limit)
-        );
-    }
+    crate::cli_ops::cost_guard("Check suite", total_bytes, unknown, cfg, max_usd, yes)?;
 
     // A check that writes may be what the next one reads: then one at a time.
     let at_once = if sql_plans.iter().any(|x| x.2) { 1 } else { AT_ONCE };
@@ -498,15 +494,14 @@ async fn check(
                 "failed": failed,
                 "total_bytes": total_bytes,
                 "estimated_usd": (total_usd * 1_000_000.0).round() / 1_000_000.0,
+                "unknown_cost": unknown,
                 "assertions": results,
             }))?
         );
     } else {
         println!(
-            "bqx check: {passed}/{} passed ({} · ~{})\n",
-            results.len(),
-            util::bytes(total_bytes),
-            util::usd(total_usd)
+            "bqx check: {passed}/{} passed ({price})\n",
+            results.len()
         );
         for r in &results {
             let mark = if r.ok { "✓" } else { "✗" };
@@ -534,7 +529,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn run(bq: &Client, cfg: &Config, s: &CheckSuite) -> Result<()> {
-        check(bq, cfg, s, "p", None, 1.0, false, false, false, true).await
+        check(bq, cfg, s, "p", None, None, false, false, false, true).await
     }
 
     #[tokio::test]
@@ -558,7 +553,7 @@ pub(crate) mod tests {
         // The first error in the order of the file, and then nothing runs.
         let e = run(&bq, &cfg, &suite(2, 9)).await.unwrap_err().to_string();
         assert!(e.contains("first of the bad ones"), "{e}");
-        assert!(check(&bq, &cfg, &suite(1, 1), "p", None, 0.0, false, false, false, true).await.unwrap_err().to_string().contains("above limit"));
+        assert!(check(&bq, &cfg, &suite(1, 1), "p", None, Some(0.0), false, false, false, true).await.unwrap_err().to_string().contains("above limit"));
         assert_eq!(slow.at(&["ask", "/queries"]).len(), 6);
 
         // One that writes is refused, or, when that is allowed, has BigQuery for itself.
@@ -567,9 +562,32 @@ pub(crate) mod tests {
         assert!(run(&bq, &cfg, &s).await.unwrap_err().to_string().contains("read_only_guard"));
         assert!(slow.at(&["delete"]).is_empty());
         let from = slow.log.lock().unwrap().len();
-        check(&bq, &cfg, &s, "p", None, 1.0, false, false, true, true).await.unwrap();
+        check(&bq, &cfg, &s, "p", None, None, false, false, true, true).await.unwrap();
         let ran: Vec<String> = slow.log.lock().unwrap()[from..].iter().filter(|l| l.contains("/queries")).map(|l| l[..3].into()).collect();
         assert_eq!(ran, ["ask", "got"].repeat(4));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_cost_is_not_free() {
+        let (bq, slow) = Slow::start(Duration::ZERO, |l, b| {
+            let mut v = one_number(l, 0, 0);
+            if b.contains("select 1") && l.contains("/jobs") {
+                v["statistics"]["query"]["totalBytesProcessedAccuracy"] = json!("UNKNOWN");
+            }
+            v
+        })
+        .await;
+        let cfg = Config::default();
+        let go = |max, yes| {
+            let (bq, cfg) = (&bq, &cfg);
+            async move { check(bq, cfg, &suite(0, 2), "p", None, max, false, yes, false, true).await.map_err(|e| e.to_string()) }
+        };
+        for (max, yes) in [(None, false), (Some(5.0), false), (Some(5.0), true)] {
+            assert!(go(max, yes).await.unwrap_err().contains("unknown cost"), "{max:?} {yes}");
+        }
+        assert!(slow.at(&["/queries"]).is_empty(), "nothing ran");
+        go(None, true).await.unwrap();
+        assert_eq!(slow.at(&["ask", "/queries"]).len(), 2);
     }
 
     #[test]

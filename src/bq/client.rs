@@ -207,6 +207,12 @@ fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::
 
 impl Client {
     pub fn new() -> Result<Self> {
+        // No test reaches Google with the login of whoever runs it: nothing
+        // listens there. Only checks that name a project are meant to.
+        #[cfg(test)]
+        if std::env::var_os("BQX_PROJECT").is_none() {
+            return Ok(Self::with_mock("http://127.0.0.1:9", vec![], 0));
+        }
         let (http, stream_http) = http_clients(Duration::from_secs(1), |b| b)?;
         Ok(Self {
             auth: Arc::new(Auth::new(http.clone())),

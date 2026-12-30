@@ -5,12 +5,16 @@ second, and the time to quit. Set BQX_HOME to a scratch directory.
     scripts/startup.py target/release/bqx [ARGS]
 
 RUNS=15 changes how often. OSC11=never, or a delay in ms, says how the terminal
-answers when it is asked for its background colour (default 1).
+answers when it is asked for its background colour (default 1). LOGIN=1 lets the
+app use your Google login, which it does not see otherwise.
 """
 import fcntl, os, pty, select, statistics, struct, subprocess, sys, termios, time
 
 if "BQX_HOME" not in os.environ:
     sys.exit("Set BQX_HOME to a scratch directory first")
+# The app must not find the login of whoever runs this, unless LOGIN=1 asks for it.
+NO_LOGIN = {} if os.environ.get("LOGIN") else {"HOME": os.environ["BQX_HOME"], "CLOUDSDK_CONFIG": os.environ["BQX_HOME"] + "/none",
+                                               "GOOGLE_APPLICATION_CREDENTIALS": os.environ["BQX_HOME"] + "/none.json"}
 RUNS, OSC11 = int(os.environ.get("RUNS", "15")), os.environ.get("OSC11", "1")
 FRAME = b"\x1b[?2026l"  # end of a synchronized update
 first, rss, quit = [], [], []
@@ -41,7 +45,7 @@ def pump(fd, until, secs):
 for _ in range(RUNS):
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ.update(TERM="xterm-256color", COLORTERM="truecolor")
+        os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", **NO_LOGIN)
         os.execv(sys.argv[1], sys.argv[1:])
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 160, 0, 0))
     took = pump(fd, lambda b: FRAME in b, 3)

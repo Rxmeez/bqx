@@ -243,17 +243,7 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
         // Step 2: Dry-run generated comparison query & enforce cost guard.
         let dry_cmp = bq.dry_run(&project, &diff_sql, &opts).await?;
         let cost = util::cost(dry_cmp.bytes, cfg.usd_per_tib);
-        let max_usd = d.max_usd.unwrap_or(cfg.confirm_above_usd);
-        let hard_block = d.max_usd.is_some() && (dry_cmp.unknown || cost > max_usd);
-        let soft_block = !d.yes && (dry_cmp.unknown || cost > max_usd);
-        if hard_block || soft_block {
-            bail!(
-                "Diff query scans {} (~{}), above limit ({}). Pass --max-usd or --yes to run",
-                util::bytes(dry_cmp.bytes),
-                util::usd(cost),
-                util::usd(max_usd)
-            );
-        }
+        cost_guard("Diff query", dry_cmp.bytes, dry_cmp.unknown, cfg, d.max_usd, d.yes)?;
 
         // Step 3: Run diff query and collect totals + top diff rows.
         let want = d.limit.clamp(1, 5_000);
@@ -1022,16 +1012,31 @@ pub fn run_lineage(cfg: &Config, table: &str, project: Option<String>, days: u64
 
 // ---- `bqx dashboard snapshot` (Headless Execution + Alert Checks) ------
 
-#[allow(clippy::too_many_arguments)]
+/// Lets a command run that nobody is asked about. `--max-usd` always holds; the
+/// limit of the settings gives way to `--yes`. An unknown cost is above any limit.
+pub fn cost_guard(what: &str, bytes: u64, unknown: bool, cfg: &Config, max_usd: Option<f64>, yes: bool) -> Result<()> {
+    let limit = max_usd.unwrap_or(cfg.confirm_above_usd);
+    let usd = util::cost(bytes, cfg.usd_per_tib);
+    if (yes && max_usd.is_none()) || (!unknown && usd <= limit) {
+        return Ok(());
+    }
+    if unknown {
+        bail!("{what} has an unknown cost (scripts or dynamic SQL). Pass --yes, without --max-usd, to run it anyway");
+    }
+    bail!("{what} scans {} (~{}), above limit ({}). Pass --max-usd or --yes to run", util::bytes(bytes), util::usd(usd), util::usd(limit))
+}
+
+/// What the widgets of a dashboard answered.
 struct Snapshot {
     /// One for each widget, `None` where there is nothing to show.
     frames: Vec<Option<crate::grid::frame::Frame>>,
     alerts: Vec<Value>,
     bytes: u64,
+    unknown: bool,
     errors: Vec<Value>,
 }
 
-async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDef, proj: &str, limit: f64, hard: bool, yes: bool) -> Result<Snapshot> {
+async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDef, proj: &str, max_usd: Option<f64>, yes: bool) -> Result<Snapshot> {
     use futures::{StreamExt, TryStreamExt};
     let today = chrono::Utc::now().date_naive();
     let options = |w: &crate::dashboard::WidgetDef, max_bytes| RunOpts {
@@ -1064,15 +1069,8 @@ async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDe
         .try_collect()
         .await?;
     let bytes: u64 = plans.iter().map(|p| p.0).sum();
-    let est_usd = util::cost(bytes, cfg.usd_per_tib);
-    if (hard || !yes) && (plans.iter().any(|p| p.1) || est_usd > limit) {
-        bail!(
-            "Dashboard snapshot scans {} (~{}), above limit ({}). Pass --max-usd or --yes",
-            util::bytes(bytes),
-            util::usd(est_usd),
-            util::usd(limit)
-        );
-    }
+    let unknown = plans.iter().any(|p| p.1);
+    cost_guard("Dashboard snapshot", bytes, unknown, cfg, max_usd, yes)?;
 
     // 2. Run widgets and evaluate optional alert thresholds. One that writes
     // may be what the next one reads: then one at a time.
@@ -1093,7 +1091,7 @@ async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDe
             (w, res.await.map(Some))
         })
         .buffered(at_once);
-    let mut out = Snapshot { frames: Vec::with_capacity(def.widgets.len()), alerts: vec![], bytes, errors: vec![] };
+    let mut out = Snapshot { frames: Vec::with_capacity(def.widgets.len()), alerts: vec![], bytes, unknown, errors: vec![] };
     while let Some((w, res)) = ran.next().await {
         match &res {
             Ok(Some(frame)) => {
@@ -1125,10 +1123,9 @@ pub fn run_dashboard_snapshot(
         .or_else(crate::bq::auth::gcloud_project)
         .filter(|p| !p.is_empty())
         .context("No Google Cloud project set in dashboard TOML, --project, or config")?;
-    let limit = max_usd.unwrap_or(cfg.confirm_above_usd);
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    let Snapshot { frames, alerts, bytes: total_bytes, errors } = rt.block_on(async { snapshot(&Client::new()?, cfg, &def, &proj, limit, max_usd.is_some(), yes).await })?;
+    let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::new()?, cfg, &def, &proj, max_usd, yes).await })?;
 
     let refs: Vec<Option<&crate::grid::frame::Frame>> = frames.iter().map(|f| f.as_ref()).collect();
     let md = crate::dashboard::snapshot_markdown(&def, &refs);
@@ -1141,6 +1138,7 @@ pub fn run_dashboard_snapshot(
                 "path": path,
                 "total_bytes": total_bytes,
                 "estimated_usd": util::cost(total_bytes, cfg.usd_per_tib),
+                "unknown_cost": unknown,
                 "alerts": alerts,
                 "errors": errors,
                 "markdown": md,
@@ -1398,7 +1396,7 @@ pub(crate) mod tests {
         .await;
         let cfg = Config { read_only_guard: true, ..Default::default() };
         let b = board(&["select 1", "", "select 2", "select 3", "select 4", "select 5"]);
-        let s = snapshot(&bq, &cfg, &b, "p", 1.0, false, false).await.unwrap();
+        let s = snapshot(&bq, &cfg, &b, "p", None, false).await.unwrap();
         let shown: Vec<_> = s.frames.iter().map(|f| f.as_ref().map(|f| f.cols[0].num(0).unwrap())).collect();
         assert_eq!(shown, [Some(1.0), None, Some(2.0), None, Some(4.0), Some(5.0)], "in the order of the widgets");
         assert_eq!((s.bytes, s.errors.len(), s.errors[0]["id"].as_str()), (500, 1, Some("w3")));
@@ -1406,14 +1404,14 @@ pub(crate) mod tests {
         assert_eq!(slow.most(), 5);
 
         // Too expensive, or of unknown cost: nothing runs.
-        assert!(snapshot(&bq, &cfg, &b, "p", 0.0, true, true).await.is_err());
+        assert!(snapshot(&bq, &cfg, &b, "p", Some(0.0), true).await.is_err());
         assert_eq!(slow.at(&["ask", "/queries"]).len(), 5);
         // A widget that writes is not even dry-run while the guard is on, and without it nothing overlaps.
         let b = board(&["select 1", "delete from d.t where true", "select 2"]);
-        let e = snapshot(&bq, &cfg, &b, "p", 1.0, false, true).await.err().unwrap().to_string();
+        let e = snapshot(&bq, &cfg, &b, "p", None, true).await.err().unwrap().to_string();
         assert!(e.contains("Widget 1") && e.contains("DELETE") && slow.at(&["delete"]).is_empty(), "{e}");
         let from = slow.log.lock().unwrap().len();
-        snapshot(&bq, &Config { read_only_guard: false, ..Default::default() }, &b, "p", 1.0, false, true).await.unwrap();
+        snapshot(&bq, &Config { read_only_guard: false, ..Default::default() }, &b, "p", None, true).await.unwrap();
         let ran: Vec<String> = slow.log.lock().unwrap()[from..].iter().filter(|l| l.contains("/queries")).map(|l| l[..3].into()).collect();
         assert_eq!(ran, ["ask", "got", "ask", "got", "ask", "got"]);
     }
@@ -1479,7 +1477,7 @@ pub(crate) mod tests {
                 slow.log.lock().unwrap().clear();
             }};
         }
-        time!("dashboard snapshot, 8 widgets", snapshot(&bq, &cfg, &b, "p", 1.0, false, true));
+        time!("dashboard snapshot, 8 widgets", snapshot(&bq, &cfg, &b, "p", None, true));
         time!("check, 1 table and 1 query", crate::check::tests::run(&bq, &cfg, &small));
         time!("check, 6 tables and 6 queries", crate::check::tests::run(&bq, &cfg, &large));
         time!("lineage, 12 views", bq.table_lineage("p", &t, 7));

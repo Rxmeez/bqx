@@ -108,10 +108,6 @@ impl Editor {
     pub fn has_params(&self) -> bool {
         self.has_params
     }
-    /// The same as `statement`, which keeps its answer.
-    pub fn cached_statement(&self) -> (usize, usize) {
-        self.statement()
-    }
     /// Name of the CTE around the cursor, and where it is defined.
     pub fn cte(&self) -> Option<(&str, usize)> {
         let at = (self.version, self.cur);

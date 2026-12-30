@@ -17,8 +17,6 @@ impl Rig {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = App::new(Config { project: Some("p".into()), vim: false, ..Default::default() }, Store::memory().unwrap(), rt.handle().clone(), tx).unwrap();
-        // Nothing listens there, so no test reaches BigQuery with real credentials.
-        app.bq = Client::with_mock("http://127.0.0.1:9", vec![], 0);
         app.project = "p".into();
         app.q().unwrap().project = "p".into();
         app.cat.projects = vec!["p".into()];
