@@ -923,7 +923,7 @@ impl App {
                     let on = s.sorts.iter().find(|k| Some(k.0) == s.src()).filter(|_| s.sorts.len() == 1 || !m.modifiers.is_empty());
                     let k = K::Char(if on.is_some() { 'S' } else { 's' });
                     // As keys, so that they wait while many rows are being sorted.
-                    return self.key(KeyEvent::new(k, if m.modifiers.is_empty() { M::ALT } else { M::NONE }));
+                    return self.key(KeyEvent::new(k, if m.modifiers.is_empty() { M::NONE } else { M::ALT }));
                 }
             }
             Hit::Filter(i) => return self.drop_filter(i),

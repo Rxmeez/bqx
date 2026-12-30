@@ -3,8 +3,8 @@
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
 ## v0.39.0 — Sort by Several Columns
-- **`s` and `S` sort by as many columns as you like**: each press adds the column under the cursor, ascending with `s` and descending with `S`. Columns count in the order you picked them, shown as `▲1` `▼2` in the headings. The other key turns a column round where it stands, and the same key again takes it out. `u` takes back the whole sort.
-- **To sort by one column only**, click its heading: ascending, descending, off. `Alt+s` does it from the keyboard where the terminal passes it on. A click with a key such as `Alt` held down keeps the other columns.
+- **`Alt+s` and `Alt+S` add a column to the sort**, ascending and descending. Columns count in the order you picked them, shown as `▲1` `▼2` in the headings. The other key turns a column round where it stands, and the same key again takes it out. `u` takes back the whole sort. On a Mac, Option works without any setting of the terminal.
+- **`s` and `S` sort by one column**, as before; the same key again turns the sort off. A click on a heading does the same: ascending, descending, off. A click with a key such as `Alt` held down keeps the other columns.
 - **Sorted results of BigQuery remember their columns**: a result too large to load showed no sort mark after BigQuery had sorted it, and a further column could replace that order instead of adding to it.
 - **Headings** keep their full name next to a sort mark when both just fit.
 

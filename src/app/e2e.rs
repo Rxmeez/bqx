@@ -2194,7 +2194,8 @@ fn equals_formats_the_statement_at_the_cursor() {
 #[test]
 fn a_second_sort_mark_leaves_the_name() {
     let mut r = Rig::with_rows(50);
-    r.typed("sls");
+    r.typed("sl");
+    r.key(KeyCode::Char('s'), KeyModifiers::ALT);
     let g = r.app.grid().unwrap();
     assert_eq!(g.top().sorts.len(), 2);
     let names: Vec<String> = g.top().frame.fields.iter().map(|f| f.name.clone()).collect();
@@ -7127,29 +7128,54 @@ fn with_kinds() -> Rig {
 #[test]
 fn sorts_by_several_columns_in_the_order_they_were_picked() {
     let mut r = with_kinds();
+    let add = |r: &mut Rig, c| r.key(KeyCode::Char(c), KeyModifiers::ALT);
     let order = |r: &mut Rig| r.app.grid().unwrap().top().rows.clone();
     r.typed("s");
     assert_eq!(order(&mut r), [1, 3, 5, 0, 2, 4], "by kind; equal rows stay in their order");
-    r.typed("ls");
+    r.typed("l");
+    add(&mut r, 's');
     assert_eq!(order(&mut r), [1, 5, 3, 4, 0, 2], "then by day");
     let s = r.screen();
     assert!(s.contains("data_type▲1") && s.contains("day ▲2"), "{s}");
     // The other key turns the second column round. The first keeps its place.
-    r.typed("S");
+    add(&mut r, 'S');
     assert_eq!(order(&mut r), [3, 5, 1, 2, 0, 4]);
     assert!(r.screen().contains("▼2"));
-    r.typed("hS");
+    r.typed("h");
+    add(&mut r, 'S');
     assert_eq!(order(&mut r), [2, 0, 4, 3, 5, 1], "turning the first round leaves it first");
     // The same key again takes a column out, and the others close ranks.
-    r.typed("S");
+    add(&mut r, 'S');
     assert_eq!(r.app.grid().unwrap().top().sorts, [(1, true)]);
-    r.typed("lS");
+    r.typed("l");
+    add(&mut r, 'S');
     assert_eq!(order(&mut r), [0, 1, 2, 3, 4, 5], "nothing is sorted any more");
     // `u` takes back all of them at once.
-    r.typed("shS");
+    r.typed("sh");
+    add(&mut r, 'S');
     assert_eq!(r.app.grid().unwrap().top().sorts, [(1, false), (0, true)]);
     r.typed("u");
     assert!(r.app.grid().unwrap().top().sorts.is_empty());
+    // `s` and `S` alone sort by one column, whatever was sorted before. Again: off.
+    add(&mut r, 's');
+    r.typed("l");
+    add(&mut r, 's');
+    r.typed("s");
+    assert_eq!(r.app.grid().unwrap().top().sorts, [(1, false)]);
+    r.typed("S");
+    assert_eq!(r.app.grid().unwrap().top().sorts, [(1, true)]);
+    r.typed("S");
+    assert!(r.app.grid().unwrap().top().sorts.is_empty());
+    // The same two keys from a terminal with the kitty protocol, and from a Mac where Option types.
+    for (asc, desc, m) in [('s', 's', KeyModifiers::ALT), ('ß', 'Í', KeyModifiers::NONE)] {
+        r.typed("hs");
+        r.typed("l");
+        r.key(KeyCode::Char(asc), m);
+        assert_eq!(r.app.grid().unwrap().top().sorts, [(0, false), (1, false)]);
+        r.key(KeyCode::Char(desc), if m.is_empty() { m } else { m | KeyModifiers::SHIFT });
+        assert_eq!(r.app.grid().unwrap().top().sorts, [(0, false), (1, true)]);
+        r.typed("u");
+    }
     // A click sorts by one column: ascending, descending, off. With a key held down the others stay.
     let click = |r: &mut Rig, col, modifiers| {
         r.screen();
@@ -7179,7 +7205,8 @@ fn a_sort_in_bigquery_remembers_its_columns() {
     g.loading = false;
     assert_eq!(g.top().sorts, [(1, false)], "the rows came sorted by city");
     assert_eq!(g.remote.as_ref().unwrap().order, ["`city`"]);
-    r.typed("hs");
+    r.typed("h");
+    r.key(KeyCode::Char('s'), KeyModifiers::ALT);
     assert!(r.screen().contains("city ↑, id ↑"), "the choice names both");
     r.typed("\n");
     r.price("select 2", 5);
@@ -7189,7 +7216,9 @@ fn a_sort_in_bigquery_remembers_its_columns() {
     assert_eq!(g.remote.as_ref().unwrap().order, ["`city`", "`id`"]);
     assert_eq!(g.top().sorts, [(1, false), (0, false)]);
     // Taking the first one out leaves the second.
-    r.typed("ls\n");
+    r.typed("l");
+    r.key(KeyCode::Char('s'), KeyModifiers::ALT);
+    r.typed("\n");
     r.price("select 3", 5);
     r.sliced(rows(0, 500), 2_000_000_000);
     assert_eq!(r.app.grid().unwrap().remote.as_ref().unwrap().order, ["`id`"]);
