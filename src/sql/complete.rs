@@ -438,6 +438,11 @@ fn tables<'a>(ctx: &Ctx, typed: &str, cat: &'a Catalog, project: &str, quoted: b
 /// Predicts `a.x = b.x` between the newest relation and the earlier ones.
 fn joins(cols: &[(&Rel, Cols)], typed: &str, out: &mut Completion) {
     let Some(((new, nf), old)) = cols.split_last() else { return };
+    let low = |f: &[Field]| f.iter().map(|f| f.name.to_ascii_lowercase()).collect::<Vec<_>>();
+    let nl = low(nf);
+    // Wide tables have millions of pairs, nearly all with nothing in common.
+    let mut same: HashMap<&str, Vec<usize>> = HashMap::new();
+    nl.iter().enumerate().for_each(|(i, n)| same.entry(n).or_default().push(i));
     // `customers.id` pairs with `customer_id`, also for names such as
     // `stg_customers` and `customers_snapshot`.
     let names_key = |r: &Rel, key: &str| {
@@ -452,21 +457,27 @@ fn joins(cols: &[(&Rel, Cols)], typed: &str, out: &mut Completion) {
     let keyish = |n: &str| ["id", "key", "uuid", "code", "sk"].iter().any(|k| n == *k || n.ends_with(&format!("_{k}")));
     for (o, of) in old {
         for a in of.iter() {
-            for b in nf.iter() {
-                let (x, y) = (a.name.to_ascii_lowercase(), b.name.to_ascii_lowercase());
+            let x = a.name.to_ascii_lowercase();
+            // When a row was written says nothing about how tables relate.
+            if x.starts_with('_') || ["created_at", "updated_at", "loaded_at", "inserted_at", "modified_at", "deleted_at"].contains(&x.as_str()) {
+                continue;
+            }
+            let at = |n: &str| same.get(n).cloned().unwrap_or_default();
+            let mut pairs = at(&x);
+            if x == "id" {
+                pairs.extend((0..nl.len()).filter(|&i| names_key(o, &nl[i])));
+            } else if names_key(new, &x) {
+                pairs.extend(at("id"));
+            }
+            for (b, y) in pairs.into_iter().map(|i| (&nf[i], &nl[i])) {
                 if a.ty != b.ty || a.repeated || b.repeated || a.ty == Ty::Record {
                     continue;
                 }
-                // When a row was written says nothing about how tables relate.
-                if x.starts_with('_') || ["created_at", "updated_at", "loaded_at", "inserted_at", "modified_at", "deleted_at"].contains(&x.as_str()) {
-                    continue;
-                }
-                let score = if x == y {
-                    if x == "id" { 100 } else if keyish(&x) { 900 } else { 300 }
-                } else if (y == "id" && names_key(new, &x)) || (x == "id" && names_key(o, &y)) {
-                    950
-                } else {
-                    continue;
+                let score = match x == *y {
+                    true if x == "id" => 100,
+                    true if keyish(&x) => 900,
+                    true => 300,
+                    false => 950,
                 };
                 let text = format!("{}.{} = {}.{}", o.alias, a.name, new.alias, b.name);
                 if let Some(q) = quality(&text, typed) {
@@ -596,6 +607,26 @@ mod tests {
     #[test]
     fn predicts_join_keys() {
         assert_eq!(labels("select * from shop.orders o join shop.customers c on |")[0], "o.customer_id = c.id");
+    }
+
+    #[test]
+    fn predicts_join_keys_of_wide_tables() {
+        let mut c = cat();
+        for (t, own) in [("sessions", "session_id"), ("page_views", "view_id")] {
+            let r = TableRef::new("p", "shop", t);
+            let mut fields = vec![Field::new("id", Ty::Int), Field::new(own, Ty::Int), Field::new("_loaded", Ty::Int)];
+            fields.extend((0..3000).map(|i| Field::new(&format!("{t}_{i}"), Ty::Int)));
+            fields.extend([Field::new("Visit_Key", Ty::String), Field::new("country", Ty::String)]);
+            if t == "page_views" {
+                fields.push(Field::new("SESSION_ID", Ty::Int));
+            }
+            c.infos.insert(r.clone(), Arc::new(TableInfo { r, fields, ..Default::default() }));
+        }
+        let sql = "select * from shop.sessions s join shop.page_views v on ";
+        let toks = lex(sql);
+        let got = complete(sql, &toks, sql.len(), (0, sql.len()), &c, "p", false).unwrap();
+        let joins: Vec<_> = got.items.iter().filter(|i| i.kind == ItemKind::Join).map(|i| i.label.as_str()).collect();
+        assert_eq!(joins, ["s.id = v.SESSION_ID", "s.Visit_Key = v.Visit_Key", "s.session_id = v.SESSION_ID", "s.country = v.country", "s.id = v.id"]);
     }
 
     /// Only the best tables are written out; they have to be the ones that
