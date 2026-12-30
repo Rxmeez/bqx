@@ -91,6 +91,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Take a result off the screen with `QueryTab::retire`, never `grid = None`, so that it can be compared later.
 - Counts, groups and describe of 100,000 rows or more run aside (`derive_big`); the answer is dropped if the sheet changed.
 - Nothing may hold up the first frame: it is drawn with the newest `HISTORY_HEAD` queries (`history_partial`) and the last known background of the terminal. The rest of the history, cached schemas and the cache clean-up follow in `App::boot`. `at` lies behind the JSON in `cache`, so any search by age reads the whole table.
+- Whatever changes `App::history` calls `whole_history` first, then changes that entry in the store and in memory. Reading 50,000 queries again for one of them took 45 ms.
 - The answer to "how bright is your background" (OSC 11, theme `auto`) can take as long as a round trip and reaches crossterm as typed text. `theme::Answer` takes it out of the keys; never read the terminal anywhere but in `read_terminal`, and lend it to other programs through `lend`.
 - Settings live in the config file only, never in the store. A new one goes in `Config` and `SETTINGS`, and in `App::apply` if something is built from it. Write through `config::edit`, which keeps the user's comments.
 - Sorting 100,000 rows or more goes through `App::arrange`: the old view stays, and keys pressed meanwhile are held and replayed. Undo restores the rows kept in `View`, it does not sort again.

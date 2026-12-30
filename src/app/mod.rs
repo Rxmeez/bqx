@@ -162,6 +162,14 @@ pub const PAGE: u64 = 20_000;
 /// Entries of the history that the first frame waits for.
 const HISTORY_HEAD: usize = 2000;
 
+/// Lines of them that are kept to predict from.
+const MAX_LINES: usize = 20_000;
+
+/// Lines of a query worth predicting.
+fn lines_of(sql: &str) -> impl Iterator<Item = &str> {
+    sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300)
+}
+
 struct ScopeCache {
     tab_id: u64,
     ed_ver: u64,
@@ -803,8 +811,8 @@ impl App {
         self.hist_lines.clear();
         for h in self.history.iter().take(HISTORY_HEAD).filter(|h| h.error.is_none()) {
             self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32);
-            for l in h.sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300) {
-                if self.hist_lines.len() < 20_000 && seen.insert(l.to_lowercase()) {
+            for l in lines_of(&h.sql) {
+                if self.hist_lines.len() < MAX_LINES && seen.insert(l.to_lowercase()) {
                     self.hist_lines.push(l.to_string());
                 }
             }
@@ -1610,42 +1618,40 @@ impl App {
         self.record_run(h);
     }
 
-    /// Incrementally records a completed query run into SQLite and in-memory
-    /// history/usage/line caches without re-reading 100k SQLite rows.
+    /// Records a completed query in SQLite and in what is kept in memory,
+    /// without reading or hashing the whole history again.
     fn record_run(&mut self, mut h: HistoryItem) {
+        self.whole_history();
+        let chosen = self.chosen_past();
         h.sql = h.sql.trim().to_string();
-        let id = self.store.record(&h, false).unwrap_or(0);
-        let picking = matches!(&self.overlay, Some(Overlay::Picker(p)) if matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything));
-        // What is still being read may not have this run in it.
-        if picking || self.history_partial {
-            self.reload_history();
-            return;
-        }
-        let fp = crate::store::fingerprint(&h.sql);
-        if let Some(pos) = self.history.iter().position(|x| x.project == h.project && crate::store::fingerprint(&x.sql) == fp) {
-            let mut prev = self.history.remove(pos);
-            prev.id = if id > 0 { id } else { prev.id };
-            prev.sql = h.sql.clone();
-            prev.at = h.at;
-            prev.ms = h.ms;
-            prev.bytes = h.bytes;
-            prev.rows = h.rows;
-            prev.error = h.error.clone();
-            prev.runs += 1;
-            self.history.insert(0, prev);
-        } else {
-            h.id = id;
-            h.runs = 1;
-            self.history.insert(0, h.clone());
+        h.id = self.store.record(&h, false).unwrap_or(0);
+        h.from_bqx = true;
+        h.runs = 1;
+        // Without a store the text has to tell whether it ran before.
+        let same = |x: &HistoryItem| if h.id > 0 { x.id == h.id } else { x.project == h.project && x.sql == h.sql };
+        if let Some(pos) = self.history.iter().position(same) {
+            let old = self.history.remove(pos);
+            h = HistoryItem { id: old.id, runs: old.runs + 1, starred: old.starred, name: old.name, ..h };
         }
         if h.error.is_none() {
             self.cat.note_usage(&h.sql, &h.project, 1);
-            for l in h.sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300) {
-                if self.hist_lines.len() < 20_000 && !self.hist_lines.iter().take(64).any(|x| x.eq_ignore_ascii_case(l)) {
-                    self.hist_lines.insert(0, l.to_string());
-                }
+            self.learn_lines(&[&h.sql], true);
+        }
+        self.history.insert(0, h);
+        self.repick(chosen);
+    }
+
+    /// Adds the lines of these queries to those that predictions come from.
+    fn learn_lines(&mut self, sqls: &[&str], newest: bool) {
+        let mut new: Vec<String> = vec![];
+        for l in sqls.iter().flat_map(|s| lines_of(s)) {
+            if !new.iter().rev().chain(&self.hist_lines).take(64).any(|x| x.eq_ignore_ascii_case(l)) {
+                new.push(l.to_string());
             }
         }
+        let at = if newest { 0 } else { self.hist_lines.len() };
+        self.hist_lines.splice(at..at, new);
+        self.hist_lines.truncate(MAX_LINES);
     }
 
     /// What earlier runs of a query took, whatever its literals were. Quick
@@ -1688,9 +1694,10 @@ impl App {
     /// Adds jobs run outside bqx (web UI, bq CLI) to the searchable history.
     fn import(&mut self, project: &str, jobs: Vec<Job>) {
         let mut items = vec![];
+        let mut spend = vec![];
         for j in jobs {
             if j.billed > 0 {
-                let _ = self.store.add_spend(&j.id.id, j.created, j.billed);
+                spend.push((j.id.id.clone(), j.created, j.billed));
             }
             if !j.generated() {
                 items.push(HistoryItem {
@@ -1706,8 +1713,31 @@ impl App {
                 });
             }
         }
-        let _ = self.store.import(&items);
-        self.reload_history();
+        self.whole_history();
+        let chosen = self.chosen_past();
+        let Ok(stored) = self.store.import(&items, &spend) else { return };
+        self.spend_today = self.store.spend_since(util::midnight_ms());
+        if stored.is_empty() {
+            return;
+        }
+        // Pages of 500 jobs arrive one after another: only their rows change.
+        let mut stored: HashMap<i64, HistoryItem> = stored.into_iter().map(|h| (h.id, h)).collect();
+        for h in &mut self.history {
+            if let Some(new) = stored.remove(&h.id) {
+                *h = new;
+            }
+        }
+        let mut new: Vec<HistoryItem> = stored.into_values().collect();
+        new.sort_by_key(|h| std::cmp::Reverse(h.at));
+        // As in `learn_history`, only the newest queries say what is in use.
+        let since = self.history.get(HISTORY_HEAD).map_or(i64::MIN, |h| h.at);
+        let good: Vec<&HistoryItem> = new.iter().filter(|h| h.error.is_none() && h.at > since).collect();
+        good.iter().for_each(|h| self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32));
+        let newest = self.history.first().is_none_or(|h| new.first().is_some_and(|n| n.at > h.at));
+        self.learn_lines(&good.iter().map(|h| h.sql.as_str()).collect::<Vec<_>>(), newest);
+        self.history.extend(new);
+        self.history.sort_by_key(|h| std::cmp::Reverse(h.at));
+        self.repick(chosen);
     }
 
     // ---- explorer ------------------------------------------------------

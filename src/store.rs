@@ -77,6 +77,26 @@ fn cache_cutoff() -> i64 {
     crate::util::now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000)
 }
 
+const COLUMNS: &str = "id,sql,project,at,ms,bytes,rows,error,runs,starred,name,from_bqx";
+
+/// Reads a row of `COLUMNS`.
+fn read_item(r: &rusqlite::Row) -> rusqlite::Result<HistoryItem> {
+    Ok(HistoryItem {
+        id: r.get(0)?,
+        sql: r.get(1)?,
+        project: r.get(2)?,
+        at: r.get(3)?,
+        ms: r.get::<_, Option<i64>>(4)?.unwrap_or(-1),
+        bytes: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        rows: r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
+        error: r.get(7)?,
+        runs: r.get(8)?,
+        starred: r.get(9)?,
+        name: r.get(10)?,
+        from_bqx: r.get::<_, i64>(11).unwrap_or(0) != 0,
+    })
+}
+
 impl Store {
     pub fn open(dir: &std::path::Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -335,13 +355,22 @@ impl Store {
         Ok(id)
     }
 
-    pub fn import(&mut self, items: &[HistoryItem]) -> Result<()> {
+    /// Adds jobs from BigQuery's own list, and `(job, at, bytes)` that they
+    /// cost, all at once. Returns how the queries are stored now.
+    pub fn import(&mut self, items: &[HistoryItem], spend: &[(String, i64, i64)]) -> Result<Vec<HistoryItem>> {
         let tx = self.db.unchecked_transaction()?;
+        for (job, at, bytes) in spend {
+            self.add_spend(job, *at, *bytes)?;
+        }
+        let mut out = Vec::with_capacity(items.len());
+        let mut get = self.db.prepare_cached(&format!("SELECT {COLUMNS} FROM history WHERE fp=?1 AND project=?2"))?;
         for i in items {
             self.record(i, true)?;
+            out.push(get.query_row(params![fingerprint(&i.sql), i.project], read_item)?);
         }
+        drop(get);
         tx.commit()?;
-        Ok(())
+        Ok(out)
     }
 
     pub fn history(&self) -> Result<Vec<HistoryItem>> {
@@ -368,24 +397,9 @@ impl Store {
 
     fn read_history(db: &Connection, which: &str, n: i64) -> Result<Vec<HistoryItem>> {
         let mut st = db.prepare_cached(&format!(
-            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name,from_bqx FROM history WHERE {which} ORDER BY at DESC"
+            "SELECT {COLUMNS} FROM history WHERE {which} ORDER BY at DESC"
         ))?;
-        let rows = st.query_map([n], |r| {
-            Ok(HistoryItem {
-                id: r.get(0)?,
-                sql: r.get(1)?,
-                project: r.get(2)?,
-                at: r.get(3)?,
-                ms: r.get::<_, Option<i64>>(4)?.unwrap_or(-1),
-                bytes: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                rows: r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
-                error: r.get(7)?,
-                runs: r.get(8)?,
-                starred: r.get(9)?,
-                name: r.get(10)?,
-                from_bqx: r.get::<_, i64>(11).unwrap_or(0) != 0,
-            })
-        })?;
+        let rows = st.query_map([n], read_item)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -740,7 +754,8 @@ mod tests {
     fn import_never_overwrites_newer_local_runs() {
         let mut s = Store::memory().unwrap();
         s.record(&item("select 1", 50), false).unwrap();
-        s.import(&[item("select 1", 40), item("select 3", 5)]).unwrap();
+        let v = s.import(&[item("select 1", 40), item("select 3", 5)], &[("j".into(), 7, 3)]).unwrap();
+        assert_eq!((v[0].at, v[1].at, s.spend_since(0)), (50, 5, 3), "hands back what is stored");
         let h = s.history().unwrap();
         assert_eq!(h.len(), 2);
         assert_eq!((h[0].at, h[0].runs), (50, 1));

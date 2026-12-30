@@ -386,6 +386,203 @@ fn perf() {
     time("filter 1M rows and undo", 3, || r.typed("=u"));
 }
 
+/// What a heavy user has after a year. Everything is made up.
+struct Heavy {
+    projects: usize,
+    datasets: usize,
+    tables: usize,
+    queries: usize,
+    tabs: usize,
+    files: usize,
+    schemas: usize,
+}
+
+impl Heavy {
+    fn table(i: usize) -> String {
+        const A: [&str; 8] = ["orders", "customers", "sessions", "invoices", "payments", "products", "shipments", "refunds"];
+        const B: [&str; 5] = ["raw", "daily", "snapshot", "enriched", "summary"];
+        format!("{}_{}_{i:02}", A[i % 8], B[i / 8 % 5])
+    }
+    fn dataset(i: usize) -> String {
+        const A: [&str; 5] = ["mart", "staging", "finance", "marketing", "logs"];
+        format!("{}_{i:02}", A[i % 5])
+    }
+    fn project(i: usize) -> String {
+        if i == 0 { "p".into() } else { format!("{}-data-{i:03}", ["acme", "globex", "initech", "umbrella"][i % 4]) }
+    }
+    fn sql(&self, i: usize) -> String {
+        let t = |k: usize| format!("`{}.{}.{}`", Self::project(if i % 3 == 0 { k % self.projects } else { 0 }), Self::dataset(k % self.datasets), Self::table(k % self.tables));
+        let mut s = format!(
+            "-- report {i}\nSELECT a.customer_id, a.country, date_trunc(a.created_at, month) AS month,\n  count(*) AS orders_{}, sum(a.net_amount) AS revenue\nFROM {} AS a\nLEFT JOIN {} AS b ON a.customer_id = b.customer_id\nWHERE a.created_at >= '2026-{:02}-{:02}' AND b.city = 'city {i}'\nGROUP BY 1, 2, 3\nORDER BY revenue DESC\nLIMIT {}",
+            i % 97,
+            t(i * 7),
+            t(i * 13 + 1),
+            i % 12 + 1,
+            i % 28 + 1,
+            i % 500 + 1
+        );
+        // One in a hundred is as long as generated SQL gets.
+        while i % 100 == 0 && s.len() < 50_000 {
+            let n = s.len();
+            s += &format!("\nUNION ALL SELECT customer_id_{n}, country, month, orders, revenue FROM {} WHERE region = 'r{n}'", t(n));
+        }
+        s
+    }
+    fn infos(&self) -> Vec<TableInfo> {
+        let fields: Vec<Field> = (0..40).map(|i| Field::new(&format!("column_{i}"), Ty::String)).collect();
+        (0..self.schemas).map(|i| TableInfo { r: TableRef::new(&Self::project(i / self.tables / self.datasets), &Self::dataset(i / self.tables % self.datasets), &Self::table(i % self.tables)), kind: "TABLE".into(), fields: fields.clone(), ..Default::default() }).collect()
+    }
+    fn open(&self, dir: &std::path::Path) -> Rig {
+        let mut store = Store::open(&dir.join("data")).unwrap();
+        for p in 0..self.projects {
+            let name = Self::project(p);
+            let ds: Vec<Dataset> = (0..self.datasets).map(|d| Dataset { id: Self::dataset(d), location: "EU".into() }).collect();
+            store.cache_put(&format!("ds/{name}"), &(&name, &ds));
+            for d in &ds {
+                let ts: Vec<TableItem> = (0..self.tables).map(|t| TableItem { id: Self::table(t), kind: "TABLE".into(), rows: t as i64 * 1000, bytes: 1 << 30, modified: 1_790_000_000_000, ..Default::default() }).collect();
+                store.cache_put(&format!("tb/{name}.{}", d.id), &(&name, &d.id, &ts));
+            }
+        }
+        store.cache_put("projects", &(0..self.projects).map(Self::project).collect::<Vec<_>>());
+        for i in self.infos() {
+            store.cache_put(&format!("ti/{}", i.r.full()), &i);
+        }
+        let now = util::now_ms();
+        let old: Vec<HistoryItem> = (0..self.queries).map(|i| HistoryItem { sql: self.sql(i), project: "p".into(), at: now - i as i64 * 600_000, ms: 1500, bytes: 1 << 30, rows: 10, ..Default::default() }).collect();
+        let spend: Vec<_> = (0..self.queries).map(|i| (format!("job{i}"), now - i as i64 * 600_000, 1 << 30)).collect();
+        store.import(&old, &spend).unwrap();
+        let tabs: Vec<SavedTab> = (0..self.tabs).map(|i| SavedTab { title: format!("tab {i}"), sql: self.sql(i * 100), project: "p".into(), ..Default::default() }).collect();
+        store.save_workspace("default", "p", &tabs, 0).unwrap();
+        let files = dir.join("queries");
+        for i in 0..self.files {
+            crate::queries::save(&files, &format!("team{}/report_{i}", i % 20), &self.sql(i + 1)).unwrap();
+        }
+        drop(store);
+        self.start(dir)
+    }
+    fn start(&self, dir: &std::path::Path) -> Rig {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = Config { project: Some("p".into()), vim: false, queries_dir: dir.join("queries").display().to_string(), dashboards_dir: dir.join("boards").display().to_string(), ..Default::default() };
+        let app = App::new(cfg, Store::open(&dir.join("data")).unwrap(), rt.handle().clone(), tx).unwrap();
+        Rig { app, term: Terminal::new(TestBackend::new(200, 60)).unwrap(), _rt: rt, _rx: rx }
+    }
+}
+
+/// `cargo test --release perf_heavy -- --ignored --nocapture`
+#[test]
+#[ignore = "prints timings"]
+fn perf_heavy() {
+    fn time<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let x = f();
+        println!("{name:<58}{:>10.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+        x
+    }
+    fn keys(r: &mut Rig, name: &str, s: &str) {
+        let mut all = vec![];
+        let mut draw = vec![];
+        for c in s.chars() {
+            let t = Instant::now();
+            r.typed(&c.to_string());
+            all.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+            draw.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let show = |v: &[f64]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join(" ");
+        println!("{name:<44} keys {}  | frames {}", show(&all), show(&draw));
+    }
+    let h = Heavy { projects: 100, datasets: 50, tables: 40, queries: 50_000, tabs: 40, files: 2000, schemas: 3000 };
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = time("create", || h.open(dir.path()));
+    drop(r);
+    r = time("start", || h.start(dir.path()));
+    r.app.update(Msg::CachedSchemas(h.infos()));
+    time("the rest of the history", || r.app.whole_history());
+    assert_eq!(r.app.history.len(), h.queries);
+    let frame = |r: &mut Rig| _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    time("first frame", || frame(&mut r));
+    time("frame", || frame(&mut r));
+    r.ctrl('t');
+    time("frame, start screen", || frame(&mut r));
+    time("frame, start screen again", || frame(&mut r));
+
+    time("Ctrl+K", || r.ctrl('k'));
+    time("  frame", || frame(&mut r));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    time("Ctrl+K again", || r.ctrl('k'));
+    keys(&mut r, "Ctrl+K orders", "orders");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.ctrl('k');
+    keys(&mut r, "Ctrl+K #customers", "#customers");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    time("Ctrl+R", || r.ctrl('r'));
+    time("  frame", || frame(&mut r));
+    keys(&mut r, "Ctrl+R customers", "customers");
+    r.ctrl('u');
+    keys(&mut r, "Ctrl+R custmers (typo)", "custmers");
+    time("  Down", || r.key(KeyCode::Down, KeyModifiers::NONE));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    time("find table", || r.app.act(Action::FindTable));
+    keys(&mut r, "find table orders", "orders");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    time("Ctrl+E", || r.ctrl('e'));
+    time("  frame", || frame(&mut r));
+    keys(&mut r, "explorer filter", "/orders");
+    let answer = |n: usize| Msg::Tables(Heavy::project(1 + n / 50), Heavy::dataset(n % 50), Ok((0..40).map(|t| TableItem { id: Heavy::table(t), kind: "TABLE".into(), ..Default::default() }).collect()));
+    time("100 listings arrive, explorer filtered", || (0..100).for_each(|n| r.app.update(answer(n))));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.explorer.filter.clear();
+    r.app.focus = Focus::Editor;
+    r.app.rebuild_nodes();
+    time("100 listings arrive", || (0..100).for_each(|n| r.app.update(answer(n))));
+    r.ctrl('k');
+    time("100 listings arrive, Ctrl+K open", || (0..100).for_each(|n| r.app.update(answer(n))));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    keys(&mut r, "editor", "select * from ord");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.ctrl('u');
+    r.typed("select a.customer_id, a.country from mart_00.orders_raw_00 a");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    keys(&mut r, "editor, more of it", " where a.country = 'x'");
+    r.dry(1000, vec![]);
+    time("press run", || r.key(KeyCode::F(5), KeyModifiers::NONE));
+    time("the answer arrives, and goes to history", || r.answer(9, 9));
+    r.app.tabs.truncate(h.tabs);
+    r.app.switch(0);
+    r.typed("x");
+    time("save tabs", || r.app.save_tabs());
+    r.typed("x");
+    time("save tabs again", || r.app.save_tabs());
+    time("switch tab", || r.app.switch(3));
+    let now = util::now_ms();
+    let page = |n: usize| (0..500).map(|i| Job { id: JobId { id: format!("n{n}_{i}"), ..Default::default() }, kind: "QUERY".into(), sql: h.sql(100_000 + n * 500 + i), created: now + i as i64, billed: 1 << 30, ..Default::default() }).collect::<Vec<_>>();
+    time("import 500 jobs", || r.app.update(Msg::Imported("p".into(), page(0))));
+    time("import 500 jobs", || r.app.update(Msg::Imported("p".into(), page(1))));
+    time("import 1 job", || r.app.update(Msg::Imported("p".into(), page(2)[..1].to_vec())));
+    r.ctrl('r');
+    r.typed("cust");
+    time("import 500 jobs, Ctrl+R open", || r.app.update(Msg::Imported("p".into(), page(3))));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    time("spend today", || r.app.store.spend_since(util::midnight_ms()));
+    time("usual", || r.app.usual("select * from shop.orders where id = 3", "p"));
+    time("follow", || r.app.follow("select * from shop.orders where id = 3"));
+    time("vault", || r.app.store.vault_stats(&r.app.history, &r.app.cat.usage));
+    time("browse all tables", || r.app.browse());
+    time("  frame", || frame(&mut r));
+    time("100 listings arrive, browsing", || (0..100).for_each(|n| r.app.update(answer(n))));
+    time("  and the views catch up", || {
+        r.app.timers.catalog_at = Some(Instant::now());
+        r.app.tick();
+    });
+}
+
 #[test]
 fn history_picker_follows_imports() {
     let mut r = Rig::new(140, 40);
@@ -399,6 +596,38 @@ fn history_picker_follows_imports() {
     assert!(s.contains("3 / 3") && s.contains("new_one") && !s.contains("dbt"), "{s}");
     r.typed("\n");
     assert_eq!(r.text(), "select old_one", "the highlighted query stays selected");
+}
+
+/// Runs and imports change a few entries in memory. Reading everything from the
+/// store again must give the same.
+#[test]
+fn history_in_memory_matches_the_store() {
+    let mut r = Rig::new(140, 40);
+    let job = |sql: &str, created| Job { id: JobId { id: format!("{sql}{created}"), ..Default::default() }, kind: "QUERY".into(), sql: sql.into(), created, bytes: created, billed: 7, ..Default::default() };
+    let table = |n: i64| TableRef::new("p", "shop", &format!("t{n}"));
+    let now = util::now_ms();
+    r.app.update(Msg::Imported("p".into(), vec![job("select 1 from shop.t1", now - 50), job("select 2 from shop.t2", now - 60)]));
+    r.app.update(Msg::Imported("p".into(), vec![job("select 3 from shop.t3", now - 70), job("select  2 from shop.t2", now - 40), job("select 2 from shop.t2", now - 90)]));
+    r.typed("select 3 from shop.t3");
+    for _ in 0..2 {
+        r.key(KeyCode::F(5), KeyModifiers::NONE);
+        r.dry(1000, vec![]);
+        r.answer(3, 3);
+    }
+    let star = r.app.history.iter().position(|h| h.sql.contains("t1")).unwrap();
+    r.app.history[star].starred = true;
+    r.app.store.star(r.app.history[star].id, true).unwrap();
+    r.app.update(Msg::Imported("p".into(), vec![job("select 1 from shop.t1", now + 100_000), job("select 4 from shop.t4", now + 200_000)]));
+    let all = |a: &App| a.history.iter().map(|h| format!("{h:?}")).collect::<Vec<_>>();
+    let (kept, spent, used) = (all(&r.app), r.app.spend_today, r.app.cat.usage.clone());
+    assert_eq!(kept.len(), 4);
+    assert!(r.app.history[0].sql.contains("t4") && r.app.history[1].starred && r.app.history[2].runs == 3, "{kept:#?}");
+    assert_eq!(used[&table(2)], 1, "the same query in another layout is not a second one");
+    r.app.reload_history();
+    assert_eq!((all(&r.app), r.app.spend_today, r.app.cat.usage.clone()), (kept, spent, used));
+    r.ctrl('t');
+    r.typed("select 4 fr");
+    assert_eq!(r.app.q().unwrap().ghost.as_ref().unwrap().0, "om shop.t4", "imported queries are predicted");
 }
 
 #[test]
@@ -5943,6 +6172,23 @@ fn the_background_of_a_terminal_is_remembered_and_leaves_a_chosen_theme_alone() 
 }
 
 #[test]
+fn a_start_knows_what_was_spent_today() {
+    let dir = tempfile::tempdir().unwrap();
+    for queries in [1, HISTORY_HEAD as i64 + 5] {
+        let mut store = Store::open(dir.path()).unwrap();
+        let items: Vec<_> = (0..queries).map(|i| HistoryItem { sql: format!("select {i}"), project: "p".into(), at: i + 1, ..Default::default() }).collect();
+        store.import(&items, &[("job".into(), util::now_ms(), 70 << 30)]).unwrap();
+        let mut r = Rig::new(140, 40);
+        let (tx, rx) = std::sync::mpsc::channel();
+        r.app = App::new(Config { project: Some("p".into()), vim: false, ..Default::default() }, store, r._rt.handle().clone(), tx).unwrap();
+        r._rx = rx;
+        assert!(r.screen().contains("70.0 GB") && !r.screen().contains("$0 today"), "{}", r.screen());
+        r.app.update(Msg::History(Store::history_readonly(&dir.path().join("bqx.db"))));
+        assert_eq!((r.app.history.len() as i64, r.app.spend_today), (queries, 70 << 30));
+    }
+}
+
+#[test]
 fn a_long_history_is_completed_after_the_first_frame() {
     let dir = tempfile::tempdir().unwrap();
     let old = "select 'the oldest of all'";
@@ -5952,7 +6198,7 @@ fn a_long_history_is_completed_after_the_first_frame() {
     items.push(HistoryItem { sql: old.into(), project: "p".into(), at: 1, ..Default::default() });
     items.push(HistoryItem { sql: "select 'a favourite'".into(), project: "p".into(), at: 2, ..Default::default() });
     let mut store = Store::open(dir.path()).unwrap();
-    store.import(&items).unwrap();
+    store.import(&items, &[]).unwrap();
     store.star(store.history().unwrap().iter().find(|h| h.sql.contains("favourite")).unwrap().id, true).unwrap();
     let all = store.history().unwrap();
 
