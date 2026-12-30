@@ -149,17 +149,7 @@ impl App {
         let bq = self.bq.clone();
         let known = self.cat.infos.get(&r).cloned();
         self.spawn(|tx| async move {
-            let res = async {
-                let i = match known {
-                    Some(i) => i,
-                    None => Arc::new(bq.table(&r).await?),
-                };
-                if !i.previewable() {
-                    anyhow::bail!("{} cannot be previewed for free. Press s to query it instead", i.kind.to_lowercase().replace('_', " "));
-                }
-                bq.rows(&Source::Table(r.clone()), &Arc::new(i.fields.clone()), 0, 200).await
-            }
-            .await;
+            let res = bq.preview(&r, known, 200).await;
             _ = tx.send(Msg::Preview { r, res, gen_id });
         });
     }

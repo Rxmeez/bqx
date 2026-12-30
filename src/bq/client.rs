@@ -492,6 +492,21 @@ impl Client {
     }
 
 
+    /// The first rows of a table. When its columns are not known yet, they are
+    /// asked for at the same time.
+    pub async fn preview(&self, r: &TableRef, known: Option<Arc<TableInfo>>, want: u64) -> Result<(Frame, u64)> {
+        let rows = |i: &TableInfo| {
+            anyhow::ensure!(i.previewable(), "{} cannot be previewed for free. Press s to query it instead", i.kind.to_lowercase().replace('_', " "));
+            Ok(Arc::new(i.fields.clone()))
+        };
+        let src = Source::Table(r.clone());
+        if let Some(i) = known {
+            return self.page(&src, &rows(&i)?, 0, want).await;
+        }
+        let (info, page) = tokio::join!(self.table(r), self.page_json(&src, 0, want));
+        let fields = rows(&info?)?;
+        decode(page?, fields).await
+    }
     pub async fn job(&self, j: &JobId) -> Result<Job> {
         let q = [("location", j.location.clone())];
         Ok(Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?))
@@ -1158,6 +1173,37 @@ pub mod tests {
         assert_eq!(bq.load_file("p", &TableRef::new("p", "d", "t"), &file, WriteDisposition::Append, None, None).await.unwrap().id.id, "POS");
         let put = bq.stream_http.put(&base).body(reqwest::Body::from(tokio::fs::File::open(&file).await.unwrap())).send().await;
         assert!(put.unwrap().text().await.unwrap().contains("PUT"));
+    }
+
+    /// Both questions are on their way before either is answered.
+    #[tokio::test]
+    async fn previews_a_new_table_in_one_round_trip() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bq = Client::with_mock(&format!("http://{}", l.local_addr().unwrap()), vec![], RESUMABLE_THRESHOLD);
+        for kind in ["TABLE", "VIEW"] {
+            let b = bq.clone();
+            let ask = tokio::spawn(async move { b.preview(&TableRef::new("p", "d", "t"), None, 200).await });
+            let mut open = vec![];
+            for _ in 0..2 {
+                let (mut c, _) = tokio::time::timeout(Duration::from_secs(5), l.accept()).await.expect("asks at once").unwrap();
+                let mut b = [0u8; 4096];
+                let n = c.read(&mut b).await.unwrap();
+                open.push((c, String::from_utf8_lossy(&b[..n]).contains("/data?")));
+            }
+            for (mut c, rows) in open {
+                let body = match (rows, kind) {
+                    (true, "VIEW") => r#"{"error":{"message":"Cannot list a table of type VIEW."}}"#.into(),
+                    (true, _) => r#"{"totalRows":"7","rows":[{"f":[{"v":"42"}]}]}"#.into(),
+                    _ => format!(r#"{{"type":"{kind}","schema":{{"fields":[{{"name":"x","type":"INT64"}}]}}}}"#),
+                };
+                let code = if body.contains("error") { 400 } else { 200 };
+                c.write_all(format!("HTTP/1.1 {code} OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            match ask.await.unwrap() {
+                Ok((f, total)) => assert_eq!((kind, f.text(0, 0).as_str(), total), ("TABLE", "42", 7)),
+                Err(e) => assert_eq!((kind, e.to_string().as_str()), ("VIEW", "view cannot be previewed for free. Press s to query it instead")),
+            }
+        }
     }
 
     #[tokio::test]
