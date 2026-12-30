@@ -17,7 +17,7 @@ and leave the code simpler than you found it. Keep this file true.
   answered, and unknown cost must never be shown as `$0`.
 - The UI thread never blocks. Network, disk exports and models run on tokio and
   answer with a `Msg`.
-- SQL, schemas, and sampled values go only to BigQuery and the user's configured AI provider (local Ollama by default; hosted/CLI providers require explicit session confirmation and never receive query result rows). No telemetry.
+- SQL, schemas, and sampled values go only to BigQuery and the user's configured AI provider (local Ollama by default; hosted/CLI providers require explicit session confirmation). Query result rows go to a provider only while `ai.read_results` is on: it is off by default, and a hosted one needs a confirmation of its own for rows (`App::ai_approved`). No telemetry.
 - Personal data (project ids, emails, query text) stays out of code, tests and docs.
 
 ## Layout
@@ -31,6 +31,8 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/materialize.rs` | save results or a slice to a BigQuery destination table (`W` / `Space d m`) |
 | `src/app/script.rs` | multi-statement BigQuery SCRIPT child-job browser (`J` / `Space d s`) |
 | `src/ai/usage.rs`, `src/app/ai_usage.rs` | what is left of each AI subscription, and the offer to switch when nothing is |
+| `src/ai/agent.rs`, `src/app/ai_data.rs` | the chat looks at data: steps as text, the loop; `Bench` carries them out, keeps the budget and asks |
+| `src/ai/talk.rs`, `src/ai/cost.rs` | one conversation with a provider over many rounds; what it read, wrote and cost |
 | `src/dashboard.rs`, `src/app/dashboard/`, `src/ui/dashboard.rs` | disposable mini-dashboards (TOML files), Widget Studio live preview, shared `@param` filters, cross-filtering, responsive KPI + bento grid |
 | `src/app/ai_dash.rs`, `src/ui/ai_studio.rs`, `src/ui/logos.rs` | AI Connection Studio (truthful CLI auth status, in-terminal login, live verification, 20×20 logos) & parallel AI Mini-Dashboard Blueprint builder |
 | `src/app/action.rs` | `SPECS`: every command with its key and leader sequence; feeds palette, Space menu, F1 |
@@ -107,6 +109,10 @@ and leave the code simpler than you found it. Keep this file true.
 - Notifications go through `App::tell`, never to someone who is looking. Not every terminal reports the focus (`App::focused` is `None`); then ten seconds without input count as away. Text in an escape sequence goes through `notify::clean`.
 - Choose models with `model_check` (questions in `src/model_check.txt`), not by reputation: a newer model can be worse at GoogleSQL. Change instructions by the mistakes in these sets, then judge by a new set nobody tuned to: tuning took set 0 from 9 to 15 of 16, but new questions only from 52 to 55 of 60. The mistakes of all three sets have been read. Scores vary by one or two between runs. Advice about one kind of request goes in `ai::RECIPES`, which are added only when a request is about it, not in `SYSTEM`. Chat requests send `think: false`, or newer models think before every draft.
 - Everything must work without AI (`No AI` mode) or without Ollama. Commands needing AI go through `App::need_ai`, which checks truthful CLI auth status (`Ready` / `NeedsLogin` / `Unavailable`) and opens the AI Connection Studio if sign-in is required.
+- The AI looks at data through text (a `bqx` block with one JSON object for each step), not through the tool calls of a provider, so all of them work the same. No block means final answer. There is no limit of steps; after three rounds without anything new it asks. A final query that never ran is questioned once. Queries go through `Bench::run` only: dry run, `SELECT` only, budget (`too_much`), then `maximumBytesBilled`.
+- When results may not be sent, answers that were based on them may not either: `build_chat_messages` leaves them out of the history. Values with hidden characters are quoted (`ai_data::cell`), or the model guesses.
+- `total_cost_usd` of the Claude CLI adds up within one process; `talk.rs` takes the difference. It runs with `CLAUDE_CODE_SAFE_MODE=1` (`CLI_ENV`) and `--strict-mcp-config`, or every question carries the user's `CLAUDE.md`, skills and hooks: 8,965 tokens instead of 885.
+- Judge changes to `agent.rs` with `agent_check`. Traps must be in the rows; those that can be seen in the question or the schema are solved without looking. Local models up to 8B solve 0 of 3.
 - What is left of a subscription comes from the CLIs' own commands (`claude -p /usage`, `agy usage --json`, `codex app-server`), never from their credentials, and no model is asked. Tests never start them (`fetch_usage`). Antigravity counts Gemini and other models separately, so changing the model makes the numbers stale. A switch is never offered to a provider that is paid by the request.
 - macOS and some terminals open their own menu for `Ctrl+Enter` or `Ctrl+Shift+Enter`, and bqx never sees the key. `Ctrl+]` reaches crossterm as `Ctrl+5` in terminals without the kitty protocol.
 - On a Mac, Option+letter types a character (`ß` for s, `Í` for Shift+s) unless the terminal is set to send Alt, and the kitty protocol sends Alt+Shift+S as `s` with Shift. A new `Alt` key must answer to all of them, as sorting in `keys/grid.rs` does.
@@ -133,6 +139,8 @@ cargo test --release perf -- --ignored --nocapture     # timings on 1M rows
 cargo test vim_parity -- --ignored --nocapture         # vim mode against the real vim
 # Drafts of several models, judged by the rows they return; free. Run nothing else on the GPU.
 BQX_PROJECT=.. MODELS=a,b cargo test --release model_check -- --ignored --nocapture
+# Questions with traps in made-up rows, with and without a look at them. No bytes billed, but the model is paid.
+BQX_PROJECT=.. MODELS=claude/sonnet,ollama/x cargo test --release agent_check -- --ignored --nocapture
 BQX_PROJECT=.. cargo test --release live_rows -- --ignored --nocapture   # streams against pages, free
 cargo build --release
 scripts/startup.py target/release/bqx                  # time to first frame, set BQX_HOME

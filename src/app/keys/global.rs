@@ -695,6 +695,8 @@ impl App {
                 }
             }
             A::SwitchAi => self.switch_ai(),
+            A::AiData => self.toggle_ai_data(),
+            A::ConfirmAiData => self.set_ai_data(true),
             A::AiProvider => self.open_ai_provider_picker(),
             A::AiDashboard => self.open_ai_dashboard(false),
             A::Dashboards => self.open_dashboards_picker(),

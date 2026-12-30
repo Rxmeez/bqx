@@ -3,6 +3,7 @@
 pub mod action;
 pub mod ai_chat;
 pub mod ai_dash;
+pub mod ai_data;
 pub mod ai_usage;
 pub mod cell_view;
 pub mod chart;
@@ -84,6 +85,12 @@ pub enum Msg {
     /// What a draft has got to, with the error it is about.
     AiStep { id: u64, step: String, why: Option<String> },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
+    /// A step of the AI with data, first as it starts and then as it went.
+    AiAct { id: u64, at: usize, act: AiAct },
+    AiAllow { id: u64, ask: ai_data::Ask },
+    /// The query the AI runs in BigQuery.
+    AiJob { id: u64, job: Option<JobId> },
+    AiBill(Box<Job>),
     /// The profile of a column with many rows. `id` is the grid's `gen_id`.
     Profiled { tab: u64, id: u64, key: ProfileKey, profile: crate::grid::ops::Profile },
     /// The rows of a local file.
@@ -535,6 +542,10 @@ impl App {
             });
         }
         self.do_cancel();
+        let id = self.tab().id;
+        if self.ai.work.as_ref().is_some_and(|w| w.tab == id) {
+            self.stop_ai();
+        }
         self.tabs.remove(self.active);
         if self.tabs.is_empty() {
             self.new_query("", None);
@@ -971,7 +982,7 @@ impl App {
             && self.cfg.ai.enabled
             && self.cfg.ai.ghost
             && self.ai.client.provider().supports_ghost()
-            && self.ai_remote_key().is_none_or(|k| self.ai.confirmed_remote.as_deref() == Some(k.as_str()))
+            && self.ai_approved(false)
             && text[..cur].trim().len() > 5
             && starts_sane(&text[stmt.0.min(cur)..cur])
         {
@@ -1307,10 +1318,7 @@ impl App {
                     e.facts.insert(1, if job.cache_hit { "cached, free".into() } else { util::usd(util::cost(job.billed.max(0) as u64, self.cfg.usd_per_tib)) });
                     self.tell(tab, true, e.facts.join(" · "));
                 }
-                if job.billed > 0 {
-                    let _ = self.store.add_spend(&job.id.id, job.created, job.billed);
-                    self.spend_today = self.store.spend_since(util::midnight_ms());
-                }
+                self.note_spend(&job);
                 if let Some(g) = self.grid_by(tab, run).filter(|g| g.parent.is_some()) {
                     g.bill = Some((job.billed, job.cache_hit));
                 } else if let Some(q) = self.q_by(tab).filter(|q| q.run_id == run) {
@@ -1547,6 +1555,18 @@ impl App {
                     w.push_step(step, why);
                 }
             }
+            Msg::AiAct { id, at, act } => {
+                if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
+                    w.put_act(at, act);
+                }
+            }
+            Msg::AiAllow { id, ask } => self.ai_asks(id, ask),
+            Msg::AiJob { id, job } => match self.ai.work.as_mut().filter(|w| w.id == id) {
+                Some(w) => w.job = job,
+                // It was stopped while the query started.
+                None => job.into_iter().for_each(|j| self.send_cancel(j)),
+            },
+            Msg::AiBill(job) => self.note_spend(&job),
             Msg::Samples(t, s) => _ = self.cat.samples.insert(t, s),
             Msg::AiDone { id, res, sql, bad, note } => {
                 let Some(w) = self.ai.work.take_if(|w| w.id == id) else { return };
@@ -1798,15 +1818,26 @@ impl App {
 
     /// Says how a query ended: on the desktop to someone who is elsewhere, in
     /// the app to someone in another tab, and not at all to who is looking.
+    /// Not every terminal reports the focus; then silence has to do.
+    fn away(&self) -> bool {
+        self.focused.map_or_else(|| self.touched.elapsed() >= Duration::from_secs(10), |f| !f)
+    }
+
     fn tell(&mut self, tab: u64, good: bool, facts: String) {
         let Some(name) = self.tabs.iter().find(|t| t.id == tab).map(|t| t.title.clone()) else { return };
-        // Not every terminal reports the focus; then silence has to do.
-        let away = self.focused.map_or_else(|| self.touched.elapsed() >= Duration::from_secs(10), |f| !f);
+        let away = self.away();
         let title = format!("{name} {}", if good { "finished" } else { "failed" });
         if away {
             self.notices.push((title, facts));
         } else if self.tab().id != tab {
             self.toast(if good { Tone::Good } else { Tone::Bad }, format!("{title}: {facts}"));
+        }
+    }
+
+    fn note_spend(&mut self, job: &Job) {
+        if job.billed > 0 {
+            let _ = self.store.add_spend(&job.id.id, job.created, job.billed);
+            self.spend_today = self.store.spend_since(util::midnight_ms());
         }
     }
 

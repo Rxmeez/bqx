@@ -106,6 +106,8 @@ pub enum Action {
     SetupWizard,
     /// Open the AI Provider Switcher (Ollama, Claude CLI, Codex CLI, Gemini CLI, APIs).
     AiProvider,
+    AiData,
+    ConfirmAiData,
     /// Create a mini-dashboard with AI (Blueprint Preview -> dry-run verified widgets).
     AiDashboard,
     /// Inject a default partition filter into the current SELECT query.
@@ -174,6 +176,7 @@ pub const SPECS: &[Spec] = &[
     s(A::Explain, "Explain query with AI", "", "ae", "Query"),
     s(A::ShowThought, "Toggle / inspect AI thinking trace", "", "at", "Query"),
     s(A::AiDashboard, "AI: Create mini-dashboard (blueprint preview)", "", "ad", "Navigate"),
+    s(A::AiData, "AI: Let it read results (on / off)", "", "ar", "App"),
     s(A::AiProvider, "AI: Switch provider (Claude, Codex, Ollama…)", "", "ap", "App"),
     s(A::Format, "Format SQL", "Alt+F / F8", "qf", "Query"),
     s(A::RunCte, "Preview CTE under cursor (LIMIT 1000)", "Ctrl+]", "qC", "Query"),
@@ -263,6 +266,7 @@ impl Action {
             A::Workspaces => "workspace workspaces tab group session switch context project",
             A::Tutorial => "walkthrough onboarding guide learn tour intro help sandbox",
             A::SetupWizard => "setup wizard onboarding first run welcome gcloud ai provider theme vim",
+            A::AiData => "ai data rows results read access privacy agent investigate budget",
             A::AiProvider => "ai provider claude codex antigravity gemini ollama openai anthropic model connect login switch usage limit quota credits left weekly session",
         A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",
             A::AddPartitionFilter => "partition filter where date timestamp scan cost cheaper",

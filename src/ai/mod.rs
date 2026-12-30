@@ -2,10 +2,14 @@
 //! `codex`, `gemini`), Anthropic Messages API, and OpenAI-compatible endpoints
 //! (OpenAI, LM Studio, llama.cpp, vLLM). Local Ollama is the zero-config
 //! default; hosted providers require an explicit session confirmation.
+pub mod agent;
 pub mod blueprint;
+pub mod cost;
 pub mod providers;
+pub mod talk;
 pub mod usage;
 pub use blueprint::*;
+pub use cost::Spent;
 pub use providers::*;
 pub use usage::*;
 
@@ -14,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// One message in a multi-turn AI conversation.
@@ -53,6 +58,11 @@ fn format_cli_transcript(messages: &[ChatMsg]) -> String {
     out
 }
 
+/// Claude's CLI adds the CLAUDE.md of the folder, memories, skills and hooks of
+/// its user to every question, which costs ten times as much and says things
+/// about other work. This leaves them out; versions that do not know it go on.
+const CLI_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_SAFE_MODE", "1")];
+
 #[derive(Clone)]
 pub struct Ai {
     http: reqwest::Client,
@@ -60,6 +70,8 @@ pub struct Ai {
     provider: Provider,
     api_key_env: String,
     effort: Effort,
+    /// What this copy and those made from it with `clone` have used.
+    meter: Arc<Mutex<Spent>>,
 }
 
 impl Ai {
@@ -76,7 +88,41 @@ impl Ai {
             provider: Provider::parse(provider),
             api_key_env: api_key_env.trim().into(),
             effort: Effort::parse(effort),
+            meter: Default::default(),
         }
+    }
+
+    /// A copy that counts from zero, for one piece of work.
+    pub fn metered(&self) -> Self {
+        Self { meter: Default::default(), ..self.clone() }
+    }
+
+    pub fn spent(&self) -> Spent {
+        *self.meter.lock().unwrap()
+    }
+
+    fn charge(&self, s: Spent) {
+        self.meter.lock().unwrap().add(s);
+    }
+
+    /// Notes what a line of an answer says about its cost.
+    fn count(&self, model: &str, line: &str) {
+        if let Some(s) = cost::read(self.provider, model, line) {
+            self.charge(s);
+        }
+    }
+
+    /// Options for Claude's CLI: no tools, and none of the user's MCP servers,
+    /// which would add twenty thousand tokens to every question.
+    fn claude_args(&self, model: &str, system: &str, live: bool) -> Vec<String> {
+        let mut a = vec!["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence", "--strict-mcp-config", "--tools", "", "--effort", self.effort.id(), "--system-prompt", system];
+        if live {
+            a.extend(["--input-format", "stream-json"]);
+        }
+        if !model.is_empty() && model != "default" && !model.contains(':') {
+            a.extend(["--model", model]);
+        }
+        a.into_iter().map(Into::into).collect()
     }
 
     pub fn provider(&self) -> Provider {
@@ -358,6 +404,9 @@ impl Ai {
                     while let Some(i) = buf.iter().position(|&c| c == b'\n') {
                         let line: Vec<u8> = buf.drain(..=i).collect();
                         let v: Value = serde_json::from_slice(&line).unwrap_or_default();
+                        if v["done"] == true {
+                            self.count(model, &String::from_utf8_lossy(&line));
+                        }
                         if let Some(e) = v["error"].as_str() {
                             bail!("{e}");
                         }
@@ -409,7 +458,9 @@ impl Ai {
                     buf.extend_from_slice(&b);
                     while let Some(i) = buf.iter().position(|&c| c == b'\n') {
                         let line: Vec<u8> = buf.drain(..=i).collect();
-                        match parse_sse_line(&String::from_utf8_lossy(&line))? {
+                        let line = String::from_utf8_lossy(&line);
+                        self.count(m, &line);
+                        match parse_sse_line(&line)? {
                             Some(CliChunk::Delta(tok)) => {
                                 out.push_str(&tok);
                                 on(&tok);
@@ -431,15 +482,24 @@ impl Ai {
                 let msgs: Vec<Value> = messages.iter().map(|msg| json!({"role": msg.role, "content": msg.content})).collect();
                 let mut body = json!({
                     "model": m,
-                    "max_tokens": if matches!(self.effort, Effort::High | Effort::Max) { 12000 } else { 4096 },
+                    "max_tokens": if thinks_by_itself(m) { 32_000 } else if matches!(self.effort, Effort::High | Effort::Max) { 12_000 } else { 4096 },
                     "stream": true,
                     "system": system,
                     "messages": msgs,
                 });
-                match self.effort {
-                    Effort::High => body["thinking"] = json!({"type": "enabled", "budget_tokens": 4096}),
-                    Effort::Max => body["thinking"] = json!({"type": "enabled", "budget_tokens": 8192}),
-                    _ => body["temperature"] = temperature.into(),
+                if thinks_by_itself(m) {
+                    body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+                    body["output_config"] = json!({"effort": self.effort.id()});
+                } else {
+                    match self.effort {
+                        Effort::High => body["thinking"] = json!({"type": "enabled", "budget_tokens": 4096}),
+                        Effort::Max => body["thinking"] = json!({"type": "enabled", "budget_tokens": 8192}),
+                        _ => body["temperature"] = temperature.into(),
+                    }
+                }
+                // What a conversation of several messages repeats is read from the cache.
+                if messages.len() > 1 {
+                    body["cache_control"] = json!({"type": "ephemeral"});
                 }
                 let mut r = self
                     .http
@@ -462,7 +522,9 @@ impl Ai {
                     buf.extend_from_slice(&b);
                     while let Some(i) = buf.iter().position(|&c| c == b'\n') {
                         let line: Vec<u8> = buf.drain(..=i).collect();
-                        match parse_anthropic_sse_line(&String::from_utf8_lossy(&line))? {
+                        let line = String::from_utf8_lossy(&line);
+                        self.count(m, &line);
+                        match parse_anthropic_sse_line(&line)? {
                             Some(CliChunk::Delta(tok)) => {
                                 out.push_str(&tok);
                                 on(&tok);
@@ -506,25 +568,7 @@ impl Ai {
         let use_model = (!model.is_empty() && model != "default" && !model.contains(':')).then(|| model.to_string());
         let (args, stdin_payload): (Vec<String>, String) = match kind {
             Provider::ClaudeCli => {
-                let mut a = vec![
-                    "-p".into(),
-                    "--output-format".into(),
-                    "stream-json".into(),
-                    "--verbose".into(),
-                    "--include-partial-messages".into(),
-                    "--no-session-persistence".into(),
-                    "--tools".into(),
-                    String::new(),
-                    "--effort".into(),
-                    self.effort.id().into(),
-                    "--system-prompt".into(),
-                    system.to_string(),
-                ];
-                if let Some(m) = use_model {
-                    a.push("--model".into());
-                    a.push(m);
-                }
-                (a, user.to_string())
+                (self.claude_args(model, system, false), user.to_string())
             }
             Provider::CodexCli => {
                 let codex_effort = if self.effort == Effort::Max { "high" } else { self.effort.id() };
@@ -569,6 +613,7 @@ impl Ai {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
         let mut child = tokio::process::Command::new(bin)
             .args(&args)
+            .envs(CLI_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -595,6 +640,7 @@ impl Ai {
                 .await
                 .map_err(|_| anyhow::anyhow!("`{bin}` timed out waiting for output (120s idle)"))??
             {
+                self.count(model, &line);
                 let parsed = match kind {
                     Provider::ClaudeCli => parse_claude_stream_line(&line, streamed),
                     Provider::CodexCli => parse_codex_stream_line(&line),
@@ -639,6 +685,12 @@ impl Ai {
         }
         Ok(out)
     }
+}
+
+/// Claude models up to 4.5 take a number of tokens to think with. Later ones
+/// decide themselves, and refuse that number and a temperature.
+fn thinks_by_itself(model: &str) -> bool {
+    !["claude-3", "-4-0", "-4-1", "-4-5", "-4-2025"].iter().any(|old| model.contains(old))
 }
 
 /// Small models like to echo what is already there; drop those echoes.

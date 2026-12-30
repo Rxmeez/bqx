@@ -114,7 +114,7 @@ impl Provider {
             Self::ClaudeCli => "sonnet",
             Self::CodexCli => "default",
             Self::Antigravity => "default",
-            Self::Anthropic => "claude-sonnet-4-5",
+            Self::Anthropic => "claude-sonnet-5-6",
             Self::OpenAi => "gpt-4.1",
         }
     }
@@ -125,7 +125,7 @@ impl Provider {
             Self::ClaudeCli => &["sonnet", "opus", "haiku"],
             Self::CodexCli => &["default", "gpt-5.4", "gpt-5.3-codex", "o4-mini"],
             Self::Antigravity => &["default", "gemini-4-neon", "gemini-4-helium", "gemini-4-carbon", "gemini-4-hydrogen"],
-            Self::Anthropic => &["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+            Self::Anthropic => &["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5"],
             Self::OpenAi => &["gpt-4.1", "gpt-4o", "o4-mini"],
         }
     }
@@ -418,6 +418,11 @@ pub fn parse_anthropic_sse_line(line: &str) -> Result<Option<CliChunk>> {
     if v["type"].as_str() == Some("error") {
         let msg = v["error"]["message"].as_str().unwrap_or("Anthropic stream error");
         bail!("{msg}");
+    }
+    match v["delta"]["stop_reason"].as_str() {
+        Some("refusal") => bail!("Claude declined to answer this. Say it in other words, or try another model"),
+        Some("max_tokens") => bail!("The answer was cut off because it became too long. Ask for less at once"),
+        _ => {}
     }
     if v["type"].as_str() == Some("content_block_delta") {
         let d = &v["delta"];

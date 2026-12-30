@@ -19,7 +19,7 @@ flowchart LR
     Features --> Grid["grid/ (frame, sheet, ops, expr, regex, diff, join, chart, remote)"]
     Features --> Sql["sql/ (lexer, scope, complete, format, diag, dict)"]
     Features --> Ed["editor/ (buffer, vim)"]
-    Features --> Ai["ai/ (mod, providers, blueprint) + values.rs + context.rs"]
+    Features --> Ai["ai/ (mod, agent, talk, cost, providers, blueprint) + values.rs + context.rs"]
     Features --> Store["store.rs (SQLite WAL + migrations)"]
     Features --> Queries["queries.rs (Saved .sql folder)"]
     Features --> Export["export.rs (CSV / JSONL / Arrow Parquet)"]
@@ -52,7 +52,7 @@ flowchart LR
 | `src/bq/` | ADC OAuth2 refresh + `X-Goog-User-Project` + GCE/GKE Metadata fallback, short-lived token shared between the app and CLI commands (`auth.rs`), REST client with job labels, 429/jitter retries, `ARRAY<T>`/typed-`NULL` params, idempotent `materialize`, token-aware lineage, and streaming resumable uploads (`client.rs`), streaming `DeserializeSeed` row decoder (`decode.rs`), recursive `STRUCT` + `view_sql` schema diff (`schema_diff.rs`), and Arrow IPC Storage Read API gRPC client with HTTP/2 trailer inspection (`storage.rs`) |
 | `src/sql/` | GoogleSQL lexer (with Jinja `{{}}`/`{%%}`/`{##}`), scope/table resolver, pipe (`|>`) & column autocomplete, formatter, keyword dictionary, `classify_write` read-only guard, and typo diagnostics + `OR`-safe partition filter injector (`diag.rs`) |
 | `src/grid/` | Columnar arena `Frame` (`frame.rs`), sheet views with bounded 32-step undo (`sheet.rs`), bounded-worker `ops::describe`, computed column expressions and a lazy-DFA regex engine (`expr.rs`), remote SQL compilation (`remote.rs`), in-place and BigQuery diffs (`diff.rs`, `join.rs`), and terminal charts with log scale & hover tooltips (`chart.rs`) |
-| `src/ai/` | Multi-provider AI client & async `kill_on_drop` CLI streaming (`mod.rs`), truthful CLI auth probes & SSE/NDJSON stream parsers (`providers.rs`), and Blueprint contract/axis binding (`blueprint.rs`), grounded by `values.rs` and `context.rs` |
+| `src/ai/` | Multi-provider AI client & async `kill_on_drop` CLI streaming (`mod.rs`), truthful CLI auth probes & SSE/NDJSON stream parsers (`providers.rs`), the loop that lets a model look at data (`agent.rs`) over one conversation (`talk.rs`), what answers cost (`cost.rs`), and Blueprint contract/axis binding (`blueprint.rs`), grounded by `values.rs` and `context.rs` |
 | `src/check.rs` | `bqx check` data quality & freshness assertion runner (`checks.toml`, dbt-style 0-row `expect_zero`, `--dry-run`, `--max-usd`, `--allow-write`, `--json`) |
 | `src/context.rs` | Repo-local (`.bqx/context.md`) and global (`~/.config/bqx/context.md`) semantic memory loader & initializer |
 | `src/dashboard.rs` | Portable TOML dashboard schema, parameter binding, KPI extraction, `warn_below`/`warn_above` alert evaluation, and Markdown snapshot export |
@@ -65,6 +65,6 @@ flowchart LR
 1. **Cost & Write Guardrails**: No query executes before a free dry run answers. Dynamic SQL (`EXECUTE IMMEDIATE`, scripts) and unset parameters never display as `$0`. With `read_only_guard = true` (default, shown as `RO` in the top bar), non-`SELECT` writes are blocked across Editor, Dashboards, Widget Studio, Filter `options_sql`, Verify Refactor, `bqx load`, and `bqx check` until explicitly approved (`--allow-write` in CLI).
 2. **Job Discovery Metadata**: Every BigQuery job submitted by `bqx` attaches `labels: { client: "bqx", app: "bqx", app_version: "<semver>" }`.
 3. **Stale-Reply Rejection**: Async replies always carry a generation/key (`dry_key`, `run_id`, `gen_id`, `export_id`, `version`) and are silently discarded if the user moved on.
-4. **Zero Silent Data Exfiltration**: SQL, schemas, `.bqx/context.md`, and low-cardinality sampled column values only talk to BigQuery and the configured AI provider. Hosted AI providers require explicit session approval (evaluated against the resolved endpoint) and never receive query result rows.
+4. **Zero Silent Data Exfiltration**: SQL, schemas, `.bqx/context.md`, and low-cardinality sampled column values only talk to BigQuery and the configured AI provider. Hosted AI providers require explicit session approval (evaluated against the resolved endpoint). No provider receives query result rows unless `ai.read_results` is on (default off), and then a hosted one needs an approval of its own for them.
 5. **Bounded Grid Undo**: Every local or remote filter, sort, group, frequency, or drill-down pushes onto `Sheet::back` (capped at 32 entries) / `Grid::parent` / `Grid::trail` so `q` always walks back step by step without unbounded memory growth.
 6. **Semantic Versioning on `main`**: User-facing code/feature/fix PRs bump the minor version (`0.X.0`) in `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md`; CI-only and docs-only PRs do not bump versions or create release tags.

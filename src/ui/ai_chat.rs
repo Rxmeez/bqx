@@ -4,6 +4,7 @@
 //! delta badges, 1-click Apply/Verify/Revert, and an auto-expanding prompt box
 //! with `[[ query1 ]]` paste chip hover previews.
 use super::*;
+use crate::app::ai_data::Allow;
 use crate::app::ai_chat::{AiTurn, compute_sql_diff, format_cost_delta};
 use crate::app::state::*;
 use ratatui::layout::Rect;
@@ -105,8 +106,6 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let tab_id = app.tabs[app.active].id;
     let focused = app.focus == Focus::Results && app.overlay.is_none();
     let prov = app.ai.client.provider();
-    let effort = app.ai.client.effort();
-    let model = app.cfg.ai.ask_model.clone();
     let moving = app.cfg.animations;
     let brand = super::logos::brand_color(Some(prov), &t);
 
@@ -172,18 +171,35 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
     }
 
+    // Whether the AI may look at rows.
+    let data = app.cfg.ai.read_results;
+    let dlbl = if data { " ● Data on " } else { " ○ Data off " };
+    let dw = width(dlbl) as u16;
+    if right > x0 + dw + 10 {
+        let dx = right - dw;
+        put(b, dx, r.y, dw, dlbl, t.s(if data { t.accent2 } else { t.dim }).bg(t.panel));
+        hdr_hits.push((Rect { x: dx, y: r.y, width: dw, height: 1 }, Hit::AiData));
+        right = dx.saturating_sub(1);
+    }
+
     // Clickable Provider/Model badge
-    let model_short = if model.is_empty() || model == "default" {
-        effort.id().to_string()
-    } else {
-        format!("{} · {}", util::fit(&model, 16), effort.id())
-    };
+    let model_short = app.ai_model_label();
     let plbl = format!(" {} {} · {model_short} ", prov.icon(), prov.badge());
     let pw = width(&plbl) as u16;
     if right > x0 + pw + 4 {
         let px = right - pw;
         put(b, px, r.y, pw, &plbl, t.bold(brand).bg(t.raised));
         hdr_hits.push((Rect { x: px, y: r.y, width: pw, height: 1 }, Hit::AiBadge));
+        right = px.saturating_sub(1);
+    }
+
+    // What this conversation has cost, the answer under way included.
+    let mut all = app.q()?.ai_thread.spent();
+    if let Some(w) = app.ai.work.as_ref().filter(|w| w.tab == tab_id) {
+        all.add(w.spent());
+    }
+    if all.usd > 0.0 && right > x0 + 12 {
+        put_right(b, x0 + 2, right, r.y, &format!("{} ", all.price()), t.s(t.dim));
     }
     app.pointer.hits.extend(hdr_hits);
 
@@ -308,7 +324,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let sx = box_right.saturating_sub(send_w + if framed { 2 } else { 1 });
     let has_text = app.q().is_some_and(|q| !q.ai_thread.input.text.trim().is_empty());
     let busy = app.ai.work.as_ref().is_some_and(|w| w.tab == tab_id && w.sql);
-    let send_st = if busy {
+    let listens = app.ai.work.as_ref().is_some_and(|w| w.tab == tab_id && w.notes.is_some());
+    let send_st = if busy && !listens {
         t.s(t.dim).bg(t.raised)
     } else if has_text {
         t.bold(t.bg).bg(t.accent2)
@@ -320,7 +337,9 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         app.pointer.hits.push((Rect { x: sx, y: input_y, width: send_w, height: 1 }, Hit::AiChatSend));
     }
 
-    let placeholder = if has_turns {
+    let placeholder = if listens {
+        "Add something while it works, such as \"ignore test users\"…"
+    } else if has_turns {
         "Ask a follow-up (e.g. \"group by country\", \"why is this slow?\", or paste SQL)…"
     } else if has_sql_in_editor {
         "Describe the query change, optimize, or explain this query…"
@@ -531,6 +550,42 @@ fn wrap_md_paragraph(raw: &str, max_w: usize) -> Vec<Vec<(MdStyle, String)>> {
     lines
 }
 
+/// The line below the names of a Markdown table: `|---|---:|`.
+fn is_rule(l: &str) -> bool {
+    let l = l.trim();
+    l.starts_with('|') && l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// A Markdown table with its columns in line, numbers to the right.
+fn md_table(lines: &[&str], max_w: usize) -> Vec<Vec<(MdStyle, String)>> {
+    let rows: Vec<Vec<String>> = lines
+        .iter()
+        .filter(|l| !is_rule(l))
+        .map(|l| l.trim_matches('|').split('|').map(|c| c.trim().replace("**", "").replace('`', "")).collect())
+        .collect();
+    let n = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let cell = |r: &'_ [String], c: usize| r.get(c).cloned().unwrap_or_default();
+    let number = |s: &str| s.chars().any(|c| c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_digit() || " .,-+%$€£<~".contains(c));
+    let right: Vec<bool> = (0..n).map(|c| rows.iter().skip(1).all(|r| number(&cell(r, c)) || cell(r, c).is_empty())).collect();
+    let mut wide: Vec<usize> = (0..n).map(|c| rows.iter().map(|r| width(&cell(r, c))).max().unwrap_or(0)).collect();
+    // The widest give way until all have a place.
+    while wide.iter().sum::<usize>() + n * 2 > max_w {
+        let Some(w) = wide.iter_mut().max().filter(|w| **w > 4) else { break };
+        *w -= 1;
+    }
+    let line = |(i, r): (usize, &Vec<String>)| {
+        let text: String = (0..n)
+            .map(|c| {
+                let s = util::fit(&cell(r, c), wide[c]);
+                let gap = " ".repeat(wide[c].saturating_sub(width(&s)));
+                if right[c] { format!("{gap}{s}  ") } else { format!("{s}{gap}  ") }
+            })
+            .collect();
+        vec![(if i == 0 { MdStyle::Bold } else { MdStyle::Plain }, text.trim_end().to_string())]
+    };
+    rows.iter().enumerate().map(line).collect()
+}
+
 /// Paints a pre-wrapped line of inline-Markdown `(MdStyle, String)` spans.
 fn draw_md_spans(b: &mut Buffer, mut x: u16, y: u16, right: u16, spans: &[(MdStyle, String)], base: Style, t: &Theme) -> u16 {
     for (st, s) in spans {
@@ -579,7 +634,11 @@ enum ChatRow {
     Blank,
     Divider,
     User { text: String, first: bool, selected: bool },
-    AssistantHeader { prov: String, selected: bool },
+    AssistantHeader { prov: String, meta: String, selected: bool },
+    /// A step with data: of a turn, or of the answer under way.
+    Act { turn: Option<usize>, i: usize, act: AiAct, selected: bool },
+    Ask { text: String, first: bool },
+    AskKeys { budget: bool },
     AssistantLine { spans: Vec<(MdStyle, String)>, selected: bool },
     TurnActions { idx: usize },
     Note { text: String },
@@ -592,6 +651,21 @@ enum ChatRow {
     LiveThinkLine { text: String },
     LiveDraft { text: String, is_sql: bool, caret: bool },
     LiveWait { text: String, pulse: bool },
+}
+
+/// `sonnet · medium · 12.4 s · 18k tokens · $0.021`
+fn meta(model: &str, ms: u64, s: &crate::ai::Spent) -> String {
+    let mut parts = vec![];
+    if !model.is_empty() {
+        parts.push(model.to_string());
+    }
+    if ms > 0 {
+        parts.push(util::duration(ms as i64));
+    }
+    if !s.is_empty() {
+        parts.push(s.label());
+    }
+    parts.join(" · ")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -611,6 +685,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         Some(q) => (q.ai_thread.selected_idx(), focused && !q.ai_thread.typing, q.ai_thread.pending_user.clone(), std::mem::take(&mut q.ai_thread.turns)),
         None => return (0, 0),
     };
+    let act_sel = app.q().and_then(|q| q.ai_thread.act).filter(|_| browsing);
     let work_snap = app.ai.work.as_ref().filter(|w| w.tab == tab_id && w.sql).map(|w| {
         (
             w.steps.clone(),
@@ -638,7 +713,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         }
         // Clean 1-row breathing gap separating the elevated `YOU` strip from the Agent's reply.
         rows.push(ChatRow::Blank);
-        rows.push(ChatRow::AssistantHeader { prov: turn.provider.clone(), selected });
+        rows.push(ChatRow::AssistantHeader { prov: turn.provider.clone(), meta: meta(&turn.model, turn.took_ms, &turn.spent), selected });
 
         let prose = if !turn.reply.trim().is_empty() {
             turn.reply.trim().to_string()
@@ -653,8 +728,18 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         };
         let mut in_fence = false;
         let mut prev_blank = false;
-        for raw_l in prose.lines() {
+        let mut lines = prose.lines().peekable();
+        while let Some(raw_l) = lines.next() {
             let trimmed = raw_l.trim();
+            if !in_fence && trimmed.starts_with('|') && lines.peek().is_some_and(|l| is_rule(l)) {
+                let mut table = vec![trimmed];
+                while let Some(l) = lines.next_if(|l| l.trim().starts_with('|')) {
+                    table.push(l.trim());
+                }
+                rows.extend(md_table(&table, text_w).into_iter().map(|spans| ChatRow::AssistantLine { spans, selected }));
+                prev_blank = false;
+                continue;
+            }
             if trimmed.starts_with("```") {
                 in_fence = !in_fence;
                 prev_blank = false;
@@ -696,8 +781,12 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
             }
         }
         // Compact interactive chip row (Thinking toggle, cost delta, Diff/SQL toggle, Apply/Verify/Revert).
-        if turn.thought.is_some() || turn.sql.is_some() {
+        if turn.thought.is_some() || turn.sql.is_some() || !turn.steps.is_empty() {
             rows.push(ChatRow::TurnActions { idx });
+        }
+        if turn.show_steps {
+            let live = work_snap.is_some();
+            rows.extend(turn.steps.iter().enumerate().map(|(i, a)| ChatRow::Act { turn: Some(idx), i, act: a.clone(), selected: !live && sel_idx == Some(idx) && act_sel == Some(i) }));
         }
         if let Some(note) = &turn.note
             && !note.trim().is_empty()
@@ -793,10 +882,22 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
             }
             rows.push(ChatRow::Blank);
         }
-        rows.push(ChatRow::AssistantHeader { prov: app.ai.client.provider().badge().to_string(), selected: false });
-        let max_steps = 3usize;
+        let work = app.ai.work.as_ref();
+        // What was said since stands where it was said: after the question.
+        let said = work.map_or(&[][..], |w| &w.said);
+        if !said.is_empty() {
+            rows.pop();
+            rows.extend(said.iter().flat_map(|s| wrap(&format!("+ {s}"), user_w)).map(|text| ChatRow::User { text, first: false, selected: false }));
+            rows.push(ChatRow::Blank);
+        }
+        let info = work.map_or(String::new(), |w| meta(&app.ai_model_label(), w.since.elapsed().as_millis() as u64, &w.spent()));
+        rows.push(ChatRow::AssistantHeader { prov: app.ai.client.provider().badge().to_string(), meta: info, selected: false });
+        let acts = work.map_or(&[][..], |w| &w.acts);
+        rows.extend(acts.iter().enumerate().map(|(i, a)| ChatRow::Act { turn: None, i, act: a.clone(), selected: act_sel == Some(i) }));
+        // The steps with data say more than the timeline.
+        let max_steps = if acts.is_empty() { 3usize } else { 1 };
         let skip_steps = steps.len().saturating_sub(max_steps);
-        for (lbl, done) in steps.iter().skip(skip_steps) {
+        for (lbl, done) in steps.iter().skip(skip_steps).filter(|s| s.0 != "looking") {
             let extra = if lbl == "reading tables" && !grounded.is_empty() {
                 format!(" ({})", util::fit(&grounded.join(", "), 36))
             } else {
@@ -824,8 +925,13 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                 rows.extend(last.into_iter().take(5).rev().map(|text| ChatRow::LiveThinkLine { text }));
             }
         }
-        let trimmed_draft = draft.trim();
-        if !trimmed_draft.is_empty() {
+        // What it asks bqx to do is shown as steps.
+        let trimmed_draft = draft.split("```bqx").next().unwrap_or("").trim();
+        if let Some(ask) = work.and_then(|w| w.ask.as_ref()) {
+            rows.push(ChatRow::Blank);
+            rows.extend(wrap(&ask.text, text_w.saturating_sub(4)).into_iter().enumerate().map(|(i, text)| ChatRow::Ask { text, first: i == 0 }));
+            rows.push(ChatRow::AskKeys { budget: ask.budget });
+        } else if !trimmed_draft.is_empty() {
             // Strip markdown ```sql / ``` fence lines and syntax-highlight lines inside a SQL fence!
             let mut parsed: Vec<(String, bool)> = Vec::new();
             let mut in_sql = false;
@@ -844,7 +950,9 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                 rows.push(ChatRow::LiveDraft { text: l, is_sql, caret: i == last_i && step_name != "checking" });
             }
         } else {
-            let wait_txt = if step_name.starts_with("reading") {
+            let wait_txt = if step_name == "looking" {
+                "Looking at your data…".into()
+            } else if step_name.starts_with("reading") {
                 "Grounding tables & sample values ($0)…".into()
             } else if !thinking.is_empty() {
                 format!("{} is reasoning…", app.ai.client.provider().badge())
@@ -873,7 +981,13 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     for (vi, row) in rows.iter().skip(top).take(vis).enumerate() {
         let y = r.y + vi as u16;
         match row {
-            ChatRow::Blank => {}
+            ChatRow::Blank => {
+                // The mark of the selected answer goes on through its paragraphs.
+                let marked = |i: Option<usize>| matches!(i.and_then(|i| rows.get(i)), Some(ChatRow::AssistantLine { selected: true, .. }));
+                if marked((top + vi).checked_sub(1)) && marked(Some(top + vi + 1)) {
+                    put(b, r.x, y, 1, "▌", t.s(t.accent2));
+                }
+            }
             ChatRow::Divider => {
                 let dw = w.saturating_sub(2) as usize;
                 put(b, x + 1, y, dw as u16, &"─".repeat(dw), t.s(t.border));
@@ -889,12 +1003,61 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                     draw_user_text(b, x + 8, y, right.saturating_sub(1), text, t);
                 }
             }
-            ChatRow::AssistantHeader { prov, selected } => {
+            ChatRow::AssistantHeader { prov, meta, selected } => {
                 if *selected {
                     put(b, r.x, y, 1, "▌", t.s(t.accent2));
                 }
                 let tag = format!("✦ {}", if prov.is_empty() { "AI" } else { prov.as_str() });
-                put(b, x, y, w, &tag, t.bold(brand));
+                let end = put(b, x, y, w, &tag, t.bold(brand));
+                put(b, end + 2, y, right.saturating_sub(end + 2), meta, t.s(t.dim));
+            }
+            ChatRow::Act { turn, i, act, selected } => {
+                let line = Rect { x, y, width: w, height: 1 };
+                let hot = *selected || act.sql.is_some() && app.pointer.hover.is_some_and(|(hx, hy)| line.contains((hx, hy).into()));
+                let bg = |s: Style| if hot { s.bg(t.raised) } else { s };
+                if hot {
+                    fill(b, line, t.raised);
+                }
+                let (icon, ic) = match act.state {
+                    Outcome::Going => (spin(), t.bold(brand)),
+                    Outcome::Good => ("✓", t.s(t.good)),
+                    Outcome::Bad => ("✗", t.s(t.bad)),
+                };
+                let mut out = act.out.clone();
+                if let Some(n) = act.bytes {
+                    out += &if n == 0 { " · free".into() } else { format!(" · {}", util::bytes(n)) };
+                }
+                if hot && act.sql.is_some() {
+                    out += if *selected { "  o open" } else { "  open" };
+                }
+                let room = w.saturating_sub(8) as usize;
+                // A failure needs the room more than what it was about.
+                let out = util::fit(&out, if act.state == Outcome::Bad { room * 2 / 3 } else { room / 2 });
+                let ox = put_right(b, x + 8, right, y, &out, bg(t.s(if act.state == Outcome::Bad { t.warn } else { t.dim })));
+                let nx = put(b, x + 2, y, 3, &format!("{:>2} ", i + 1), bg(t.s(t.faint)));
+                put(b, nx, y, 1, icon, bg(ic));
+                let what = util::fit(&act.what, ox.saturating_sub(nx + 4) as usize);
+                put(b, nx + 2, y, ox.saturating_sub(nx + 3), &what, bg(t.s(if act.sql.is_some() { t.text } else { t.dim })));
+                if act.sql.is_some() {
+                    hits.push((line, Hit::AiAct(*turn, *i)));
+                }
+            }
+            ChatRow::Ask { text, first } => {
+                put(b, x + 2, y, 1, "▌", t.s(t.warn));
+                put(b, x + 4, y, w.saturating_sub(4), text, if *first { t.bold(t.text) } else { t.s(t.text) });
+            }
+            ChatRow::AskKeys { budget } => {
+                put(b, x + 2, y, 1, "▌", t.s(t.warn));
+                let mut kx = x + 4;
+                for (l, a, on) in [(" y  Yes ", Allow::Once, true), (" a  No more questions about the budget ", Allow::Budget, *budget), (" n  No ", Allow::No, true)] {
+                    let kw = width(l) as u16;
+                    if !on || kx + kw > right {
+                        continue;
+                    }
+                    put(b, kx, y, kw, l, if a == Allow::Once { t.bold(t.pill_fg).bg(t.warn) } else { t.s(t.text).bg(t.raised) });
+                    hits.push((Rect { x: kx, y, width: kw, height: 1 }, Hit::AiAllow(a)));
+                    kx += kw + 1;
+                }
             }
             ChatRow::AssistantLine { spans, selected } => {
                 if *selected {
@@ -1067,6 +1230,17 @@ fn draw_turn_action_row(
         }
     }
 
+    if !turn.steps.is_empty() {
+        let n = turn.steps.len();
+        let lbl = format!(" {} {n} step{} s ", if turn.show_steps { "▾" } else { "▸" }, if n == 1 { "" } else { "s" });
+        let lw = width(&lbl) as u16;
+        if cx + lw <= right {
+            put(b, cx, y, lw, &lbl, t.s(t.text).bg(t.panel));
+            hits.push((Rect { x: cx, y, width: lw, height: 1 }, Hit::AiTurnSteps(idx)));
+            cx += lw + 1;
+        }
+    }
+
     if turn.sql.is_none() {
         return;
     }
@@ -1144,5 +1318,19 @@ fn draw_turn_action_row(
             put(b, cx, y, rw, rlbl, t.s(t.dim).bg(t.panel));
             hits.push((Rect { x: cx, y, width: rw, height: 1 }, Hit::AiTurnRevert(idx)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_stand_in_line() {
+        let t = ["| City | Paid |", "|---|---:|", "| **Oslo** | 9,030 |", "| Rome | 48 |"];
+        let show = |w| md_table(&t, w).iter().map(|l| l[0].1.clone()).collect::<Vec<_>>();
+        assert_eq!(show(40), ["City   Paid", "Oslo  9,030", "Rome     48"]);
+        assert!(show(12).iter().all(|l| width(l) <= 12), "{:?}", show(12));
+        assert!(is_rule("|:--|--:|") && !is_rule("| a |"));
     }
 }

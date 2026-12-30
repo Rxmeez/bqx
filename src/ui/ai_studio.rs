@@ -617,7 +617,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
                 put(b, rx0, y, rw, &g_lbl, t.s(if st.ghost { t.good } else { t.dim }));
                 app.pointer.hits.push((Rect { x: rx0, y, width: gw.min(rw), height: 1 }, Hit::AiSetupGhost));
             } else {
-                put(b, rx0, y, rw, "Privacy: schemas & prompt only (never query result rows)", t.s(t.faint));
+                let gets = if app.cfg.ai.read_results { "It gets schemas, sampled values, your prompt & rows of results" } else { "It gets schemas, sampled values & your prompt, never result rows" };
+                put(b, rx0, y, rw, gets, t.s(t.faint));
             }
         }
     } else {

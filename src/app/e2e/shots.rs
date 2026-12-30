@@ -334,7 +334,7 @@ fn ai() {
     let mut r = ran(136, 40);
     r.app.open_ai_pane();
     let q = r.app.q().unwrap();
-    let turn = |user: &str, reply: &str| AiTurn { user: user.into(), reply: reply.into(), sql: None, prev_sql: None, prev_bytes: None, new_bytes: None, bad: false, applied: false, thought: None, provider: "Claude".into(), grounded: vec![], note: None, show_thought: false, show_sql: false };
+    let turn = |user: &str, reply: &str| AiTurn { user: user.into(), reply: reply.into(), sql: None, prev_sql: None, prev_bytes: None, new_bytes: None, bad: false, applied: false, thought: None, provider: "Claude".into(), grounded: vec![], note: None, show_thought: false, show_sql: false, model: "sonnet · medium".into(), took_ms: 5_800, spent: crate::ai::cost::Spent { read: 3_100, written: 240, usd: 0.0086, unpriced: false }, ..Default::default() };
     q.ai_thread.turns.push(AiTurn {
         sql: Some(DAILY.into()),
         prev_sql: Some(DAILY.replace("  WHERE order_date >= '2026-12-01'\n    AND", "  WHERE")),
@@ -350,6 +350,31 @@ fn ai() {
     r.app.layout.split_set = true;
     r.app.toast = None;
     save(&mut r, "ai-chat");
+
+    // The same chat when it may look at the data.
+    let mut r = ran(136, 40);
+    r.app.open_ai_pane();
+    r.app.cfg.ai.read_results = true;
+    let step = |what: &str, out: &str, bytes: Option<u64>| AiAct { what: what.into(), sql: bytes.map(|_| DAILY.into()), out: out.into(), bytes, state: Outcome::Good };
+    let spent = crate::ai::cost::Spent { read: 14_200, written: 900, usd: 0.021, unpriced: false };
+    r.app.q().unwrap().ai_thread.turns.push(AiTurn {
+        sql: Some(DAILY.into()),
+        took_ms: 14_300,
+        spent,
+        steps: vec![
+            step("Revenue per country · query", "6 rows", Some(310_000_000)),
+            step("Spot odd country names · count orders by country", "7 values", None),
+            step("Look for repeated orders · count orders by order_id", "48,210 values", None),
+            step("See one repeated order · rows of orders where order_id =10482", "2 rows", None),
+            step("Revenue without the repeats · query", "6 rows", Some(310_000_000)),
+        ],
+        show_steps: true,
+        ..turn("Why is the revenue of Canada higher than in the finance report?", "**212 orders are in the table twice**, all from Canada and all on 14 December:\n\n| | Rows | Revenue |\n|---|---:|---:|\n| As the query counts it | 9,212 | $1,048,300 |\n| Each order once | 9,000 | $1,021,750 |\n\nThe query below keeps one row for each `order_id`.")
+    });
+    r.app.layout.split = 25;
+    r.app.layout.split_set = true;
+    r.app.toast = None;
+    save(&mut r, "ai-data");
 }
 
 fn around() {

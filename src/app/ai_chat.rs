@@ -4,6 +4,7 @@
 //! delta badges, inline diff, 1-click Apply/Revert/Verify Refactor) and
 //! pure Q&A without touching the SQL editor.
 use super::action::Action;
+use super::ai_data::{Allow, Ask, Bench};
 use super::overlay::Input;
 use super::state::*;
 use super::{App, Msg, Tone};
@@ -22,7 +23,7 @@ fn default_auto_apply() -> bool {
 }
 
 /// One completed user → assistant exchange in a query tab's AI thread.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AiTurn {
     /// What the user asked (display form).
     pub user: String,
@@ -57,6 +58,18 @@ pub struct AiTurn {
     /// Optional assumption/warning note from `values::assumes`.
     #[serde(default)]
     pub note: Option<String>,
+    /// What the AI did with data for this answer. Never any rows.
+    #[serde(default)]
+    pub steps: Vec<AiAct>,
+    /// Model and effort, and what the answer took.
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub spent: ai::Spent,
+    #[serde(default)]
+    pub took_ms: u64,
+    #[serde(skip)]
+    pub show_steps: bool,
     /// Transient UI state: whether this turn's thinking trace is expanded inline.
     #[serde(skip)]
     pub show_thought: bool,
@@ -85,6 +98,9 @@ pub struct AiThread {
     /// Selected turn index when browsing (`None` = pinned to latest).
     #[serde(skip)]
     pub sel: Option<usize>,
+    /// The step chosen with `J` and `K`.
+    #[serde(skip)]
+    pub act: Option<usize>,
     /// Lines scrolled up from the bottom (`0` = anchored to latest message / stream).
     #[serde(skip)]
     pub scroll_up: usize,
@@ -108,6 +124,7 @@ impl Default for AiThread {
             input: Input::default(),
             typing: true,
             sel: None,
+            act: None,
             scroll_up: 0,
             pending_user: None,
             transcript_sel: None,
@@ -159,6 +176,26 @@ impl AiThread {
         t
     }
 
+    /// Adds a turn at the end and goes there.
+    fn add(&mut self, mut t: AiTurn) {
+        // The last ones led to the answer.
+        t.steps.drain(..t.steps.len().saturating_sub(60));
+        self.turns.push(t);
+        if self.turns.len() > 24 {
+            self.turns.remove(0);
+        }
+        self.sel = Some(self.turns.len() - 1);
+        self.act = None;
+        self.scroll_up = 0;
+    }
+
+    /// What all answers have cost so far.
+    pub fn spent(&self) -> ai::Spent {
+        let mut all = ai::Spent::default();
+        self.turns.iter().for_each(|t| all.add(t.spent));
+        all
+    }
+
     pub fn selected_idx(&self) -> Option<usize> {
         if self.turns.is_empty() {
             return None;
@@ -196,6 +233,15 @@ impl AiThread {
     }
 }
 
+fn with_notes(user: String, said: &[String]) -> String {
+    said.iter().fold(user, |u, n| format!("{u}\n+ {n}"))
+}
+
+/// `1 GB`, or `nothing` for a budget of zero.
+fn gb(n: f64) -> String {
+    if n > 0.0 { format!("{n} GB") } else { "nothing".into() }
+}
+
 /// Completed multi-turn chat payload delivered from the async worker back to the UI thread.
 pub struct AiChatResult {
     pub user: String,
@@ -213,8 +259,10 @@ pub struct AiChatResult {
 /// Builds compacted provider-agnostic conversation history + current turn prompt.
 /// - Last 4 turns keep user prompt + assistant summary (never duplicating huge SQL blocks).
 /// - Earlier turns beyond 4 are compressed into 1-line summary bullets.
+/// - Answers that came from the user's data stay here unless `data` may be sent.
 /// - Current editor SQL (plus manual-edit note if changed since last turn), live
 ///   dry-run cost/error, `$0` grounded schemas, and `.bqx/context.md` go into the current prompt.
+#[allow(clippy::too_many_arguments)]
 pub fn build_chat_messages(
     thread: &AiThread,
     current_sql: &str,
@@ -223,8 +271,10 @@ pub fn build_chat_messages(
     value_notes: &str,
     team_ctx: &str,
     request: &str,
+    data: bool,
 ) -> (Vec<ChatMsg>, String) {
     let mut history: Vec<ChatMsg> = Vec::new();
+    let kept = |t: &AiTurn| !data && !t.steps.is_empty();
     let total = thread.turns.len();
     let full_from = total.saturating_sub(4);
 
@@ -235,6 +285,8 @@ pub fn build_chat_messages(
                 format!("SQL ({})", util::bytes(b))
             } else if t.sql.is_some() {
                 "SQL".into()
+            } else if kept(t) {
+                "[answered from data]".into()
             } else {
                 util::one_line(&t.reply, 60)
             };
@@ -247,7 +299,9 @@ pub fn build_chat_messages(
     for t in &thread.turns[full_from..] {
         history.push(ChatMsg::user(t.user.clone()));
         let mut asst = String::new();
-        if !t.reply.trim().is_empty() {
+        if kept(t) {
+            asst.push_str("[Answered from data that is not shown here]");
+        } else if !t.reply.trim().is_empty() {
             asst.push_str(t.reply.trim());
         }
         if let Some(sql) = &t.sql {
@@ -262,6 +316,12 @@ pub fn build_chat_messages(
         }
         if asst.is_empty() {
             asst.push_str("[Updated SQL]");
+        }
+        // The last queries are what a follow-up builds on.
+        if data && std::ptr::eq(t, &thread.turns[total - 1]) {
+            for s in t.steps.iter().rev().filter(|s| s.state == Outcome::Good).filter_map(|s| s.sql.as_ref()).take(3) {
+                asst.push_str(&format!("\n[Ran for this answer:\n{}]", &s[..s.floor_char_boundary(1500)]));
+            }
         }
         history.push(ChatMsg::assistant(asst));
     }
@@ -372,7 +432,11 @@ impl App {
     /// focus to the Editor (fast `Ctrl+L` toggle).
     pub fn open_ai_pane(&mut self) {
         if self.q().is_none() {
-            self.new_query("", None);
+            let (id, title) = (self.tab().id, format!("AI: {}", self.tab().title));
+            self.new_query("", Some(title));
+            if let Some(q) = self.q() {
+                q.about = Some(id);
+            }
         }
         let already_ai = self.focus == Focus::Results && self.q().is_some_and(|q| q.bottom == BottomView::Ai);
         if already_ai {
@@ -474,7 +538,12 @@ impl App {
             .collect();
         let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         let id = self.id();
-        let (ai_client, bq, m, o) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(params));
+        let (ai_client, bq, m, o) = (self.ai.client.metered(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(params));
+        let meter = ai_client.clone();
+        let data = self.cfg.ai.read_results;
+        let mut desk = data.then(|| Bench::new(id, self.tx.clone(), (bq.clone(), project.clone(), o.clone()), &self.cfg, ai_client.is_local()));
+        let notes = desk.as_ref().map(|d| d.notes.clone());
+        let screen = desk.as_mut().map_or(String::new(), |d| self.show_to(d));
         let display_user = display_prompt.to_string();
         let request = expanded_prompt.to_string();
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
@@ -562,7 +631,7 @@ impl App {
             let grounded_names: Vec<String> = tables.iter().map(|t| t.table.clone()).collect();
             let _ = tx.send(Msg::AiGrounded { id, tables: grounded_names.clone(), has_context: !team_ctx.is_empty() });
 
-            let (history, prompt) = build_chat_messages(&thread_snap, &current, &dry_summary, &notes, &value_notes, &team_ctx, &request);
+            let (history, prompt) = build_chat_messages(&thread_snap, &current, &dry_summary, &notes, &value_notes, &team_ctx, &request, data);
             let mut asked = request.clone();
             if !current.is_empty() {
                 asked += &format!("\n{current}");
@@ -575,7 +644,14 @@ impl App {
                     async move { bq.dry_run(&project, &s, &o).await.map(|d| d.bytes) }.boxed()
                 };
                 let lookup = super::work::make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone());
-                let tr = ai::chat_turn(&ai_client, &m, &history, &prompt, &asked, &values, check, lookup, step, write, think).await?;
+                let tr = match desk {
+                    Some(mut d) => {
+                        d.asked = request.clone();
+                        d.lookup = Box::new(lookup);
+                        ai::agent::agent_turn(&ai_client, &m, &history, &format!("{screen}{prompt}"), &asked, &values, &mut d, check, step, write, think).await?
+                    }
+                    None => ai::chat_turn(&ai_client, &m, &history, &prompt, &asked, &values, check, lookup, step, write, think).await?,
+                };
                 let bad = tr.wrong.is_some();
                 let (sql, note) = match tr.sql {
                     Some(raw_sql) => {
@@ -603,24 +679,156 @@ impl App {
             .await;
             _ = tx.send(Msg::AiChatDone { id, res });
         });
-        self.ai.work = Some(AiWork::new(id, tab, true, "reading tables", version, stop));
+        let mut w = AiWork::new(id, tab, true, "reading tables", version, stop);
+        (w.meter, w.notes) = (Some(meter), notes);
+        self.ai.work = Some(w);
+    }
+
+    /// Hands the AI the rows the user is looking at, which is where most
+    /// questions start, and says what they are.
+    fn show_to(&mut self, d: &mut Bench) -> String {
+        const NONE: &str = "There is no result yet. Run a query to get one.\n\n";
+        let (own, about) = self.q().map_or((None, None), |q| (q.grid.is_some().then_some(()), q.about));
+        let tab = if own.is_some() { Some(self.tab().id) } else { about };
+        let from = tab.and_then(|t| self.tabs.iter().find(|x| x.id == t)).map(|t| match &t.kind {
+            TabKind::File(_) => format!("It is the local file {}, which BigQuery cannot read: use rows, count and describe.\n\n", t.title),
+            TabKind::Table(_) => format!("It is a part of the table {}.\n\n", t.title),
+            _ => String::new(),
+        });
+        let Some(mut g) = tab.and_then(|t| self.tab_grid(t)).map(|g| &*g).filter(|g| !g.fields.is_empty() || !g.sheets[0].frame.fields.is_empty()) else { return NONE.into() };
+        while let Some(p) = &g.parent {
+            g = p;
+        }
+        // A result that was cut off has more rows than anyone can say.
+        let total = if g.truncated { g.total.max(g.loaded() + 1) } else { g.total };
+        d.show(g.sheets[0].frame.clone(), total) + &from.unwrap_or_default()
+    }
+
+    /// `sonnet · medium`
+    pub fn ai_model_label(&self) -> String {
+        let (m, e) = (&self.cfg.ai.ask_model, self.ai.client.effort().id());
+        if m.is_empty() || m == "default" { e.into() } else { format!("{} · {e}", util::fit(m, 16)) }
+    }
+
+    /// The AI waits for the user.
+    pub(super) fn ai_asks(&mut self, id: u64, ask: Ask) {
+        let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) else { return };
+        let (tab, text) = (w.tab, ask.text.clone());
+        w.ask = Some(ask);
+        if let Some(q) = self.q_by(tab) {
+            q.ai_thread.scroll_up = 0;
+        }
+        let seen = self.tab().id == tab && self.q().is_some_and(|q| q.bottom == BottomView::Ai);
+        if self.away() {
+            self.notices.push(("The AI needs an answer".into(), text));
+        } else if !seen {
+            self.toast(Tone::Warn, format!("The AI asks: {text}"));
+        }
+    }
+
+    pub(super) fn answer_ai(&mut self, a: Allow) {
+        if let Some(k) = self.ai.work.as_mut().and_then(|w| w.ask.take()) {
+            _ = k.reply.send(if a == Allow::Budget && !k.budget { Allow::Once } else { a });
+        }
+    }
+
+    /// Says something to the AI while it works. False when it cannot listen.
+    fn tell_ai(&mut self, text: &str) -> bool {
+        let Some(w) = self.ai.work.as_mut() else { return false };
+        let Some(n) = &w.notes else { return false };
+        n.lock().unwrap().push(text.into());
+        w.said.push(text.into());
+        true
+    }
+
+    pub(super) fn toggle_ai_data(&mut self) {
+        if self.cfg.ai.read_results {
+            return self.set_ai_data(false);
+        }
+        if self.ai.client.is_local() {
+            return self.set_ai_data(true);
+        }
+        let p = self.ai.client.provider().badge();
+        self.overlay = Some(super::Overlay::Confirm {
+            title: format!("Let {p} read query results?"),
+            body: vec![
+                "The chat will run SELECTs, look at their rows and correct itself. You see every step.".into(),
+                format!("Rows of results go to {p}. Its queries may scan {} per question, then it asks.", gb(self.cfg.ai.budget_gb)),
+            ],
+            yes: Action::ConfirmAiData,
+        });
+    }
+
+    /// Turns it on or off. Saying yes to the dialog approves the provider too.
+    pub(super) fn set_ai_data(&mut self, on: bool) {
+        let said = if on { format!("AI reads results, up to {} per question", gb(self.cfg.ai.budget_gb)) } else { "AI no longer reads results".into() };
+        self.change("ai.read_results", if on { "true" } else { "false" }, &said);
+        if on {
+            self.ai.confirmed_remote = self.ai_remote_key();
+        }
+    }
+
+    /// Opens the query of a step in a tab of its own, to change and run it.
+    pub(super) fn open_ai_act(&mut self, turn: Option<usize>, i: usize) {
+        let act = match turn {
+            Some(t) => self.q().and_then(|q| q.ai_thread.turns.get(t)?.steps.get(i).cloned()),
+            None => self.ai.work.as_ref().and_then(|w| w.acts.get(i).cloned()),
+        };
+        match act.and_then(|a| a.sql) {
+            Some(sql) => {
+                let sql = crate::sql::format::format(&sql).trim_end().to_string();
+                self.new_query(&sql, Some(format!("AI step {}", i + 1)));
+                self.after_input();
+            }
+            None => self.toast(Tone::Info, "This step looked at a result, it has no query"),
+        }
+    }
+
+    /// Keeps what the AI has done when it ends without an answer.
+    pub(super) fn keep_steps(&mut self, w: AiWork, reply: &str) {
+        if w.acts.is_empty() {
+            return;
+        }
+        let turn = self.turn_of(&w);
+        if let Some(q) = self.q_by(w.tab) {
+            let user = q.ai_thread.pending_user.take().unwrap_or_default();
+            q.ai_thread.add(AiTurn { user: with_notes(user, &w.said), reply: reply.into(), show_steps: true, ..turn });
+        }
+        self.queue_save();
+    }
+
+    /// What a turn says about how it was made.
+    fn turn_of(&self, w: &AiWork) -> AiTurn {
+        let mut steps = w.acts.clone();
+        for s in steps.iter_mut().filter(|s| s.state == Outcome::Going) {
+            (s.state, s.out) = (Outcome::Bad, "stopped".into());
+        }
+        AiTurn { steps, provider: self.ai.client.provider().badge().into(), model: self.ai_model_label(), spent: w.spent(), took_ms: w.since.elapsed().as_millis() as u64, ..Default::default() }
     }
 
     /// Handles completion of a multi-turn AI chat turn.
     pub(super) fn finish_ai_chat_turn(&mut self, id: u64, res: anyhow::Result<Box<AiChatResult>>) {
-        let Some(w) = self.ai.work.take_if(|w| w.id == id) else { return };
+        let Some(mut w) = self.ai.work.take_if(|w| w.id == id) else { return };
         let tab = w.tab;
+        let base = self.turn_of(&w);
+        // Written too late for this answer, so it waits in the prompt.
+        let late: Vec<String> = w.notes.as_ref().map(|n| std::mem::take(&mut *n.lock().unwrap())).unwrap_or_default();
+        w.said.truncate(w.said.len() - late.len());
+        if let Some(q) = self.q_by(tab).filter(|_| !late.is_empty()) {
+            let typed = q.ai_thread.input.expanded();
+            q.ai_thread.input = Input::new([late.join("\n"), typed].join("\n").trim_end());
+        }
         let expected_ver = w.version;
         let prov_badge = self.ai.client.provider().badge().to_string();
         let thought_rec = (!w.full_thinking.trim().is_empty()).then(|| {
             let ms = w.thought_ms.unwrap_or_else(|| w.think_since.map_or(0, |t0| t0.elapsed().as_millis() as u64));
-            (ms, prov_badge.clone(), w.full_thinking)
+            (ms, prov_badge.clone(), w.full_thinking.clone())
         });
-        if let Some(q) = self.q_by(tab) {
-            q.ai_thread.pending_user = None;
-        }
         match res {
             Ok(done) => {
+                if let Some(q) = self.q_by(tab) {
+                    q.ai_thread.pending_user = None;
+                }
                 let mut applied_now = false;
                 let mut note_msg = done.note.clone();
                 let has_sql = done.sql.is_some();
@@ -647,7 +855,7 @@ impl App {
                     }
                     let note_text = (!done.note.0.trim().is_empty()).then(|| done.note.0.trim().to_string());
                     let turn = AiTurn {
-                        user: done.user,
+                        user: with_notes(done.user, &w.said),
                         reply: done.reply,
                         sql: done.sql,
                         prev_sql: done.prev_sql,
@@ -656,18 +864,12 @@ impl App {
                         bad,
                         applied: applied_now,
                         thought: thought_rec,
-                        provider: prov_badge.clone(),
                         grounded: done.grounded,
                         note: note_text,
-                        show_thought: false,
                         show_sql: !applied_now && has_sql,
+                        ..base
                     };
-                    q.ai_thread.turns.push(turn);
-                    if q.ai_thread.turns.len() > 24 {
-                        q.ai_thread.turns.remove(0);
-                    }
-                    q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
-                    q.ai_thread.scroll_up = 0;
+                    q.ai_thread.add(turn);
                 }
                 let saved_bytes = match (done.prev_bytes, done.new_bytes) {
                     (Some(was), Some(now)) if !bad && was >= (20 << 20) && now < was && (was - now) >= (10 << 20) && now.saturating_mul(10) <= was.saturating_mul(6) => Some(was - now),
@@ -695,6 +897,10 @@ impl App {
                 }
             }
             Err(e) => {
+                self.keep_steps(w, &format!("Ended without an answer: {e}"));
+                if let Some(q) = self.q_by(tab) {
+                    q.ai_thread.pending_user = None;
+                }
                 self.toast(Tone::Bad, format!("{prov_badge} error: {e}"));
                 self.ai_failed(&e.to_string());
             }
@@ -795,6 +1001,16 @@ impl App {
         let busy = self.ai.work.as_ref().is_some_and(|w| w.tab == tab);
 
         let typing = self.q().is_some_and(|q| q.ai_thread.typing);
+        // Whoever is in the middle of a word when the AI asks did not answer it.
+        let asks = busy && !cmd && !alt && self.ai.work.as_ref().and_then(|w| w.ask.as_ref()).is_some_and(|a| a.since.elapsed().as_millis() >= 700);
+        if asks && (!typing || self.q().is_some_and(|q| q.ai_thread.input.text.is_empty())) {
+            match k.code {
+                K::Char('y') | K::Enter => return self.answer_ai(Allow::Once),
+                K::Char('a') => return self.answer_ai(Allow::Budget),
+                K::Char('n') => return self.answer_ai(Allow::No),
+                _ => {}
+            }
+        }
         if typing {
             let newline = (k.code == K::Enter && (shift || alt)) || (ctrl && k.code == K::Char('j'));
             if newline {
@@ -841,9 +1057,6 @@ impl App {
                     }
                 }
                 K::Enter => {
-                    if busy {
-                        return self.toast(Tone::Info, "AI is still answering — Esc cancels");
-                    }
                     let (disp, exp) = match self.q() {
                         Some(q) => (
                             q.ai_thread.input.text.trim().to_string(),
@@ -851,6 +1064,16 @@ impl App {
                         ),
                         None => return,
                     };
+                    if busy {
+                        if exp.is_empty() || !self.tell_ai(&exp) {
+                            return self.toast(Tone::Info, "AI is still answering — Esc cancels");
+                        }
+                        if let Some(q) = self.q() {
+                            q.ai_thread.input = Input::default();
+                            q.ai_thread.scroll_up = 0;
+                        }
+                        return;
+                    }
                     if !exp.is_empty() {
                         if !self.need_ai(Action::Ask) {
                             return;
@@ -955,6 +1178,7 @@ impl App {
                         let cur = q.ai_thread.selected_idx().unwrap_or(0);
                         if cur + 1 < n {
                             q.ai_thread.sel = Some(cur + 1);
+                            q.ai_thread.act = None;
                             q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(4);
                         } else {
                             q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(2);
@@ -969,6 +1193,7 @@ impl App {
                         let cur = q.ai_thread.selected_idx().unwrap_or(n - 1);
                         if cur > 0 {
                             q.ai_thread.sel = Some(cur - 1);
+                            q.ai_thread.act = None;
                             q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(4);
                         } else {
                             q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(2);
@@ -1009,6 +1234,42 @@ impl App {
                     && t.thought.is_some()
                 {
                     t.show_thought = !t.show_thought;
+                }
+            }
+            K::Char('s') => {
+                if let Some(q) = self.q()
+                    && let Some(idx) = q.ai_thread.selected_idx()
+                    && let Some(t) = q.ai_thread.turns.get_mut(idx)
+                    && !t.steps.is_empty()
+                {
+                    t.show_steps = !t.show_steps;
+                }
+            }
+            K::Char('J' | 'K' | 'o') => {
+                let turn = if busy { None } else { self.q().and_then(|q| q.ai_thread.selected_idx()) };
+                let has_sql: Vec<bool> = match turn {
+                    None => self.ai.work.as_ref().map_or(vec![], |w| w.acts.iter().map(|a| a.sql.is_some()).collect()),
+                    Some(t) => self.q().map_or(vec![], |q| q.ai_thread.turns[t].steps.iter().map(|a| a.sql.is_some()).collect()),
+                };
+                if has_sql.is_empty() {
+                    return;
+                }
+                let Some(q) = self.q() else { return };
+                let at = q.ai_thread.act.filter(|i| *i < has_sql.len());
+                if k.code == K::Char('o') {
+                    if let Some(i) = at.or(has_sql.iter().rposition(|x| *x)) {
+                        self.open_ai_act(turn, i);
+                    }
+                    return;
+                }
+                let down = k.code == K::Char('J');
+                q.ai_thread.act = Some(match at {
+                    None => has_sql.len() - 1,
+                    Some(i) if down => (i + 1).min(has_sql.len() - 1),
+                    Some(i) => i.saturating_sub(1),
+                });
+                if let Some(t) = turn {
+                    q.ai_thread.turns[t].show_steps = true;
                 }
             }
             K::Char('d') => {
@@ -1083,8 +1344,7 @@ mod tests {
                 grounded: vec!["orders".into()],
                 note: None,
                 show_thought: false,
-                show_sql: false,
-            });
+                show_sql: false, ..Default::default() });
         }
         let (hist, prompt) = build_chat_messages(
             &thread,
@@ -1094,6 +1354,7 @@ mod tests {
             "",
             "",
             "now group by flag",
+            false,
         );
         // First 2 turns compacted into 1 summary exchange + 4 recent turns = 10 messages.
         assert_eq!(hist.len(), 10);
@@ -1130,8 +1391,7 @@ mod tests {
             grounded: vec!["clickouts".into()],
             note: None,
             show_thought: true,
-            show_sql: true,
-        });
+            show_sql: true, ..Default::default() });
         let raw = th.to_store_json();
         let back = AiThread::from_store_json(&raw);
         assert_eq!(back.turns.len(), 1);

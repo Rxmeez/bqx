@@ -960,6 +960,7 @@ fn perf_v37_app() {
                 note: None,
                 show_sql: i >= 12,
                 show_thought: i == 14,
+                ..Default::default()
             });
         }
         r.app.q().unwrap().ai_thread.input = overlay::Input::new("now also group by country and channel");
@@ -1055,6 +1056,7 @@ fn perf_v37_app() {
                         note: None,
                         show_thought: false,
                         show_sql: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -5453,6 +5455,10 @@ fn first_time_setup_wizard_3_steps_auto_ai_and_sandbox() {
         s2.contains("Step 2") && s2.contains("Auto-detected Claude (ready)") && s2.contains("No AI (SQL-only)"),
         "expected Step 2 auto-selected Claude:\n{s2}"
     );
+    // Rows are the user's to give: off until they say so, with a budget next to it.
+    assert!(s2.contains("AI reads results OFF") && s2.contains("Budget per question") && s2.contains(" 1 GB "), "{s2}");
+    r2.typed("d$");
+    assert!(r2.screen().contains("Rows go to Claude"));
     // Enter -> Step 3 (Feel & Theme), switch to daylight + Vim toggle, then Enter to save!
     r2.key(KeyCode::Enter, KeyModifiers::NONE);
     let s3 = r2.screen();
@@ -5465,6 +5471,8 @@ fn first_time_setup_wizard_3_steps_auto_ai_and_sandbox() {
     assert!(r2.app.overlay.is_none());
     assert_eq!(r2.app.cfg.ai.provider, "claude");
     assert!(r2.app.cfg.ai.enabled);
+    assert!(r2.app.cfg.ai.read_results);
+    assert_eq!(r2.app.cfg.ai.budget_gb, 5.0);
     assert_eq!(r2.app.cfg.theme, "daylight");
     assert_eq!(r2.app.cfg.vim, !was_vim);
     assert!(!r2.app.cfg.tutorial);
@@ -5742,6 +5750,7 @@ fn multi_turn_ai_bottom_pane_conversation_diff_thinking_and_zoom() {
                 note: None,
                 show_thought: false,
                 show_sql: false,
+                ..Default::default()
             },
             crate::app::ai_chat::AiTurn {
                 user: "why is this scanning 312 MB?".into(),
@@ -5758,6 +5767,7 @@ fn multi_turn_ai_bottom_pane_conversation_diff_thinking_and_zoom() {
                 note: None,
                 show_thought: false,
                 show_sql: false,
+                ..Default::default()
             },
             crate::app::ai_chat::AiTurn {
                 user: "switch to event_date, join session_started for CTR, and exclude @internal.acme".into(),
@@ -5774,6 +5784,7 @@ fn multi_turn_ai_bottom_pane_conversation_diff_thinking_and_zoom() {
                 note: None,
                 show_thought: false,
                 show_sql: false,
+                ..Default::default()
             },
         ];
         q.ai_thread.sel = Some(2);
@@ -6348,6 +6359,7 @@ fn ui_ux_polish_pack_glyphs_markdown_histogram_sticky_cte_and_osc11() {
             note: None,
             show_thought: false,
             show_sql: false,
+            ..Default::default()
         });
     }
     let s1 = r.screen();
@@ -6559,6 +6571,7 @@ fn ai_chat_option_ad_user_strip_turn_divider_and_wrapped_markdown() {
             note: None,
             show_thought: false,
             show_sql: false,
+            ..Default::default()
         });
         q.ai_thread.turns.push(super::ai_chat::AiTurn {
             user: "what do you know about bqx".into(),
@@ -6575,6 +6588,7 @@ fn ai_chat_option_ad_user_strip_turn_divider_and_wrapped_markdown() {
             note: None,
             show_thought: false,
             show_sql: false,
+            ..Default::default()
         });
     }
 
@@ -7222,4 +7236,200 @@ fn a_sort_in_bigquery_remembers_its_columns() {
     r.price("select 3", 5);
     r.sliced(rows(0, 500), 2_000_000_000);
     assert_eq!(r.app.grid().unwrap().remote.as_ref().unwrap().order, ["`id`"]);
+}
+
+/// A model that gives these answers one after the other, next to a BigQuery
+/// with one table of two rows. Every query scans `bytes`. Returns what was sent.
+type Heard = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+fn agent_rig(bytes: u64, replies: Vec<&'static str>) -> (Rig, Heard) {
+    let mut r = Rig::new(150, 44);
+    let turn = std::sync::atomic::AtomicUsize::new(0);
+    let (base, heard) = r._rt.block_on(crate::bq::client::tests::spawn_mock(move |_, req, _, body| {
+        let ok = |b: String| (200, vec![], b);
+        if req.contains("/api/chat") {
+            let n = turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst).min(replies.len() - 1);
+            return ok(format!("{}\n", serde_json::json!({"message": {"content": replies[n]}, "done": true, "prompt_eval_count": 1000, "eval_count": 200})));
+        }
+        let job = r#""jobReference":{"projectId":"p","jobId":"j1","location":"EU"}"#;
+        if body.contains("\"dryRun\":true") {
+            return ok(format!(r#"{{"statistics":{{"totalBytesProcessed":"{bytes}","query":{{"totalBytesProcessed":"{bytes}","totalBytesProcessedAccuracy":"PRECISE","statementType":"SELECT"}}}}}}"#));
+        }
+        if req.starts_with("POST") && req.contains("/queries") {
+            return ok(format!(r#"{{"jobComplete":true,{job},"schema":{{"fields":[{{"name":"city","type":"STRING"}},{{"name":"n","type":"INT64"}}]}},"rows":[{{"f":[{{"v":"Atlantis"}},{{"v":"7"}}]}},{{"f":[{{"v":"Oslo"}},{{"v":"3"}}]}}],"totalRows":"2"}}"#));
+        }
+        if req.contains("/jobs/j1") {
+            return ok(format!(r#"{{{job},"status":{{"state":"DONE"}},"statistics":{{"creationTime":"{}","query":{{"statementType":"SELECT","totalBytesBilled":"{bytes}"}}}}}}"#, crate::util::now_ms()));
+        }
+        ok("{}".into())
+    }));
+    r.app.bq = crate::bq::Client::with_mock(&base, vec!["tok"], 1);
+    r.app.ai.client = crate::ai::Ai::new(&base);
+    r.app.ai.ask_ready = true;
+    r.app.q().unwrap().bottom = BottomView::Ai;
+    r.app.focus = Focus::Results;
+    (r, heard)
+}
+
+/// All that the model was sent.
+fn told(h: &Heard) -> Vec<String> {
+    h.lock().unwrap().iter().filter(|x| x.0.contains("/api/chat")).map(|x| x.2.clone()).collect()
+}
+
+const LOOK: &str = "Let me check.\n```bqx\n{\"do\":\"run\",\"why\":\"Orders by city\",\"sql\":\"select city, count(*) as n from shop.orders group by 1\",\"as\":\"a\"}\n{\"do\":\"count\",\"why\":\"Look for duplicates\",\"of\":\"a\",\"by\":\"city\"}\n```";
+const FOUND: &str = "Atlantis has the most orders: 7.\n```sql\nselect city from shop.orders\n```";
+
+#[test]
+fn the_ai_looks_at_data_only_when_allowed() {
+    // Off, which is the default: no tools are offered, and an answer from the
+    // time when it was on stays here.
+    let (mut r, heard) = agent_rig(20 << 20, vec!["Hello"]);
+    assert!(!r.app.cfg.ai.read_results);
+    let old = AiAct { what: "query".into(), ..Default::default() };
+    r.app.q().unwrap().ai_thread.turns.push(crate::app::ai_chat::AiTurn { user: "top city?".into(), reply: "Atlantis".into(), steps: vec![old], ..Default::default() });
+    r.typed("why?\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard);
+    assert!(sent.len() == 1 && !sent[0].contains("```bqx") && !sent[0].contains("Atlantis"), "{sent:?}");
+
+    // On: it runs, looks, answers, and everything it did can be read.
+    let (mut r, heard) = agent_rig(20 << 20, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard);
+    assert!(sent.len() == 2 && sent[0].contains("```bqx") && sent[1].contains("Atlantis | 7") && sent[1].contains("2 rows in 2 groups"), "{sent:?}");
+    let t = r.app.q().unwrap().ai_thread.turns[0].clone();
+    assert_eq!((t.steps.len(), t.steps[0].bytes, t.steps[0].out.as_str()), (2, Some(20 << 20), "2 rows"));
+    assert_eq!((t.spent.read, t.spent.written), (2000, 400));
+    assert_eq!(r.app.spend_today, 20 << 20, "what the AI spends counts as spent");
+    assert!(r.text().contains("city") && t.applied);
+    assert!(r.app.q().unwrap().ai_thread.to_store_json().contains("Orders by city"));
+    let s = r.screen();
+    assert!(s.contains("▸ 2 steps") && s.contains("2,400 tokens") && s.contains("Data on"), "{s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("s");
+    let s = r.screen();
+    assert!(s.contains("Orders by city · query") && s.contains("2 rows · 20.0 MB") && s.contains("count a by city"), "{s}");
+
+    // A step opens in a tab of its own, and the chat stays as it was.
+    r.click(MouseButton::Left, &Hit::AiAct(Some(0), 0));
+    assert!(r.app.tabs.len() == 2 && r.text().to_lowercase().contains("group by"), "{}", r.text());
+    assert_eq!(r.app.tab().title, "AI step 1");
+}
+
+#[test]
+fn the_ai_asks_before_it_goes_over_the_budget() {
+    let (mut r, heard) = agent_rig(3 << 30, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    let ran = |h: &Heard| h.lock().unwrap().iter().filter(|x| x.0.starts_with("POST") && x.0.contains("/queries")).count();
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.as_ref().is_some_and(|w| w.ask.is_some()));
+    assert_eq!(ran(&heard), 0, "nothing runs before the answer");
+    let s = r.screen();
+    assert!(s.contains("over the budget of 1.0 GB per question") && s.contains(" y  Yes ") && s.contains("Data on"), "{s}");
+    // Someone who is just writing did not say yes.
+    r.typed("a");
+    assert!(r.app.ai.work.as_ref().unwrap().ask.is_some());
+    assert_eq!(r.app.q().unwrap().ai_thread.input.text, "a");
+    r.key(KeyCode::Backspace, KeyModifiers::NONE);
+    r.app.ai.work.as_mut().unwrap().ask.as_mut().unwrap().since -= Duration::from_secs(1);
+    r.typed("n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    assert_eq!(ran(&heard), 0);
+    assert!(told(&heard)[1].contains("did not allow this query because of its cost"));
+
+    // Yes runs it, without the budget as a limit.
+    let (mut r, heard) = agent_rig(3 << 30, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.as_ref().is_some_and(|w| w.ask.is_some()));
+    r.click(MouseButton::Left, &Hit::AiAllow(crate::app::ai_data::Allow::Once));
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    assert_eq!(ran(&heard), 1);
+
+    // Within the budget BigQuery holds it to what is left.
+    let (mut r, heard) = agent_rig(20 << 20, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    assert!(heard.lock().unwrap().iter().any(|x| x.2.contains(&format!("\"maximumBytesBilled\":\"{}\"", 1u64 << 30))));
+}
+
+#[test]
+fn words_reach_the_ai_while_it_works_and_its_steps_survive_a_stop() {
+    let (mut r, heard) = agent_rig(3 << 30, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.as_ref().is_some_and(|w| w.ask.is_some()));
+    r.typed("ignore test users\n");
+    assert!(r.screen().contains("+ ignore test users"));
+    r.app.answer_ai(crate::app::ai_data::Allow::No);
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    assert!(told(&heard)[1].contains("The user adds while you work: ignore test users"));
+    assert_eq!(r.app.q().unwrap().ai_thread.turns[0].user, "top city?\n+ ignore test users");
+
+    let (mut r, _heard) = agent_rig(3 << 30, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.as_ref().is_some_and(|w| w.ask.is_some()));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    let t = r.app.q().unwrap().ai_thread.turns[0].clone();
+    assert_eq!((t.user.as_str(), t.steps.len(), t.steps[0].out.as_str()), ("top city?", 1, "stopped"));
+    assert!(r.screen().contains("Stopped before an answer"));
+
+    // A job that starts just as it is stopped is cancelled.
+    r.app.update(Msg::AiJob { id: 1, job: Some(JobId { project: "p".into(), id: "late".into(), location: "EU".into() }) });
+    wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Cancel requested")));
+}
+
+#[test]
+fn rows_need_an_approval_of_their_own() {
+    let mut r = Rig::new(130, 40);
+    r.app.cfg.ai.provider = "claude".into();
+    r.app.ai.client = crate::ai::Ai::configured("", "claude", "", "medium");
+    r.app.ai.ask_ready = true;
+    r.app.ai.confirmed_remote = r.app.ai_remote_key();
+    assert!(r.app.ai_approved(true));
+    // Turned on in the settings: schemas may still go, rows wait for a yes.
+    r.app.cfg.ai.read_results = true;
+    assert!(r.app.ai_approved(false) && !r.app.ai_approved(true));
+    r.app.ask_thread("x", "x");
+    let s = r.screen();
+    assert!(r.app.ai.work.is_none() && s.contains("It gets table names") && s.contains("prompt & result rows to Claude?"), "{s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.cfg.ai.read_results = false;
+    // The command says what it means before it does it.
+    r.app.act(Action::AiData);
+    assert!(!r.app.cfg.ai.read_results);
+    let s = r.screen();
+    assert!(s.contains("Let Claude read query results?") && s.contains("then it asks"), "{s}");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(r.app.cfg.ai.read_results && r.app.ai_approved(true));
+    // The dialog of the providers does not promise more than is true.
+    for (on, want) in [(true, "your prompt & rows of results"), (false, "never result rows"), (true, "& rows of results")] {
+        r.app.cfg.ai.read_results = on;
+        r.app.act(Action::AiProvider);
+        let s = r.screen();
+        assert!(s.contains(want), "{s}");
+        r.app.overlay = None;
+    }
+    r.app.act(Action::AiData);
+    assert!(!r.app.cfg.ai.read_results && r.app.ai_approved(true));
+}
+
+#[test]
+fn a_file_can_be_asked_about() {
+    let (mut r, heard) = agent_rig(0, vec!["```bqx\n{\"do\":\"count\",\"of\":\"screen\",\"by\":\"city\"}\n```", "Two cities."]);
+    r.app.cfg.ai.read_results = true;
+    let frame = crate::grid::sheet::tests::sample().frame;
+    let id = r.app.tab().id + 1000;
+    r.app.tabs.push(Tab { id, title: "towns.csv".into(), kind: TabKind::File(Box::new(Grid::new(crate::grid::sheet::Sheet::new("towns", crate::grid::sheet::Kind::Data, frame), None, 4, 9))) });
+    r.app.switch(r.app.tabs.len() - 1);
+    r.ctrl('l');
+    assert_eq!(r.app.tab().title, "AI: towns.csv");
+    r.typed("which cities?\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard);
+    assert!(sent[0].contains("4 rows, columns: city STRING") && sent[0].contains("local file towns.csv"), "{}", sent[0]);
+    assert!(sent[1].contains("Oslo | 2"), "{}", sent[1]);
 }

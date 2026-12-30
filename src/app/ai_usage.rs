@@ -139,7 +139,7 @@ impl App {
         let mut body = vec![format!("{why}.")];
         // Enter also approves the new provider, so this has to be said here.
         if to != Provider::Ollama {
-            body.push("It gets table names, schemas, sampled values and your prompt, never your query results.".into());
+            body.push(self.ai_gets().into());
         }
         self.overlay = Some(Overlay::Confirm { title: self.usage_line(p), body, yes: Action::SwitchAi });
         true
