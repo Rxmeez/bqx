@@ -88,7 +88,7 @@ and leave the code simpler than you found it. Keep this file true.
 - In `order by`, BigQuery reads a name as the output column first: `sum(x)` of a column called `x` that is itself a sum fails.
 - Never press run on an expensive query in a test script, not even to see the confirmation; `e2e.rs` covers that dialog.
 - Take a result off the screen with `QueryTab::retire`, never `grid = None`, so that it can be compared later.
-- Counts, groups and describe of 100,000 rows or more run aside (`derive_big`); the answer is dropped if the sheet changed.
+- Counts, groups and describe of 100,000 rows or more run aside (`derive_big`), and so does the profile of a column (`profile_aside`); the answer is dropped if the sheet changed.
 - Settings live in the config file only, never in the store. A new one goes in `Config` and `SETTINGS`, and in `App::apply` if something is built from it. Write through `config::edit`, which keeps the user's comments.
 - Local files over 1 MB are read on another thread. Until `Msg::Opened` the tab holds a grid without columns (`Grid::reading`); keys are held for its rows.
 - Sorting 100,000 rows or more, or filtering them by a pattern, goes through `App::arrange`: the old view stays, and keys pressed meanwhile are held and replayed. Undo restores the rows kept in `View`, it does not sort again.

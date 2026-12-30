@@ -83,6 +83,8 @@ pub enum Msg {
     /// What a draft has got to, with the error it is about.
     AiStep { id: u64, step: String, why: Option<String> },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
+    /// The profile of a column with many rows. `id` is the grid's `gen_id`.
+    Profiled { tab: u64, id: u64, key: ProfileKey, profile: crate::grid::ops::Profile },
     /// The rows of a local file.
     Opened { tab: u64, res: Result<Box<crate::grid::sheet::Sheet>> },
     /// Ideas for a cheaper query that dry runs confirmed.
@@ -211,6 +213,8 @@ pub struct App {
     /// Distinct trimmed lines from past queries, newest first.
     hist_lines: Vec<String>,
     pub exporting: Option<(u64, u64)>,
+    /// A column with many rows is being profiled.
+    profiling: bool,
     export_id: u64,
     pub spend_today: i64,
     pub hist_all: bool,
@@ -321,6 +325,7 @@ impl App {
             history: vec![],
             hist_lines: vec![],
             exporting: None,
+            profiling: false,
             export_id: 0,
             spend_today: 0,
             hist_all: false,
@@ -1015,6 +1020,31 @@ impl App {
         self.handle(m);
         self.tutorial_observe();
         self.think();
+        self.profile_aside();
+    }
+
+    /// Profiles the column under the cursor on another thread when it has many
+    /// rows. One at a time: whoever runs through the columns, or loads pages,
+    /// gets the profile of where they end up.
+    fn profile_aside(&mut self) {
+        if self.profiling || self.layout.show_profile != Some(true) {
+            return;
+        }
+        let tab = self.tab().id;
+        let Some(g) = self.grid() else { return };
+        let (id, key) = (g.gen_id, g.profile_key());
+        let stale = g.profile.as_ref().map(|p| p.0) != key;
+        let s = g.top();
+        let Some(key) = key.filter(|_| stale && s.kind == Kind::Data && s.rows.len() >= crate::grid::BIG) else { return };
+        let (frame, mut rows, picked) = (s.frame.clone(), s.rows.clone(), s.selected.clone());
+        let tx = self.tx.clone();
+        self.profiling = true;
+        self.rt.spawn_blocking(move || {
+            if !picked.is_empty() {
+                rows.retain(|r| picked.contains(r));
+            }
+            _ = tx.send(Msg::Profiled { tab, id, key, profile: crate::grid::ops::profile(&frame, key.2, &rows) });
+        });
     }
 
     fn handle(&mut self, m: Msg) {
@@ -1477,6 +1507,12 @@ impl App {
             Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
             Msg::Derived { tab, id, sheet } => self.derived(tab, id, sheet),
             Msg::Opened { tab, res } => self.opened(tab, res),
+            Msg::Profiled { tab, id, key, profile } => {
+                self.profiling = false;
+                if let Some(g) = self.tab_grid(tab).filter(|g| g.gen_id == id && g.profile_key() == Some(key)) {
+                    g.profile = Some((key, profile));
+                }
+            }
             Msg::Savings { of, list, sizes } => self.saved(of, list, sizes),
             Msg::Versus { key, res } => self.versus_answer(key, res),
             Msg::Compared { tab, id, res, failed } => self.compared(tab, id, res, failed),

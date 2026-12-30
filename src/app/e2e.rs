@@ -4478,6 +4478,31 @@ fn a_pattern_over_many_rows_filters_behind_the_screen() {
 }
 
 #[test]
+fn many_rows_are_profiled_behind_the_screen() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    r.answer(150_000, 150_000);
+    r.app.focus = Focus::Results;
+    r.typed("i");
+    let s = r.screen();
+    assert!(s.contains("counting 150,000 rows") && !s.contains("distinct"), "{s}");
+    // Moving on while it counts: only the column under the cursor is shown.
+    r.typed("l");
+    wait_for(&mut r, |a| a.grid().unwrap().profile.is_some());
+    let s = r.screen();
+    assert!(s.contains("distinct") && s.contains("100.0k") && !s.contains("counting"), "{s}");
+    let g = r.app.grid().unwrap();
+    assert_eq!((g.profile.as_ref().unwrap().1.distinct, g.profile.as_ref().unwrap().0), (2, g.profile_key().unwrap()));
+    // A selection has its own profile.
+    r.typed("Vj");
+    assert!(r.screen().contains("counting"));
+    wait_for(&mut r, |a| { let g = a.grid().unwrap(); g.profile.as_ref().map(|p| p.0) == g.profile_key() });
+    assert_eq!(r.app.grid().unwrap().profile.as_ref().unwrap().1.rows, 2);
+}
+
+#[test]
 fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     // 1. Row-number gutter renders 2-digit rows (10, 11, 12) without clipping to `1`.
     let mut r = Rig::new(120, 32);

@@ -497,6 +497,17 @@ fn perf_local() {
         app.focus = Focus::Results;
         let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
         time("draw", &mut || _ = term.draw(|x| crate::ui::draw(x, &mut app)).unwrap());
+        // From one text column to the next and back, with the profile open.
+        use ratatui::crossterm::event::{Event, KeyCode};
+        app.layout.show_profile = Some(true);
+        app.grid().unwrap().top().goto_src(at("note"));
+        let mut there = false;
+        time("draw after a move, with profile", &mut || {
+            there = !there;
+            let key = KeyCode::Char(if there { 'l' } else { 'h' });
+            app.update(crate::app::Msg::Input(Event::Key(key.into())));
+            term.draw(|x| crate::ui::draw(x, &mut app)).unwrap();
+        });
     }
     if on("drop") {
         let g = f.take(&cols, &all);
