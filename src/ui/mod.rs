@@ -560,8 +560,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     top_bar(b, Rect { height: 1, ..area }, app);
     status_bar(b, Rect { y: area.bottom() - 1, height: 1, ..area }, app);
-    if let Some(p) = app.prefix.clone().filter(|p| p.starts_with(' ')) {
-        key_guide(b, Rect { height: area.height - 1, ..area }, app, &p[1..]);
+    if let Some(p) = app.prefix.clone() {
+        if let Some(rest) = p.strip_prefix(' ') {
+            key_guide(b, Rect { height: area.height - 1, ..area }, app, rest);
+        } else if p == "^w" || p == "^x" {
+            chord_guide(b, Rect { height: area.height - 1, ..area }, app, &p);
+        }
     }
     if app.overlay.is_some() {
         caret = overlay::draw(b, area, app);
@@ -643,7 +647,7 @@ fn hover(b: &mut Buffer, app: &App) {
                 for x in r.left()..r.right() {
                     let c = &mut b[(x, y)];
                     if c.bg == t.panel || c.bg == t.raised || c.bg == t.bg || c.bg == t.line {
-                        c.set_bg(t.sel);
+                        c.set_bg(t.hover);
                     } else {
                         c.modifier.insert(Modifier::UNDERLINED);
                     }
@@ -748,6 +752,39 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
         let k = if *c == ' ' { "␣".to_string() } else { c.to_string() };
         runs(b, cx, cy, (cx + cw - 1).min(r.right()), &[(&k, t.bold(if *group { t.accent2 } else { t.accent })), ("  ", Style::new()), (n, t.s(if *group { t.accent2 } else { t.text }))]);
         app.pointer.hits.push((Rect { x: cx, y: cy, width: cw - 2, height: 1 }, Hit::Leader(*c)));
+    }
+}
+
+/// Helix-style compact bottom-right Which-Key card for `Ctrl+W` and `Ctrl+X` chords.
+fn chord_guide(b: &mut Buffer, area: Rect, app: &App, prefix: &str) {
+    let t = app.theme;
+    let items: &[(&str, &str)] = match prefix {
+        "^w" => &[
+            ("h / j / k / l", "move focus across panes"),
+            ("w", "cycle focus"),
+            ("z", "zoom active pane"),
+            ("c", "close tab"),
+            ("v / s", "toggle explorer / split"),
+        ],
+        "^x" => &[("Ctrl+E", "open query in $EDITOR")],
+        _ => return,
+    };
+    let w = 40u16.min(area.width.saturating_sub(2));
+    let h = (items.len() as u16 + 3).min(area.height.saturating_sub(2));
+    let r = Rect { x: area.right().saturating_sub(w + 1), y: area.bottom().saturating_sub(h), width: w, height: h };
+    fill(b, r, t.raised);
+    for x in r.x..r.right() {
+        put(b, x, r.y, 1, "▔", t.s(t.accent2).bg(t.raised));
+    }
+    let hdr = if prefix == "^w" { "Ctrl+W  window" } else { "Ctrl+X  editor" };
+    put(b, r.x + 2, r.y + 1, w.saturating_sub(14), hdr, t.bold(t.accent2));
+    put_right(b, r.x + 16, r.right() - 2, r.y + 1, "Esc", t.s(t.faint));
+    for (i, (k, desc)) in items.iter().enumerate() {
+        let cy = r.y + 2 + i as u16;
+        if cy >= r.bottom() {
+            break;
+        }
+        runs(b, r.x + 2, cy, r.right() - 1, &[(*k, t.bold(t.accent)), ("  ", Style::new()), (*desc, t.s(t.text))]);
     }
 }
 
@@ -1096,9 +1133,19 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     };
     app.pointer.hits.push((Rect { x: px, width: pw, ..r }, Hit::Project));
 
-    // Zero-clutter workspace pill: hidden while only `"default"` exists; appears beside
-    // the project pill once named workspaces (`Space W`) are in use.
+    // Zero-clutter workspace pill + k9s-style `RO` safety posture pill beside project badge.
     let mut right = px.saturating_sub(1);
+    if app.cfg.read_only_guard && r.width >= 68 {
+        let ro_lbl = " RO ";
+        let rw = width(ro_lbl) as u16;
+        if right > x + rw + 10 {
+            let rx = right.saturating_sub(rw);
+            let rbg = if is_hov(rx, rw) { t.hover } else { t.raised };
+            put(b, rx, r.y, rw, ro_lbl, t.bold(t.good).bg(rbg));
+            app.pointer.hits.push((Rect { x: rx, width: rw, ..r }, Hit::Do(crate::app::action::Action::Config)));
+            right = rx.saturating_sub(1);
+        }
+    }
     if (app.workspace != "default" || app.workspace_count > 1) && r.width >= 76 {
         let ws = util::fit(&app.workspace, 14);
         let ws_lbl = format!(" ◈ {ws} ▾ ");
@@ -1138,12 +1185,16 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         .enumerate()
         .map(|(i, tab)| {
             let (mark, mark_color) = match &tab.kind {
-                TabKind::Query(q) => match q.state {
-                    RunState::Running { .. } => (spin(), Some(t.warn)),
-                    RunState::Failed(_) => ("●", Some(t.bad)),
-                    RunState::Done => ("●", Some(t.good)),
-                    RunState::Idle => ("", None),
-                },
+                TabKind::Query(q) => {
+                    let dirty = q.file_path.is_some() && q.saved_version.is_some_and(|v| v != q.ed.version);
+                    match q.state {
+                        RunState::Running { .. } => (spin(), Some(t.warn)),
+                        RunState::Failed(_) => ("●", Some(t.bad)),
+                        _ if dirty => ("●", Some(t.warn)),
+                        RunState::Done => ("●", Some(t.good)),
+                        RunState::Idle => ("", None),
+                    }
+                }
                 TabKind::Dashboard(_) => ("⊞", Some(t.accent2)),
                 TabKind::Table(_) | TabKind::Catalog(_) => ("▦", Some(t.dim)),
                 TabKind::Jobs(_) => ("◷", Some(t.dim)),
@@ -1539,9 +1590,9 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::TutNext => Some(("Next walkthrough step (or Finish)".into(), "Alt+→".into())),
         Hit::TutSkip => Some(("Dismiss walkthrough and turn it off in config.toml".into(), String::new())),
         Hit::AiBadge => Some(("Configure AI provider, model, effort, or turn No AI on".into(), "Space a p".into())),
-        Hit::BottomTab(BottomView::Results) => Some(("Switch bottom pane to Results".into(), "1".into())),
-        Hit::BottomTab(BottomView::Ai) => Some(("Switch bottom pane to Multi-Turn AI Chat".into(), "Ctrl+L  ·  2".into())),
-        Hit::BottomTab(BottomView::Plan) => Some(("Switch bottom pane to Query Execution Plan".into(), "p  ·  3".into())),
+        Hit::BottomTab(BottomView::Results) => Some(("Switch bottom pane to Results".into(), "Click  ·  Esc from AI/Plan".into())),
+        Hit::BottomTab(BottomView::Ai) => Some(("Switch bottom pane to Multi-Turn AI Chat".into(), "Ctrl+L".into())),
+        Hit::BottomTab(BottomView::Plan) => Some(("Switch bottom pane to Query Execution Plan".into(), "p".into())),
         Hit::AiThreadClear => Some(("Clear thread and start a fresh AI conversation".into(), "n".into())),
         Hit::AiAutoApply => Some(("Toggle auto-applying validated SQL vs preview-first".into(), String::new())),
         Hit::AiTurnThought(_) => Some(("Expand or collapse this turn's AI thinking trace".into(), "t".into())),

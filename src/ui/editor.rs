@@ -174,15 +174,19 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
                 rx = zx.saturating_sub(1);
             }
         }
-        if r.width >= 94 {
+        if r.width >= 60 {
             let schema_lbl = if scope_n > 0 { format!(" Schema ({scope_n}) ") } else { " Schema ".into() };
-            let pills: &[(&str, Hit, bool)] = &[
-                (" ⋯ ", Hit::PaneMenu(Focus::Editor), false),
-                (" ⊞ Pin ", Hit::Do(Action::PinToDashboard), false),
-                (&schema_lbl, Hit::Do(Action::Columns), schema_on),
-                (" Save ", Hit::Do(Action::Save), false),
-                (" Format ", Hit::Do(Action::Format), false),
-            ];
+            let pills: &[(&str, Hit, bool)] = if r.width >= 94 {
+                &[
+                    (" ⋯ ", Hit::PaneMenu(Focus::Editor), false),
+                    (" ⊞ Pin ", Hit::Do(Action::PinToDashboard), false),
+                    (&schema_lbl, Hit::Do(Action::Columns), schema_on),
+                    (" Save ", Hit::Do(Action::Save), false),
+                    (" Format ", Hit::Do(Action::Format), false),
+                ]
+            } else {
+                &[(" ⋯ ", Hit::PaneMenu(Focus::Editor), false)]
+            };
             for (lbl, hit, active) in pills {
                 let pw = width(lbl) as u16;
                 if rx < x + pw + 10 {

@@ -39,17 +39,24 @@ pub fn draw(b: &mut Buffer, r: Rect, p: Option<Provider>, bg: Color, t: &Theme) 
 
 /// Brand accent color used for headers, borders, and active pills.
 pub fn brand_color(p: Option<Provider>, t: &Theme) -> Color {
-    match p {
-        None => t.dim,
-        Some(Provider::Ollama) => Color::Rgb(240, 244, 248),
+    let raw = match p {
+        None => return t.dim,
+        Some(Provider::Ollama) => {
+            if t.is_light() {
+                Color::Rgb(34, 40, 52)
+            } else {
+                Color::Rgb(240, 244, 248)
+            }
+        }
         Some(Provider::ClaudeCli | Provider::Anthropic) => Color::Rgb(217, 119, 87),
         Some(Provider::CodexCli | Provider::OpenAi) => Color::Rgb(16, 163, 127),
         Some(Provider::Antigravity) => Color::Rgb(66, 153, 255),
-    }
+    };
+    t.adapt(raw)
 }
 
 fn pixels(p: Option<Provider>, t: &Theme) -> [[Option<Color>; 20]; 20] {
-    match p {
+    let mut grid = match p {
         None => raster(NO_AI, |ch, _, _| match ch {
             '#' => Some(t.dim),
             '/' => Some(t.bad),
@@ -67,11 +74,22 @@ fn pixels(p: Option<Provider>, t: &Theme) -> [[Option<Color>; 20]; 20] {
             _ => None,
         }),
         Some(Provider::Antigravity) => antigravity_pixels(),
-        Some(Provider::Ollama) => raster(OLLAMA, |ch, _, _| match ch {
-            '#' => Some(Color::Rgb(244, 247, 252)),
-            _ => None,
-        }),
+        Some(Provider::Ollama) => {
+            let fg = if t.is_light() { Color::Rgb(34, 40, 52) } else { Color::Rgb(244, 247, 252) };
+            raster(OLLAMA, |ch, _, _| match ch {
+                '#' => Some(fg),
+                _ => None,
+            })
+        }
+    };
+    if !t.blends() {
+        for row in &mut grid {
+            for cell in row.iter_mut().flatten() {
+                *cell = t.adapt(*cell);
+            }
+        }
     }
+    grid
 }
 
 fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {

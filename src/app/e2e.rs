@@ -2792,7 +2792,7 @@ fn discoverability_action_bars_context_palette_and_searchable_help() {
     // Top bar compact icon pills + editor pills + results action strip with inline 1-key hints.
     assert!(s.contains("≡") && s.contains("⊞") && s.contains("Ctrl+K"), "{s}");
     assert!(s.contains("Format") && s.contains("Save") && s.contains("Pin"), "{s}");
-    assert!(s.contains("Filter f") && s.contains("Chart t") && s.contains("Export e") && s.contains("More m"), "{s}");
+    assert!(s.contains("Filter f") && s.contains("Chart t") && s.contains("Export e") && s.contains("⋯ More"), "{s}");
 
     // Clicking Results "More" opens context menu anchored to Results even if focus was Editor.
     r.app.focus = Focus::Editor;
@@ -3971,7 +3971,7 @@ fn cte_step_copy_as_facets_and_json_cell_extractor() {
     r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f, total: 5, affected: None }) });
     let s_res = r.screen();
     assert!(s_res.contains("RESULTS · CTE: cleaned"), "expected CTE heading on results:\n{s_res}");
-    assert!(s_res.contains("Filter f") && s_res.contains("More m"), "expected T1 unified Results actions:\n{s_res}");
+    assert!(s_res.contains("Filter f") && s_res.contains("⋯ More"), "expected T1 unified Results actions:\n{s_res}");
 
     // 2. Copy Results As… menu (`Y`): shows Markdown, SQL IN, UNNEST CTE, CSV, JSON, TSV and copies cleanly.
     r.app.focus = Focus::Results;
@@ -5349,7 +5349,7 @@ fn ui_ux_polish_pack_glyphs_markdown_histogram_sticky_cte_and_osc11() {
     let prof = &r.app.q().unwrap().grid.as_ref().unwrap().profile.as_ref().unwrap().1;
     assert!(prof.histogram, "continuous unique floats must bin into a histogram");
     assert_eq!(prof.bins.len(), 6);
-    assert!(s2.contains("↗ Full z") && s2.contains("│") && s2.contains("⋯ More m"), "{s2}");
+    assert!(s2.contains("↗ Full z") && s2.contains("│") && s2.contains("⋯ More"), "{s2}");
     dump_buf(&mut r, "02_results_histogram_and_grouped_toolbar");
 
     // Narrow width (`64 cols`) surfaces `⋯ +N` overflow indicator cleanly.
@@ -5564,7 +5564,7 @@ fn t1_unified_results_bar_and_interactive_profile_panel() {
     let s1 = r.screen();
     let lines: Vec<&str> = s1.lines().collect();
     let res_row = lines.iter().position(|l| l.contains("RESULTS") && l.contains("Filter f")).expect("expected unified T1 row");
-    assert!(lines[res_row].contains("Chart t") && lines[res_row].contains("Heat H") && lines[res_row].contains("Profile i") && lines[res_row].contains("Export e") && lines[res_row].contains("⋯ More m") && lines[res_row].contains("↗ Full z"), "{}", lines[res_row]);
+    assert!(lines[res_row].contains("Chart t") && lines[res_row].contains("Heat H") && lines[res_row].contains("Profile i") && lines[res_row].contains("Export e") && lines[res_row].contains("⋯ More") && lines[res_row].contains("↗ Full z"), "{}", lines[res_row]);
     assert!(lines[res_row + 1].contains("country") && lines[res_row + 1].contains("revenue"), "expected column headers immediately below T1 row (reclaiming +1 data row):\n{}\n{}", lines[res_row], lines[res_row + 1]);
     assert!(s1.contains("p50 / p95") && s1.contains("├") && s1.contains("●") && s1.contains("◆") && s1.contains("DISTRIBUTION") && s1.contains("click to filter"), "{s1}");
     dump_buf(&mut r, "01_t1_unfiltered_and_profile_boxplot");

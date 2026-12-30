@@ -123,8 +123,16 @@ pub fn emerald_shimmer(b: &mut Buffer, r: Rect, emerald: Color, left: f32) {
     if r.is_empty() {
         return;
     }
-    // Bright mint-emerald specular crest mixed cleanly against the theme's good color.
-    let crest = mix(emerald, Color::Rgb(210, 255, 232), 0.65);
+    // Adapt specular crest to light vs dark canvas so text never washes white-on-white.
+    let is_light_canvas = r.positions().next().is_some_and(|p| match b[p].bg {
+        Color::Rgb(r, g, bl) => 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(bl) > 140.0,
+        _ => false,
+    });
+    let crest = if is_light_canvas {
+        mix(emerald, Color::Rgb(10, 78, 38), 0.55)
+    } else {
+        mix(emerald, Color::Rgb(210, 255, 232), 0.65)
+    };
     let progress = 1.0 - left;
     let center = progress * 1.5 - 0.25;
     let fade = (left * 2.2).min(1.0);

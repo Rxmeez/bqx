@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 pub fn draw_ai_dash(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut crate::app::ai_dash::AiDashState) -> Option<(u16, u16)> {
     use crate::app::ai_dash::AiDashPhase;
-    let w = area.width.saturating_sub(6).clamp(56, 110);
+    let w = area.width.saturating_sub(6).clamp(52, 110).min(area.width.saturating_sub(2));
     let inner_w_est = w.saturating_sub(6) as usize;
     let prompt_lines = st.prompt.wrap_lines(inner_w_est).0.len();
     let max_prompt_h = (area.height / 3).clamp(3, 8) as usize;
@@ -347,9 +347,9 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider, ProviderStatus};
     use crate::app::ai_dash::{AiSetupFocus, AiTestState};
 
-    let w = area.width.saturating_sub(6).clamp(76, 124);
+    let w = area.width.saturating_sub(6).clamp(56, 124).min(area.width.saturating_sub(2));
     let h = 30u16.min(area.height.saturating_sub(2));
-    if w < 56 || h < 16 {
+    if w < 52 || h < 14 {
         return None;
     }
     let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
@@ -439,18 +439,25 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
     }
     let rx0 = rp.x + 2;
     let rw = rp.width.saturating_sub(4);
-    let logo_r = Rect { x: rx0, y: rp.y + 1, width: super::logos::LOGO_W.min(rw), height: super::logos::LOGO_H.min(rp.height.saturating_sub(2)) };
-    super::logos::draw(b, logo_r, sel_prov, t.panel, t);
-
-    let tx = rx0 + super::logos::LOGO_W + 3;
-    let tw = rp.right().saturating_sub(tx + 2);
-    put(b, tx, rp.y + 2, tw, title_str, t.bold(t.text));
-    for (i, l) in wrap(subtitle, tw as usize).iter().take(2).enumerate() {
-        put(b, tx, rp.y + 4 + i as u16, tw, l, t.s(t.dim));
-    }
-
+    // Compact layout on small terminals (e.g. 80x24) so Model, Effort 1-4, and Ghost never clip.
+    let compact_logo = rp.height < 21 || rw < 42;
+    let (tx, tw, status_y, btn_y, mut y) = if compact_logo {
+        let icon = sel_prov.map_or("⊘", Provider::icon);
+        put(b, rx0, rp.y + 1, rw, &format!("{icon} {title_str}"), t.bold(t.text));
+        put(b, rx0, rp.y + 2, rw, &util::fit(subtitle, rw as usize), t.s(t.dim));
+        (rx0, rw, rp.y + 3, rp.y + 4, rp.y + 6)
+    } else {
+        let logo_r = Rect { x: rx0, y: rp.y + 1, width: super::logos::LOGO_W.min(rw), height: super::logos::LOGO_H.min(rp.height.saturating_sub(2)) };
+        super::logos::draw(b, logo_r, sel_prov, t.panel, t);
+        let tx = rx0 + super::logos::LOGO_W + 3;
+        let tw = rp.right().saturating_sub(tx + 2);
+        put(b, tx, rp.y + 2, tw, title_str, t.bold(t.text));
+        for (i, l) in wrap(subtitle, tw as usize).iter().take(2).enumerate() {
+            put(b, tx, rp.y + 4 + i as u16, tw, l, t.s(t.dim));
+        }
+        (tx, tw, rp.y + 6, rp.y + 8, rp.y + super::logos::LOGO_H + 2)
+    };
     let mut caret = None;
-    let mut y = rp.y + super::logos::LOGO_H + 2;
     if let Some(p) = sel_prov {
         // Truthful live auth status badge + actionable Sign in / Test buttons beside the logo.
         let det = app.ai.detected.iter().find(|d| d.provider == p);
@@ -462,8 +469,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             },
             None => (spin(), t.accent, "Checking CLI sign-in & credentials…".into()),
         };
-        let bx = put(b, tx, rp.y + 6, 12, badge, t.bold(bcol));
-        put(b, bx + 1, rp.y + 6, rp.right().saturating_sub(bx + 3), &util::fit(&status_txt, tw.saturating_sub(11) as usize), t.s(t.dim));
+        let bx = put(b, tx, status_y, 12, badge, t.bold(bcol));
+        put(b, bx + 1, status_y, rp.right().saturating_sub(bx + 3), &util::fit(&status_txt, tw.saturating_sub(11) as usize), t.s(t.dim));
 
         // Action pills right below status: `Sign in` (for CLIs needing login) and `Test connection`.
         let mut act_x = tx;
@@ -473,8 +480,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             let lbl = format!(" s  Sign in ({}) ", cmd.join(" "));
             let lw = width(&lbl) as u16;
             if act_x + lw <= rp.right() - 2 {
-                put(b, act_x, rp.y + 8, lw, &lbl, t.bold(t.bg).bg(t.warn));
-                app.pointer.hits.push((Rect { x: act_x, y: rp.y + 8, width: lw, height: 1 }, Hit::AiSetupSignIn));
+                put(b, act_x, btn_y, lw, &lbl, t.bold(t.pill_fg).bg(t.warn));
+                app.pointer.hits.push((Rect { x: act_x, y: btn_y, width: lw, height: 1 }, Hit::AiSetupSignIn));
             }
         } else if det.is_some_and(|d| d.status == ProviderStatus::Ready) {
             let tlbl = match &st.test_state {
@@ -487,16 +494,16 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
                     AiTestState::Running(..) => t.bold(t.accent).bg(t.raised),
                     _ => t.bold(t.text).bg(t.raised),
                 };
-                put(b, act_x, rp.y + 8, tw_btn, &tlbl, tst);
-                app.pointer.hits.push((Rect { x: act_x, y: rp.y + 8, width: tw_btn, height: 1 }, Hit::AiSetupTest));
+                put(b, act_x, btn_y, tw_btn, &tlbl, tst);
+                app.pointer.hits.push((Rect { x: act_x, y: btn_y, width: tw_btn, height: 1 }, Hit::AiSetupTest));
                 act_x += tw_btn + 2;
             }
             if p.login_cmd().is_some() {
                 let rlbl = " s  Re-auth ";
                 let rw_btn = width(rlbl) as u16;
                 if act_x + rw_btn <= rp.right() - 2 {
-                    put(b, act_x, rp.y + 8, rw_btn, rlbl, t.s(t.dim).bg(t.raised));
-                    app.pointer.hits.push((Rect { x: act_x, y: rp.y + 8, width: rw_btn, height: 1 }, Hit::AiSetupSignIn));
+                    put(b, act_x, btn_y, rw_btn, rlbl, t.s(t.dim).bg(t.raised));
+                    app.pointer.hits.push((Rect { x: act_x, y: btn_y, width: rw_btn, height: 1 }, Hit::AiSetupSignIn));
                 }
             }
         }

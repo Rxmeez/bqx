@@ -464,12 +464,29 @@ impl App {
         let tab = self.tab().id;
         let Some(d) = self.active_dash() else { return };
         let n = d.def.widgets.len();
+        let ensure_visible = |d: &mut DashboardTab| {
+            // Keep selected widget within the visible scroll window (approximate row band).
+            let approx_row = d.sel * 8;
+            let max_s = d.content_h.saturating_sub(d.view_h);
+            if approx_row < d.scroll {
+                d.scroll = approx_row;
+            } else if d.view_h > 0 && approx_row + 8 > d.scroll + d.view_h {
+                d.scroll = (approx_row + 8).saturating_sub(d.view_h).min(max_s);
+            }
+        };
         match k.code {
-            K::Right | K::Char('l') | K::Tab if n > 0 => d.sel = (d.sel + 1) % n,
-            K::Left | K::Char('h') | K::BackTab if n > 0 => d.sel = (d.sel + n - 1) % n,
+            K::Right | K::Char('l') | K::Tab if n > 0 => {
+                d.sel = (d.sel + 1) % n;
+                ensure_visible(d);
+            }
+            K::Left | K::Char('h') | K::BackTab if n > 0 => {
+                d.sel = (d.sel + n - 1) % n;
+                ensure_visible(d);
+            }
             K::Down | K::Char('j') => {
                 if n > 0 && d.sel + 1 < n {
                     d.sel += 1;
+                    ensure_visible(d);
                 } else {
                     d.scroll = (d.scroll + 3).min(d.content_h.saturating_sub(d.view_h));
                 }
@@ -477,6 +494,7 @@ impl App {
             K::Up | K::Char('k') => {
                 if d.sel > 0 {
                     d.sel -= 1;
+                    ensure_visible(d);
                 } else {
                     d.scroll = d.scroll.saturating_sub(3);
                 }
@@ -522,11 +540,12 @@ impl App {
             K::Char('M') => self.dash_copy_markdown(),
             K::Char('d') if n > 0 => {
                 let i = d.sel;
-                let title = d.def.widgets.remove(i).title;
-                d.widgets.remove(i);
-                d.sel = d.sel.min(d.def.widgets.len().saturating_sub(1));
-                self.save_active_dash();
-                self.toast(Tone::Info, format!("Removed widget \"{title}\""));
+                let title = d.def.widgets[i].title.clone();
+                self.overlay = Some(Overlay::Confirm {
+                    title: format!("Remove widget \"{title}\"?"),
+                    body: vec!["This removes the widget from the dashboard TOML file.".into()],
+                    yes: crate::app::Action::ConfirmDeleteWidget,
+                });
             }
             K::Enter if n > 0 => {
                 let i = d.sel;

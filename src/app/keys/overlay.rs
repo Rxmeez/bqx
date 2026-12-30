@@ -43,11 +43,25 @@ impl App {
             df.editing = false;
             return self.overlay = Some(o);
         }
+        if k.code == K::Char('c') && ctrl
+            && let Some(sel) = o.active_input_mut().and_then(|inp| inp.selected_text())
+        {
+            util::copy(&sel);
+            self.toast(Tone::Info, "Copied selection");
+            self.overlay = Some(o);
+            return;
+        }
         if matches!(&o, Overlay::AiDash(_)) {
+            if k.code == K::Char('c') && ctrl {
+                return;
+            }
             self.overlay = Some(o);
             return self.ai_dash_key(k);
         }
         if matches!(&o, Overlay::AiSetup(_)) {
+            if k.code == K::Char('c') && ctrl {
+                return;
+            }
             self.overlay = Some(o);
             return self.ai_setup_key(k);
         }
@@ -521,6 +535,9 @@ impl App {
                     K::Enter => self.open_table(r, TablePage::Schema),
                     K::Char('p') => self.open_table(r, TablePage::Preview),
                     K::Char('s') => self.select_from(&r),
+                    K::Up | K::Down | K::Left | K::Right | K::Char('j' | 'k' | 'h' | 'l') => {
+                        self.overlay = Some(o);
+                    }
                     _ => {}
                 }
                 return;
@@ -553,11 +570,13 @@ impl App {
                 K::Up => *top = top.saturating_sub(1),
                 K::PageDown => *top += 15,
                 K::PageUp => *top = top.saturating_sub(15),
-                K::F(1) | K::Enter => return,
+                K::F(1) => return,
+                K::Enter if filter.text.is_empty() => return,
+                K::Enter => {}
                 K::Char('?') if filter.text.is_empty() => return,
                 K::Char('q') if filter.text.is_empty() => return,
-                K::Char('j') if filter.text.is_empty() && ctrl => *top += 1,
-                K::Char('k') if filter.text.is_empty() && ctrl => *top = top.saturating_sub(1),
+                K::Char('j') if ctrl => *top += 1,
+                K::Char('k') if ctrl => *top = top.saturating_sub(1),
                 _ => {
                     if filter.key(k) {
                         *top = 0;
@@ -689,6 +708,7 @@ impl App {
                                 if let Some(q) = self.q() {
                                     q.ed.set(&sql);
                                     q.file_path = Some(f.path.clone());
+                                    q.saved_version = Some(q.ed.version);
                                     q.named = true;
                                 }
                                 self.tab().title = title;
@@ -696,6 +716,7 @@ impl App {
                                 self.new_query(&sql, Some(title));
                                 if let Some(q) = self.q() {
                                     q.file_path = Some(f.path.clone());
+                                    q.saved_version = Some(q.ed.version);
                                     q.named = true;
                                 }
                             }
@@ -829,6 +850,7 @@ impl App {
                         let title = rel.trim_end_matches(".sql").to_string();
                         if let Some(q) = self.q() {
                             q.file_path = Some(path);
+                            q.saved_version = Some(q.ed.version);
                             q.named = true;
                         }
                         self.tab().title = title;

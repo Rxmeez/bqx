@@ -10,6 +10,8 @@ pub struct Theme {
     pub raised: Color,
     /// Cursor line.
     pub line: Color,
+    /// Subtle pointer hover surface (distinct from keyboard `sel`).
+    pub hover: Color,
     pub sel: Color,
     pub border: Color,
     pub text: Color,
@@ -29,10 +31,14 @@ pub struct Theme {
     /// Lines and bars of a chart, always in this order. Neighbours can be told
     /// apart with any kind of colour vision (checked, so do not adjust by eye).
     pub series: [Color; 6],
+    /// High-contrast foreground for filled semantic pills (`bg(good|warn|bad|accent)`).
+    pub pill_fg: Color,
+    /// Whether this theme uses a light canvas (`daylight`).
+    pub light: bool,
 }
 
 const DARK: [u32; 6] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23];
-const LIGHT: [u32; 6] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17];
+const LIGHT: [u32; 6] = [0x1d63b8, 0xc84b0c, 0x007c64, 0x9e6900, 0xb82e6a, 0x0b7a1e];
 
 pub const NAMES: &[&str] = &["auto", "midnight", "mocha", "tokyo", "ember", "forest", "daylight"];
 
@@ -146,6 +152,7 @@ const fn t(s: [u32; 6], x: [u32; 3], a: [u32; 2], g: [u32; 3], y: [u32; 6]) -> T
         panel: c(s[1]),
         raised: c(s[2]),
         line: c(s[3]),
+        hover: c(s[3]),
         sel: c(s[4]),
         border: c(s[5]),
         text: c(x[0]),
@@ -163,6 +170,8 @@ const fn t(s: [u32; 6], x: [u32; 3], a: [u32; 2], g: [u32; 3], y: [u32; 6]) -> T
         num: c(y[4]),
         comment: c(y[5]),
         series: [c(DARK[0]), c(DARK[1]), c(DARK[2]), c(DARK[3]), c(DARK[4]), c(DARK[5])],
+        pill_fg: c(s[0]),
+        light: false,
     }
 }
 
@@ -171,6 +180,13 @@ impl Theme {
         let mut th = Self::full(n);
         if !truecolor() {
             th.each(|c| *c = to_256(*c));
+            // Keep `raised`, `line`, and `hover` distinguishable on 256-color ramps.
+            if th.raised == th.line {
+                th.line = if th.light { Color::Indexed(254) } else { Color::Indexed(235) };
+            }
+            if th.hover == th.sel || th.hover == th.panel {
+                th.hover = if th.light { Color::Indexed(253) } else { Color::Indexed(236) };
+            }
         }
         th
     }
@@ -178,6 +194,15 @@ impl Theme {
     /// Whether colours between two others can be shown.
     pub fn blends(&self) -> bool {
         matches!(self.bg, Color::Rgb(..))
+    }
+
+    pub fn is_light(&self) -> bool {
+        self.light
+    }
+
+    /// Adapts a literal RGB color (e.g. brand logos) to 256-color when needed.
+    pub fn adapt(&self, col: Color) -> Color {
+        if self.blends() { col } else { to_256(col) }
     }
 
     /// The theme in true colour, whatever the terminal can show.
@@ -212,21 +237,34 @@ impl Theme {
                 [0x8ddb8c, 0xe5c76b, 0xf07178],
                 [0x5fd7a7, 0x7fc8f8, 0xe5c76b, 0xb5d99c, 0xf2a272, 0x5e756b],
             ),
-            "daylight" => t(
-                [0xe6e8ee, 0xfafbfc, 0xeceef4, 0xf1f3f8, 0xcfe0ff, 0xd8dce6],
-                [0x24292f, 0x5b6472, 0xa3abb8],
-                [0x3b5bdb, 0x7048e8],
-                [0x2b8a3e, 0xb35c00, 0xd6293e],
-                [0x7048e8, 0x1864ab, 0x0b7285, 0x2b8a3e, 0xc2410c, 0x8b95a5],
-            ),
-            _ => t(
-                [0x0a0c12, 0x11141d, 0x1b2030, 0x171b27, 0x2a3a63, 0x252b3d],
-                [0xd6dcec, 0x8a94ad, 0x4b546c],
-                [0x7c9cff, 0x5eead4],
-                [0x6ee7a8, 0xfbbf6b, 0xff7a90],
-                [0xa78bfa, 0x67b7ff, 0x5eead4, 0x8fdca0, 0xffab70, 0x5c6684],
-            ),
+            "daylight" => {
+                let mut d = t(
+                    [0xe6e8ee, 0xfafbfc, 0xeceef4, 0xf1f3f8, 0xcfe0ff, 0xd8dce6],
+                    [0x24292f, 0x525b68, 0x6c7584],
+                    [0x3b5bdb, 0x7048e8],
+                    [0x2b8a3e, 0xb35c00, 0xd6293e],
+                    [0x7048e8, 0x1864ab, 0x0b7285, 0x2b8a3e, 0xc2410c, 0x636d7c],
+                );
+                d.hover = c(0xe4eaf7);
+                d.pill_fg = c(0xffffff);
+                d.light = true;
+                d
+            }
+            _ => {
+                let mut m = t(
+                    [0x0a0c12, 0x11141d, 0x1b2030, 0x171b27, 0x2a3a63, 0x252b3d],
+                    [0xd6dcec, 0x8a94ad, 0x67728f],
+                    [0x7c9cff, 0x5eead4],
+                    [0x6ee7a8, 0xfbbf6b, 0xff7a90],
+                    [0xa78bfa, 0x67b7ff, 0x5eead4, 0x8fdca0, 0xffab70, 0x6c7899],
+                );
+                m.hover = c(0x212942);
+                m
+            }
         };
+        if !th.light && th.hover == th.line {
+            th.hover = super::fx::mix(th.line, th.sel, 0.45);
+        }
         if resolved == "daylight" {
             th.series = LIGHT.map(c);
         }
@@ -235,9 +273,9 @@ impl Theme {
 
     fn each(&mut self, f: impl Fn(&mut Color)) {
         for c in [
-            &mut self.bg, &mut self.panel, &mut self.raised, &mut self.line, &mut self.sel, &mut self.border, &mut self.text, &mut self.dim, &mut self.faint,
-            &mut self.accent, &mut self.accent2, &mut self.good, &mut self.warn, &mut self.bad, &mut self.kw, &mut self.func, &mut self.ty, &mut self.string,
-            &mut self.num, &mut self.comment,
+            &mut self.bg, &mut self.panel, &mut self.raised, &mut self.line, &mut self.hover, &mut self.sel, &mut self.border, &mut self.text, &mut self.dim,
+            &mut self.faint, &mut self.accent, &mut self.accent2, &mut self.good, &mut self.warn, &mut self.bad, &mut self.kw, &mut self.func, &mut self.ty,
+            &mut self.string, &mut self.num, &mut self.comment, &mut self.pill_fg,
         ] {
             f(c);
         }
@@ -277,6 +315,8 @@ impl Theme {
 fn truecolor() -> bool {
     std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"))
         || std::env::var("TERM").is_ok_and(|t| t.contains("kitty") || t.contains("ghostty") || t.contains("direct"))
+        || std::env::var("TERM_PROGRAM")
+            .is_ok_and(|p| matches!(p.as_str(), "WezTerm" | "iTerm.app" | "vscode" | "WarpTerminal" | "Hyper" | "ghostty"))
 }
 
 /// Nearest entry in the 6×6×6 cube or the grey ramp.

@@ -128,6 +128,12 @@ pub enum Action {
     RecipeSql,
     /// Open the BigQuery Savings Vault & 12-week query activity heatmap.
     SavingsVault,
+    /// Confirmed quit when unsaved files, active exports, or running queries exist.
+    ForceQuit,
+    /// Confirmed removal of the selected dashboard widget (`d`).
+    ConfirmDeleteWidget,
+    /// Confirmed clearing of a non-empty multi-turn AI conversation.
+    ConfirmClearAiChat,
 }
 
 /// Names of the leader groups, for the key guide.

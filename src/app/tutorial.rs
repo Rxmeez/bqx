@@ -30,17 +30,17 @@ pub const STEP_INFO: [StepInfo; STEPS] = [
     },
     StepInfo {
         title: "Slice, Filter & Chart Results ($0 Local)",
-        body: "Use the Results bar above the table: click Filter (f), Chart (t), Group (A), Export (e), or ↗ Full (z). Click any column header to sort, or right-click for column actions.",
+        body: "Use the Results bar above the table: click Filter (f), Chart (t), Heat (H), Profile (i), Export (e), or ↗ Full (z). Click any column header to sort, or right-click for column actions.",
         try_hint: "Try it: click Chart t (or press t) to plot the sample rows",
     },
     StepInfo {
         title: "Command Palette, Context Menu & Help",
         body: "No need to memorize 100 keys: Ctrl+K surfaces recent & current-pane commands first, Right-click / ⋯ opens a menu for the item under your cursor, and F1 / ? searches all shortcuts.",
-        try_hint: "Try it: click ⌘ Ctrl+K (or press Ctrl+K) to see Grid actions",
+        try_hint: "Try it: press Ctrl+K to search commands, tables, and history",
     },
     StepInfo {
         title: "Mini-Dashboards & You're Ready!",
-        body: "Click ⊞ Pin from any query or chart to build a disposable Mini-Dashboard in Widget Studio (KPI tiles, multi-series charts, shared filters, manual refresh). Click ⊞ Boards anytime.",
+        body: "Click ⊞ Pin from any query or chart to build a disposable Mini-Dashboard in Widget Studio (KPI tiles, multi-series charts, shared filters, manual refresh). Click ⊞ in the top bar anytime.",
         try_hint: "Click Finish — this walkthrough turns itself off in config.toml",
     },
 ];

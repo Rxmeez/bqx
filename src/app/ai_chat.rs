@@ -763,6 +763,20 @@ impl App {
         self.verify_refactor_pair(format!("Before turn {}", idx + 1), before, format!("Turn {}", idx + 1), after);
     }
 
+    /// Prompts for confirmation before wiping a non-empty AI conversation.
+    pub fn request_clear_ai_thread(&mut self) {
+        let turns = self.q().map_or(0, |q| q.ai_thread.turns.len());
+        if turns == 0 {
+            self.clear_ai_thread();
+        } else {
+            self.overlay = Some(super::Overlay::Confirm {
+                title: "Start a new AI thread?".into(),
+                body: vec![format!("Clears {turns} existing turn{} in this tab's conversation.", if turns == 1 { "" } else { "s" })],
+                yes: Action::ConfirmClearAiChat,
+            });
+        }
+    }
+
     /// Clears the active tab's AI thread and starts a fresh conversation.
     pub fn clear_ai_thread(&mut self) {
         let tid = self.tab().id;
@@ -1043,7 +1057,7 @@ impl App {
                     self.toast(Tone::Good, "Copied turn SQL / reply");
                 }
             }
-            K::Char('n') => self.clear_ai_thread(),
+            K::Char('n') => self.request_clear_ai_thread(),
             K::Char('1') => self.set_bottom_view(BottomView::Results),
             K::Char('2') => self.set_bottom_view(BottomView::Ai),
             K::Char('3') | K::Char('p') => self.set_bottom_view(BottomView::Plan),

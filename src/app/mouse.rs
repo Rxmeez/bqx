@@ -162,14 +162,20 @@ impl App {
                     self.maybe_more();
                     return;
                 }
+                let (area_y, zoomed) = (self.layout.area.y, self.layout.zoom);
                 match &mut self.tab().kind {
                     TabKind::Jobs(j) => {
-                        let n = j.view.len();
-                        slide(&mut j.top, &mut j.sel, j.page, n);
-                        let end = j.top + j.page + 20 >= n && j.next.is_some();
-                        self.timers.detail_at = Some(Instant::now() + Duration::from_millis(200));
-                        if end {
-                            self.jobs_page(true);
+                        let detail_top = area_y + 3 + (j.page as u16);
+                        if y > detail_top && !zoomed {
+                            j.scroll = j.scroll.saturating_add_signed(d);
+                        } else {
+                            let n = j.view.len();
+                            slide(&mut j.top, &mut j.sel, j.page, n);
+                            let end = j.top + j.page + 20 >= n && j.next.is_some();
+                            self.timers.detail_at = Some(Instant::now() + Duration::from_millis(200));
+                            if end {
+                                self.jobs_page(true);
+                            }
                         }
                     }
                     TabKind::Table(t) => t.sel = t.sel.saturating_add_signed(d),
@@ -189,15 +195,28 @@ impl App {
         if self.overlay.is_some() {
             match at {
                 Some((_, Hit::PickItem(i))) => {
+                    let mut trigger = true;
                     match &mut self.overlay {
                         Some(Overlay::Picker(p)) => p.sel = i,
                         Some(Overlay::Menu { sel, .. } | Overlay::Cheaper { sel }) => *sel = i,
                         Some(Overlay::ScriptJobs(s)) => s.sel = i,
-                        // A click elsewhere drops what was being typed.
-                        Some(Overlay::Settings(d)) => (d.sel, d.edit) = (i, None),
+                        // Single-click selects a setting so its description can be read first;
+                        // clicking the already-selected row (or double-clicking) toggles/edits it.
+                        Some(Overlay::Settings(d)) => {
+                            if d.sel != i && !twice {
+                                d.sel = i;
+                                d.edit = None;
+                                trigger = false;
+                            } else {
+                                d.sel = i;
+                                d.edit = None;
+                            }
+                        }
                         _ => {}
                     }
-                    self.overlay_key(KeyEvent::from(K::Enter));
+                    if trigger {
+                        self.overlay_key(KeyEvent::from(K::Enter));
+                    }
                 }
                 Some((_, Hit::Press(k, mods))) => self.overlay_key(KeyEvent::new(k, mods)),
                 Some((_, Hit::Format(i))) => {
@@ -644,7 +663,7 @@ impl App {
                 return;
             }
             Hit::AiThreadClear => {
-                self.clear_ai_thread();
+                self.request_clear_ai_thread();
                 return;
             }
             Hit::AiAutoApply => {

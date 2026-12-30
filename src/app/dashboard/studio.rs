@@ -55,6 +55,9 @@ pub struct WidgetStudio {
     /// Dashboard date range & filters used when running a preview query.
     pub date_range: String,
     pub filters: Vec<DashFilter>,
+    /// Preserved KPI alert thresholds so editing a widget never wipes them.
+    pub warn_below: Option<f64>,
+    pub warn_above: Option<f64>,
 }
 
 impl WidgetStudio {
@@ -119,7 +122,8 @@ impl WidgetStudio {
             width: self.width,
             sql: self.ed.text().trim().to_string(),
             chart,
-            ..Default::default()
+            warn_below: self.warn_below,
+            warn_above: self.warn_above,
         }
     }
 
@@ -201,7 +205,10 @@ impl App {
             error: None,
             date_range: "14d".into(),
             filters: vec![],
+            warn_below: None,
+            warn_above: None,
         };
+        studio.ed.vim.on = self.cfg.vim;
         if chart_spec.is_none() {
             studio.auto_pick_axes();
         } else {
@@ -262,7 +269,10 @@ impl App {
             error: None,
             date_range: range,
             filters,
+            warn_below: def.warn_below,
+            warn_above: def.warn_above,
         };
+        studio.ed.vim.on = self.cfg.vim;
         if let (Some(f), Some(cfg)) = (&frame, &def.chart) {
             let idx = |n: &str| f.fields.iter().position(|c| c.name.eq_ignore_ascii_case(n));
             if let Some(xi) = idx(&cfg.x) {
@@ -458,8 +468,39 @@ impl App {
             return;
         }
         if s.focus == StudioFocus::Sql {
+            if s.ed.vim.on && !ctrl && !alt {
+                match s.ed.vim_key(k) {
+                    crate::editor::vim::Out::Handled => {
+                        self.overlay = Some(Overlay::WidgetStudio(s));
+                        return;
+                    }
+                    crate::editor::vim::Out::Yank(y) => {
+                        util::copy(&y);
+                        self.overlay = Some(Overlay::WidgetStudio(s));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match k.code {
                 K::Char('a') if ctrl => s.ed.select_all(),
+                K::Char('c') if ctrl => {
+                    if let Some(sel) = s.ed.selected() {
+                        util::copy(sel);
+                        self.toast(Tone::Info, "Copied selection");
+                    }
+                }
+                K::Char('x') if ctrl => {
+                    if let Some(sel) = s.ed.selected().map(str::to_string) {
+                        util::copy(&sel);
+                        s.ed.backspace();
+                    }
+                }
+                K::Char('v') if ctrl => {
+                    if let Some(clip) = util::paste() {
+                        s.ed.insert(&clip);
+                    }
+                }
                 K::Char('z') if ctrl => s.ed.undo(),
                 K::Char('y') if ctrl => s.ed.redo(),
                 K::Char('u') if ctrl => s.ed.delete_to_start(),
