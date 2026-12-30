@@ -311,9 +311,8 @@ impl Action {
 
 /// What the keys of each pane do, for the finder: pane, key, name, synonyms.
 pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
-    ("Grid", "s", "Sort ascending", "order"),
-    ("Grid", "S", "Sort descending", "order reverse"),
-    ("Grid", "O", "Sort by this column too: ascending, descending, off", "order also multi several columns then add key"),
+    ("Grid", "s", "Sort ascending", "order add column multi off"),
+    ("Grid", "S", "Sort descending", "order reverse add column multi off"),
     ("Grid", "f", "Filter column…", "where search"),
     ("Grid", "=", "Keep only this value", "filter equals where"),
     ("Grid", "-", "Exclude this value", "filter not where"),
@@ -372,8 +371,8 @@ pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Grid", "g", "Go to the first row", "top start"),
     ("Grid", "G", "Go to the last row", "bottom end"),
     ("Grid", "Enter", "Inspect cell, or drill into this group", "open view json"),
-    ("Grid", "Alt+s", "Add as a sort key, ascending", "order then"),
-    ("Grid", "Alt+S", "Add as a sort key, descending", "order then"),
+    ("Grid", "Alt+s", "Sort by this column only, ascending", "order replace"),
+    ("Grid", "Alt+S", "Sort by this column only, descending", "order replace"),
     ("Grid", "d", "In a comparison: changes only, or all rows", "same unchanged"),
     ("Grid", "n", "Next match, or next change in a comparison", "search find"),
     ("Grid", "N", "Previous match, or previous change in a comparison", "search find"),
@@ -412,8 +411,7 @@ pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
     ("Grid", "h j k l, w b, 0 $", "Move"),
     ("Grid", "gg / G", "First / last row"),
     ("Grid", "Enter", "Inspect cell; in a frequency table, filter by it"),
-    ("Grid", "s / S", "Sort ascending / descending"),
-    ("Grid", "O", "Sort by this column too: ascending, descending, off"),
+    ("Grid", "s / S", "Sort ascending / descending, after other sorted columns; again: off"),
     ("Grid", "f", "Filter column: text, >10, !=x, null"),
     ("Grid", "= / -", "Keep / exclude rows with this value"),
     ("Grid", "u", "Remove last filter"),

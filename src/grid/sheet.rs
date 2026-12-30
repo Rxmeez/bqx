@@ -12,12 +12,11 @@ use std::sync::Arc;
 /// What a sort key does to the order there is. True means descending.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sort {
+    /// This column after the others. The other way round it keeps its place,
+    /// and the same again takes it out.
+    Toggle(bool),
     /// Only this column. The same again clears it.
     Only(bool),
-    /// This column after the others.
-    Also(bool),
-    /// Adds the column, then turns it round, then takes it out. The others stay.
-    Cycle,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -631,11 +630,9 @@ impl Sheet {
         let at = keys.iter().position(|k| k.0 == c || Some(k.0) == twin);
         match (by, at) {
             (Sort::Only(desc), _) => keys = if keys == [(c, desc)] { vec![] } else { vec![(c, desc)] },
-            (Sort::Also(desc), Some(i)) => keys[i].1 = desc,
-            (Sort::Also(desc), None) => keys.push((c, desc)),
-            (Sort::Cycle, None) => keys.push((c, false)),
-            (Sort::Cycle, Some(i)) if !keys[i].1 => keys[i].1 = true,
-            (Sort::Cycle, Some(i)) => _ = keys.remove(i),
+            (Sort::Toggle(desc), None) => keys.push((c, desc)),
+            (Sort::Toggle(desc), Some(i)) if keys[i].1 == desc => _ = keys.remove(i),
+            (Sort::Toggle(desc), Some(i)) => keys[i].1 = desc,
         }
         keys
     }
@@ -1109,7 +1106,7 @@ pub mod tests {
                 want.sort_by(order(&f, &keys));
                 for &(c, desc) in &keys {
                     s.goto_src(c);
-                    s.sort(Sort::Also(desc));
+                    s.sort(Sort::Toggle(desc));
                 }
                 if keys[0].0 != keys.last().unwrap().0 || keys.len() == 1 {
                     assert_eq!(s.rows, want, "{keys:?} on {n}");

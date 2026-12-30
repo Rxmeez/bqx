@@ -2041,7 +2041,7 @@ fn work_without_a_price_asks_first() {
 
 #[test]
 fn grid_keys_are_in_the_finder() {
-    for (typed, key) in [("sort", 's'), ("filter column", 'f'), ("transpose", 'v'), ("undo", 'u'), ("unpin", 'P'), ("sort also", 'O'), ("hide column", 'x')] {
+    for (typed, key) in [("sort", 's'), ("filter column", 'f'), ("transpose", 'v'), ("undo", 'u'), ("unpin", 'P'), ("hide column", 'x')] {
         let mut r = Rig::with_rows(50);
         r.ctrl('k');
         r.typed(typed);
@@ -2194,9 +2194,7 @@ fn equals_formats_the_statement_at_the_cursor() {
 #[test]
 fn a_second_sort_mark_leaves_the_name() {
     let mut r = Rig::with_rows(50);
-    r.typed("s");
-    r.typed("l");
-    r.key(KeyCode::Char('s'), KeyModifiers::ALT);
+    r.typed("sls");
     let g = r.app.grid().unwrap();
     assert_eq!(g.top().sorts.len(), 2);
     let names: Vec<String> = g.top().frame.fields.iter().map(|f| f.name.clone()).collect();
@@ -7127,47 +7125,61 @@ fn with_kinds() -> Rig {
 }
 
 #[test]
-fn one_key_sorts_by_several_columns_in_the_order_they_were_picked() {
+fn sorts_by_several_columns_in_the_order_they_were_picked() {
     let mut r = with_kinds();
     let order = |r: &mut Rig| r.app.grid().unwrap().top().rows.clone();
-    r.typed("O");
+    r.typed("s");
     assert_eq!(order(&mut r), [1, 3, 5, 0, 2, 4], "by kind; equal rows stay in their order");
-    r.typed("lO");
+    r.typed("ls");
     assert_eq!(order(&mut r), [1, 5, 3, 4, 0, 2], "then by day");
     let s = r.screen();
     assert!(s.contains("data_type▲1") && s.contains("day ▲2"), "{s}");
-    // The same key turns the second column round. The first keeps its place.
-    r.typed("O");
+    // The other key turns the second column round. The first keeps its place.
+    r.typed("S");
     assert_eq!(order(&mut r), [3, 5, 1, 2, 0, 4]);
     assert!(r.screen().contains("▼2"));
-    r.typed("hO");
+    r.typed("hS");
     assert_eq!(order(&mut r), [2, 0, 4, 3, 5, 1], "turning the first round leaves it first");
-    // The third press takes a column out, and the others close ranks.
-    r.typed("O");
+    // The same key again takes a column out, and the others close ranks.
+    r.typed("S");
     assert_eq!(r.app.grid().unwrap().top().sorts, [(1, true)]);
-    r.typed("lO");
+    r.typed("lS");
     assert_eq!(order(&mut r), [0, 1, 2, 3, 4, 5], "nothing is sorted any more");
-    // `s` starts over with one column, `O` goes on from there.
-    r.typed("shOs");
-    assert_eq!(r.app.grid().unwrap().top().sorts, [(0, false)]);
-    // A click on a heading does the same with a key held down.
-    r.screen();
-    let head = r.app.pointer.hits.iter().find(|h| h.1 == Hit::GridHead(1)).unwrap().0;
-    r.app.input(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: head.x + 1, row: head.y, modifiers: KeyModifiers::ALT }));
-    assert_eq!(r.app.grid().unwrap().top().sorts, [(0, false), (1, false)]);
+    // `u` takes back all of them at once.
+    r.typed("shS");
+    assert_eq!(r.app.grid().unwrap().top().sorts, [(1, false), (0, true)]);
+    r.typed("u");
+    assert!(r.app.grid().unwrap().top().sorts.is_empty());
+    // A click sorts by one column: ascending, descending, off. With a key held down the others stay.
+    let click = |r: &mut Rig, col, modifiers| {
+        r.screen();
+        let head = r.app.pointer.hits.iter().find(|h| h.1 == Hit::GridHead(col)).unwrap().0;
+        r.app.pointer = Default::default();
+        r.screen();
+        r.app.input(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: head.x + 1, row: head.y, modifiers }));
+        r.app.grid().unwrap().top().sorts.clone()
+    };
+    let none = KeyModifiers::NONE;
+    assert_eq!(click(&mut r, 0, none), [(0, false)]);
+    assert_eq!(click(&mut r, 0, none), [(0, true)]);
+    assert_eq!(click(&mut r, 1, KeyModifiers::ALT), [(0, true), (1, false)]);
+    assert_eq!(click(&mut r, 1, KeyModifiers::ALT), [(0, true), (1, true)]);
+    assert_eq!(click(&mut r, 1, none), [(1, false)]);
+    assert_eq!(click(&mut r, 1, none), [(1, true)]);
+    assert!(click(&mut r, 1, none).is_empty());
 }
 
 #[test]
 fn a_sort_in_bigquery_remembers_its_columns() {
     let mut r = Rig::huge();
-    r.typed("lO\n");
+    r.typed("ls\n");
     r.price("select 1", 5);
     r.sliced(rows(0, 500), 2_000_000_000);
     let g = r.app.grid().unwrap();
     g.loading = false;
     assert_eq!(g.top().sorts, [(1, false)], "the rows came sorted by city");
     assert_eq!(g.remote.as_ref().unwrap().order, ["`city`"]);
-    r.typed("hO");
+    r.typed("hs");
     assert!(r.screen().contains("city ↑, id ↑"), "the choice names both");
     r.typed("\n");
     r.price("select 2", 5);
@@ -7176,8 +7188,8 @@ fn a_sort_in_bigquery_remembers_its_columns() {
     g.loading = false;
     assert_eq!(g.remote.as_ref().unwrap().order, ["`city`", "`id`"]);
     assert_eq!(g.top().sorts, [(1, false), (0, false)]);
-    // A filter keeps the order, and `s` replaces it.
-    r.typed("s\n");
+    // Taking the first one out leaves the second.
+    r.typed("ls\n");
     r.price("select 3", 5);
     r.sliced(rows(0, 500), 2_000_000_000);
     assert_eq!(r.app.grid().unwrap().remote.as_ref().unwrap().order, ["`id`"]);
