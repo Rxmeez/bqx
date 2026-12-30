@@ -703,6 +703,18 @@ pub enum Hit {
     AiSetupGhost,
     AiSetupSignIn,
     AiSetupTest,
+    /// Click targets inside the 3-step First-Time Setup Wizard overlay.
+    SetupStep(usize),
+    SetupGcloudLogin,
+    SetupSandbox,
+    SetupProject,
+    SetupReadOnly,
+    SetupConfirm(usize),
+    SetupTheme(usize),
+    SetupVim(bool),
+    SetupNext,
+    SetupBack,
+    SetupSkip,
     /// Click targets inside Dashboard Filter, Widget Studio, and AI Blueprint overlays.
     DashFilterRow(usize),
     StudioRow(usize),

@@ -1794,16 +1794,16 @@ fn settings_are_changed_in_the_app_and_kept_in_the_file() {
     r.app.config_file = Some(p.clone());
     r.app.act(Action::Config);
     let s = r.screen();
-    assert!(s.contains("Theme") && s.contains("midnight") && s.contains("AI Assistant"), "{s}");
+    assert!(s.contains("Theme") && s.contains("auto") && s.contains("AI Assistant"), "{s}");
     // Verify `/` live filter finds settings scrolled below the fold (`Model for drafts`), then Esc clears.
     r.typed("/drafts");
     let sf = r.screen();
     assert!(sf.contains("Model for drafts"), "expected / filter to find Model for drafts:\n{sf}");
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     r.typed("g");
-    // The next theme, vim keys on, and a price limit typed in.
+    // The next theme (`auto` -> `midnight`), vim keys on, and a price limit typed in.
     r.typed("lj ");
-    assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.vim), ("mocha", true));
+    assert_eq!((r.app.cfg.theme.as_str(), r.app.cfg.vim), ("midnight", true));
     assert!(r.app.q().unwrap().ed.vim.on);
     r.typed("jjjj\n");
     r.ctrl('u');
@@ -1814,7 +1814,7 @@ fn settings_are_changed_in_the_app_and_kept_in_the_file() {
     assert_eq!(r.app.cfg.confirm_above_usd, 2.5);
     assert!(r.screen().contains("$2.50"));
     let t = std::fs::read_to_string(&p).unwrap();
-    assert!(t.contains("# mine\nvim = true # for now\n") && t.contains("theme = \"mocha\"") && t.contains("confirm_above_usd = 2.5"), "{t}");
+    assert!(t.contains("# mine\nvim = true # for now\n") && t.contains("theme = \"midnight\"") && t.contains("confirm_above_usd = 2.5"), "{t}");
     // Back to the default, then Esc leaves the field first, the dialog second.
     r.typed("r\n");
     assert_eq!(r.app.cfg.confirm_above_usd, 0.5);
@@ -4454,6 +4454,81 @@ fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     let sp = r2.screen();
     assert!(!sp.contains('␣'), "Command Palette should not render ␣:\n{sp}");
     assert!(sp.contains(" All ") && sp.contains("> commands"), "Command Palette should show scope pills:\n{sp}");
+}
+
+#[test]
+fn first_time_setup_wizard_3_steps_auto_ai_and_sandbox() {
+    use crate::ai::{DetectedProvider, Provider, ProviderStatus};
+
+    // 1. Fresh install opens Step 1 (BigQuery & Guardrails); `s` launches the $0 offline Sandbox cleanly.
+    let mut r = Rig::new(124, 34);
+    let cfg_path = scratch("setup_sandbox");
+    r.app.config_file = Some(cfg_path.clone());
+    r.app.maybe_start_setup();
+    let s1 = r.screen();
+    assert!(
+        s1.contains("Welcome to bqx") && s1.contains("Step 1") && s1.contains("Read-only SQL guard"),
+        "expected Step 1 BigQuery setup card:\n{s1}"
+    );
+    r.typed("s");
+    assert!(r.app.overlay.is_none());
+    assert!(r.app.tutorial.is_some(), "pressing s on Step 1 should launch the $0 offline Sandbox");
+    assert!(r.app.store.get("setup_done").is_some());
+    let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
+
+    // 2. Auto-detect picks a ready CLI provider (Claude) over Ollama, and persists all 3 steps to config.toml!
+    let mut r2 = Rig::new(124, 34);
+    let cfg_path2 = scratch("setup_complete");
+    r2.app.config_file = Some(cfg_path2.clone());
+    r2.app.maybe_start_setup();
+    // Simulate background AI detection finishing with Claude ready and Ollama unavailable.
+    r2.app.update(Msg::Providers(vec![
+        DetectedProvider { provider: Provider::Ollama, status: ProviderStatus::Unavailable, detail: "not running".into(), models: vec![] },
+        DetectedProvider { provider: Provider::ClaudeCli, status: ProviderStatus::Ready, detail: "claude signed in".into(), models: vec!["sonnet".into(), "opus".into()] },
+    ]));
+    // Edit project on Step 1, toggle confirm preset to $1.00, then Enter -> Step 2!
+    r2.typed("p");
+    r2.ctrl('u');
+    r2.typed("my-analytics-proj\n$");
+    r2.key(KeyCode::Enter, KeyModifiers::NONE);
+    let s2 = r2.screen();
+    assert!(
+        s2.contains("Step 2") && s2.contains("Auto-detected Claude (ready)") && s2.contains("No AI (SQL-only)"),
+        "expected Step 2 auto-selected Claude:\n{s2}"
+    );
+    // Enter -> Step 3 (Feel & Theme), switch to daylight + Vim toggle, then Enter to save!
+    r2.key(KeyCode::Enter, KeyModifiers::NONE);
+    let s3 = r2.screen();
+    assert!(s3.contains("Step 3") && s3.contains("Standard Keys") && s3.contains("Vim Modal Keys"), "expected Step 3:\n{s3}");
+    let was_vim = r2.app.cfg.vim;
+    r2.typed("v"); // flip keybinding mode
+    r2.key(KeyCode::Left, KeyModifiers::NONE); // auto -> daylight (wraps left)
+    assert!(r2.app.theme.is_light(), "Step 3 should live-preview daylight theme");
+    r2.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(r2.app.overlay.is_none());
+    assert_eq!(r2.app.cfg.ai.provider, "claude");
+    assert!(r2.app.cfg.ai.enabled);
+    assert_eq!(r2.app.cfg.theme, "daylight");
+    assert_eq!(r2.app.cfg.vim, !was_vim);
+    assert!(!r2.app.cfg.tutorial);
+    assert!((r2.app.cfg.confirm_above_usd - 1.0).abs() < 0.01);
+    let saved = std::fs::read_to_string(&cfg_path2).unwrap();
+    assert!(saved.contains("provider = \"claude\"") && saved.contains("theme = \"daylight\"") && saved.contains(&format!("vim = {}", !was_vim)), "{saved}");
+    // Subsequent fresh call never re-opens automatically once completed!
+    r2.app.maybe_start_setup();
+    assert!(r2.app.overlay.is_none());
+    let _ = std::fs::remove_dir_all(cfg_path2.parent().unwrap());
+
+    // 3. When NO AI provider is detected, wizard defaults cleanly to `No AI (SQL-only)` (never broken Ollama)!
+    let mut r3 = Rig::new(124, 34);
+    r3.app.open_setup_wizard(true);
+    r3.app.update(Msg::Providers(vec![
+        DetectedProvider { provider: Provider::Ollama, status: ProviderStatus::Unavailable, detail: "not running".into(), models: vec![] },
+    ]));
+    r3.key(KeyCode::Enter, KeyModifiers::NONE); // Step 2
+    r3.key(KeyCode::Enter, KeyModifiers::NONE); // Step 3
+    r3.key(KeyCode::Enter, KeyModifiers::NONE); // Save
+    assert!(!r3.app.cfg.ai.enabled, "with no AI provider ready, setup should default cleanly to ai.enabled = false");
 }
 
 #[test]

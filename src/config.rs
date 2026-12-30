@@ -93,7 +93,7 @@ impl Default for Config {
             read_only_guard: true,
             max_gb_billed: 0.0,
             autoload_rows: 20_000,
-            theme: "midnight".into(),
+            theme: "auto".into(),
             vim: true,
             mouse: true,
             animations: true,

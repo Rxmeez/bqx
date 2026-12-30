@@ -266,6 +266,12 @@ impl App {
                         st.focus = super::ai_dash::AiSetupFocus::Providers;
                         st.test_state = super::ai_dash::AiTestState::Idle;
                         st.sync_model_for(&cfg_model, &self.ai.detected, &self.ai.models, active_prov);
+                    } else if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.ai_touched = true;
+                        st.ai_auto_note = None;
+                        st.ai.sel = idx;
+                        st.ai.test_state = super::ai_dash::AiTestState::Idle;
+                        st.ai.sync_model_for(&cfg_model, &self.ai.detected, &self.ai.models, active_prov);
                     }
                 }
                 Some((_, Hit::AiSetupModel(idx))) => {
@@ -279,6 +285,14 @@ impl App {
                             st.test_state = super::ai_dash::AiTestState::Idle;
                             st.custom_model = Input::new(m.clone());
                         }
+                    } else if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        let models = st.ai.models_for(&self.ai.detected, &self.ai.models, active_prov);
+                        if let Some(m) = models.get(idx) {
+                            st.ai_touched = true;
+                            st.ai.model_idx = idx;
+                            st.ai.editing_model = false;
+                            st.ai.custom_model = Input::new(m.clone());
+                        }
                     }
                 }
                 Some((_, Hit::AiSetupEffort(idx))) => {
@@ -286,11 +300,17 @@ impl App {
                         st.effort_idx = idx.min(crate::ai::ALL_EFFORTS.len() - 1);
                         st.focus = super::ai_dash::AiSetupFocus::Effort;
                         st.test_state = super::ai_dash::AiTestState::Idle;
+                    } else if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.ai_touched = true;
+                        st.ai.effort_idx = idx.min(crate::ai::ALL_EFFORTS.len() - 1);
                     }
                 }
                 Some((_, Hit::AiSetupGhost)) => {
                     if let Some(Overlay::AiSetup(st)) = &mut self.overlay {
                         st.ghost = !st.ghost;
+                    } else if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.ai_touched = true;
+                        st.ai.ghost = !st.ai.ghost;
                     }
                 }
                 Some((_, Hit::AiSetupSignIn)) => {
@@ -298,9 +318,80 @@ impl App {
                         && let Some(p) = st.provider()
                     {
                         self.start_ai_login(p);
+                    } else if let Some(Overlay::Setup(st)) = &self.overlay
+                        && let Some(p) = st.ai.provider()
+                    {
+                        self.start_ai_login(p);
                     }
                 }
                 Some((_, Hit::AiSetupTest)) => self.ai_setup_test(),
+                Some((_, Hit::SetupStep(i))) => {
+                    if let Some(Overlay::Setup(mut st)) = self.overlay.take() {
+                        st.editing_project = false;
+                        st.ai.editing_model = false;
+                        st.step = super::setup::SetupStep::from_index(i);
+                        self.sync_setup_preview(&st);
+                        self.overlay = Some(Overlay::Setup(st));
+                    }
+                }
+                Some((_, Hit::SetupGcloudLogin)) => self.start_gcloud_login(),
+                Some((_, Hit::SetupSandbox)) => {
+                    if let Some(Overlay::Setup(st)) = self.overlay.take() {
+                        self.skip_setup(*st, true);
+                    }
+                }
+                Some((_, Hit::SetupProject)) => {
+                    if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.editing_project = true;
+                    }
+                }
+                Some((_, Hit::SetupReadOnly)) => {
+                    if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.read_only_guard = !st.read_only_guard;
+                    }
+                }
+                Some((_, Hit::SetupConfirm(i))) => {
+                    if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.confirm_idx = i.min(super::setup::CONFIRM_PRESETS.len() - 1);
+                    }
+                }
+                Some((_, Hit::SetupTheme(i))) => {
+                    if let Some(Overlay::Setup(mut st)) = self.overlay.take() {
+                        st.theme_idx = i.min(crate::ui::theme::NAMES.len() - 1);
+                        self.sync_setup_preview(&st);
+                        self.overlay = Some(Overlay::Setup(st));
+                    }
+                }
+                Some((_, Hit::SetupVim(v))) => {
+                    if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.vim = v;
+                    }
+                }
+                Some((_, Hit::SetupNext)) => {
+                    if let Some(Overlay::Setup(mut st)) = self.overlay.take() {
+                        if let Some(next) = st.step.next() {
+                            st.step = next;
+                            self.sync_setup_preview(&st);
+                            self.overlay = Some(Overlay::Setup(st));
+                        } else {
+                            self.finish_setup(*st);
+                        }
+                    }
+                }
+                Some((_, Hit::SetupBack)) => {
+                    if let Some(Overlay::Setup(mut st)) = self.overlay.take() {
+                        if let Some(prev) = st.step.prev() {
+                            st.step = prev;
+                            self.sync_setup_preview(&st);
+                        }
+                        self.overlay = Some(Overlay::Setup(st));
+                    }
+                }
+                Some((_, Hit::SetupSkip)) => {
+                    if let Some(Overlay::Setup(st)) = self.overlay.take() {
+                        self.skip_setup(*st, false);
+                    }
+                }
                 Some((_, Hit::CopyAsItem(idx))) => {
                     if let Some(fmt) = super::facet::COPY_AS_FORMATS.get(idx) {
                         self.overlay = None;
@@ -939,6 +1030,17 @@ impl App {
             | Hit::AiSetupGhost
             | Hit::AiSetupSignIn
             | Hit::AiSetupTest
+            | Hit::SetupStep(_)
+            | Hit::SetupGcloudLogin
+            | Hit::SetupSandbox
+            | Hit::SetupProject
+            | Hit::SetupReadOnly
+            | Hit::SetupConfirm(_)
+            | Hit::SetupTheme(_)
+            | Hit::SetupVim(_)
+            | Hit::SetupNext
+            | Hit::SetupBack
+            | Hit::SetupSkip
             | Hit::DashFilterRow(_)
             | Hit::StudioRow(_)
             | Hit::AiDashWidget(_)

@@ -317,7 +317,11 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
     let mut o = app.overlay.take()?;
     let small = matches!(&o, Overlay::Prompt { kind: PromptKind::Find | PromptKind::Replace | PromptKind::SearchGrid | PromptKind::Filter | PromptKind::ComputeCol, .. });
     // Live search and active theme-cycling preview need the page behind them in full colour.
-    let live = small || matches!(&o, Overlay::Settings(d) if d.sel == 0 && d.preview_theme) || matches!(&o, Overlay::Menu { .. }) || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
+    let live = small
+        || matches!(&o, Overlay::Settings(d) if d.sel == 0 && d.preview_theme)
+        || matches!(&o, Overlay::Setup(st) if st.step == crate::app::setup::SetupStep::FeelAndTheme)
+        || matches!(&o, Overlay::Menu { .. })
+        || matches!(&o, Overlay::Picker(p) if p.kind == PickKind::Themes);
     if !live {
         shade(b, &t);
     }
@@ -861,6 +865,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         Overlay::DashFilter(df) => dashboard::draw_filter(b, area, app, &t, df),
         Overlay::AiDash(st) => ai_studio::draw_ai_dash(b, area, app, &t, st),
         Overlay::AiSetup(st) => ai_studio::draw_ai_setup(b, area, app, &t, st),
+        Overlay::Setup(st) => setup::draw(b, area, app, &t, st),
         Overlay::Vault(v) => {
             draw_vault(b, area, app, &t, v);
             None

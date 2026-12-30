@@ -2,6 +2,13 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.34.0 — First-Time 3-Step Setup Wizard & Smart Defaults
+- **Fast 3-Step First-Time Setup Wizard (`src/app/setup.rs`, `src/ui/setup.rs`)**: Replaced the auto-starting 5-step Walkthrough tour with a focused, skippable 3-step onboarding modal on fresh installs (and replayable anytime via `bqx --setup` or `Ctrl+K → Setup wizard`):
+  1. **Step 1 · BigQuery & Guardrails**: Auto-checks GCP ADC credentials (`src/bq/auth.rs`), offers 1-key interactive `gcloud auth application-default login` suspension/resumption or 1-key **Try `$0` Offline Sandbox**, lets users pick/edit their billing project, and configures `Read-only SQL guard` + `Ask before runs above`.
+  2. **Step 2 · AI Provider**: Probes all 6 AI providers in parallel and **auto-selects the best ready provider** (`Claude Code` → `Codex` → `Antigravity` → `Anthropic` → `OpenAI` → `Ollama`)—falling back cleanly to **`No AI (SQL-only)`** when none are available instead of assuming Ollama is installed—with 1-click CLI sign-in, model selection, and reasoning effort controls.
+  3. **Step 3 · Editor Feel & Live Theme Preview**: Unshades the live workbench behind the card so cycling `auto` / `midnight` / `daylight` / `mocha` / `tokyo` / `ember` / `forest` previews immediately, alongside a clear `Standard Keys` vs. `Vim Modal Keys` toggle and 1-line summary before saving to `~/.config/bqx/config.toml`.
+- **Smart Theme Default (`src/config.rs`)**: Default theme is now `"auto"` (automatically matching dark or light terminals via OSC 11 / `COLORFGBG`).
+
 ## v0.33.0 — Visual UI/UX Polish: Spacing, Contrast, FILE Profiling & Modal Craft
 - **Row-Number Gutter & `FILE` Profile Panel**: Fixed 2+ digit row-number clipping (`10`, `11`, `12` → `1`) by aligning the Results grid gutter width (`digits.max(2) + 3`) with the Editor (`src/ui/grid.rs`), and enabled the `Profile i` distribution/histogram sidebar on local CSV/Parquet `FILE` tabs instead of rendering a disabled button.
 - **Daylight Contrast, Scrollbars, Alignment & Toasts**: Switched active grid cell foregrounds to `t.pill_fg` (`#ffffff` in `daylight`), added a visible track (`│`) + higher-contrast thumb (`▐` in `t.dim`) to all scrollbars (`src/ui/mod.rs`), added 1-space padding after `▌`/`▎` pane header rails (`title_colored`), subtly tinted the sparkline row and Results formula footer, moved toasts to bottom-right cleanly above the footer so headers and SQL are never overlapped, suppressed duplicate auth/dry-run error toasts, and hid `F Fix` on local GCP auth/network errors (`src/ui/editor.rs`).

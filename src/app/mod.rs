@@ -16,6 +16,7 @@ pub mod overlay;
 pub mod saver;
 pub mod script;
 pub mod settings;
+pub mod setup;
 pub mod slice;
 pub mod state;
 pub mod tutorial;
@@ -244,6 +245,8 @@ pub struct App {
     pub edit_external: bool,
     /// Set by AI Connection Studio to suspend the TUI and run an interactive CLI login (`agy login`, etc.).
     pub ai_login_cmd: Option<(crate::ai::Provider, Vec<String>)>,
+    /// Set by the Setup Wizard to suspend the TUI and run `gcloud auth application-default login`.
+    pub gcloud_login_cmd: bool,
     /// Cached `scope_tables` for the active query tab so unchanged frames are O(1).
     scope_cache: Option<ScopeCache>,
     /// Set once per session if BigQuery Storage Read API returns an unrecoverable error
@@ -337,6 +340,7 @@ impl App {
             tutorial: None,
             edit_external: false,
             ai_login_cmd: None,
+            gcloud_login_cmd: false,
             scope_cache: None,
             storage_api_disabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             frame_no: 0,
@@ -902,6 +906,7 @@ impl App {
             Some(overlay::Overlay::DashFilter(f)) => f.loading_choices,
             Some(overlay::Overlay::AiDash(a)) => matches!(a.phase, ai_dash::AiDashPhase::Planning | ai_dash::AiDashPhase::Generating),
             Some(overlay::Overlay::AiSetup(s)) => matches!(s.test_state, ai_dash::AiTestState::Running(..)) || self.ai.detected.is_empty(),
+            Some(overlay::Overlay::Setup(_)) => self.ai.detected.is_empty(),
             _ => false,
         };
         let busy = pricing || self.ai.work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
@@ -1272,6 +1277,8 @@ impl App {
                 {
                     let cur = st.custom_model.text.clone();
                     st.sync_model_for(if cur.is_empty() { &cfg_model } else { &cur }, &self.ai.detected, &self.ai.models, active_prov);
+                } else if matches!(self.overlay, Some(Overlay::Setup(_))) {
+                    self.on_setup_providers_ready();
                 }
             }
             Msg::AiTestDone { id, provider, model, res } => self.on_ai_test_done(id, provider, model, res),
