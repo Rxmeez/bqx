@@ -454,44 +454,43 @@ impl Client {
         }
     }
 
-    /// Fetches rows `[start, start+want)`. A response may hold fewer rows than
-    /// asked for (10 MB cap), so this keeps going until the range is complete.
-    pub async fn rows(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
-        let mut out: Option<Frame> = None;
-        let mut total = 0;
-        loop {
-            let have = out.as_ref().map_or(0, |f| f.len as u64);
-            let mut q = vec![
-                ("startIndex", (start + have).to_string()),
-                ("maxResults", (want - have).to_string()),
-                ("formatOptions.useInt64Timestamp", "true".into()),
-            ];
-            let path = match src {
-                Source::Job(j) => {
-                    q.push(("location", j.location.clone()));
-                    q.push(("fields", "rows,totalRows,jobComplete".into()));
-                    format!("projects/{}/queries/{}", seg(&j.project), seg(&j.id))
-                }
-                Source::Table(t) => format!("projects/{}/datasets/{}/tables/{}/data", seg(&t.project), seg(&t.dataset), seg(&t.table)),
-            };
-            let b = self.call(Method::GET, &path, &q, None).await?;
-            let fields = fields.clone();
-            let (frame, t) = tokio::task::spawn_blocking(move || -> Result<_> {
-                decode_rows_page(&b, &fields).context("Unexpected row format")
-            })
-            .await??;
-            total = total.max(t);
-            let got = frame.len as u64;
-            match &mut out {
-                Some(o) => o.append(frame),
-                None => out = Some(frame),
+    async fn page_json(&self, src: &Source, start: u64, want: u64) -> Result<bytes::Bytes> {
+        let mut q = vec![
+            ("startIndex", start.to_string()),
+            ("maxResults", want.to_string()),
+            ("formatOptions.useInt64Timestamp", "true".into()),
+        ];
+        let path = match src {
+            Source::Job(j) => {
+                q.push(("location", j.location.clone()));
+                q.push(("fields", "rows,totalRows,jobComplete".into()));
+                format!("projects/{}/queries/{}", seg(&j.project), seg(&j.id))
             }
-            let have = have + got;
-            if got == 0 || have >= want || start + have >= total {
-                return Ok((out.unwrap(), total));
-            }
-        }
+            Source::Table(t) => format!("projects/{}/datasets/{}/tables/{}/data", seg(&t.project), seg(&t.dataset), seg(&t.table)),
+        };
+        self.call(Method::GET, &path, &q, None).await
     }
+
+    /// Asks once for rows `[start, start+want)`. BigQuery ends a response at
+    /// 10 MB, so it may hold fewer. The second value is the number of all rows.
+    pub async fn page(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
+        decode(self.page_json(src, start, want).await?, fields.clone()).await
+    }
+
+    /// Fetches rows `[start, start+want)`, with as many requests as that takes.
+    pub async fn rows(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
+        let (mut out, mut total) = self.page(src, fields, start, want).await?;
+        let mut got = out.len as u64;
+        while got > 0 && (out.len as u64) < want && start + (out.len as u64) < total {
+            let have = out.len as u64;
+            let (f, t) = self.page(src, fields, start + have, want - have).await?;
+            got = f.len as u64;
+            total = total.max(t);
+            out.append(f);
+        }
+        Ok((out, total))
+    }
+
 
     pub async fn job(&self, j: &JobId) -> Result<Job> {
         let q = [("location", j.location.clone())];
@@ -886,6 +885,10 @@ impl Client {
     }
 }
 
+async fn decode(b: bytes::Bytes, fields: Arc<Vec<Field>>) -> Result<(Frame, u64)> {
+    tokio::task::spawn_blocking(move || decode_rows_page(&b, &fields).context("Unexpected row format")).await?
+}
+
 async fn parse_first(b: bytes::Bytes, project: &str) -> Result<Started> {
     let project = project.to_string();
     tokio::task::spawn_blocking(move || {
@@ -950,13 +953,13 @@ pub fn build_multipart(boundary: &str, meta: &Value, payload: &[u8]) -> Vec<u8> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     /// Minimal HTTP/1.1 mock server capturing `(method_path, headers, body)` per request.
-    async fn spawn_mock(
+    pub async fn spawn_mock(
         handler: impl Fn(usize, &str, &str, &str) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

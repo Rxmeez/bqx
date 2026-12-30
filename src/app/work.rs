@@ -10,8 +10,9 @@ use crate::bq::types::*;
 use crate::export::{Format, Writer};
 use crate::util;
 use crate::values::Column;
+use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -520,9 +521,8 @@ impl App {
                 }
             }
             let mut s = pages(bq, src, fields, rest_from, to);
-            while let Some((start, res)) = s.next().await {
-                let (bad, last) = (res.is_err(), start + PAGE >= to);
-                if tx.send(Msg::Rows { tab, gen_id, start, reset: false, res, last }).is_err() || bad {
+            while let Some((start, res, last)) = s.next().await {
+                if tx.send(Msg::Rows { tab, gen_id, start, reset: false, res, last }).is_err() {
                     return;
                 }
             }
@@ -687,7 +687,7 @@ impl App {
                     };
                     if !done_fast {
                         let mut s = pages(bq, src, fields, 0, total);
-                        while let Some((_, r)) = s.next().await {
+                        while let Some((_, r, _)) = s.next().await {
                             let (f, _) = r?;
                             n += f.len as u64;
                             w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
@@ -1044,18 +1044,71 @@ impl App {
     }
 }
 
-type Page = (u64, anyhow::Result<(crate::grid::frame::Frame, u64)>);
+/// Where a page starts, its rows with the number of all rows, and whether it is the last.
+type Page = (u64, anyhow::Result<(crate::grid::frame::Frame, u64)>, bool);
 
-/// Ordered stream of row pages, six requests in flight.
+/// Ordered stream of row pages, six requests in flight. BigQuery ends a
+/// response at 10 MB. What a page of wide rows did bring is passed on at once,
+/// and the rest is asked for in pieces of that size, side by side.
 pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
-    let starts: Vec<u64> = (from..to).step_by(PAGE as usize).collect();
-    futures::stream::iter(starts)
-        .map(move |s| {
-            let (bq, src, fields) = (bq.clone(), src.clone(), fields.clone());
-            async move { (s, bq.rows(&src, &fields, s, PAGE.min(to - s)).await) }
-        })
-        .buffered(6)
-        .boxed()
+    const FLIGHTS: usize = 6;
+    struct State<F> {
+        /// Rows nobody asked for yet, as start and end.
+        todo: BTreeMap<u64, u64>,
+        flying: FuturesUnordered<F>,
+        /// Answers that wait for an earlier one.
+        done: BTreeMap<u64, anyhow::Result<(crate::grid::frame::Frame, u64)>>,
+        /// The next row to pass on, and how many to ask for at once.
+        at: u64,
+        step: u64,
+    }
+    let ask = move |start: u64, n: u64| {
+        let (bq, src, fields) = (bq.clone(), src.clone(), fields.clone());
+        async move { (start, n, bq.page(&src, &fields, start, n).await) }
+    };
+    let state = State { todo: BTreeMap::from([(from, to)]), flying: FuturesUnordered::new(), done: BTreeMap::new(), at: from, step: PAGE };
+    futures::stream::unfold(state, move |mut s| {
+        let ask = ask.clone();
+        async move {
+            while s.at < to {
+                if let Some(res) = s.done.remove(&s.at) {
+                    let start = s.at;
+                    let (got, total) = res.as_ref().map_or((0, 0), |(f, total)| (f.len as u64, *total));
+                    s.at = if got == 0 || start + got >= total { to } else { start + got };
+                    let last = s.at >= to;
+                    return Some(((start, res, last), s));
+                }
+                // The next rows are always asked for, others only while few answers wait.
+                while s.flying.len() < FLIGHTS
+                    && let Some((start, end)) = s.todo.pop_first()
+                {
+                    if start != s.at && s.done.len() >= FLIGHTS {
+                        s.todo.insert(start, end);
+                        break;
+                    }
+                    let n = s.step.min(end - start);
+                    s.flying.push(ask(start, n));
+                    if start + n < end {
+                        s.todo.insert(start + n, end);
+                    }
+                }
+                let (start, n, res) = s.flying.next().await?;
+                if let Ok((f, total)) = &res {
+                    let got = f.len as u64;
+                    if got > 0 && got < n && start + got < *total {
+                        s.todo.insert(start + got, start + n);
+                        s.step = got;
+                    } else if n >= s.step {
+                        // Rows further on may be narrower.
+                        s.step = (s.step + s.step.div_ceil(4)).min(PAGE);
+                    }
+                }
+                s.done.insert(start, res);
+            }
+            None
+        }
+    })
+    .boxed()
 }
 
 /// One line for a model: the table, its columns (including nested STRUCTs) and its partition.
@@ -1480,6 +1533,38 @@ pub(super) fn make_schema_lookup(
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
+
+    /// BigQuery ends a response at 10 MB: here after 3000 rows, and after
+    /// 20,000 of the narrower ones that begin at row 60,000.
+    #[tokio::test]
+    async fn wide_rows_arrive_in_order_as_soon_as_they_can() {
+        const ALL: u64 = 200_000;
+        let (base, seen) = crate::bq::client::tests::spawn_mock(|_, req, _, _| {
+            let arg = |k: &str| req.split(['?', '&', ' ']).find_map(|x| x.strip_prefix(k)).unwrap().parse::<u64>().unwrap();
+            let (start, want) = (arg("startIndex="), arg("maxResults="));
+            let end = ALL.min(start + want.min(if start < 60_000 { 3000 } else { 20_000 }));
+            let rows: Vec<String> = (start..end).map(|i| format!(r#"{{"f":[{{"v":"{i}"}}]}}"#)).collect();
+            (200, vec![], format!(r#"{{"totalRows":"{ALL}","rows":[{}]}}"#, rows.join(",")))
+        })
+        .await;
+        let bq = crate::bq::Client::with_mock(&base, vec![], 1);
+        let fields = Arc::new(vec![Field::new("id", Ty::Int)]);
+        let mut s = pages(bq, Source::Table(TableRef::new("p", "d", "t")), fields, 500, ALL);
+        let mut next = 500;
+        while let Some((start, res, last)) = s.next().await {
+            let (f, total) = res.unwrap();
+            assert_eq!((start, total), (next, ALL));
+            assert!((0..f.len).all(|r| f.cols[0].num(r) == Some((start + r as u64) as f64)));
+            if start == 500 {
+                assert_eq!(f.len, 3000, "the first part does not wait for the rest of its page");
+            }
+            next += f.len as u64;
+            assert_eq!(last, next == ALL);
+        }
+        assert_eq!(next, ALL);
+        let n = seen.lock().unwrap().len();
+        assert!(n < 50, "{n} requests: 20 for the wide rows, 7 for the others, and some for gaps");
+    }
 
     #[test]
     fn extracts_explicit_qualified_table_refs_from_prompt() {
