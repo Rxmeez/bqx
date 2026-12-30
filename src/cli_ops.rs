@@ -130,14 +130,14 @@ pub async fn audit_query(
     max_usd: f64,
 ) -> Vec<AuditFinding> {
     let store = Store::open(&config::data_dir()).ok();
-    let mut infos = HashMap::new();
+    let (mut infos, mut asked) = (HashMap::new(), vec![]);
     for tr in dry.tables.iter().take(6) {
-        if let Some(info) = store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
-            infos.insert(tr.full(), info);
-        } else if let Ok(info) = bq.table(tr).await {
-            infos.insert(tr.full(), info);
+        match store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
+            Some(info) => _ = infos.insert(tr.full(), info),
+            None => asked.push(async { Some((tr.full(), bq.table(tr).await.ok()?)) }),
         }
     }
+    infos.extend(futures::future::join_all(asked).await.into_iter().flatten());
     audit_findings(sql, dry, &infos, usd_per_tib, max_usd)
 }
 
@@ -1442,6 +1442,49 @@ pub(crate) mod tests {
         assert!(e.contains("Not found"), "{e}");
     }
 
+    /// `cargo test --release perf_round_trips -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn perf_round_trips() {
+        let (bq, slow) = Slow::start(Duration::from_millis(80), |l, _| {
+            let path = l.split([' ', '?']).nth(1).unwrap();
+            let table = |t: &str, kind: &str| json!({"tableReference": {"projectId": "p", "datasetId": "d", "tableId": t}, "type": kind});
+            if l.starts_with("POST") {
+                one_number(l, 100, 1)
+            } else if path.ends_with("/jobs") {
+                json!({"jobs": [], "nextPageToken": "more"})
+            } else if path.ends_with("/tables") {
+                json!({"tables": (0..12).map(|i| table(&format!("v{i}"), "VIEW")).collect::<Vec<_>>()})
+            } else {
+                json!({"type": "TABLE", "numRows": "5", "lastModifiedTime": util::now_ms().to_string()})
+            }
+        })
+        .await;
+        let cfg = Config::default();
+        let dry = DryRun { tables: (0..6).map(|i| TableRef::new("p", "nowhere", &format!("t{i}"))).collect(), ..Default::default() };
+        let b = board(&["select 1"; 8]);
+        let t = TableRef::new("p", "d", "t");
+        let suite = |tables, sqls| crate::check::tests::suite(tables, sqls);
+        let (small, large) = (suite(1, 1), suite(6, 6));
+        macro_rules! time {
+            ($what:expr, $run:expr) => {{
+                let mut ms = vec![];
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    let _ = $run.await;
+                    ms.push(t.elapsed().as_millis());
+                }
+                ms.sort_unstable();
+                eprintln!("{:<44} {:>5} ms   {:>3} requests", $what, ms[2], slow.at(&["ask"]).len() / 5);
+                slow.log.lock().unwrap().clear();
+            }};
+        }
+        time!("dashboard snapshot, 8 widgets", snapshot(&bq, &cfg, &b, "p", 1.0, false, true));
+        time!("check, 1 table and 1 query", crate::check::tests::run(&bq, &cfg, &small));
+        time!("check, 6 tables and 6 queries", crate::check::tests::run(&bq, &cfg, &large));
+        time!("lineage, 12 views", bq.table_lineage("p", &t, 7));
+        time!("dry-run --audit, 6 tables not cached", audit_query("select 1", &dry, &bq, 6.25, 1.0));
+    }
 
     #[test]
     fn audits_unfiltered_partition_and_select_star() {
