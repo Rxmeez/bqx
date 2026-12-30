@@ -919,6 +919,10 @@ impl App {
                 let s = g.top();
                 s.col = col;
                 if !right {
+                    // With a modifier the column joins the others, as in a spreadsheet.
+                    if !m.modifiers.is_empty() {
+                        return self.key(KeyEvent::from(K::Char('O')));
+                    }
                     let asc = s.src().is_some_and(|c| s.sorts == [(c, false)]);
                     return self.key(KeyEvent::from(K::Char(if asc { 'S' } else { 's' })));
                 }
@@ -1251,6 +1255,7 @@ impl App {
                         ("Filter column…", 'f', Key('f')),
                         ("Sort ascending", 's', Key('s')),
                         ("Sort descending", 'S', Key('S')),
+                        ("Sort by this too", 'O', Key('O')),
                         ("Draw a chart", 't', Key('t')),
                         ("Count values (frequency)", 'F', Key('F')),
                         ("Group by pinned / column", 'A', Key('A')),

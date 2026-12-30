@@ -77,6 +77,7 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 
 ## What's new
 
+- **Sort by several columns** (0.39): `O` adds the column under the cursor, turns it round, then takes it out.
 - **What is left of your AI plan** (0.38): the bottom bar shows it, and when it is used up bqx offers a provider that has some left.
 - **CTE preview on `Ctrl+]`** (0.38): macOS and some terminals keep `Ctrl+Shift+Enter` for themselves.
 - **Faster with a lot of data** (0.35 and 0.37): see the numbers below.
@@ -121,7 +122,7 @@ Everything else is in the [changelog](CHANGELOG.md).
 | **Pick values (`I`)** | **Look into JSON and `STRUCT` (`Enter`)** |
 | ![A list of values with their counts](docs/screenshots/facet-filter.png) | ![A JSON value as a tree, with the SQL that reads the selected path](docs/screenshots/json-inspector.png) |
 
-- **Filter, sort, group**: `f` filters by an expression or a regular expression, `s` sorts, `F` counts values, `A` groups, `D` describes all columns, `+` adds a computed column. `q` goes back one step.
+- **Filter, sort, group**: `f` filters by an expression or a regular expression, `s` sorts, `O` sorts by further columns in the order you pick them, `F` counts values, `A` groups, `D` describes all columns, `+` adds a computed column. `q` goes back one step.
 - **Large results stay in BigQuery.** The same keys then write SQL for you, priced before it runs. `Q` turns what you did in the grid into SQL.
 - **Column profile (`i`) and heatmap (`H`)**: distribution, percentiles and nulls. Click a bar to filter by it.
 - **Copy as (`Y`)** Markdown, a SQL `IN` list, an `UNNEST` CTE, CSV, JSON or TSV. In a JSON value, `c` copies the `JSON_VALUE(...)` that reads it.
@@ -238,6 +239,7 @@ Run `bqx <subcommand> --help` for all flags.
 | **Editor** | `Alt+P` | Insert 7-day partition filter |
 | **Editor** | `Ctrl+X Ctrl+E` | Edit query in `$EDITOR` |
 | **Results** | `f` / `I` | Filter expression / Checkbox Facet Filter |
+| **Results** | `s` / `S` / `O` | Sort ascending / descending / by one more column (again: descending, off) |
 | **Results** | `Enter` | JSON / `STRUCT` Path Extractor (`c` copies BigQuery SQL) |
 | **Results** | `Y` | Copy results as Markdown / SQL `IN` / `UNNEST` CTE / CSV / JSON / TSV |
 | **Results** | `C` / `Space v` | Compare with the last run / verify a refactor |

@@ -5,7 +5,7 @@ use super::super::overlay::*;
 use super::super::slice::Slice;
 use super::super::state::*;
 use crate::grid::ops;
-use crate::grid::sheet::{Filter, Kind, Op};
+use crate::grid::sheet::{Filter, Kind, Op, Sort};
 use crate::ui::fx::What;
 use crate::util;
 use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
@@ -90,8 +90,8 @@ impl App {
             K::Char('G') => s.move_row(isize::MAX / 2),
             K::Home | K::Char('0') => s.col = 0,
             K::End | K::Char('$') => s.move_col(isize::MAX / 2),
-            K::Char('s') => self.slice(Slice::Sort(false, alt)),
-            K::Char('S') => self.slice(Slice::Sort(true, alt)),
+            K::Char(c @ ('s' | 'S')) => self.slice(Slice::Sort(if alt { Sort::Also(c == 'S') } else { Sort::Only(c == 'S') })),
+            K::Char('O') => self.slice(Slice::Sort(Sort::Cycle)),
             K::Char(c @ ('=' | '-')) => {
                 if let Some(f) = s.cell_filter(c == '=') {
                     self.slice(Slice::Filter(vec![f]));

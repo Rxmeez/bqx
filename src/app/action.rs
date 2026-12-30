@@ -313,6 +313,7 @@ impl Action {
 pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Grid", "s", "Sort ascending", "order"),
     ("Grid", "S", "Sort descending", "order reverse"),
+    ("Grid", "O", "Sort by this column too: ascending, descending, off", "order also multi several columns then add key"),
     ("Grid", "f", "Filter column…", "where search"),
     ("Grid", "=", "Keep only this value", "filter equals where"),
     ("Grid", "-", "Exclude this value", "filter not where"),
@@ -411,7 +412,8 @@ pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
     ("Grid", "h j k l, w b, 0 $", "Move"),
     ("Grid", "gg / G", "First / last row"),
     ("Grid", "Enter", "Inspect cell; in a frequency table, filter by it"),
-    ("Grid", "s / S", "Sort ascending / descending (Alt adds a key)"),
+    ("Grid", "s / S", "Sort ascending / descending"),
+    ("Grid", "O", "Sort by this column too: ascending, descending, off"),
     ("Grid", "f", "Filter column: text, >10, !=x, null"),
     ("Grid", "= / -", "Keep / exclude rows with this value"),
     ("Grid", "u", "Remove last filter"),
