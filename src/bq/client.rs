@@ -72,6 +72,7 @@ pub struct Client {
     auth: Arc<Auth>,
     base: String,
     upload_base: String,
+    storage_base: String,
     resumable_threshold: u64,
 }
 
@@ -208,6 +209,7 @@ impl Client {
             stream_http,
             base: BASE.into(),
             upload_base: UPLOAD_BASE.into(),
+            storage_base: super::storage::ENDPOINT.into(),
             resumable_threshold: RESUMABLE_THRESHOLD,
         })
     }
@@ -224,6 +226,7 @@ impl Client {
             http,
             base: format!("{base}/bigquery/v2"),
             upload_base: format!("{base}/upload/bigquery/v2"),
+            storage_base: base.into(),
             resumable_threshold,
         }
     }
@@ -866,7 +869,7 @@ impl Client {
         limit: Option<u64>,
         on_batch: impl FnMut(Frame) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table(&self.stream_http, &self.auth, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table(&self.stream_http, &self.auth, &self.storage_base, billing, table, selected_fields, limit, on_batch).await
     }
 
     /// Streams raw Arrow `RecordBatch`es of `table` via the BigQuery Storage Read API
@@ -879,7 +882,7 @@ impl Client {
         limit: Option<u64>,
         on_batch: impl FnMut(Arc<arrow_schema::Schema>, arrow_array::RecordBatch) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table_batches(&self.stream_http, &self.auth, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table_batches(&self.stream_http, &self.auth, &self.storage_base, billing, table, selected_fields, limit, on_batch).await
     }
 }
 
