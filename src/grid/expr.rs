@@ -42,71 +42,59 @@ impl MiniRegex {
     }
 
     /// Returns true if any substring of `hay` matches the compiled pattern (case-insensitive).
+    /// One pass over the text: a match may start at every character, so the
+    /// first state joins the others at each of them.
     pub fn is_match(&self, hay: &str) -> bool {
-        let chars: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
-        let n = chars.len();
-        let max_start = if self.anchored_start { 0 } else { n };
+        let mut chars = hay.chars().flat_map(char::to_lowercase).peekable();
         let mut cur = Vec::with_capacity(self.prog.len());
         let mut next = Vec::with_capacity(self.prog.len());
         let mut seen = vec![0u32; self.prog.len()];
-        let mut mark = 0u32;
-        for start in 0..=max_start {
-            cur.clear();
+        let mut mark = 1u32;
+        if self.add(0, (true, chars.peek().is_none()), &mut cur, &mut seen, mark) {
+            return true;
+        }
+        while let Some(ch) = chars.next() {
+            if cur.is_empty() && self.anchored_start {
+                return false;
+            }
+            let at = (false, chars.peek().is_none());
+            next.clear();
             mark = mark.wrapping_add(1);
-            add_state(&self.prog, 0, start, n, &mut cur, &mut seen, mark);
-            for i in start..=n {
-                if cur.iter().any(|&pc| matches!(self.prog[pc], Inst::Match)) {
+            for &pc in &cur {
+                let ok = match &self.prog[pc] {
+                    Inst::Char(c) => *c == ch,
+                    Inst::Any => ch != '\n',
+                    Inst::Class { neg, ranges } => ranges.iter().any(|&(a, b)| ch >= a && ch <= b) != *neg,
+                    _ => false,
+                };
+                if ok && self.add(pc + 1, at, &mut next, &mut seen, mark) {
                     return true;
                 }
-                let Some(&ch) = chars.get(i) else { break };
-                if cur.is_empty() {
-                    break;
-                }
-                next.clear();
-                mark = mark.wrapping_add(1);
-                for &pc in &cur {
-                    let ok = match &self.prog[pc] {
-                        Inst::Char(c) => *c == ch,
-                        Inst::Any => ch != '\n',
-                        Inst::Class { neg, ranges } => {
-                            let hit = ranges.iter().any(|&(a, b)| ch >= a && ch <= b);
-                            if *neg { !hit } else { hit }
-                        }
-                        _ => false,
-                    };
-                    if ok {
-                        add_state(&self.prog, pc + 1, i + 1, n, &mut next, &mut seen, mark);
-                    }
-                }
-                std::mem::swap(&mut cur, &mut next);
             }
+            if !self.anchored_start && self.add(0, at, &mut next, &mut seen, mark) {
+                return true;
+            }
+            std::mem::swap(&mut cur, &mut next);
         }
         false
     }
-}
 
-fn add_state(prog: &[Inst], pc: usize, pos: usize, len: usize, list: &mut Vec<usize>, seen: &mut [u32], mark: u32) {
-    if pc >= prog.len() || seen[pc] == mark {
-        return;
-    }
-    seen[pc] = mark;
-    match prog[pc] {
-        Inst::Jmp(to) => add_state(prog, to, pos, len, list, seen, mark),
-        Inst::Split(a, b) => {
-            add_state(prog, a, pos, len, list, seen, mark);
-            add_state(prog, b, pos, len, list, seen, mark);
+    /// Adds the states reachable from `pc` without reading a character. `at`
+    /// says whether this is the start and the end of the text. True on a match.
+    fn add(&self, pc: usize, at: (bool, bool), list: &mut Vec<usize>, seen: &mut [u32], mark: u32) -> bool {
+        if seen[pc] == mark {
+            return false;
         }
-        Inst::Start => {
-            if pos == 0 {
-                add_state(prog, pc + 1, pos, len, list, seen, mark);
-            }
+        seen[pc] = mark;
+        match self.prog[pc] {
+            Inst::Match => return true,
+            Inst::Jmp(to) => return self.add(to, at, list, seen, mark),
+            Inst::Split(a, b) => return self.add(a, at, list, seen, mark) || self.add(b, at, list, seen, mark),
+            Inst::Start => return at.0 && self.add(pc + 1, at, list, seen, mark),
+            Inst::End => return at.1 && self.add(pc + 1, at, list, seen, mark),
+            _ => list.push(pc),
         }
-        Inst::End => {
-            if pos == len {
-                add_state(prog, pc + 1, pos, len, list, seen, mark);
-            }
-        }
-        _ => list.push(pc),
+        false
     }
 }
 
@@ -603,6 +591,59 @@ mod tests {
         let re2 = MiniRegex::compile(r"err_\d+\w*").unwrap();
         assert!(re2.is_match("fatal ERR_503_timeout"));
         assert!(!re2.is_match("ok_200"));
+    }
+
+    /// The definition of a match, tried from every character on its own.
+    fn matches_from_some_start(re: &MiniRegex, hay: &str) -> bool {
+        fn go(re: &MiniRegex, pc: usize, text: &[char], at: usize, been: &mut std::collections::HashSet<(usize, usize)>) -> bool {
+            if !been.insert((pc, at)) {
+                return false;
+            }
+            let ch = text.get(at).copied();
+            match &re.prog[pc] {
+                Inst::Match => true,
+                Inst::Jmp(to) => go(re, *to, text, at, been),
+                Inst::Split(a, b) => go(re, *a, text, at, been) || go(re, *b, text, at, been),
+                Inst::Start => at == 0 && go(re, pc + 1, text, at, been),
+                Inst::End => ch.is_none() && go(re, pc + 1, text, at, been),
+                Inst::Char(c) => ch == Some(*c) && go(re, pc + 1, text, at + 1, been),
+                Inst::Any => ch.is_some_and(|c| c != '\n') && go(re, pc + 1, text, at + 1, been),
+                Inst::Class { neg, ranges } => ch.is_some_and(|c| ranges.iter().any(|r| (r.0..=r.1).contains(&c)) != *neg) && go(re, pc + 1, text, at + 1, been),
+            }
+        }
+        let text: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
+        (0..=text.len()).any(|at| go(re, 0, &text, at, &mut Default::default()))
+    }
+
+    #[test]
+    fn one_pass_finds_what_every_start_would() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let atoms = ["a", "b", ".", "[ab]", "[^a]", r"\d", r"\w", "(a|b1)", "(ab)*", "a+", "b?", ".*", "^", "$", "|", "(^a|b$)"];
+        let (mut yes, mut no) = (0, 0);
+        for _ in 0..20_000 {
+            let pattern: String = (0..1 + rnd(5)).map(|_| atoms[rnd(atoms.len())]).collect();
+            let Ok(re) = MiniRegex::compile(&pattern) else { continue };
+            let text: String = (0..rnd(9)).map(|_| ["a", "B", "1", " ", "\n", "É"][rnd(6)]).collect();
+            let want = matches_from_some_start(&re, &text);
+            assert_eq!(re.is_match(&text), want, "/{pattern}/ on {text:?}");
+            if want { yes += 1 } else { no += 1 }
+        }
+        assert!(yes > 1000 && no > 1000, "{yes} {no}");
+    }
+
+    #[test]
+    fn long_values_take_time_in_proportion() {
+        // Trying again from every character would take 40,000,000,000 steps.
+        let text = "word ".repeat(40_000);
+        assert!(!MiniRegex::compile(r".*\d").unwrap().is_match(&text));
+        assert!(!MiniRegex::compile(r"[a-z ]+!$").unwrap().is_match(&text));
+        assert!(MiniRegex::compile(r"d.*word $").unwrap().is_match(&text));
     }
 
     #[test]

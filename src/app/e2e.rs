@@ -4459,6 +4459,25 @@ fn a_large_file_is_read_behind_the_first_frame() {
 }
 
 #[test]
+fn a_pattern_over_many_rows_filters_behind_the_screen() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    r.answer(120_000, 120_000);
+    r.app.focus = Focus::Results;
+    r.typed("lf~^o.*o$\n");
+    assert!(r.screen().contains("filtering 120,000 rows"));
+    // The keys pressed meanwhile are for the filtered rows.
+    r.typed("j");
+    wait_for(&mut r, |a| a.grid().unwrap().counting.is_none());
+    let s = r.app.grid().unwrap().top();
+    assert_eq!((s.rows.len(), s.row, s.rows[1]), (40_000, 1, 3));
+    r.typed("u");
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 120_000);
+}
+
+#[test]
 fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     // 1. Row-number gutter renders 2-digit rows (10, 11, 12) without clipping to `1`.
     let mut r = Rig::new(120, 32);

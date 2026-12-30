@@ -10,7 +10,7 @@ use crate::grid::BIG;
 use crate::grid::chart::{self, Spec};
 use crate::grid::ops;
 use crate::grid::remote::{self, Remote};
-use crate::grid::sheet::{Filter, Kind, Sheet};
+use crate::grid::sheet::{Filter, Kind, Op, Sheet};
 use crate::ui::fx::What;
 use crate::util;
 use anyhow::Result;
@@ -96,8 +96,10 @@ impl App {
         match op {
             Slice::Filter(v) if v.iter().all(|f| s.filters.contains(f)) => {}
             Slice::Filter(v) => {
+                // Patterns take their time with long texts.
+                let pattern = v.iter().any(|f| matches!(f.op, Op::Regex | Op::NotRegex));
                 let sorted = !s.sorts.is_empty();
-                self.arrange(sorted, move |s| {
+                self.arrange_as(if sorted { "sorting" } else { "filtering" }, sorted || pattern, move |s| {
                     s.mark(false);
                     v.iter().for_each(|f| s.add_filter(f.clone()));
                 });
@@ -120,14 +122,18 @@ impl App {
     /// Changes the order or filters of the sheet on screen, on another thread
     /// when that means sorting many rows. The old view stays until then.
     pub(super) fn arrange(&mut self, sorts: bool, f: impl Fn(&mut Sheet) + Send + Sync + 'static) {
+        self.arrange_as("sorting", sorts, f);
+    }
+
+    fn arrange_as(&mut self, what: &str, slow: bool, f: impl Fn(&mut Sheet) + Send + Sync + 'static) {
         let (id, tab) = (self.id(), self.tab().id);
         let Some(g) = self.grid() else { return };
         // Arriving pages would outdate the answer over and over.
-        if !sorts || g.loading || g.top().frame.len < BIG {
+        if !slow || g.loading || g.top().frame.len < BIG {
             return f(g.top());
         }
         let step: Step = Arc::new(f);
-        let what = format!("sorting {} rows", util::count(g.top().frame.len as u64));
+        let what = format!("{what} {} rows", util::count(g.top().frame.len as u64));
         g.counting = Some(Aside { id, depth: g.sheets.len(), version: Some(g.top().version), what, step: Some((step.clone(), vec![])) });
         let mut s = g.top().clone();
         self.spawn(|tx| async move {
