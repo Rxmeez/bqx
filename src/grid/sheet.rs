@@ -305,7 +305,7 @@ pub struct Sheet {
     pub cols: Vec<ColView>,
     pub sorts: Vec<(usize, bool)>,
     pub filters: Vec<Filter>,
-    pub selected: HashSet<u32>,
+    pub selected: super::FxHashSet<u32>,
     /// Row where `V` started; moving selects everything in between.
     pub visual: Option<usize>,
     pub row: usize,
@@ -333,6 +333,34 @@ pub struct Sheet {
     heat_cache: Option<(u64, Vec<Option<ColHeat>>)>,
 }
 
+/// The range of a column's finite numbers and how they spread over it.
+fn heat(col: &super::frame::Col, rows: &[u32], threads: usize) -> Option<ColHeat> {
+    let parts = || rows.chunks(rows.len().div_ceil(threads).max(1)).collect::<Vec<_>>();
+    let each = |rows: &[u32], f: &mut dyn FnMut(f64)| rows.iter().filter_map(|&r| col.num(r as usize)).filter(|v| v.is_finite()).for_each(f);
+    let none = (f64::INFINITY, f64::NEG_INFINITY, 0u32);
+    let ranges = super::par_map(parts(), |rows| {
+        let mut x = none;
+        each(rows, &mut |v| x = (x.0.min(v), x.1.max(v), x.2 + 1));
+        x
+    });
+    let (min, max, count) = ranges.into_iter().fold(none, |a, b| (a.0.min(b.0), a.1.max(b.1), a.2 + b.2));
+    if count < 2 {
+        return None;
+    }
+    let (mut bins, span) = ([0u32; 8], max - min);
+    if span > 0.0 {
+        let counts = super::par_map(parts(), |rows| {
+            let mut bins = [0u32; 8];
+            each(rows, &mut |v| bins[(((v - min) / span) * 7.999).floor().clamp(0.0, 7.0) as usize] += 1);
+            bins
+        });
+        counts.iter().for_each(|c| bins.iter_mut().zip(c).for_each(|(a, b)| *a += b));
+    } else {
+        bins[4] = count;
+    }
+    Some(ColHeat { min, max, bins })
+}
+
 const MAX_W: u16 = 40;
 
 impl Sheet {
@@ -345,7 +373,7 @@ impl Sheet {
             frame,
             sorts: vec![],
             filters: vec![],
-            selected: HashSet::new(),
+            selected: Default::default(),
             visual: None,
             row: 0,
             col: 0,
@@ -371,51 +399,16 @@ impl Sheet {
         if self.heat_cache.as_ref().is_some_and(|(v, _)| *v == self.version) {
             return;
         }
-        let n_cols = self.frame.fields.len();
-        let mut stats = Vec::with_capacity(n_cols);
-        for ci in 0..n_cols {
-            let f = &self.frame.fields[ci];
-            if !f.ty.numeric() || f.repeated {
-                stats.push(None);
-                continue;
-            }
-            let col = &self.frame.cols[ci];
-            let mut min = f64::INFINITY;
-            let mut max = f64::NEG_INFINITY;
-            let mut count = 0usize;
-            for &r in &self.rows {
-                if let Some(v) = col.num(r as usize)
-                    && v.is_finite()
-                {
-                    if v < min {
-                        min = v;
-                    }
-                    if v > max {
-                        max = v;
-                    }
-                    count += 1;
-                }
-            }
-            if count < 2 || !min.is_finite() || !max.is_finite() {
-                stats.push(None);
-                continue;
-            }
-            let mut bins = [0u32; 8];
-            let span = (max - min).abs();
-            if span > 0.0 {
-                for &r in &self.rows {
-                    if let Some(v) = col.num(r as usize)
-                        && v.is_finite()
-                    {
-                        let b = (((v - min) / span) * 7.999).floor().clamp(0.0, 7.0) as usize;
-                        bins[b] += 1;
-                    }
-                }
-            } else {
-                bins[4] = count as u32;
-            }
-            stats.push(Some(ColHeat { min, max, bins }));
-        }
+        let f = &*self.frame;
+        let cols: Vec<usize> = (0..f.fields.len()).filter(|&c| f.fields[c].ty.numeric() && !f.fields[c].repeated).collect();
+        let mut stats = vec![None; f.fields.len()];
+        // Many columns are shared out among the threads, else the rows of each.
+        let heats = if cols.len() < super::cores() {
+            cols.iter().map(|&c| heat(&f.cols[c], &self.rows, super::threads(self.rows.len()))).collect()
+        } else {
+            super::par_map(cols.clone(), |c| heat(&f.cols[c], &self.rows, 1))
+        };
+        cols.into_iter().zip(heats).for_each(|(c, h)| stats[c] = h);
         self.heat_cache = Some((self.version, stats));
     }
 
@@ -1113,6 +1106,25 @@ pub mod tests {
                 assert_eq!((s.row, s.col), want.unwrap_or((row, col)), "{text} back {back} from {row}");
             }
         }
+    }
+
+    #[test]
+    fn the_heatmap_of_many_rows_counts_each_value_once() {
+        let mut f = Frame::new(vec![Field::new("n", Ty::Int), Field::new("x", Ty::Numeric), Field::new("same", Ty::Float)]);
+        for i in 0..80_000i64 {
+            f.cols[0].push_int(i % 800);
+            if i % 10 == 0 { f.cols[1].push_null() } else { f.cols[1].push_str(&format!("{}.5", i % 8)) }
+            f.cols[2].push_float(1.0);
+        }
+        f.len = 80_000;
+        let mut s = Sheet::new("t", Kind::Data, Arc::new(f));
+        s.ensure_heatmap();
+        let h = s.col_heat(0).unwrap();
+        assert_eq!((h.min, h.max, h.bins.iter().sum::<u32>()), (0.0, 799.0, 80_000));
+        assert!(h.bins.iter().all(|b| (9_900..=10_100).contains(b)), "{:?}", h.bins);
+        let h = s.col_heat(1).unwrap();
+        assert_eq!((h.min, h.max, h.bins.iter().sum::<u32>()), (0.5, 7.5, 72_000));
+        assert_eq!(s.col_heat(2).unwrap().bins, [0, 0, 0, 0, 80_000, 0, 0, 0]);
     }
 
     #[test]
