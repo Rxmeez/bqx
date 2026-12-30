@@ -281,9 +281,7 @@ impl Editor {
         let Some((lines, col, pad)) = self.vim.block_ins.take() else { return };
         let end = self.cur;
         if !s.contains('\n') && !s.is_empty() {
-            for &n in lines.iter().rev() {
-                self.put_at(n, col, s, pad);
-            }
+            self.many(|e| lines.iter().rev().for_each(|&n| e.put_at(n, col, s, pad)));
         }
         self.cur = self.vim.corner.map_or(end, |p| self.next(p.min(self.text.len())));
     }
@@ -359,12 +357,12 @@ impl Editor {
         let each = |e: &mut Self, f: &dyn Fn(&str) -> String| {
             e.vim.mode = Mode::Normal;
             e.anchor = None;
-            e.grouped(|e| {
+            e.grouped(|e| e.many(|e| {
                 for (_, r) in rows.iter().rev() {
                     let s = f(&e.text[r.clone()]);
                     e.replace(r.clone(), &s);
                 }
-            });
+            }));
             e.cur = first.start;
         };
         let insert = |e: &mut Self, col: Option<usize>, pad: bool| {
@@ -453,7 +451,7 @@ impl Editor {
             '>' | '<' => {
                 // From the left edge of the block on.
                 each(self, &|s| s.to_string());
-                self.grouped(|e| {
+                self.grouped(|e| e.many(|e| {
                     for (n, r) in rows.iter().rev() {
                         let l = e.line(*n);
                         let blank = e.text[r.start..l.end].bytes().take_while(|b| *b == b' ').count();
@@ -463,7 +461,7 @@ impl Editor {
                             _ => {}
                         }
                     }
-                });
+                }));
                 self.cur = first.start;
             }
             '=' | 'S' | 'R' => {
@@ -867,12 +865,12 @@ impl Editor {
                 self.vim.mode = Mode::Normal;
                 self.anchor = None;
                 let at = rows.first().map_or(cur, |r| r.1.start);
-                self.grouped(|e| {
+                self.grouped(|e| e.many(|e| {
                     for (_, r) in rows.into_iter().rev() {
                         let s: String = e.text[r.clone()].chars().map(|x| if x == '\n' { x } else { c }).collect();
                         e.replace(r, &s);
                     }
-                });
+                }));
                 self.cur = at;
             }
             ('r', _) => {
@@ -1261,17 +1259,18 @@ mod tests {
         e.cur = p;
         e.vim.on = true;
         e.vim.mode = Mode::Normal;
-        for c in keys.chars() {
-            let k = if c == '\u{1b}' { KeyEvent::from(KeyCode::Esc) } else if c == '\u{16}' { KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL) } else { KeyEvent::from(KeyCode::Char(c)) };
-            if let Out::Pass = e.vim_key(k)
-                && let KeyCode::Char(c) = k.code
-            {
-                e.type_char(c);
-            }
-        }
+        keys.chars().for_each(|c| press(&mut e, c));
         let mut s = e.text().to_string();
         s.insert(e.cur, '|');
         s
+    }
+    fn press(e: &mut Editor, c: char) {
+        let k = if c == '\u{1b}' { KeyEvent::from(KeyCode::Esc) } else if c == '\u{16}' { KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL) } else { KeyEvent::from(KeyCode::Char(c)) };
+        if let Out::Pass = e.vim_key(k)
+            && let KeyCode::Char(c) = k.code
+        {
+            e.type_char(c);
+        }
     }
 
     #[test]
@@ -1400,6 +1399,24 @@ mod tests {
         assert_eq!(run("|ab\ncd", "yy\u{16}jpu"), "|ab\ncd");
         assert_eq!(run("a|bc\nabc\nabc\n\n", "\u{16}jxjj."), "ac\nac\na|c\n\n");
         assert_eq!(run("a|\u{4e2d}b\na\u{4e2d}b", "\u{16}jA-\u{1b}"), "a|\u{4e2d}-b\na\u{4e2d}-b");
+    }
+
+    /// Commands on many lines leave the tokens behind until they are done.
+    #[test]
+    fn blocks_keep_the_tokens() {
+        let sql = "select a, /* x\n  (b; @p) */ 'c'\n)\n( from t; -- '\n   where\n\n'''x\ny''' = 1;";
+        for keys in ["jjd", "4jI-- \u{1b}", "6j$A'\u{1b}", "4j>", "5j<", "3jr;", "3jr'", "2jI'\u{1b}jj.", "4jc/*\u{1b}", "3jy$p", "6jI(\u{1b}u", "3j~"] {
+            let mut e = Editor::new(sql);
+            e.cur = 0;
+            e.vim.on = true;
+            e.vim.mode = Mode::Normal;
+            for c in std::iter::once('\u{16}').chain(keys.chars()) {
+                press(&mut e, c);
+            }
+            assert_eq!(e.toks, crate::sql::lex(&e.text), "{keys}: {}", e.text);
+            assert_eq!(e.semicolons, e.toks.iter().filter(|t| t.text(&e.text) == ";").count(), "{keys}");
+            assert_eq!(e.lines, std::iter::once(0).chain(e.text.match_indices('\n').map(|m| m.0 + 1)).collect::<Vec<_>>(), "{keys}");
+        }
     }
 
     #[test]

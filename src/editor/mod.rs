@@ -30,6 +30,8 @@ pub struct Editor {
     /// name of the CTE around the cursor.
     stmt: Kept<(usize, usize)>,
     cte: Kept<Option<Token>>,
+    /// Within `many`: whether the tokens are behind the text.
+    behind: Option<bool>,
     pub cur: usize,
     pub anchor: Option<usize>,
     goal: Option<usize>,
@@ -69,6 +71,7 @@ impl Editor {
             has_params: false,
             stmt: Cell::new(None),
             cte: Cell::new(None),
+            behind: None,
             cur: 0,
             anchor: None,
             goal: None,
@@ -334,6 +337,10 @@ impl Editor {
                     *off = off.wrapping_add_signed(delta);
                 }
             }
+            if let Some(b) = &mut self.behind {
+                *b = true;
+                return;
+            }
             let new_line_end = self.lines.get(line_idx + 1).map_or(self.text.len(), |e| e - 1);
             if safe_inline && self.try_incremental_lex(old_line_start, old_line_end, new_line_end, delta) {
                 return;
@@ -412,6 +419,17 @@ impl Editor {
         self.goal = None;
         self.version += 1;
         self.reindex();
+    }
+
+    /// Runs edits on many lines, which must not look at the tokens: they are
+    /// read once at the end instead of after every line.
+    fn many(&mut self, f: impl FnOnce(&mut Self)) {
+        self.behind = Some(false);
+        f(self);
+        if self.behind.take() == Some(true) {
+            self.toks = sql::lex(&self.text);
+            self.recount_meta();
+        }
     }
 
     /// Runs several edits as a single undo step.
