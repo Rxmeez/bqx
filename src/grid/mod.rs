@@ -14,7 +14,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Fast non-cryptographic hasher (FxHash + SplitMix64 avalanche) for internal,
+/// Fast non-cryptographic hasher (folded multiply + SplitMix64 avalanche) for internal,
 /// non-adversarial grid grouping, diffing, profiling, and charting.
 #[derive(Default)]
 pub(crate) struct FxHasher(u64);
@@ -22,9 +22,12 @@ pub(crate) struct FxHasher(u64);
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 impl FxHasher {
+    /// Both halves of the product, or a difference in the last letter of eight
+    /// could be undone by the next one: rows are compared by this number alone.
     #[inline]
     fn mix(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(FX_K);
+        let x = u128::from(self.0 ^ v ^ 0x9e37_79b9_7f4a_7c15) * u128::from(FX_K);
+        self.0 = x as u64 ^ (x >> 64) as u64;
     }
 }
 
@@ -312,5 +315,17 @@ mod sort_tests {
             buckets[(h.finish() & 63) as usize] = true;
         }
         assert!(buckets.iter().filter(|&&b| b).count() > 48, "f64 bits should spread across low buckets");
+    }
+
+    /// `1234567a` and `1234567A` then `a` and `u` gave the same number before.
+    #[test]
+    fn similar_texts_have_different_hashes() {
+        use std::hash::{Hash, Hasher};
+        let mut seen = std::collections::HashSet::new();
+        for (x, y) in (b' '..b'~').flat_map(|x| (b' '..b'~').map(move |y| (x, y))) {
+            let mut h = super::FxHasher::default();
+            format!("1234567{}{}2345678", x as char, y as char).hash(&mut h);
+            assert!(seen.insert(h.finish()), "{} {}", x as char, y as char);
+        }
     }
 }

@@ -127,7 +127,7 @@ impl Store {
 
     /// Reads cached entries for `prefix` on a separate read-only connection
     /// (used by background startup preloading so the UI thread never blocks).
-    pub fn cache_prefix_readonly<T: serde::de::DeserializeOwned>(path: &std::path::Path, prefix: &str) -> Vec<T> {
+    pub fn cache_prefix_readonly<T: serde::de::DeserializeOwned + Send>(path: &std::path::Path, prefix: &str) -> Vec<T> {
         let Ok(db) = Self::readonly(path) else { return vec![] };
         Self { db, path: None }.cache_prefix(prefix)
     }
@@ -655,11 +655,15 @@ impl Store {
         serde_json::from_str(&s).ok()
     }
 
-    pub fn cache_prefix<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
+    pub fn cache_prefix<T: serde::de::DeserializeOwned + Send>(&self, prefix: &str) -> Vec<T> {
         let Ok(mut st) = self.db.prepare_cached("SELECT v FROM cache WHERE k >= ?1 AND k < ?2 AND at >= ?3") else { return vec![] };
         let hi = format!("{prefix}\u{10FFFF}");
         let Ok(rows) = st.query_map(params![prefix, hi, cache_cutoff()], |r| r.get::<_, String>(0)) else { return vec![] };
-        rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
+        let rows: Vec<String> = rows.flatten().collect();
+        // The first frame waits for the tables, and some people have 200,000.
+        let size = if rows.iter().map(String::len).sum::<usize>() < 1 << 20 { rows.len() } else { rows.len().div_ceil(64) };
+        let read = |part: &[String]| part.iter().filter_map(|s| serde_json::from_str(s).ok()).collect::<Vec<T>>();
+        crate::grid::par_map(rows.chunks(size.max(1)).collect(), read).into_iter().flatten().collect()
     }
 
     pub fn cache_put<T: serde::Serialize>(&self, k: &str, v: &T) {

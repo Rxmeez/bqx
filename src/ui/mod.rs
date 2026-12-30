@@ -380,10 +380,14 @@ pub fn put_right(b: &mut Buffer, left: u16, right: u16, y: u16, s: &str, st: Sty
 
 pub fn fill(b: &mut Buffer, r: Rect, bg: Color) {
     let r = r.intersection(b.area);
+    if r.is_empty() {
+        return;
+    }
     for y in r.top()..r.bottom() {
-        for x in r.left()..r.right() {
-            b[(x, y)].reset();
-            b[(x, y)].set_bg(bg);
+        let from = b.index_of(r.x, y);
+        for c in &mut b.content[from..from + r.width as usize] {
+            c.reset();
+            c.set_bg(bg);
         }
     }
 }
@@ -970,7 +974,8 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
     let ver = app.q().map_or(0, |q| q.ed.version);
     if app.layout.cols_used.0 != tab_id || app.layout.cols_used.1 != ver {
         let used = app.q().map_or_else(Default::default, |q| {
-            q.ed.toks().iter().map(|k| k.text(q.ed.text()).trim_matches('`').to_lowercase()).collect()
+            let word = |k: &&crate::sql::Token| !matches!(k.kind, crate::sql::Kind::Punct | crate::sql::Kind::Op | crate::sql::Kind::Comment);
+            q.ed.toks().iter().filter(word).map(|k| util::word_key(k.text(q.ed.text()).trim_matches('`'))).collect()
         });
         app.layout.cols_used = (tab_id, ver, used);
     }
@@ -1062,7 +1067,7 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
         let mut rest = Vec::new();
         for f in &i.fields {
             let fl = f.name.to_ascii_lowercase();
-            if used.contains(&fl) {
+            if used.contains(&util::word_key(&f.name)) {
                 in_q.push(f);
             } else if col_tables.get(&fl).copied().unwrap_or(0) >= 2 {
                 shared.push(f);
@@ -1084,7 +1089,7 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
                 break;
             }
             let fl = f.name.to_ascii_lowercase();
-            let is_used = used.contains(&fl);
+            let is_used = used.contains(&util::word_key(&f.name));
             let is_join = col_tables.get(&fl).copied().unwrap_or(0) >= 2;
             let is_part = i.partition.as_ref().is_some_and(|p| p.0 == f.name);
             let is_clust = i.clustering.iter().any(|c| c == &f.name);
@@ -1363,7 +1368,7 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         }
         // Cursor line:col (or Visual selection count) sits flush next to the mode badge.
         let (pos, pos_st) = match q.ed.selection() {
-            Some(_) if q.ed.block().is_some() => (format!(" {} lines ", q.ed.block().map_or(0, |bl| bl.len())), t.bold(mc).bg(t.raised)),
+            Some(_) if q.ed.in_block() => (format!(" {} lines ", q.ed.block_area().map_or(0, |a| a.0.count())), t.bold(mc).bg(t.raised)),
             Some(s) => (format!(" {} sel ", s.len()), t.bold(mc).bg(t.raised)),
             None => (format!(" {}:{} ", q.ed.line_of(q.ed.cur) + 1, q.ed.col_of(q.ed.cur) + 1), t.s(t.text).bg(t.raised)),
         };
@@ -1581,7 +1586,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     let rows = app.grid().is_some_and(|g| matches!(g.top().kind, crate::grid::sheet::Kind::Data));
     match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => vec![("Enter", "open"), ("/", "filter"), ("s", "query"), ("p", "preview"), ("Ctrl+K", "commands"), ("Esc", "close")],
-        (Focus::Editor, TabKind::Query(q)) if q.ed.block().is_some() => {
+        (Focus::Editor, TabKind::Query(q)) if q.ed.in_block() => {
             vec![("I", "insert before"), ("A", "append after"), ("c", "change"), ("d", "delete"), ("r", "replace"), ("Esc", "leave")]
         }
         (Focus::Editor, TabKind::Query(q)) if q.ed.vim.visual() => {

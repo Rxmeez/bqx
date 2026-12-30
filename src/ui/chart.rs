@@ -267,8 +267,17 @@ fn controls(b: &mut Buffer, r: Rect, t: &Theme, c: &Chart, focused: bool, hits: 
 /// whatever leaves enough room.
 fn time_axis(b: &mut Buffer, r: Rect, t: &Theme, c: &Chart, at: &dyn Fn(usize) -> u16) {
     use Grain::*;
+    // Points that begin a period. One more than there are columns shows that
+    // their names do not fit, and saves going through all of many points.
     let marks = |g: Grain| -> Vec<usize> {
-        (0..c.times.len()).filter(|&i| if g <= c.grain { true } else if i == 0 { g.floor(c.times[0]) == c.times[0] } else { g.floor(c.times[i]) != g.floor(c.times[i - 1]) }).collect()
+        let most = r.width as usize + 1;
+        if g <= c.grain {
+            return (0..c.times.len().min(most)).collect();
+        }
+        let after = |i: usize| c.times.partition_point(|&x| x < g.next(g.floor(c.times[i])));
+        let first = if g.floor(c.times[0]) == c.times[0] { 0 } else { after(0) };
+        let there = |i: usize| Some(i).filter(|&i| i < c.times.len());
+        std::iter::successors(there(first), |&i| there(after(i))).take(most).collect()
     };
     let text = |g: Grain, i: usize, before: Option<usize>| {
         let x = c.times[i];
@@ -359,7 +368,11 @@ fn over_time(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &mut Chart, n
     let column = |p: usize| plot.x + if c.bars { (nth[p] * slot + (slot - wide) / 2) as u16 } else { (dot(p) / 2) as u16 };
     let near = |x: u16| {
         let k = |p: usize| if c.bars { plot.x + (nth[p] * slot + slot / 2) as u16 } else { column(p) };
-        let i = (0..len).collect::<Vec<_>>().partition_point(|&p| k(p) < x);
+        let (mut i, mut past) = (0, len);
+        while i < past {
+            let mid = (i + past) / 2;
+            if k(mid) < x { i = mid + 1 } else { past = mid }
+        }
         if i == 0 || (i < len && k(i) - x <= x - k(i - 1)) { i.min(len - 1) } else { i - 1 }
     };
     let at = hover.filter(|&(x, y)| plot.contains((x, y).into())).map_or(s.row.min(len - 1), |(x, _)| near(x));

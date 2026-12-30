@@ -28,6 +28,8 @@ pub struct Ctx<'a> {
     /// Billing project, used to resolve `dataset.table`.
     pub project: &'a str,
     pub ctes: Vec<(String, Range<usize>)>,
+    /// For every bracket the token of the other one, and `NONE` elsewhere.
+    pairs: Vec<u32>,
     /// Where a CTE is in `ctes`, by its name in lower case.
     named: HashMap<String, usize>,
     /// Columns already worked out. Every column of a CTE is looked up in the one
@@ -55,6 +57,8 @@ impl Deref for Cols<'_> {
     }
 }
 
+const NONE: u32 = u32::MAX;
+
 const AFTER_REL: &[&str] = &[
     "ON", "USING", "WHERE", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "JOIN", "UNION", "EXCEPT",
     "INTERSECT", "WINDOW", "SELECT", "SET", "WHEN", "TABLESAMPLE", "FOR", "PIVOT", "UNPIVOT", "VALUES", "NATURAL", "WITH", "AS",
@@ -71,8 +75,21 @@ pub fn parse_path(p: &str, project: &str) -> Option<TableRef> {
 
 impl<'a> Ctx<'a> {
     pub fn new(sql: &'a str, toks: &[Token], stmt: (usize, usize), project: &'a str) -> Self {
-        let toks = toks.iter().filter(|t| t.kind != Kind::Comment && t.start >= stmt.0 && t.end <= stmt.1).copied().collect();
-        let mut c = Self { sql, toks, project, ctes: vec![], named: HashMap::new(), made: RefCell::default() };
+        let (lo, hi) = (toks.partition_point(|t| t.start < stmt.0), toks.partition_point(|t| t.end <= stmt.1));
+        let toks: Vec<Token> = toks[lo..hi.max(lo)].iter().filter(|t| t.kind != Kind::Comment).copied().collect();
+        let (mut pairs, mut open) = (vec![NONE; toks.len()], vec![]);
+        for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.kind == Kind::Punct) {
+            match sql.as_bytes()[t.start] {
+                b'(' | b'[' => open.push(i),
+                b')' | b']' => {
+                    if let Some(o) = open.pop() {
+                        (pairs[o], pairs[i]) = (i as u32, o as u32);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut c = Self { sql, toks, project, ctes: vec![], pairs, named: HashMap::new(), made: RefCell::default() };
         c.ctes = c.find_ctes();
         for (i, (n, _)) in c.ctes.iter().enumerate() {
             c.named.entry(n.to_ascii_lowercase()).or_insert(i);
@@ -81,6 +98,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn cte(&self, name: &str) -> Option<&(String, Range<usize>)> {
+        if self.ctes.is_empty() {
+            return None;
+        }
         self.named.get(&name.to_ascii_lowercase()).map(|&i| &self.ctes[i])
     }
 
@@ -93,20 +113,7 @@ impl<'a> Ctx<'a> {
 
     /// Index of the token closing the bracket at `open`, or the end of input.
     pub fn close(&self, open: usize) -> usize {
-        let mut d = 0;
-        for i in open..self.toks.len() {
-            match self.t(i) {
-                "(" | "[" => d += 1,
-                ")" | "]" => {
-                    d -= 1;
-                    if d == 0 {
-                        return i;
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.toks.len()
+        self.pairs.get(open).filter(|&&c| c != NONE && c as usize > open).map_or(self.toks.len(), |&c| c as usize)
     }
 
     fn name_at(&self, i: usize) -> Option<String> {
@@ -116,8 +123,8 @@ impl<'a> Ctx<'a> {
 
     fn find_ctes(&self) -> Vec<(String, Range<usize>)> {
         let mut out = vec![];
-        for i in 0..self.toks.len() {
-            let lead = i > 0 && (self.is(i - 1, "WITH") || self.is(i - 1, ",") || self.is(i - 1, "RECURSIVE"));
+        for i in (1..self.toks.len()).filter(|&i| matches!(self.toks[i].kind, Kind::Ident | Kind::Quoted | Kind::Type)) {
+            let lead = self.is(i - 1, "WITH") || self.is(i - 1, ",") || self.is(i - 1, "RECURSIVE");
             if lead && self.is(i + 1, "AS") && self.is(i + 2, "(")
                 && let Some(n) = self.name_at(i)
             {
@@ -127,22 +134,30 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// The innermost query block containing token index `at`.
+    /// The innermost query containing token index `at`. Those beside it, joined
+    /// by `UNION ALL` and the like, have tables of their own.
     pub fn block(&self, at: usize) -> Range<usize> {
-        let mut stack = vec![];
-        for i in 0..at.min(self.toks.len()) {
+        let sets = |i: usize| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| self.is(i, k)) && (self.is(i + 1, "ALL") || self.is(i + 1, "DISTINCT")) && !(i > 0 && self.t(i - 1) == "|>");
+        let (mut i, mut start, mut next, mut end) = (at.min(self.toks.len()), None, at, self.toks.len());
+        while i > 0 {
+            i -= 1;
             match self.t(i) {
-                "(" => stack.push(i),
-                ")" => _ = stack.pop(),
+                ")" | "]" => i = Some(self.pairs[i] as usize).filter(|&o| o < i).unwrap_or(i),
+                "(" => {
+                    if self.is(i + 1, "SELECT") || self.is(i + 1, "WITH") || self.is(i + 1, "FROM") {
+                        (start, end) = (start.or(Some(i + 1)), self.close(i));
+                        break;
+                    }
+                    next = self.close(i);
+                }
+                _ if start.is_none() && sets(i) => start = Some(i + 2),
                 _ => {}
             }
         }
-        for &o in stack.iter().rev() {
-            if self.is(o + 1, "SELECT") || self.is(o + 1, "WITH") || self.is(o + 1, "FROM") {
-                return o + 1..self.close(o);
-            }
+        while next < end && !sets(next) {
+            next = if matches!(self.t(next), "(" | "[") { self.close(next) } else { next } + 1;
         }
-        0..self.toks.len()
+        start.unwrap_or(0)..next.min(end)
     }
 
     /// Reads a table path at `i`, allowing dashes in unquoted project names.
@@ -169,12 +184,18 @@ impl<'a> Ctx<'a> {
         let mut in_from = false;
         while i < r.end {
             let w = self.t(i);
-            let expects = ["FROM", "JOIN", "INTO", "UPDATE", "MERGE"].iter().any(|k| w.eq_ignore_ascii_case(k)) || (in_from && w == ",");
-            // `USING tbl` belongs to MERGE; `USING (col)` is a join.
-            let expects = expects || (w.eq_ignore_ascii_case("USING") && !self.is(i + 1, "("));
-            if self.toks[i].kind == Kind::Keyword {
+            let is = |k: &str| w.eq_ignore_ascii_case(k);
+            let expects = match w.len() {
+                1 => in_from && w == ",",
+                4 => is("FROM") || is("JOIN") || is("INTO"),
+                // `USING tbl` belongs to MERGE; `USING (col)` is a join.
+                5 => is("MERGE") || (is("USING") && !self.is(i + 1, "(")),
+                6 => is("UPDATE"),
+                _ => false,
+            };
+            if in_from != expects && self.toks[i].kind == Kind::Keyword {
                 let ends = ["SELECT", "WHERE", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "WINDOW", "SET", "UNION", "INTERSECT", "WHEN", "VALUES"];
-                in_from = expects || (in_from && !ends.iter().any(|k| w.eq_ignore_ascii_case(k)));
+                in_from = expects || !ends.iter().any(|k| is(k));
             }
             if !expects {
                 i = if w == "(" { self.close(i) + 1 } else { i + 1 };

@@ -8,10 +8,11 @@ use crate::ai;
 use crate::bq::client::{RunOpts, Source};
 use crate::bq::types::*;
 use crate::export::{Format, Writer};
-use crate::util;
+use crate::util::{self, Needle};
 use crate::values::Column;
 use futures::{FutureExt, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -284,7 +285,7 @@ impl App {
                     } else {
                         body.push(format!("Scans {} for about {}.", util::bytes(d.bytes), util::usd(cost)));
                     }
-                    body.extend(self.lint());
+                    body.extend(self.lint(self.lint_target().as_ref()));
                     self.overlay = Some(Overlay::Confirm { title: "Run this query?".into(), body, yes: super::Action::ForceRun });
                     return;
                 }
@@ -1189,73 +1190,100 @@ pub(crate) fn prompt_tokens(request: &str) -> (Vec<String>, Vec<String>) {
     (intact, sub)
 }
 
-fn score_table_name(r: &TableRef, active_project: &str, usage: u32, intact: &[String], words: &[String]) -> u32 {
-    let tbl = r.table.to_ascii_lowercase();
-    let tbl_stem = tbl.trim_end_matches('*').trim_end_matches('_');
-    let tbl_sing = tbl_stem.trim_end_matches('s');
-    let ds = r.dataset.to_ascii_lowercase();
-    let mut score = 0u32;
-    for tok in intact {
-        let tok_sing = tok.trim_end_matches('s');
-        if tbl == *tok || tbl_stem == *tok || (tok_sing.len() > 2 && tbl_sing == tok_sing) {
-            score += 1000;
-        } else if tbl.contains(tok.as_str()) {
-            score += 180;
-        } else if ds.contains(tok.as_str()) {
-            score += 50;
-        }
-    }
-    for w in words {
-        if tbl.contains(w.as_str()) {
-            score += 90;
-        } else if ds.contains(w.as_str()) {
-            score += 40;
-        }
-    }
-    if score > 0 || usage > 0 {
-        if r.project == active_project {
-            score += 40;
-        }
-        score += usage.min(80);
-    } else if r.project == active_project {
-        score += 10;
-    }
-    score
+/// The words of a request, to be looked for in the names of many tables.
+struct Wanted {
+    intact: Vec<Needle>,
+    words: Vec<Needle>,
 }
 
-/// Ranks candidate tables across ALL cached projects (with date shards folded),
-/// query history usage, and SQLite schema cache. Preserves `snake_case` tokens
-/// so bare table names like `clickouts` and `session_started` match cleanly.
+impl Wanted {
+    fn new(intact: &[String], words: &[String]) -> Self {
+        let needles = |v: &[String]| v.iter().map(|w| Needle::new(w)).collect();
+        Self { intact: needles(intact), words: needles(words) }
+    }
+
+    /// How well a table fits. `own`: it is in the project in use.
+    fn score(&self, own: bool, dataset: &str, table: &str, usage: u32) -> u32 {
+        fn one(s: &str) -> &str {
+            s.trim_end_matches(['s', 'S'])
+        }
+        let stem = table.trim_end_matches('*').trim_end_matches('_');
+        let mut score = 0;
+        for n in &self.intact {
+            let w = n.lower();
+            score += if table.eq_ignore_ascii_case(w) || stem.eq_ignore_ascii_case(w) || (one(w).len() > 2 && one(stem).eq_ignore_ascii_case(one(w))) {
+                1000
+            } else if n.is_in(table) {
+                180
+            } else if n.is_in(dataset) {
+                50
+            } else {
+                0
+            };
+        }
+        for n in &self.words {
+            score += if n.is_in(table) { 90 } else if n.is_in(dataset) { 40 } else { 0 };
+        }
+        match score > 0 || usage > 0 {
+            true => score + usage.min(80) + if own { 40 } else { 0 },
+            false => if own { 10 } else { 0 },
+        }
+    }
+}
+
+/// The tables whose names fit a request best, those already `pinned` left out.
 pub(crate) fn rank_catalog_tables(
     cat: &crate::catalog::Catalog,
     request: &str,
     project: &str,
     pinned: &[TableRef],
 ) -> (Vec<(u32, TableRef)>, Vec<String>, Vec<String>) {
+    use std::cmp::Reverse;
+    const MOST: usize = 24;
     let (intact, words) = prompt_tokens(request);
-    let mut seen: HashSet<TableRef> = pinned.iter().cloned().collect();
-    let mut ranked: Vec<(u32, TableRef)> = Vec::new();
-    let mut consider = |raw: TableRef| {
-        let usage = cat.usage.get(&raw).copied().unwrap_or(0);
-        let concrete = cat.concrete(&raw);
-        let usage = usage.max(cat.usage.get(&concrete).copied().unwrap_or(0));
-        if !seen.insert(concrete.clone()) {
+    let (wanted, used) = (Wanted::new(&intact, &words), cat.used());
+    // `real` is the table itself, `raw` may stand for its shards.
+    let rank = |best: &mut BinaryHeap<_>, p, d, raw: &str, real| {
+        let of = |t: &str| used.get(&(p, d)).and_then(|u| u.get(t)).copied().unwrap_or(0);
+        let score = |t, usage| wanted.score(p == project, d, t, usage);
+        let score = if raw == real { score(real, of(real)) } else { let n = of(raw).max(of(real)); score(raw, n).max(score(real, n)) };
+        let x = (Reverse(score), p, d, real);
+        // A table comes up to five times: listed, used and opened, some as `name_*`.
+        let full = best.len() == MOST * 5;
+        if full && best.peek().is_some_and(|worst| *worst <= x) || pinned.iter().any(|t| (&*t.project, &*t.dataset, &*t.table) == (p, d, real)) {
             return;
         }
-        let sc = score_table_name(&raw, project, usage, &intact, &words).max(score_table_name(&concrete, project, usage, &intact, &words));
-        ranked.push((sc, concrete));
+        if full {
+            best.pop();
+        }
+        best.push(x);
     };
-    for (r, _) in cat.each_listed() {
-        consider(r);
+    let listed = cat.each_part(|part| {
+        let mut best = BinaryHeap::new();
+        for &(p, d, ts) in part {
+            for t in crate::catalog::fold_shards(ts) {
+                match t {
+                    Cow::Borrowed(t) => rank(&mut best, p, d, &t.id, &*t.id),
+                    Cow::Owned(t) => {
+                        let newest = t.id.strip_suffix('*').and_then(|stem| crate::catalog::newest_shard(ts, stem));
+                        newest.into_iter().for_each(|real| rank(&mut best, p, d, &t.id, real));
+                    }
+                }
+            }
+        }
+        best.into_vec()
+    });
+    let mut other = BinaryHeap::new();
+    for r in cat.usage.keys().chain(cat.infos.keys()) {
+        let ts = r.table.strip_suffix('*').and_then(|stem| Some((stem, cat.tables.get(&(r.project.clone(), r.dataset.clone()))?)));
+        let real = ts.and_then(|(stem, ts)| crate::catalog::newest_shard(ts, stem)).unwrap_or(&r.table);
+        rank(&mut other, &r.project, &r.dataset, &r.table, real);
     }
-    for r in cat.usage.keys() {
-        consider(r.clone());
-    }
-    for r in cat.infos.keys() {
-        consider(r.clone());
-    }
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
-    ranked.truncate(24);
+    let mut ranked: Vec<_> = listed.into_iter().flatten().chain(other).collect();
+    ranked.sort_unstable();
+    let mut seen = HashSet::new();
+    ranked.retain(|x| seen.insert((x.1, x.2, x.3)));
+    let ranked = ranked.into_iter().take(MOST).map(|(s, p, d, t)| (s.0, TableRef::new(p, d, t))).collect();
     (ranked, intact, words)
 }
 
@@ -1295,13 +1323,14 @@ pub(super) async fn discover_in_unloaded_datasets(
     });
     let mut stream = futures::stream::iter(futs).buffer_unordered(8);
     let mut hits = Vec::new();
+    let wanted = Wanted::new(intact, words);
     let deadline = Instant::now() + Duration::from_secs(4);
     while let Ok(Some((p, d, res))) = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), stream.next()).await {
         if let Ok(ts) = res {
             let folded = crate::catalog::fold_shards(&ts);
             for item in &folded {
                 let raw = TableRef::new(&p, &d, &item.id);
-                let sc = score_table_name(&raw, active_project, 0, intact, words);
+                let sc = wanted.score(p == active_project, &d, &item.id, 0);
                 if sc >= 130 {
                     // Resolve wildcard `name_*` to the newest concrete shard in `ts`.
                     let concrete = if let Some(stem) = item.id.strip_suffix('*') {
@@ -1483,6 +1512,21 @@ mod tests {
         cat.put_tables("active-proj", "analytics", vec![TableItem { id: "clickouts".into(), ..Default::default() }]);
         let (ranked2, _, _) = rank_catalog_tables(&cat, "clicks from clickouts", "active-proj", &[]);
         assert_eq!(ranked2[0].1, TableRef::new("active-proj", "analytics", "clickouts"));
+
+        // Among many, on several threads: each table once, and none already chosen.
+        for d in 0..60 {
+            cat.put_tables("big", &format!("d{d:02}"), (0..500).map(|i| TableItem { id: format!("Clickouts_{i}"), ..Default::default() }).collect());
+        }
+        cat.infos.insert(TableRef::new("big", "d07", "Clickouts_9"), Default::default());
+        cat.usage.insert(TableRef::new("big", "d07", "Clickouts_9"), 5);
+        cat.usage.insert(TableRef::new("active-proj", "logs", "noise_*"), 5);
+        let pin = TableRef::new("active-proj", "analytics", "clickouts");
+        let (all, _, _) = rank_catalog_tables(&cat, "clicks from clickouts", "active-proj", std::slice::from_ref(&pin));
+        let of: Vec<String> = all.iter().take(4).map(|x| x.1.full()).collect();
+        assert_eq!(of, ["warehouse-proj.web.clickouts", "big.d07.Clickouts_9", "big.d00.Clickouts_0", "big.d00.Clickouts_1"], "{all:?}");
+        assert_eq!((all.len(), all.iter().map(|x| &x.1).collect::<HashSet<_>>().len()), (24, 24));
+        let (noise, _, _) = rank_catalog_tables(&cat, "noise", "active-proj", &[]);
+        assert_eq!(noise[0], (1000 + 90 + 40 + 5, TableRef::new("active-proj", "logs", "noise_20260100")), "{noise:?}");
     }
 
     #[test]

@@ -284,7 +284,7 @@ impl Needle {
     #[inline]
     pub fn is_in(&self, hay: &str) -> bool {
         match self.rare {
-            Some(rare) => found(hay.as_bytes(), self.lower.as_bytes(), rare),
+            Some(rare) => seek(hay.as_bytes(), self.lower.as_bytes(), rare).is_some(),
             None => self.lower.is_empty() || hay.to_lowercase().contains(&self.lower),
         }
     }
@@ -294,20 +294,35 @@ fn rarest(lower: &str) -> Option<(usize, u8)> {
     lower.is_ascii().then(|| lower.bytes().enumerate().max_by_key(|x| RARE[x.1 as usize])).flatten()
 }
 
+/// Where `n` begins in `h`, whatever the case; `c` is the letter at `at` in it.
 #[inline]
-fn found(h: &[u8], n: &[u8], (at, c): (usize, u8)) -> bool {
-    let Some(last) = h.len().checked_sub(n.len()) else { return false };
-    let (part, fits) = (&h[at..=last + at], |i: usize| h[i..i + n.len()].eq_ignore_ascii_case(n));
+fn seek(h: &[u8], n: &[u8], (at, c): (usize, u8)) -> Option<usize> {
+    let last = h.len().checked_sub(n.len())?;
+    let (part, fits) = (&h[at..=last + at], |i: &usize| h[*i..i + n.len()].eq_ignore_ascii_case(n));
     let (low, up) = (c.to_ascii_lowercase(), c.to_ascii_uppercase());
     // Digits, spaces and underscores have one form, which is quicker to find.
-    if up == low { memchr::memchr_iter(c, part).any(fits) } else { memchr::memchr2_iter(low, up, part).any(fits) }
+    if up == low { memchr::memchr_iter(c, part).find(fits) } else { memchr::memchr2_iter(low, up, part).find(fits) }
+}
+
+/// Where `word` first appears, whatever the case of ASCII letters.
+pub fn find_ci(hay: &str, word: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), word.as_bytes());
+    match n.iter().enumerate().max_by_key(|x| RARE[x.1.to_ascii_lowercase() as usize]) {
+        Some((at, &c)) => seek(h, n, (at, c)),
+        None => Some(0),
+    }
+}
+
+/// A number for a word that is the same in upper and lower case.
+pub fn word_key(s: &str) -> u64 {
+    s.bytes().fold(s.len() as u64, |h, b| (h.rotate_left(5) ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x517c_c1b7_2722_0a95))
 }
 
 /// Case-insensitive search; `lower` must already be lowercase. To look into
 /// many texts, build a `Needle` once.
 pub fn contains_ci(hay: &str, lower: &str) -> bool {
     match rarest(lower) {
-        Some(rare) => found(hay.as_bytes(), lower.as_bytes(), rare),
+        Some(rare) => seek(hay.as_bytes(), lower.as_bytes(), rare).is_some(),
         None => lower.is_empty() || hay.to_lowercase().contains(lower),
     }
 }

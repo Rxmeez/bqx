@@ -1,6 +1,7 @@
 //! Everything known about projects, datasets and tables. Filled from the disk
 //! cache at startup and refreshed in the background.
 use crate::bq::types::*;
+use crate::grid::par_map;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,6 +18,8 @@ pub struct Catalog {
     pub infos: HashMap<TableRef, Arc<TableInfo>>,
     /// How often each table appears in the query history.
     pub usage: HashMap<TableRef, u32>,
+    /// Counts changes of `tables` and `usage`, for whoever keeps `names`.
+    pub changes: u64,
 }
 
 impl Catalog {
@@ -28,9 +31,22 @@ impl Catalog {
         self.projects.iter().chain(&self.extra).any(|p| p == project)
     }
 
-    /// Every table, with date-sharded ones folded into `name_*`.
-    pub fn each_listed(&self) -> impl Iterator<Item = (TableRef, Cow<'_, TableItem>)> {
-        self.tables.iter().flat_map(|((p, d), ts)| fold_shards(ts).into_iter().map(move |t| (TableRef::new(p, d, &t.id), t)))
+    /// Hands all datasets to `f` in parts, on several threads if there are many
+    /// tables, and gives back what it made of each part.
+    pub fn each_part<'a, R: Send>(&'a self, f: impl Fn(&[Tables<'a>]) -> R + Sync) -> Vec<R> {
+        let all: Vec<Tables> = self.tables.iter().map(|((p, d), ts)| (&**p, &**d, &**ts)).collect();
+        let few = all.iter().map(|x| x.2.len()).sum::<usize>() < 20_000;
+        let size = if few { all.len() } else { all.len().div_ceil(32) };
+        par_map(all.chunks(size.max(1)).collect(), f)
+    }
+
+    /// How often tables are used, to be looked up without a `TableRef`.
+    pub fn used(&self) -> Used<'_> {
+        let mut used = Used::new();
+        for (r, n) in &self.usage {
+            used.entry((&r.project, &r.dataset)).or_default().insert(&r.table, *n);
+        }
+        used
     }
 
     /// Hands over every table in the order the lists show them: those used most
@@ -38,10 +54,7 @@ impl Catalog {
     /// project counts before the use. Only tables in use need sorting, so this
     /// stays quick with 200,000 of them.
     pub fn each(&self, own: &str, used_first: bool, mut f: impl FnMut(Listed)) {
-        let mut used = Used::new();
-        for (r, n) in &self.usage {
-            used.entry((&r.project, &r.dataset)).or_default().insert(&r.table, *n);
-        }
+        let used = self.used();
         let mut all: Vec<_> = self.tables.iter().map(|((p, d), ts)| Part(p, d, ts)).collect();
         // As the full names sort: `a-b.x` comes before `a.x`.
         all.sort_unstable_by(|x, y| (x.0 != own).cmp(&(y.0 != own)).then_with(|| if x.0 == y.0 { x.1.cmp(y.1) } else { x.name().cmp(y.name()) }));
@@ -69,6 +82,8 @@ impl Catalog {
         let ts = self.tables.get(&(r.project.clone(), r.dataset.clone()))?;
         match r.table.strip_suffix('*') {
             Some(stem) => fold(ts.iter().filter(|t| shard(&t.id) == Some(stem))).pop().filter(|t| t.id == r.table),
+            // One of many shards is not listed by itself.
+            None if shard(&r.table).is_some_and(|s| ts.iter().filter(|t| shard(&t.id) == Some(s)).nth(2).is_some()) => None,
             None => ts.iter().find(|t| t.id == r.table).map(Cow::Borrowed),
         }
     }
@@ -77,12 +92,12 @@ impl Catalog {
     pub fn concrete(&self, r: &TableRef) -> TableRef {
         let Some(stem) = r.table.strip_suffix('*') else { return r.clone() };
         let ts = self.tables.get(&(r.project.clone(), r.dataset.clone()));
-        let last = ts.into_iter().flatten().filter(|t| shard(&t.id) == Some(stem)).map(|t| &t.id).max();
-        last.map_or_else(|| r.clone(), |t| TableRef::new(&r.project, &r.dataset, t))
+        newest_shard(ts.map_or(&[], |t| t), stem).map_or_else(|| r.clone(), |t| TableRef::new(&r.project, &r.dataset, t))
     }
 
     /// Stores a fresh listing without losing the sizes already known.
     pub fn put_tables(&mut self, p: &str, d: &str, mut v: Vec<TableItem>) {
+        self.changes += 1;
         let old = self.tables.remove(&(p.into(), d.into())).unwrap_or_default();
         let old: HashMap<&str, &TableItem> = old.iter().map(|t| (t.id.as_str(), t)).collect();
         for t in &mut v {
@@ -97,6 +112,7 @@ impl Catalog {
     }
 
     pub fn note_usage(&mut self, sql: &str, project: &str, runs: u32) {
+        self.changes += 1;
         let toks = crate::sql::lex(sql);
         for t in crate::sql::scope::Ctx::new(sql, &toks, (0, sql.len()), project).tables() {
             *self.usage.entry(t).or_default() += runs;
@@ -105,7 +121,10 @@ impl Catalog {
 }
 
 /// How often tables are used, by project and dataset.
-type Used<'a> = HashMap<(&'a str, &'a str), HashMap<&'a str, u32>>;
+pub type Used<'a> = HashMap<(&'a str, &'a str), HashMap<&'a str, u32>>;
+
+/// A project, one of its datasets, and the tables there.
+pub type Tables<'a> = (&'a str, &'a str, &'a [TableItem]);
 
 /// The tables of a project's dataset.
 struct Part<'a>(&'a str, &'a str, &'a Vec<TableItem>);
@@ -187,6 +206,11 @@ fn shard(id: &str) -> Option<&str> {
     (date && !stem.is_empty()).then_some(stem)
 }
 
+/// The last of the tables `stem` stands for.
+pub fn newest_shard<'a>(ts: &'a [TableItem], stem: &str) -> Option<&'a str> {
+    ts.iter().filter(|t| shard(&t.id) == Some(stem)).map(|t| &*t.id).max()
+}
+
 pub fn fold_shards(ts: &[TableItem]) -> Vec<Cow<'_, TableItem>> {
     fold(ts.iter())
 }
@@ -255,7 +279,8 @@ mod tests {
                 c.put_tables(p, d, ids.into_iter().map(|id| TableItem { id, ..Default::default() }).collect());
             }
         }
-        let all: Vec<TableRef> = c.each_listed().map(|x| x.0).collect();
+        let all = c.each_part(|x| x.iter().flat_map(|(p, d, ts)| fold_shards(ts).into_iter().map(move |t| TableRef::new(p, d, &t.id))).collect::<Vec<_>>());
+        let all: Vec<TableRef> = all.into_iter().flatten().collect();
         for r in &all {
             if any(3) == 0 {
                 c.usage.insert(r.clone(), any(3) as u32 + 1);

@@ -96,11 +96,11 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         let tables = app.scope_tables();
         if !tables.is_empty() && body.width >= 54 {
             let TabKind::Query(q) = &app.tabs[app.active].kind else { return None };
-            let has = |w: &str| crate::sql::find_ci(q.ed.text(), w).is_some();
+            let has = |w: &str| util::contains_ci(q.ed.text(), w);
             let filtered = |col: &str| (has("where") || has(" on ")) && has(col);
             let base_line = q.ed.top;
             let end = (base_line + body.height as usize + 2).min(q.ed.line_count());
-            let q_lines: Vec<String> = (base_line..end).map(|i| q.ed.text()[q.ed.line(i)].to_ascii_lowercase()).collect();
+            let q_lines: Vec<&str> = (base_line..end).map(|i| &q.ed.text()[q.ed.line(i)]).collect();
             for tr in &tables {
                 let Some(info) = app.cat.infos.get(&app.cat.concrete(tr)) else { continue };
                 if info.bytes == 0 && info.partition.is_none() {
@@ -110,7 +110,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
                 if needle.is_empty() {
                     continue;
                 }
-                if let Some((off, _)) = q_lines.iter().enumerate().find(|(_, l)| l.contains(&needle) && (l.contains("from") || l.contains("join") || l.contains('`') || l.contains('.'))) {
+                if let Some((off, _)) = q_lines.iter().enumerate().find(|(_, l)| util::contains_ci(l, &needle) && (l.contains(['`', '.']) || util::contains_ci(l, "from") || util::contains_ci(l, "join"))) {
                     let line_no = base_line + off;
                     if map.contains_key(&line_no) {
                         continue;
@@ -194,7 +194,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     let stmt = q.ed.statement();
     let multi = q.ed.semicolons() > 1 || stmt.1 + 1 < q.ed.text().trim_end().len();
     let ed = &q.ed;
-    let block = ed.block();
+    let block = ed.block_area();
     let sel = ed.selection().filter(|_| block.is_none());
     let cur_line = ed.line_of(ed.cur);
     let err = match &q.dry {
@@ -269,8 +269,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
                 None => (y, y),
             });
         }
-        if let Some((_, s)) = block.iter().flatten().find(|x| x.0 == n) {
-            mark(b, s.start, s.end, Style::new().bg(t.sel));
+        if let Some((_, cols)) = block.as_ref().filter(|a| a.0.contains(&n)) {
+            mark(b, ed.at_col(n, cols.start), ed.at_col(n, cols.end), Style::new().bg(t.sel));
         }
         for c in copied.iter().filter(|c| c.start <= l.end && c.end >= l.start) {
             let (x0, x1) = (xs(c.start.max(l.start)), xs(c.end.min(l.end)));
@@ -405,7 +405,8 @@ fn footer(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme) {
     let usd = app.cfg.usd_per_tib;
     // Both are shown beside the price, so they wait for one.
     let priced = app.q().is_some_and(|q| matches!(q.dry, Dry::Ok(_)));
-    let (lint, part_target) = if priced { (app.lint(), app.lint_target()) } else { (None, None) };
+    let part_target = if priced { app.lint_target() } else { None };
+    let lint = app.lint(part_target.as_ref());
     let tab = app.tabs[app.active].id;
     let prov = app.ai.client.provider();
     let effort = app.ai.client.effort();

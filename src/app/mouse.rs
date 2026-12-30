@@ -40,9 +40,11 @@ impl App {
                 self.pointer.hover = Some((x, y));
                 let cur = self.hit(x, y);
                 // Repaint when the pointer reaches another target, or tracks across a chart point
-                // so the floating hover tooltip follows cursor X/Y smoothly.
+                // so the floating hover tooltip follows cursor X/Y smoothly. Cells of a grid look
+                // the same under it. An earlier message may have asked for a frame already.
                 let tracking_point = matches!(cur.as_ref().map(|h| &h.1), Some(Hit::Point(_))) && prev != Some((x, y));
-                self.redraw = old != cur || tracking_point;
+                let cell = |h: &Option<(Rect, Hit)>| matches!(h, Some((_, Hit::GridCell(..))));
+                self.redraw |= tracking_point || old != cur && !(cell(&old) && cell(&cur));
             }
             E::ScrollDown | E::ScrollUp if m.modifiers.contains(M::SHIFT) => self.wheel_x(if m.kind == E::ScrollDown { 1 } else { -1 }),
             E::ScrollRight => self.wheel_x(1),

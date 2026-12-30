@@ -692,13 +692,67 @@ fn perf_heavy() {
     });
 }
 
+/// Pointer movement comes in floods, and most of it changes nothing.
+#[test]
+fn moving_over_cells_needs_no_frame() {
+    let mut r = Rig::new(120, 30);
+    r.app.q().unwrap().state = RunState::Done;
+    r.app.q().unwrap().grid = Some(Grid::new(Sheet::new("cities", Kind::Data, Arc::new(rows(0, 9))), None, 9, 1));
+    r.app.focus = Focus::Results;
+    r.screen();
+    let cells: Vec<_> = r.app.pointer.hits.iter().filter(|h| matches!(h.1, Hit::GridCell(..))).map(|h| h.0).collect();
+    let to = |r: &mut Rig, x, y| {
+        r.app.redraw = false;
+        r.app.update(Msg::Input(Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, column: x, row: y, modifiers: KeyModifiers::NONE })));
+        r.app.redraw
+    };
+    to(&mut r, cells[0].x, cells[0].y);
+    assert!(!to(&mut r, cells[1].x, cells[1].y), "another cell looks the same");
+    assert!(to(&mut r, 5, 0), "a button lights up");
+    assert!(to(&mut r, cells[0].x, cells[0].y), "and goes out");
+    // A key and a movement that arrive together.
+    r.app.redraw = false;
+    r.app.update(Msg::Input(Event::Key(KeyEvent::from(KeyCode::Down))));
+    r.app.update(Msg::Input(Event::Mouse(MouseEvent { kind: MouseEventKind::Moved, column: cells[1].x, row: cells[1].y, modifiers: KeyModifiers::NONE })));
+    assert!(r.app.redraw, "the key still needs its frame");
+}
+
+#[test]
+fn new_tables_show_up_in_a_filtered_explorer() {
+    let mut r = Rig::new(120, 40);
+    let project = r.app.project.clone();
+    let table = |id: &str| TableItem { id: id.into(), kind: "TABLE".into(), ..Default::default() };
+    r.app.update(Msg::Tables(project.clone(), "shop".into(), Ok(vec![table("orders")])));
+    r.ctrl('e');
+    r.typed("/ord");
+    assert!(r.screen().contains("orders"));
+    r.app.update(Msg::Tables(project, "shop".into(), Ok(vec![table("orders"), table("ordinary")])));
+    r.typed("i");
+    assert!(r.screen().contains("ordinary"), "{}", r.screen());
+}
+
 /// Comprehensive v0.37 before/after benchmark suite for Editor, SQL, UI, Pickers,
 /// Catalog, Startup, Mouse/Chart, and AI Chat paths.
 ///   cargo test --release perf_v37_app -- --ignored --nocapture
 #[test]
 #[ignore = "prints timings"]
 fn perf_v37_app() {
+    // `BENCH=name` repeats one of them for some seconds, for a profiler.
+    let only = std::env::var("BENCH").ok();
     let bench = |name: &str, runs: usize, f: &mut dyn FnMut()| {
+        if let Some(o) = &only {
+            let start = Instant::now();
+            if o != name {
+                return;
+            }
+            eprintln!("BENCHING");
+            loop {
+                f();
+                if start.elapsed().as_secs() > 4 {
+                    std::process::exit(0);
+                }
+            }
+        }
         let mut ms = Vec::with_capacity(runs);
         for _ in 0..runs {
             let t = Instant::now();

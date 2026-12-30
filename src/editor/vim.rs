@@ -3,7 +3,7 @@
 use super::Editor;
 use crate::sql::is_ident;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -242,7 +242,7 @@ impl Editor {
     /// reaches the line ends) and the command.
     fn area(&self, c: char, pend: Option<char>) -> Option<String> {
         let (a, line, end) = (self.anchor?, self.vim.mode == Mode::VisualLine, self.vim.to_end);
-        let block = self.block().is_some();
+        let block = self.in_block();
         let op = match (pend, c) {
             (Some('r'), c) => format!("r{c}"),
             (None | Some('g'), 'D' | 'C') if block => c.to_lowercase().to_string(),
@@ -281,7 +281,8 @@ impl Editor {
         let Some((lines, col, pad)) = self.vim.block_ins.take() else { return };
         let end = self.cur;
         if !s.contains('\n') && !s.is_empty() {
-            self.many(|e| lines.iter().rev().for_each(|&n| e.put_at(n, col, s, pad)));
+            let edits: Vec<_> = lines.iter().filter_map(|&n| self.put_at(n, col, s, pad)).collect();
+            self.replace_many(&edits);
         }
         self.cur = self.vim.corner.map_or(end, |p| self.next(p.min(self.text.len())));
     }
@@ -325,26 +326,35 @@ impl Editor {
         self.vim.replaying = false;
     }
 
+    pub fn in_block(&self) -> bool {
+        self.anchor.is_some() && self.vim.on && self.vim.mode == Mode::VisualBlock
+    }
+
     /// The part of each line inside the block, top to bottom.
     pub fn block(&self) -> Option<Vec<(usize, Range<usize>)>> {
-        let a = self.anchor.filter(|_| self.vim.on && self.vim.mode == Mode::VisualBlock)?;
+        let (lines, cols) = self.block_area()?;
+        Some(lines.map(|n| (n, self.at_col(n, cols.start)..self.at_col(n, cols.end))).collect())
+    }
+
+    /// The lines and columns of the block.
+    pub fn block_area(&self) -> Option<(RangeInclusive<usize>, Range<usize>)> {
+        let a = self.anchor.filter(|_| self.in_block())?;
         let (x, y) = (self.col_of(a), self.col_of(self.cur));
         let (lo, hi) = self.vim.edges.unwrap_or_else(|| (x.min(y), self.right_col(a).max(self.right_col(self.cur))));
         let hi = if self.vim.to_end { usize::MAX } else { hi };
-        let (l, m) = (self.line_of(a.min(self.cur)), self.line_of(a.max(self.cur)));
-        Some((l..=m).map(|n| (n, self.at_col(n, lo)..self.at_col(n, hi))).collect())
+        Some((self.line_of(a.min(self.cur))..=self.line_of(a.max(self.cur)), lo..hi))
     }
 
-    /// Inserts at a screen column of a line, or at its end. A line that is too
-    /// short is filled up with spaces, or left alone.
-    fn put_at(&mut self, line: usize, col: Option<usize>, s: &str, pad: bool) {
+    /// The edit that inserts at a screen column of a line, or at its end. A line
+    /// that is too short is filled up with spaces, or left alone.
+    fn put_at(&self, line: usize, col: Option<usize>, s: &str, pad: bool) -> Option<(Range<usize>, String)> {
         let l = self.line(line);
         let long = self.col_of(l.end);
         let short = col.map_or(0, |c| c.saturating_sub(long));
-        if short == 0 || pad {
+        (short == 0 || pad).then(|| {
             let at = col.map_or(l.end, |c| self.at_col(line, c));
-            self.replace(at..at, &format!("{}{s}", " ".repeat(short)));
-        }
+            (at..at, format!("{}{s}", " ".repeat(short)))
+        })
     }
 
     /// Commands that act on a block. `None` leaves the key to the others.
@@ -357,18 +367,16 @@ impl Editor {
         let each = |e: &mut Self, f: &dyn Fn(&str) -> String| {
             e.vim.mode = Mode::Normal;
             e.anchor = None;
-            e.grouped(|e| e.many(|e| {
-                for (_, r) in rows.iter().rev() {
-                    let s = f(&e.text[r.clone()]);
-                    e.replace(r.clone(), &s);
-                }
-            }));
+            let edits: Vec<_> = rows.iter().map(|(_, r)| (r.clone(), f(&e.text[r.clone()]))).collect();
+            e.grouped(|e| e.replace_many(&edits));
             e.cur = first.start;
         };
         let insert = |e: &mut Self, col: Option<usize>, pad: bool| {
             e.vim.mode = Mode::Insert;
             e.anchor = None;
-            e.put_at(lines[0], col, "", pad);
+            if let Some((r, s)) = e.put_at(lines[0], col, "", pad) {
+                e.replace(r, &s);
+            }
             e.cur = col.map_or(e.line(lines[0]).end, |c| e.at_col(lines[0], c));
             e.vim.ins_at = Some(e.cur);
             e.vim.corner = (c != 'c' && c != 's' && c != 'C').then_some(first.start);
@@ -450,18 +458,16 @@ impl Editor {
             }
             '>' | '<' => {
                 // From the left edge of the block on.
-                each(self, &|s| s.to_string());
-                self.grouped(|e| e.many(|e| {
-                    for (n, r) in rows.iter().rev() {
-                        let l = e.line(*n);
-                        let blank = e.text[r.start..l.end].bytes().take_while(|b| *b == b' ').count();
-                        match c {
-                            '>' if r.start < l.end => e.replace(r.start..r.start, "  "),
-                            '<' => e.replace(r.start..r.start + blank.min(2), ""),
-                            _ => {}
-                        }
+                let edits: Vec<_> = rows.iter().filter_map(|(n, r)| {
+                    let rest = &self.text[r.start..self.line(*n).end];
+                    let blank = rest.bytes().take_while(|b| *b == b' ').count();
+                    match c {
+                        '>' => (!rest.is_empty()).then(|| (r.start..r.start, "  ".to_string())),
+                        _ => Some((r.start..r.start + blank.min(2), String::new())),
                     }
-                }));
+                }).collect();
+                (self.vim.mode, self.anchor) = (Mode::Normal, None);
+                self.grouped(|e| e.replace_many(&edits));
                 self.cur = first.start;
             }
             '=' | 'S' | 'R' => {
@@ -484,17 +490,16 @@ impl Editor {
         let rows: Vec<String> = s.trim_start_matches(BLOCK).split('\n').map(|r| r.repeat(n)).collect();
         let w = rows.iter().map(|r| crate::util::width(r)).max().unwrap_or(0);
         let (line, col) = (self.line_of(at), self.col_of(at));
-        self.grouped(|e| {
-            for (i, row) in rows.iter().enumerate() {
-                if line + i >= e.line_count() {
-                    let end = e.text.len();
-                    e.replace(end..end, "\n");
-                }
-                let inside = e.col_of(e.line(line + i).end) > col;
-                let fill = if inside { w - crate::util::width(row) } else { 0 };
-                e.put_at(line + i, Some(col), &format!("{row}{}", " ".repeat(fill)), true);
+        let end = self.text.len();
+        let edits: Vec<_> = rows.iter().zip(line..).filter_map(|(row, n)| {
+            if n >= self.line_count() {
+                return Some((end..end, format!("\n{}{row}", " ".repeat(col))));
             }
-        });
+            let inside = self.col_of(self.line(n).end) > col;
+            let fill = if inside { w - crate::util::width(row) } else { 0 };
+            self.put_at(n, Some(col), &format!("{row}{}", " ".repeat(fill)), true)
+        }).collect();
+        self.grouped(|e| e.replace_many(&edits));
         self.cur = self.at_col(line, col);
     }
 
@@ -540,18 +545,26 @@ impl Editor {
 
     /// `J` and `gJ`: joins `n` lines from the cursor on.
     fn join(&mut self, n: usize, space: bool) {
-        for _ in 1..n.max(2) {
-            let l = self.line(self.line_of(self.cur));
-            if l.end >= self.text.len() {
-                return;
+        let line = self.line_of(self.cur);
+        let l = self.line(line);
+        let (mut end, mut open) = (l.end, !space || l.is_empty() || self.text[l].ends_with(' '));
+        // Where the last two lines meet once all are joined.
+        let (mut edits, mut gone, mut at) = (vec![], 0, self.cur);
+        for next in line + 1..self.line_count().min(line + n.max(2)) {
+            let nx = self.line(next);
+            let s = &self.text[nx.clone()];
+            let s = if space { s.trim_start() } else { s };
+            let sep = if open || s.is_empty() || s.starts_with(')') { "" } else { " " };
+            at = end - gone;
+            gone += nx.end - s.len() - end - sep.len();
+            edits.push((end..nx.end - s.len(), sep.to_string()));
+            end = nx.end;
+            if !s.is_empty() {
+                open = !space || s.ends_with(' ');
             }
-            let nx = self.line(self.line_of(self.cur) + 1);
-            let next = &self.text[nx.clone()];
-            let lead = if space { next.len() - next.trim_start().len() } else { 0 };
-            let bare = !space || l.is_empty() || self.text[l.clone()].ends_with(' ') || next[lead..].is_empty() || next[lead..].starts_with(')');
-            self.replace(l.end..nx.start + lead, if bare { "" } else { " " });
-            self.cur = l.end;
         }
+        self.replace_many(&edits);
+        self.cur = at;
     }
 
     /// Normal mode never rests past the last character of a line.
@@ -865,12 +878,11 @@ impl Editor {
                 self.vim.mode = Mode::Normal;
                 self.anchor = None;
                 let at = rows.first().map_or(cur, |r| r.1.start);
-                self.grouped(|e| e.many(|e| {
-                    for (_, r) in rows.into_iter().rev() {
-                        let s: String = e.text[r.clone()].chars().map(|x| if x == '\n' { x } else { c }).collect();
-                        e.replace(r, &s);
-                    }
-                }));
+                let edits: Vec<_> = rows.into_iter().map(|(_, r)| {
+                    let s = self.text[r.clone()].chars().map(|x| if x == '\n' { x } else { c }).collect();
+                    (r, s)
+                }).collect();
+                self.grouped(|e| e.replace_many(&edits));
                 self.cur = at;
             }
             ('r', _) => {
@@ -1396,12 +1408,19 @@ mod tests {
         assert_eq!(run("|ab\ncd", "\u{16}jI- \u{1b}gvld"), "|ab\ncd");
         assert_eq!(run("|a\nbcd\ne", "$\u{16}jjA,\u{1b}"), "|a,\nbcd,\ne,");
         assert_eq!(run("|ab\ncd", "\u{16}jgU"), "|Ab\nCd");
+        assert_eq!(run("a|b\nc\ndef", "\u{16}jj>"), "a|  b\nc\nd  ef");
+        assert_eq!(run("a|   b\na b\na  b", "\u{16}jj<"), "a| b\nab\nab");
+        assert_eq!(run("|ab\ncd\nef", "\u{16}jjdu"), "|ab\ncd\nef");
+        // A block pasted past the end makes new lines.
+        assert_eq!(run("|ab\ncd\nef", "\u{16}jjyG$p"), "ab\ncd\nef|a\n  c\n  e");
+        assert_eq!(run("|a\n  b\n\n  )\nc ", "5J"), "a b)| c ");
+        assert_eq!(run("|a\n  b\n\nc", "3gJ"), "a  |b\nc");
         assert_eq!(run("|ab\ncd", "yy\u{16}jpu"), "|ab\ncd");
         assert_eq!(run("a|bc\nabc\nabc\n\n", "\u{16}jxjj."), "ac\nac\na|c\n\n");
         assert_eq!(run("a|\u{4e2d}b\na\u{4e2d}b", "\u{16}jA-\u{1b}"), "a|\u{4e2d}-b\na\u{4e2d}-b");
     }
 
-    /// Commands on many lines leave the tokens behind until they are done.
+    /// Commands on many lines read the tokens once.
     #[test]
     fn blocks_keep_the_tokens() {
         let sql = "select a, /* x\n  (b; @p) */ 'c'\n)\n( from t; -- '\n   where\n\n'''x\ny''' = 1;";

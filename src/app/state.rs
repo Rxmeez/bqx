@@ -33,7 +33,7 @@ pub struct Layout {
     pub explorer_w: Option<u16>,
     pub area: Rect,
     /// Cached lowercased editor tokens for the columns sidebar: `(tab_id, ed_version, set)`.
-    pub cols_used: (u64, u64, HashSet<String>),
+    pub cols_used: (u64, u64, crate::grid::FxHashSet<u64>),
 }
 
 impl Default for Layout {
@@ -49,7 +49,7 @@ impl Default for Layout {
             split_set: false,
             explorer_w: None,
             area: Rect::default(),
-            cols_used: (0, 0, HashSet::new()),
+            cols_used: (0, 0, Default::default()),
         }
     }
 }
@@ -589,6 +589,8 @@ pub struct Explorer {
     pub errors: HashMap<String, String>,
     /// Persistent matcher so explorer filtering avoids reallocating DP matrices per keystroke.
     pub fuzzy: crate::util::Fuzzy,
+    /// What the filter looks through, by `Catalog::changes` and project.
+    pub names: Option<(u64, String, crate::catalog::Names)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

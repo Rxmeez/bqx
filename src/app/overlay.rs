@@ -776,8 +776,9 @@ impl Picker {
                 // Commands by another name, as in "download" for export.
                 let words: Vec<String> = rest.to_lowercase().split_whitespace().map(Into::into).collect();
                 let known = |i: &PickItem| !i.also.is_empty() && words.iter().all(|w| i.also.split(' ').any(|a| a.starts_with(w.as_str())) || crate::util::contains_ci(&i.label, w));
-                let more: Vec<Row> = pool.iter().copied().filter(|r| matches!(r, Row::Item(i) if known(&items[*i]))).collect();
-                self.view.retain(|r| !matches!(r, Row::Item(_)) || !more.contains(r));
+                let meant = |r: &Row| matches!(r, Row::Item(i) if known(&items[*i]));
+                let more: Vec<Row> = pool.iter().copied().filter(meant).collect();
+                self.view.retain(|r| !meant(r));
                 self.view.splice(0..0, more);
             }
             if only.is_none_or(|k| k == PickKind::History) && (only.is_some() || rest.len() > 1) {

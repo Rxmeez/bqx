@@ -14,6 +14,8 @@ struct Edit {
     removed: String,
     inserted: String,
     before: usize,
+    /// Where the cursor goes when this is done again, unless behind it.
+    after: Option<usize>,
     group: u32,
 }
 
@@ -25,13 +27,11 @@ pub struct Editor {
     lines: Vec<usize>,
     toks: Vec<Token>,
     semicolons: usize,
-    has_params: bool,
+    params: usize,
     /// Every key and frame asks for these several times: the statement, and the
     /// name of the CTE around the cursor.
     stmt: Kept<(usize, usize)>,
     cte: Kept<Option<Token>>,
-    /// Within `many`: whether the tokens are behind the text.
-    behind: Option<bool>,
     pub cur: usize,
     pub anchor: Option<usize>,
     goal: Option<usize>,
@@ -64,14 +64,13 @@ impl Default for Editor {
 impl Editor {
     pub fn new(text: &str) -> Self {
         let mut e = Self {
-            text: normalise(text),
-            lines: vec![],
+            text: String::new(),
+            lines: vec![0],
             toks: vec![],
             semicolons: 0,
-            has_params: false,
+            params: 0,
             stmt: Cell::new(None),
             cte: Cell::new(None),
-            behind: None,
             cur: 0,
             anchor: None,
             goal: None,
@@ -89,7 +88,7 @@ impl Editor {
             vim: vim::Vim::default(),
             page: 20,
         };
-        e.reindex();
+        e.splice(0..0, &normalise(text));
         e
     }
 
@@ -106,7 +105,7 @@ impl Editor {
         self.semicolons
     }
     pub fn has_params(&self) -> bool {
-        self.has_params
+        self.params > 0
     }
     /// Name of the CTE around the cursor, and where it is defined.
     pub fn cte(&self) -> Option<(&str, usize)> {
@@ -122,27 +121,31 @@ impl Editor {
         Some((t.text(&self.text).trim_matches('`'), t.start))
     }
 
-    fn reindex(&mut self) {
-        self.lines.clear();
-        self.lines.push(0);
-        self.lines.extend(self.text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
-        self.toks = sql::lex(&self.text);
-        self.recount_meta();
-    }
-
-    fn recount_meta(&mut self) {
-        let mut semis = 0usize;
-        let mut params = false;
-        let b = self.text.as_bytes();
-        for t in &self.toks {
-            if t.kind == sql::Kind::Punct && t.end - t.start == 1 && b[t.start] == b';' {
-                semis += 1;
-            } else if t.kind == sql::Kind::Param {
-                params = true;
-            }
+    /// Replaces text, and brings the lines and tokens up to date.
+    fn splice(&mut self, r: Range<usize>, s: &str) -> String {
+        let removed = self.text[r.clone()].to_string();
+        self.text.replace_range(r.clone(), s);
+        let end = r.start + s.len();
+        let (a, b) = (self.lines.partition_point(|&l| l <= r.start), self.lines.partition_point(|&l| l <= r.end));
+        if end != r.end {
+            self.lines[b..].iter_mut().for_each(|l| *l = *l + end - r.end);
         }
-        self.semicolons = semis;
-        self.has_params = params;
+        self.lines.splice(a..b, s.match_indices('\n').map(|(i, _)| r.start + i + 1));
+        let (gone, now) = sql::relex(&self.text, &mut self.toks, r.clone(), end);
+        let (text, old) = (self.text.as_bytes(), removed.as_bytes());
+        for t in gone {
+            let first = match t.start {
+                p if p < r.start => text[p],
+                p => *old.get(p - r.start).unwrap_or_else(|| &text[p + end - r.end]),
+            };
+            self.semicolons -= usize::from(first == b';' && t.kind == sql::Kind::Punct);
+            self.params -= usize::from(t.kind == sql::Kind::Param);
+        }
+        for t in &self.toks[now] {
+            self.semicolons += usize::from(text[t.start] == b';' && t.kind == sql::Kind::Punct);
+            self.params += usize::from(t.kind == sql::Kind::Param);
+        }
+        removed
     }
 
     /// Byte range of a line without its newline.
@@ -165,6 +168,18 @@ impl Editor {
             return vec![l];
         }
         let mut out = vec![];
+        // One line can be a whole file, and its letters are nearly always ASCII.
+        let b = self.text.as_bytes();
+        if b[l.clone()].iter().all(|c| (b' '..=b'~').contains(c)) {
+            let mut a = l.start;
+            while l.end - a > w {
+                let cut = a + memchr::memrchr(b' ', &b[a..a + w]).map_or(w, |i| i + 1);
+                out.push(a..cut);
+                a = cut;
+            }
+            out.push(a..l.end);
+            return out;
+        }
         let (mut a, mut used, mut space) = (l.start, 0, None);
         for (i, c) in self.text[l.clone()].char_indices().map(|(i, c)| (l.start + i, c)) {
             let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
@@ -295,137 +310,44 @@ impl Editor {
     /// The only mutation. Leaves the cursor after the inserted text.
     pub fn replace(&mut self, r: Range<usize>, s: &str) {
         let s = normalise(s);
-        let removed = self.text[r.clone()].to_string();
-        if removed.is_empty() && s.is_empty() {
+        if r.is_empty() && s.is_empty() {
             return;
         }
         // Consecutive typing undoes as one step; spaces and pauses split it.
-        let typing = removed.is_empty() && s.chars().count() == 1 && s != "\n" && s != " ";
+        let typing = r.is_empty() && s.chars().count() == 1 && s != "\n" && s != " ";
         let joins = typing
             && self.last.elapsed().as_millis() < 900
             && self.undo.last().is_some_and(|e| e.group == self.group && e.removed.is_empty() && e.at + e.inserted.len() == r.start && !e.inserted.ends_with([' ', '\n']));
         self.last = Instant::now();
         self.redo.clear();
         let before = self.cur;
-        self.text.replace_range(r.clone(), &s);
+        let removed = self.splice(r.clone(), &s);
         self.cur = r.start + s.len();
-        let ins_len = s.len();
-        let rem_len = removed.len();
-        let single_line = !removed.contains('\n') && !s.contains('\n');
-        let safe_inline = single_line
-            && !has_multiline_trigger(&removed)
-            && !has_multiline_trigger(&s);
         if joins {
             self.undo.last_mut().unwrap().inserted.push_str(&s);
         } else {
-            self.undo.push(Edit { at: r.start, removed, inserted: s, before, group: self.group });
+            self.undo.push(Edit { at: r.start, removed, inserted: s, before, after: None, group: self.group });
         }
         self.anchor = None;
         self.goal = None;
         self.version += 1;
-        let delta = ins_len as isize - rem_len as isize;
-        if single_line {
-            let line_idx = self.line_of(r.start);
-            let old_line_start = self.lines[line_idx];
-            let old_line_end = self.lines.get(line_idx + 1).map_or(self.text.len().wrapping_sub_signed(delta), |e| e - 1);
-            if delta != 0 {
-                for off in &mut self.lines[line_idx + 1..] {
-                    *off = off.wrapping_add_signed(delta);
-                }
-            }
-            if let Some(b) = &mut self.behind {
-                *b = true;
-                return;
-            }
-            let new_line_end = self.lines.get(line_idx + 1).map_or(self.text.len(), |e| e - 1);
-            if safe_inline && self.try_incremental_lex(old_line_start, old_line_end, new_line_end, delta) {
-                return;
-            }
-            self.toks = sql::lex(&self.text);
-            self.recount_meta();
-        } else {
-            self.reindex();
-        }
     }
 
-    /// Re-lexes only the single edited line when no multi-line token (block
-    /// comment, triple-quoted string, or dbt template) crosses its boundaries.
-    /// Returns `false` if a full re-lex is required to guarantee 100% parity.
-    fn try_incremental_lex(&mut self, line_start: usize, old_line_end: usize, new_line_end: usize, delta: isize) -> bool {
-        let new_line = &self.text[line_start..new_line_end];
-        if has_multiline_trigger(new_line) {
-            return false;
+    /// Edits in the order of the text, which must not overlap. Together they are
+    /// one change, so thousands of them are quick. The cursor stays behind the first.
+    fn replace_many(&mut self, edits: &[(Range<usize>, String)]) {
+        let (Some((first, s)), Some((last, _))) = (edits.first(), edits.last()) else { return };
+        let mut new = String::with_capacity(last.end - first.start + edits.iter().map(|e| e.1.len()).sum::<usize>());
+        let mut at = first.start;
+        for (r, s) in edits {
+            new += &self.text[at..r.start];
+            new += s;
+            at = r.end;
         }
-        // Check if any existing token straddles `line_start` or `old_line_end` (multi-line
-        // comment/string/template).
-        let lo = self.toks.partition_point(|t| t.end <= line_start);
-        if let Some(prev) = lo.checked_sub(1).and_then(|i| self.toks.get(i))
-            && prev.end > line_start
-        {
-            return false;
-        }
-        let hi = self.toks.partition_point(|t| t.start < old_line_end);
-        for t in &self.toks[lo..hi] {
-            if t.start < line_start || t.end > old_line_end {
-                return false;
-            }
-        }
-        // Cross-line `foo\n(` call-lookahead guard: if the old or new line starts
-        // with `(`, or the next line's first token is `(`, re-lex the full buffer.
-        if new_line.bytes().find(|b| !b.is_ascii_whitespace()) == Some(b'(') {
-            return false;
-        }
-        if self.toks.get(lo).is_some_and(|t| t.kind == sql::Kind::Punct && t.end - t.start == 1) {
-            return false;
-        }
-        if let Some(next_tok) = self.toks.get(hi) {
-            let shifted_start = next_tok.start.wrapping_add_signed(delta);
-            if next_tok.kind == sql::Kind::Punct && next_tok.end - next_tok.start == 1 && self.text.as_bytes().get(shifted_start) == Some(&b'(') {
-                return false;
-            }
-        }
-        let mut line_toks = sql::lex(new_line);
-        for t in &mut line_toks {
-            t.start += line_start;
-            t.end += line_start;
-        }
-        let new_b = self.text.as_bytes();
-        let added_semis = line_toks.iter().filter(|t| t.kind == sql::Kind::Punct && t.end - t.start == 1 && new_b[t.start] == b';').count();
-        let added_params = line_toks.iter().any(|t| t.kind == sql::Kind::Param);
-        let removed_semis = self.toks[lo..hi]
-            .iter()
-            .filter(|t| t.kind == sql::Kind::Punct && t.end - t.start == 1)
-            .count();
-        let removed_params = self.toks[lo..hi].iter().any(|t| t.kind == sql::Kind::Param);
-        if delta != 0 {
-            for t in &mut self.toks[hi..] {
-                t.start = t.start.wrapping_add_signed(delta);
-                t.end = t.end.wrapping_add_signed(delta);
-            }
-        }
-        self.toks.splice(lo..hi, line_toks);
-        if removed_semis > 0 || added_semis > 0 || removed_params || added_params {
-            self.recount_meta();
-        }
-        true
-    }
-
-    fn touch(&mut self) {
-        self.anchor = None;
-        self.goal = None;
-        self.version += 1;
-        self.reindex();
-    }
-
-    /// Runs edits on many lines, which must not look at the tokens: they are
-    /// read once at the end instead of after every line.
-    fn many(&mut self, f: impl FnOnce(&mut Self)) {
-        self.behind = Some(false);
-        f(self);
-        if self.behind.take() == Some(true) {
-            self.toks = sql::lex(&self.text);
-            self.recount_meta();
-        }
+        let steps = self.undo.len();
+        self.replace(first.start..last.end, &new);
+        self.cur = first.start + s.len();
+        self.undo.iter_mut().skip(steps).for_each(|e| e.after = Some(first.start + s.len()));
     }
 
     /// Runs several edits as a single undo step.
@@ -463,12 +385,13 @@ impl Editor {
             group = Some(e.group);
             let e = if back { self.undo.pop() } else { self.redo.pop() }.unwrap();
             let (old, new) = if back { (&e.inserted, &e.removed) } else { (&e.removed, &e.inserted) };
-            self.text.replace_range(e.at..e.at + old.len(), new);
-            self.cur = if back { e.before } else { e.at + new.len() };
+            self.splice(e.at..e.at + old.len(), new);
+            self.cur = if back { e.before } else { e.after.unwrap_or(e.at + new.len()) };
             if back { self.redo.push(e) } else { self.undo.push(e) }
         }
         if group.is_some() {
-            self.touch();
+            (self.anchor, self.goal) = (None, None);
+            self.version += 1;
         }
     }
     pub fn undo(&mut self) {
@@ -888,17 +811,6 @@ impl Editor {
     }
 }
 
-fn has_multiline_trigger(s: &str) -> bool {
-    s.contains("/*")
-        || s.contains("*/")
-        || s.contains("'''")
-        || s.contains("\"\"\"")
-        || s.contains("{{")
-        || s.contains("}}")
-        || s.contains("{%")
-        || s.contains("%}")
-}
-
 fn normalise(s: &str) -> String {
     if s.contains(['\r', '\t', '\u{a0}']) { s.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "  ").replace('\u{a0}', " ") } else { s.into() }
 }
@@ -906,6 +818,36 @@ fn normalise(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever is typed, removed or pasted, the tokens are those of the text.
+    #[test]
+    fn tokens_follow_every_edit() {
+        let sql = "with a as (\n  select\n    day\n    , count(*) as n -- it's\n    , sum\n    (x) as y\n\n  from `p.d.t` where s = 'a\\'b' and b = @p\n)\nselect * from a; select 1;\n{# note #} {{ ref('x') }} /* long\n one */ select left\n\n( 'x', 1 )";
+        let bits = ["(", ")", ",", ", ", ";", "'", "\"", "\\", "\n", " ", "/*", "*/", "/", "*", "{", "#", "}", "@x", "a", "1", ".", "`", "-", "--", "select", "''", "count", "\n(", ""];
+        let mut seed = 7u64;
+        let mut any = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let mut e = Editor::new(sql);
+        for i in 0..6000 {
+            let a = any(e.text.len() + 1);
+            let b = (a + any(4) * any(2)).min(e.text.len());
+            let new = bits[any(bits.len())];
+            let old = e.text[a..b].to_string();
+            e.replace(a..b, new);
+            assert_eq!(e.toks, sql::lex(&e.text), "{i}: {old:?} at {a} became {new:?} in\n{}", e.text);
+            let semis = e.toks.iter().filter(|t| t.text(&e.text) == ";").count();
+            assert_eq!((e.semicolons, e.params), (semis, e.toks.iter().filter(|t| t.kind == sql::Kind::Param).count()));
+            assert_eq!(e.lines, std::iter::once(0).chain(e.text.match_indices('\n').map(|m| m.0 + 1)).collect::<Vec<_>>());
+            if e.text.len() > 900 {
+                e = Editor::new(sql);
+            } else if i % 5 == 0 {
+                e.undo();
+                assert_eq!(e.toks, sql::lex(&e.text));
+            }
+        }
+    }
 
     fn at(s: &str) -> Editor {
         let p = s.find('|').unwrap();
@@ -1096,6 +1038,15 @@ mod tests {
         assert_eq!((e.top, e.skip), (0, 1), "a line taller than the view scrolls inside itself");
         let long = Editor { wrap: 10, ..Editor::new(&"é".repeat(25)) };
         assert_eq!(long.segments(0).len(), 3);
+        // The short way through plain text breaks where the other one does.
+        for n in 0..300usize {
+            let text: String = (0..n * 7 % 90).map(|i| if (i * i + n * 5) % 11 < n % 4 { ' ' } else { 'x' }).collect();
+            let plain = Editor { wrap: 9 + n % 7, ..Editor::new(&text) };
+            let other = Editor { wrap: plain.wrap, ..Editor::new(&(text + "é")) };
+            let starts = |e: &Editor| e.segments(0).iter().map(|s| s.start).collect::<Vec<_>>();
+            let (a, b) = (starts(&plain), starts(&other));
+            assert_eq!(a, b[..a.len()], "{:?}", plain.text());
+        }
     }
 
     #[test]

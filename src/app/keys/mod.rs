@@ -171,7 +171,11 @@ impl App {
         let mine = |s: bool| self.history.iter().enumerate().filter(move |(_, h)| h.starred == s && h.error.is_none() && h.project == self.project).map(|x| x.0);
         // One line per query; Ctrl+R has the variants.
         let mut seen = std::collections::HashSet::new();
-        let mut fresh = |i: &usize| seen.insert(crate::sql::shape(&self.history[*i].sql));
+        let mut shapes = self.shapes.borrow_mut();
+        let mut fresh = |i: &usize| {
+            let h = &self.history[*i];
+            seen.insert(*shapes.entry(h.id).or_insert_with(|| crate::sql::shape(&h.sql)))
+        };
         mine(true).take(5).chain(mine(false).take(60)).filter(|i| fresh(i)).take(12).collect()
     }
 }

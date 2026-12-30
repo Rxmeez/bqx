@@ -606,8 +606,9 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     let user_w = body_w.saturating_sub(8).max(12);
 
     // Snapshot turns + live work cleanly so we can lay out every row and then paint the visible slice.
-    let (turns, sel_idx, browsing, pending_user) = match app.q() {
-        Some(q) => (q.ai_thread.turns.clone(), q.ai_thread.selected_idx(), focused && !q.ai_thread.typing, q.ai_thread.pending_user.clone()),
+    // The turns are lent, not copied, as their thoughts can be long. They go back below.
+    let (sel_idx, browsing, pending_user, turns) = match app.q() {
+        Some(q) => (q.ai_thread.selected_idx(), focused && !q.ai_thread.typing, q.ai_thread.pending_user.clone(), std::mem::take(&mut q.ai_thread.turns)),
         None => return (0, 0),
     };
     let work_snap = app.ai.work.as_ref().filter(|w| w.tab == tab_id && w.sql).map(|w| {
@@ -812,18 +813,15 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         if has_think {
             rows.push(ChatRow::LiveThinkHdr);
             if *show_thinking && !thinking.trim().is_empty() {
-                let clean = thinking.replace('\r', "");
-                let mut th_lines = Vec::new();
-                for raw in clean.lines() {
-                    let tr = raw.trim();
-                    if !tr.is_empty() {
-                        th_lines.extend(wrap(tr, text_w.saturating_sub(2)));
+                // It grows with every frame, and only its end is shown.
+                let mut last: Vec<String> = vec![];
+                for l in thinking.lines().rev().map(str::trim).filter(|l| !l.is_empty()) {
+                    last.extend(wrap(&l.replace('\r', ""), text_w.saturating_sub(2)).into_iter().rev());
+                    if last.len() >= 5 {
+                        break;
                     }
                 }
-                let skip = th_lines.len().saturating_sub(5);
-                for l in th_lines.into_iter().skip(skip) {
-                    rows.push(ChatRow::LiveThinkLine { text: l });
-                }
+                rows.extend(last.into_iter().take(5).rev().map(|text| ChatRow::LiveThinkLine { text }));
             }
         }
         let trimmed_draft = draft.trim();
@@ -1000,6 +998,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     let sel_range = app.q().and_then(|q| q.ai_thread.normalized_transcript_sel());
     let visible_n = total_rows.saturating_sub(top).min(vis);
     if let Some(q) = app.q() {
+        q.ai_thread.turns = turns;
         if q.ai_thread.transcript_lines.len() < total_rows {
             q.ai_thread.transcript_lines.resize(total_rows, String::new());
         } else {
