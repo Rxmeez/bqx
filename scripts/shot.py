@@ -16,10 +16,8 @@ import fcntl, os, pty, re, select, struct, sys, termios, time
 import pyte
 from PIL import Image, ImageDraw, ImageFont
 
-if "BQX_HOME" not in os.environ:
-    sys.exit("Set BQX_HOME to a scratch directory first")
 # The app must not find the login of whoever runs this, unless LOGIN=1 asks for it.
-NO_LOGIN = {} if os.environ.get("LOGIN") else {"HOME": os.environ["BQX_HOME"], "CLOUDSDK_CONFIG": os.environ["BQX_HOME"] + "/none",
+NO_LOGIN = {} if os.environ.get("LOGIN") or "BQX_HOME" not in os.environ else {"HOME": os.environ["BQX_HOME"], "CLOUDSDK_CONFIG": os.environ["BQX_HOME"] + "/none",
                                                "GOOGLE_APPLICATION_CREDENTIALS": os.environ["BQX_HOME"] + "/none.json"}
 COLS, ROWS = map(int, os.environ.get("SIZE", "160x45").split("x"))
 KEYS = {"enter": "\r", "esc": "\x1b", "tab": "\t", "btab": "\x1b[Z", "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C",
@@ -86,6 +84,7 @@ class App:
 
 
 def render(screen, path):
+    COLS, ROWS = screen.columns, screen.lines
     fonts = [ImageFont.truetype(f, SIZE) for f in FONTS if os.path.exists(f)]
     blank = [bytes(f.getmask("\U0010fffe")) for f in fonts]
     cw, ch = round(fonts[0].getlength("M")), round(SIZE * 1.32)
@@ -119,7 +118,7 @@ def render(screen, path):
                 a, b, e, f = blocks[c.data]
                 d.rectangle((X + cw * a / 8, Y + ch * b / 8, X + cw * e / 8 - 1, Y + ch * f / 8 - 1), fill=fg)
             elif c.data.strip():
-                d.text((X, Y + 3), c.data, font=font(c.data), fill=fg, stroke_width=1 if c.bold else 0, stroke_fill=fg)
+                d.text((X, Y + 3), c.data, font=font(c.data), fill=fg, stroke_width=1 if c.bold and c.data.isascii() else 0, stroke_fill=fg)
             if c.underscore:
                 d.line((X, Y + ch - 3, X + cw, Y + ch - 3), fill=fg, width=2)
     if not screen.cursor.hidden:
@@ -129,6 +128,8 @@ def render(screen, path):
 
 
 def main():
+    if "BQX_HOME" not in os.environ:
+        sys.exit("Set BQX_HOME to a scratch directory first")
     out, steps = sys.argv[1], sys.argv[2:]
     os.makedirs(out, exist_ok=True)
     app = App()
@@ -162,4 +163,5 @@ def main():
     app.pump(0.5)
 
 
-main()
+if __name__ == "__main__":
+    main()

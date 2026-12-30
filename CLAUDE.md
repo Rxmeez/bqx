@@ -45,6 +45,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
 | `src/app/state.rs`, `overlay.rs` | `Layout`, `AiSession`, `Timers`, `Macros`, `Pointer`, tabs, grids, pickers, dialogs |
 | `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
+| `src/app/e2e/shots.rs`, `scripts/readme.py` | the pictures of the README, from made-up data |
 | `src/bq/` | credentials, REST client, API types, streaming row decoder (`decode.rs`), recursive `STRUCT` schema diff (`schema_diff.rs`), Arrow Storage Read API (`storage.rs`) |
 | `src/cli.rs`, `src/cli_ops.rs`, `src/cli_doctor.rs`, `src/check.rs` | agent-first CLI (`query`, `dry-run --audit`, `diff`, `schema-diff`, `check`, `doctor`, `ls`, `head`, `show`, `schema`, `search`, `profile`, `lineage`, `spend`, `load`, `dashboard`, `context`, `skill`, `completions`) |
 | `src/queries.rs` | saved `.sql` files under `queries_dir` (git-friendly snippet library) |
@@ -138,6 +139,7 @@ scripts/startup.py target/release/bqx                  # time to first frame, se
 
 Look at UI changes, do not only test them. `scripts/shot.py` drives the real binary
 in a pseudo terminal and saves PNG and text (needs `pip install pyte pillow`);
+`scripts/readme.py` makes the pictures of the README again (`uv run --with pyte --with pillow`);
 `scripts/shots.sh` runs many scenarios at once; `scripts/sheet.py` tiles the images.
 Set `BQX_HOME` to a scratch directory so real history and config stay untouched. That
 alone does not hide your Google login: both scripts do unless `LOGIN=1`, and
