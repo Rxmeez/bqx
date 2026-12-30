@@ -263,7 +263,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let max_gb = exec.max_gb.unwrap_or(cfg.max_gb_billed);
         let opts = RunOpts {
             params: exec.params,
@@ -634,7 +634,7 @@ pub fn run_schema(cfg: &Config, table: &str, project: Option<String>, sample: u6
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let info = bq.table(&tr).await?;
         let sample_frame = if sample > 0 && info.previewable() {
             bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), 0, sample.min(500)).await.ok().map(|x| x.0)
@@ -695,7 +695,7 @@ pub fn run_profile(cfg: &Config, table: &str, project: Option<String>, sample: u
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let info = bq.table(&tr).await?;
         anyhow::ensure!(info.previewable(), "{} is a {} and cannot be sampled for free; use `bqx query -e \"SELECT ... LIMIT 500\" --profile`", tr.full(), info.kind);
         let want = sample.clamp(1, 5_000);
@@ -772,7 +772,7 @@ pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usiz
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         if let Ok(live) = rt.block_on(async {
             use futures::stream::{self, StreamExt};
-            let bq = Client::new()?;
+            let bq = Client::for_command()?;
             let dss = bq.datasets(&p).await?;
             let fetched: Vec<_> = stream::iter(dss.into_iter().take(20).map(|d| {
                 let bq = bq.clone();
@@ -894,7 +894,7 @@ pub fn run_dashboard_validate(cfg: &Config, path: &Path, project: Option<String>
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let report = rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let today = chrono::Utc::now().date_naive();
         let usd = cfg.usd_per_tib;
         let loc = cfg.location.clone();

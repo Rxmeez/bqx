@@ -207,6 +207,17 @@ fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::
 
 impl Client {
     pub fn new() -> Result<Self> {
+        Self::open(false)
+    }
+
+    /// For a command that runs once: uses the token that an earlier one left. Not
+    /// for `doctor`, which is there to try the login itself, nor for the app,
+    /// which keeps its token in memory.
+    pub fn for_command() -> Result<Self> {
+        Self::open(true)
+    }
+
+    fn open(share_token: bool) -> Result<Self> {
         // No test reaches Google with the login of whoever runs it: nothing
         // listens there. Only checks that name a project are meant to.
         #[cfg(test)]
@@ -214,8 +225,9 @@ impl Client {
             return Ok(Self::with_mock("http://127.0.0.1:9", vec![], 0));
         }
         let (http, stream_http) = http_clients(Duration::from_secs(1), |b| b)?;
+        let auth = Auth::new(http.clone());
         Ok(Self {
-            auth: Arc::new(Auth::new(http.clone())),
+            auth: Arc::new(if share_token { auth.sharing() } else { auth }),
             http,
             stream_http,
             base: BASE.into(),

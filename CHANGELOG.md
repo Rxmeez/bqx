@@ -2,6 +2,18 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.35.0 — Speed Where You Wait, and a Stricter Cost Guard
+Times are medians before → after on an Apple silicon laptop. Those of BigQuery and the CLI come from a local server that answers after 40 to 80 ms.
+- **Start**: the first frame no longer waits for a terminal that never reports its background colour (49 → 8 ms) nor for a long history (50,000 queries: 35 → 18 ms). `$EDITOR` opens in 31 ms instead of 250.
+- **Large local files**: a CSV of 3 million rows shows bqx at once (790 → 21 ms) and its rows after 265 ms instead of 789, in 847 MB of memory instead of 1,359. Search, regex filters, column profiles and heatmaps use all cores and no longer hold up the keys; so do exports (100,000 rows: CSV 364 → 83 ms, JSONL 418 → 103 ms) and copies.
+- **Editor**: keys and frames no longer grow with the document (20,000 lines: 13.5 → 2.9 ms). Completion stays quick with 200,000 known tables (46 → 2.9 ms), tables of 2,000 columns (45 → 0.5 ms) and chains of CTEs.
+- **BigQuery**: pages of wide rows appear as they arrive (4.7 → 0.8 s). A pasted query is priced at once (481 → 192 ms) and a table preview takes one round trip less (267 → 143 ms). Tokens are renewed before they end, and connections that died while a laptop slept are replaced.
+- **History, palette and explorer**: `Ctrl+R` over 50,000 queries opens in 2.6 ms instead of 33, `Ctrl+K` in 48 instead of 220, and a run is saved without reading everything again. The search in the history covers the whole text of a query, not only its first 4,000 characters.
+- **CLI**: `check`, `dashboard snapshot`, `lineage` and `dry-run --audit` send their requests side by side (`check` with 12 queries: 2.8 → 0.4 s). After a failed query up to five others may already be running, all within the approved cost; a suite that writes still runs one statement at a time.
+- **One Google token for several commands**: CLI commands reuse the short-lived access token of the one before (`google-token.json` in the cache directory, readable only by you, tied to your login, valid for less than an hour) instead of asking Google for a new one each time (`bqx ls` against BigQuery itself: 182 → 126 ms).
+- **Cost guard fixes**: `r` and `R` in a dashboard wait for the price before anything runs. `bqx check` no longer counts an unknown cost as `$0` (`unknown_cost` in its JSON), and `--max-usd` holds even with `--yes`. `bqx dashboard snapshot` never runs a widget that writes while the read-only guard is on.
+- **Other fixes**: results of 40,000 rows and more keep their `order by` when all rows are loaded or exported; `bqx load` no longer fails after a minute of uploading; a query forgotten with `Ctrl+D` stays forgotten; a late answer of the terminal about its colours is no longer typed into the editor; `bqx search --project` asks BigQuery when that project is not in the cache.
+
 ## v0.34.0 — First-Time 3-Step Setup Wizard & Smart Defaults
 - **Fast 3-Step First-Time Setup Wizard (`src/app/setup.rs`, `src/ui/setup.rs`)**: Replaced the auto-starting 5-step Walkthrough tour with a focused, skippable 3-step onboarding modal on fresh installs (and replayable anytime via `bqx --setup` or `Ctrl+K → Setup wizard`):
   1. **Step 1 · BigQuery & Guardrails**: Auto-checks GCP ADC credentials (`src/bq/auth.rs`), offers 1-key interactive `gcloud auth application-default login` suspension/resumption or 1-key **Try `$0` Offline Sandbox**, lets users pick/edit their billing project, and configures `Read-only SQL guard` + `Ask before runs above`.

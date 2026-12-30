@@ -206,7 +206,7 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let opts = RunOpts {
             params: vec![],
             location: d.location.or_else(|| cfg.location.clone()),
@@ -372,7 +372,7 @@ pub fn run_ls(
 ) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         if jobs {
             let proj = resolve_project(project.or_else(|| target.map(String::from)), cfg)?;
             let (mut list, _) = bq.jobs(&proj, all_users, None, limit.clamp(1, 500) as u32).await?;
@@ -478,7 +478,7 @@ pub fn run_head(
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let info = bq.table(&tr).await?;
         anyhow::ensure!(info.previewable(), "{} is a {} and cannot be read with free tabledata.list; use `bqx query`", tr.full(), info.kind);
         let want = rows.clamp(1, 10_000);
@@ -551,7 +551,7 @@ pub fn run_show(
     let fallback_proj = resolve_project(project.clone(), cfg).ok();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         if is_job {
             let proj = fallback_proj.context("Job inspection needs --project or configured gcloud project")?;
             let jid = parse_job_id(target, &proj, location.as_deref().or(cfg.location.as_deref()));
@@ -695,7 +695,7 @@ pub fn run_cancel(cfg: &Config, raw_job: &str, project: Option<String>, location
     let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         bq.cancel(&jid).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "cancelled": jid.id, "project": jid.project, "location": jid.location}))?);
@@ -711,7 +711,7 @@ pub fn run_wait(cfg: &Config, raw_job: &str, project: Option<String>, location: 
     let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let mut job = bq.job(&jid).await?;
         while job.running() {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -821,7 +821,7 @@ pub fn run_spend(
     let since_ms = util::now_ms().saturating_sub((days.max(1) as i64) * 86_400_000);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let mut all_jobs = vec![];
         let mut page = None;
         for _ in 0..8 {
@@ -907,7 +907,7 @@ pub fn run_load(
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let job = bq
             .load_file(&proj, &dest, file, disp, skip_rows, location.as_deref().or(cfg.location.as_deref()))
             .await?;
@@ -976,7 +976,7 @@ pub fn run_lineage(cfg: &Config, table: &str, project: Option<String>, days: u64
     let tr = parse_table_ref(table, Some(&proj))?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let lin = bq.table_lineage(&proj, &tr, days).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "lineage": lin}))?);
@@ -1125,7 +1125,7 @@ pub fn run_dashboard_snapshot(
         .context("No Google Cloud project set in dashboard TOML, --project, or config")?;
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::new()?, cfg, &def, &proj, max_usd, yes).await })?;
+    let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::for_command()?, cfg, &def, &proj, max_usd, yes).await })?;
 
     let refs: Vec<Option<&crate::grid::frame::Frame>> = frames.iter().map(|f| f.as_ref()).collect();
     let md = crate::dashboard::snapshot_markdown(&def, &refs);
@@ -1177,7 +1177,7 @@ pub fn run_schema_diff(
     let tb = parse_table_ref(b, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let (ia, ib) = tokio::try_join!(bq.table(&ta), bq.table(&tb))?;
         let diff = crate::bq::schema_diff::diff_tables(&ia, &ib);
         let equal = diff.is_schema_equal();
