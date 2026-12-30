@@ -2,6 +2,10 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.27.0 — T1 Unified Results Header Bar & On-Demand Interactive Profile Panel
+- **T1 Single Unified Results Header Bar**: Merged core actions (`Filter f`, `Chart t`, `Heat H`, `Profile i`, `Export e`, `⋯ More m`) inline onto the `RESULTS | ✦ AI | PLAN` row alongside row stats and `↗ Full z`, eliminating the permanent 2nd toolbar row to reclaim +1 full vertical row of visible data on every unfiltered query. Active filters, breadcrumbs, comparisons, and `↳ SQL (N) Q` appear cleanly on a progressive context strip only when active.
+- **Interactive Profile Panel (Off by Default)**: The column profile sidebar is now **off by default** so query columns get full horizontal width, and toggles cleanly on/off via `Profile i` or `i`. When open, it displays `p50 / p95` quantiles, a 1-row inline numeric box-plot (`min ├────●◆────┤ max`), smooth eighth-block distribution bars with peak-bin highlighting (`t.accent2`), and **1-click cross-filtering** (click any histogram bucket or categorical bar to filter the Results grid, with `u` undo and `↳ SQL (N) Q` recipe integration).
+
 ## v0.26.0 — Elevated `YOU` Chat Strips, Turn Dividers & Wrapped Inline Markdown
 - **Clear User vs Agent Turn Separation (Option A + D)**: User messages in the AI multi-turn pane now render on an elevated `t.raised` strip with a left accent rail (`▌`), a compact `YOU` badge, styled `[[ queryN ]]` / `[[ pasteN ]]` pills, a 1-row breathing gap before the dedicated `✦ Provider` header, and a quiet `─` hairline dividing turns.
 - **Multi-Line-Safe Inline Markdown Wrapping**: Parses `` `code` ``, `**bold**`, and leading `- ` / `* ` bullets on full paragraphs *before* word-wrapping so long inline code spans stay cleanly styled across line wraps with zero stray backticks.

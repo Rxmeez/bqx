@@ -19,7 +19,7 @@ pub struct Layout {
     pub zoom: bool,
     /// The explorer is a sidebar. Otherwise it floats while it has the focus.
     pub show_explorer: bool,
-    /// `None` shows the profile whenever the grid leaves room for it.
+    /// `None` keeps the column profile panel off by default until toggled (`i` / `Profile i`).
     pub show_profile: Option<bool>,
     /// Whether the last frame had a profile.
     pub profiling: bool,
@@ -721,6 +721,8 @@ pub enum Hit {
     PasteChip(usize),
     /// Floating selection quick-action: opens bottom AI pane with selected SQL pre-attached.
     AskSelection,
+    /// Clickable histogram bucket or top-value bar in the Results Profile panel `(src_col, bin_idx)`.
+    ProfileBin(usize, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

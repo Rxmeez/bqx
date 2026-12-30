@@ -3970,7 +3970,7 @@ fn cte_step_copy_as_facets_and_json_cell_extractor() {
     r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f, total: 5, affected: None }) });
     let s_res = r.screen();
     assert!(s_res.contains("RESULTS · CTE: cleaned"), "expected CTE heading on results:\n{s_res}");
-    assert!(s_res.contains("Facets") && s_res.contains("Copy…"), "expected Facets and Copy… action pills:\n{s_res}");
+    assert!(s_res.contains("Filter f") && s_res.contains("More m"), "expected T1 unified Results actions:\n{s_res}");
 
     // 2. Copy Results As… menu (`Y`): shows Markdown, SQL IN, UNNEST CTE, CSV, JSON, TSV and copies cleanly.
     r.app.focus = Focus::Results;
@@ -5496,4 +5496,100 @@ fn ai_chat_option_ad_user_strip_turn_divider_and_wrapped_markdown() {
     // Verify wrapped second line of inline code still has `t.raised` code background!
     assert_eq!(r.colour("deterministic", true), t.raised);
     dump_buf(&mut r, "02_ai_chat_ad_fullscreen");
+}
+
+#[test]
+fn t1_unified_results_bar_and_interactive_profile_panel() {
+    let mut r = Rig::new(136, 36).in_colour();
+    let dump_dir = std::env::var("BQX_DUMP_T1_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = u8::from(c.modifier.contains(ratatui::style::Modifier::BOLD));
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", c.symbol().replace('\t', " "), rgb(c.fg), rgb(c.bg), bold));
+            }
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let mut f = Frame::new(vec![
+        Field::new("country", Ty::String),
+        Field::new("clicks", Ty::Int),
+        Field::new("revenue", Ty::Float),
+    ]);
+    for (ctry, clk, rev) in [
+        ("US", 48200, 128450.5),
+        ("JP", 33600, 96400.3),
+        ("UK", 29100, 84210.0),
+        ("DE", 21400, 61900.2),
+        ("CA", 19500, 52100.8),
+        ("FR", 14800, 39200.0),
+        ("AU", 9200, 24100.1),
+    ] {
+        f.cols[0].push_str(ctry);
+        f.cols[1].push_int(clk);
+        f.cols[2].push_float(rev);
+        f.len += 1;
+    }
+    let mut sh = Sheet::new("results", Kind::Data, Arc::new(f));
+    sh.col = 2; // focus `revenue`
+    sh.heatmap = true;
+    let tid = r.app.tab().id;
+    if let Some(q) = r.app.q() {
+        q.sql = "SELECT country, clicks, revenue FROM acme.sales.daily".into();
+        q.grid = Some(Grid::new(sh, None, 7, tid));
+        q.state = RunState::Done;
+        q.took = 310;
+    }
+    r.app.focus = Focus::Results;
+
+    // 0. Profile panel is OFF by default so columns get full horizontal width; `Profile i` button toggles it ON!
+    let s0 = r.screen();
+    assert!(!s0.contains("DISTRIBUTION") && !s0.contains("p50 / p95"), "profile panel must default to OFF:\n{s0}");
+    assert!(s0.contains("Profile i"), "expected clickable Profile i toggle on T1 bar:\n{s0}");
+    r.click(MouseButton::Left, &Hit::Do(Action::Profile));
+
+    // 1. T1 unified bar + Interactive Profile panel (now toggled ON): single unified row, inline box-plot, p50/p95, clickable distribution!
+    let s1 = r.screen();
+    let lines: Vec<&str> = s1.lines().collect();
+    let res_row = lines.iter().position(|l| l.contains("RESULTS") && l.contains("Filter f")).expect("expected unified T1 row");
+    assert!(lines[res_row].contains("Chart t") && lines[res_row].contains("Heat H") && lines[res_row].contains("Profile i") && lines[res_row].contains("Export e") && lines[res_row].contains("⋯ More m") && lines[res_row].contains("↗ Full z"), "{}", lines[res_row]);
+    assert!(lines[res_row + 1].contains("country") && lines[res_row + 1].contains("revenue"), "expected column headers immediately below T1 row (reclaiming +1 data row):\n{}\n{}", lines[res_row], lines[res_row + 1]);
+    assert!(s1.contains("p50 / p95") && s1.contains("├") && s1.contains("●") && s1.contains("◆") && s1.contains("DISTRIBUTION") && s1.contains("click to filter"), "{s1}");
+    dump_buf(&mut r, "01_t1_unfiltered_and_profile_boxplot");
+
+    // 2. Click the peak histogram bucket (`24.1k–41.5k`, bin 0 on col 2) -> filters to 2 rows (FR, AU) & reveals progressive context strip!
+    r.click(MouseButton::Left, &Hit::ProfileBin(2, 0));
+    let s2 = r.screen();
+    assert_eq!(r.app.q().unwrap().grid.as_mut().unwrap().top().rows.len(), 2, "expected 2 rows in 24.1k–41.5k bin:\n{s2}");
+    assert!(s2.contains("FR") && s2.contains("AU") && !s2.contains("128450.5"), "{s2}");
+    assert!(s2.contains("↳ SQL (2) Q") && s2.contains("revenue ≥"), "expected progressive filter + recipe strip:\n{s2}");
+    dump_buf(&mut r, "02_t1_after_profile_bin_click_filter");
+
+    // 3. Pressing `u` undoes the bin filter cleanly back to all 7 rows and collapses the context strip!
+    r.typed("u");
+    let s3 = r.screen();
+    assert_eq!(r.app.q().unwrap().grid.as_mut().unwrap().top().rows.len(), 7);
+    assert!(!s3.contains("↳ SQL ("), "progressive strip must hide when back to unfiltered:\n{s3}");
+
+    // 4. Focus categorical `country` column (col 0) and click top value bar (`Hit::ProfileBin(0, 0)`) -> filters to 1 row!
+    r.app.q().unwrap().grid.as_mut().unwrap().top().col = 0;
+    let _ = r.screen();
+    r.click(MouseButton::Left, &Hit::ProfileBin(0, 0));
+    assert_eq!(r.app.q().unwrap().grid.as_mut().unwrap().top().rows.len(), 1);
+
+    // 5. Pressing `i` toggles the Profile panel cleanly back OFF!
+    r.typed("i");
+    let s5 = r.screen();
+    assert!(!s5.contains("TOP VALUES") && !s5.contains("DISTRIBUTION"), "pressing i must close profile panel:\n{s5}");
 }

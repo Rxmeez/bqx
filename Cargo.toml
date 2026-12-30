@@ -1,6 +1,6 @@
 [package]
 name = "bqx"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2024"
 description = "Fast, cost-guarded BigQuery TUI and agent-first CLI"
 license = "MIT"
