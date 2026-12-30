@@ -262,6 +262,36 @@ pub struct AiWork {
     /// Text version at the start. Whoever typed since needs Esc for vim.
     pub version: u64,
     pub stop: tokio::task::AbortHandle,
+    /// The client that counts what this work costs.
+    pub meter: Option<crate::ai::Ai>,
+    /// What it did with data, and where to leave words for it meanwhile.
+    pub acts: Vec<AiAct>,
+    pub notes: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    /// Everything the user has added since it began.
+    pub said: Vec<String>,
+    pub ask: Option<super::ai_data::Ask>,
+    /// A query of its own that BigQuery is running.
+    pub job: Option<JobId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Outcome {
+    Going,
+    #[default]
+    Good,
+    Bad,
+}
+
+/// One step of the AI with the user's data, as the user sees it. No rows.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AiAct {
+    pub what: String,
+    pub sql: Option<String>,
+    /// What came of it, in a few words.
+    pub out: String,
+    pub bytes: Option<u64>,
+    pub state: Outcome,
 }
 
 impl AiWork {
@@ -288,6 +318,24 @@ impl AiWork {
             waiting: true,
             version,
             stop,
+            meter: None,
+            acts: vec![],
+            notes: None,
+            said: vec![],
+            ask: None,
+            job: None,
+        }
+    }
+
+    pub fn spent(&self) -> crate::ai::Spent {
+        self.meter.as_ref().map(|m| m.spent()).unwrap_or_default()
+    }
+
+    /// Notes a step, or how the one at `at` went.
+    pub fn put_act(&mut self, at: usize, act: AiAct) {
+        match self.acts.get_mut(at) {
+            Some(a) => *a = act,
+            None => self.acts.push(act),
         }
     }
 
@@ -456,6 +504,8 @@ pub struct QueryTab {
     /// Active bottom-pane view: `Results` (grid/chart/error), `Ai` (multi-turn thread), or `Plan`.
     pub bottom: BottomView,
     pub plan_top: usize,
+    /// The tab the chat was opened from, when that was a file or a table.
+    pub about: Option<u64>,
     /// Per-tab multi-turn conversational AI thread (persisted in SQLite).
     pub ai_thread: super::ai_chat::AiThread,
     pub popup: Option<Popup>,
@@ -667,6 +717,13 @@ pub enum Hit {
     AiThreadClear,
     /// Toggles auto-apply vs preview-first in the bottom AI pane.
     AiAutoApply,
+    /// Lets the AI read results, or stops it.
+    AiData,
+    /// The steps of a finished turn, shown or hidden.
+    AiTurnSteps(usize),
+    /// One step: of a turn, or of the work going on.
+    AiAct(Option<usize>, usize),
+    AiAllow(super::ai_data::Allow),
     /// Sends the current prompt text inside the bottom AI pane.
     AiChatSend,
     /// Sends a clickable starter prompt chip inside an empty AI pane.
@@ -723,6 +780,8 @@ pub enum Hit {
     SetupProject,
     SetupReadOnly,
     SetupConfirm(usize),
+    SetupAiData,
+    SetupBudget(usize),
     SetupTheme(usize),
     SetupVim(bool),
     SetupNext,

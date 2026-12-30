@@ -64,6 +64,10 @@ pub struct Ai {
     /// Reasoning effort: `"low"`, `"medium"`, `"high"`, or `"max"`.
     pub effort: String,
     pub debounce_ms: u64,
+    /// Lets the AI chat run SELECTs and read rows of results. Off never sends any.
+    pub read_results: bool,
+    /// What its queries may scan for one question before it has to ask, in GB.
+    pub budget_gb: f64,
 }
 
 impl Default for Ai {
@@ -78,6 +82,8 @@ impl Default for Ai {
             ask_model: "qwen2.5-coder:7b".into(),
             effort: "medium".into(),
             debounce_ms: 220,
+            read_results: false,
+            budget_gb: 1.0,
         }
     }
 }
@@ -185,6 +191,8 @@ pub const SETTINGS: &[Setting] = &[
     s("ai.complete_model", "Model for ghost text", "AI Assistant", Kind::Model, "Small and fast is better here"),
     s("ai.ask_model", "Model for drafts", "AI Assistant", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
     s("ai.effort", "Reasoning effort", "AI Assistant", Kind::Choice(&["low", "medium", "high", "max"]), "Reasoning depth for Claude, Codex, Ollama thinking, and reasoning models"),
+    s("ai.read_results", "AI may read results", "AI Assistant", Kind::Bool, "The chat runs SELECTs and reads rows to check its answers. Off never sends result rows to the AI"),
+    s("ai.budget_gb", "AI budget per question", "AI Assistant", Kind::Number("", " GB"), "What its queries may scan before it asks you. 0 asks before every query that costs money"),
     s("ai.debounce_ms", "Pause before ghost text", "AI Assistant", Kind::Count, "Milliseconds without typing before the model is asked"),
 ];
 
@@ -248,7 +256,7 @@ impl Config {
             format!("{}{}", line.map_or(String::new(), |n| format!("line {n}: ")), e.message())
         })?;
         // `nan` and `inf` would silently disable cost guards.
-        for (n, v) in [("usd_per_tib", c.usd_per_tib), ("confirm_above_usd", c.confirm_above_usd), ("max_gb_billed", c.max_gb_billed)] {
+        for (n, v) in [("usd_per_tib", c.usd_per_tib), ("confirm_above_usd", c.confirm_above_usd), ("max_gb_billed", c.max_gb_billed), ("ai.budget_gb", c.ai.budget_gb)] {
             if !v.is_finite() || v < 0.0 {
                 return Err(format!("{n} has to be a finite number 0 or more"));
             }

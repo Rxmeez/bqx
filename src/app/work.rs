@@ -854,9 +854,8 @@ impl App {
         if self.ask_to_switch(then) {
             return false;
         }
-        if let Some(key) = self.ai_remote_key()
-            && self.ai.confirmed_remote.as_deref() != Some(key.as_str())
-        {
+        // Only the chat ever sends rows.
+        if !self.ai_approved(then == Action::Ask) {
             let p = self.ai.client.provider();
             self.ai.want = Some(then);
             let where_desc = if p.cli_bin().is_some() {
@@ -867,10 +866,10 @@ impl App {
                 format!("ai.url points to a non-local endpoint: {}", self.cfg.ai.url)
             };
             self.overlay = Some(Overlay::Confirm {
-                title: format!("Send schemas & prompt to {}?", p.badge()),
+                title: format!("Send {} to {}?", if self.cfg.ai.read_results { "schemas, prompt & result rows" } else { "schemas & prompt" }, p.badge()),
                 body: vec![
                     where_desc,
-                    "Table names, column schemas, sampled values, and your prompt will be sent — never your query result rows.".into(),
+                    self.ai_gets().into(),
                     "Approve this provider for the current session?".into(),
                 ],
                 yes: Action::ConfirmRemoteAi,
@@ -888,8 +887,21 @@ impl App {
     pub(super) fn stop_ai(&mut self) -> bool {
         self.ai.work.take().is_some_and(|w| {
             w.stop.abort();
+            if let Some(j) = w.job.clone() {
+                self.send_cancel(j);
+            }
+            self.keep_steps(w, "Stopped before an answer.");
             true
         })
+    }
+
+    /// What is sent to the AI, for whoever has to agree to it.
+    pub(super) fn ai_gets(&self) -> &'static str {
+        if self.cfg.ai.read_results {
+            "It gets table names, schemas, sampled values, your prompt and rows of query results: \"AI may read results\" is on."
+        } else {
+            "It gets table names, schemas, sampled values and your prompt, never your query results."
+        }
     }
 
     /// Sends the current query + BigQuery execution plan bottlenecks (skew, spill,

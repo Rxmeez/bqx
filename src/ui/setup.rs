@@ -1,7 +1,7 @@
 //! Renders the 3-step First-Time Setup Wizard (`BigQuery & Guardrails` → `AI Provider` → `Feel & Theme`).
 use super::*;
 use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider, ProviderStatus};
-use crate::app::setup::{CONFIRM_PRESETS, SetupState, SetupStep};
+use crate::app::setup::{BUDGETS, CONFIRM_PRESETS, SetupState, SetupStep};
 use crate::ui::theme::NAMES as THEME_NAMES;
 
 pub fn draw(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut SetupState) -> Option<(u16, u16)> {
@@ -343,12 +343,14 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
     let rw = rp.width.saturating_sub(4);
     let mut ry = rp.y + 1;
     let mut caret = None;
+    // Everything has to fit into a small terminal too.
+    let gap = if rp.height >= 16 { 2 } else { 1 };
 
     if let Some(p) = sel_prov {
         let det = app.ai.detected.iter().find(|d| d.provider == p);
         let icon = p.icon();
         runs(b, rx0, ry, rp.right() - 2, &[(&format!("{icon} "), t.bold(brand_col).bg(t.panel)), (p.label(), t.bold(t.text).bg(t.panel))]);
-        ry += 2;
+        ry += gap;
 
         let (badge, bcol, detail) = match det {
             Some(d) => match d.status {
@@ -360,7 +362,7 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
         };
         let bx = put(b, rx0, ry, 18, badge, t.bold(bcol).bg(t.panel));
         put(b, bx + 1, ry, rp.right().saturating_sub(bx + 3), &util::fit(&detail, rw.saturating_sub(18) as usize), t.s(t.dim).bg(t.panel));
-        ry += 2;
+        ry += gap;
 
         if det.is_some_and(|d| d.status == ProviderStatus::NeedsLogin)
             && let Some(cmd) = p.login_cmd()
@@ -370,7 +372,7 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
             let lw_b = width(&lbl) as u16;
             put(b, rx0, ry, lw_b.min(rw), &lbl, t.bold(t.pill_fg).bg(t.warn));
             app.pointer.hits.push((Rect { x: rx0, y: ry, width: lw_b.min(rw), height: 1 }, Hit::AiSetupSignIn));
-            ry += 2;
+            ry += gap;
         }
 
         // Model selector
@@ -396,7 +398,7 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
                     mx += mw + 1;
                 }
             }
-            ry += 2;
+            ry += gap;
         }
 
         // Reasoning effort pills
@@ -416,7 +418,7 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
                 app.pointer.hits.push((Rect { x: ex, y: ry, width: ew, height: 1 }, Hit::AiSetupEffort(i)));
                 ex += ew + 1;
             }
-            ry += 2;
+            ry += gap;
         }
 
         if p.supports_ghost() && ry < rp.bottom() {
@@ -425,6 +427,36 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
             let gw = width(gpill) as u16;
             put(b, rx0, ry, gw.min(rw), gpill, gst);
             app.pointer.hits.push((Rect { x: rx0, y: ry, width: gw.min(rw), height: 1 }, Hit::AiSetupGhost));
+            ry += gap;
+        }
+
+        // Rows of results are only sent to an AI when the user says so here.
+        if ry < rp.bottom() {
+            let on = st.read_results;
+            let pill = if on { " ● AI reads results ON (d) " } else { " ○ AI reads results OFF (d) " };
+            let end = put(b, rx0, ry, rw, pill, if on { t.bold(t.good).bg(t.raised) } else { t.s(t.dim).bg(t.raised) });
+            let what = match (on, p == Provider::Ollama) {
+                (false, _) => "It sees schemas, never result rows".to_string(),
+                (true, true) => "Needs a large model to be of use".into(),
+                (true, false) => format!("Rows go to {}", p.badge()),
+            };
+            put(b, end + 1, ry, (rp.right() - 2).saturating_sub(end + 1), &what, t.s(t.dim).bg(t.panel));
+            app.pointer.hits.push((Rect { x: rx0, y: ry, width: rw, height: 1 }, Hit::SetupAiData));
+            ry += 1;
+        }
+        if ry < rp.bottom() {
+            let mut bx = put(b, rx0, ry, rw, if rw < 56 { "Budget ($) " } else { "Budget per question ($) " }, t.s(t.dim).bg(t.panel));
+            for (i, &gb) in BUDGETS.iter().enumerate() {
+                let lbl = if gb == 0.0 { " ask ".into() } else { format!(" {gb} GB ") };
+                let bw = width(&lbl) as u16;
+                if bx + bw > rp.right() - 2 {
+                    break;
+                }
+                let on = st.budget_gb == gb;
+                put(b, bx, ry, bw, &lbl, if on && st.read_results { t.bold(t.pill_fg).bg(t.accent) } else if on { t.s(t.text).bg(t.raised) } else { t.s(t.dim).bg(t.raised) });
+                app.pointer.hits.push((Rect { x: bx, y: ry, width: bw, height: 1 }, Hit::SetupBudget(i)));
+                bx += bw + 1;
+            }
         }
     } else {
         runs(b, rx0, ry, rp.right() - 2, &[("⊘ ", t.bold(t.dim).bg(t.panel)), ("No AI — Pure BigQuery SQL Mode", t.bold(t.text).bg(t.panel))]);

@@ -77,6 +77,7 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 
 ## What's new
 
+- **AI that checks its answers** (0.40): if you allow it, the chat runs queries, looks at the rows and goes on until it is sure. You see each step, what it cost, and can join in.
 - **Sort by several columns** (0.39): `Alt+s` and `Alt+S` (`Option` on a Mac) add the column under the cursor to the sort. The same key again takes it out.
 - **What is left of your AI plan** (0.38): the bottom bar shows it, and when it is used up bqx offers a provider that has some left.
 - **CTE preview on `Ctrl+]`** (0.38): macOS and some terminals keep `Ctrl+Shift+Enter` for themselves.
@@ -152,9 +153,26 @@ Everything else is in the [changelog](CHANGELOG.md).
 
 - **Use what you have**: Claude Code, OpenAI Codex, Google Antigravity, Ollama on your machine, the Anthropic API or any OpenAI-compatible one. Or turn AI off; everything else works without it.
 - **What is left of your plan**: the 5-hour, weekly and monthly limits of Claude Code, Codex and Antigravity, and when they reset. When one is used up, `Enter` goes on with the signed-in provider that has most left, else with Ollama. An API that charges by the request is never suggested. The numbers come from the tools' own usage commands: free, and without touching your credentials.
-- **What is sent**: your prompt, table names, schemas, notes from `.bqx/context.md` and a few sample values of columns. Never your query results. Providers outside of your machine ask for your approval once per session.
+- **What is sent**: your prompt, table names, schemas, notes from `.bqx/context.md` and a few sample values of columns. Never your query results, unless you turn that on (see below). Providers outside of your machine ask for your approval once per session.
+- **What it costs**: every answer shows the model, effort, time, tokens and dollars. For Claude these are API prices, also when you have a subscription.
 - **Long SQL stays out of the way**: pasted queries fold into a `[[ query1 ]]` chip; hover it to read them.
 - **Shared knowledge**: `bqx context init` creates `.bqx/context.md` for table names, definitions and pitfalls that AI and your team should know.
+
+#### Let it look at the data
+
+![The chat finds orders that are in the table twice, step by step](docs/screenshots/ai-data.png)
+
+| It asks before it spends more | You choose in the first setup |
+|---|---|
+| ![A question to the user when a query is over the budget](docs/screenshots/ai-budget.png) | ![Reading results and the budget in the setup](docs/screenshots/ai-setup.png) |
+
+Off by default. Turn it on with `Data off` above the chat, `Space a r`, in the settings or in the first setup. The AI then sends queries, reads rows and corrects itself before it answers.
+
+- **Looking is free.** It filters, sorts, counts and describes a result inside of bqx instead of asking BigQuery again.
+- **It has a budget.** Queries for one question may scan 1 GB, then it asks you. You choose the amount. Each query is dry-run first, and only `SELECT` runs.
+- **Work on it together.** Type while it works to correct it. `s` shows the steps of an answer and `o` opens the query of one in a tab, for you to change.
+- **Files too**: `Ctrl+L` on a local CSV, TSV or Parquet file asks about that file, without a Google login.
+- **Use a capable model.** Claude Sonnet and Haiku solved all three of our test questions with traps in the data. Local models of up to 8 billion parameters solved none.
 
 ### Find anything, in any light
 
@@ -229,6 +247,7 @@ Run `bqx <subcommand> --help` for all flags.
 | **Global** | `Space W` | Named Workspaces / Tab Groups switcher |
 | **Global** | `Space D` | Open or create Mini-Dashboard |
 | **Global** | `Space a p` | AI provider, model, sign-in and what is left of your plan |
+| **Global** | `Space a r` | Let the AI read query results (on / off) |
 | **Global** | `Space a d` | AI Mini-Dashboard Builder |
 | **Global** | `Space ,` | Live Settings |
 | **Global** | `Alt+Z` / `z` | Toggle fullscreen on Editor or Results (`Esc` exits) |
@@ -236,6 +255,8 @@ Run `bqx <subcommand> --help` for all flags.
 | **Editor** | `Ctrl+Enter` | Run statement under cursor |
 | **Editor** | `Ctrl+]` | Run CTE under cursor (`LIMIT 1000`, cost-guarded) |
 | **Editor** | `Ctrl+L` | Ask AI (with `[[ query1 ]]` paste chips & hover preview) |
+| **AI chat** | `Enter` / `Esc` | Send, also while it works / stop, or browse the answers |
+| **AI chat** | `s` / `J` `K` / `o` | While browsing: show the steps / select one / open its query |
 | **Editor** | `Alt+P` | Insert 7-day partition filter |
 | **Editor** | `Ctrl+X Ctrl+E` | Edit query in `$EDITOR` |
 | **Results** | `f` / `I` | Filter expression / Checkbox Facet Filter |

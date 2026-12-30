@@ -204,14 +204,26 @@ impl AiDashState {
     }
 }
 
+/// Marks an approval that covers rows of results.
+const DATA: &str = " +data";
+
 impl App {
     /// Unique approval key for any hosted/remote AI provider (`None` for local).
     pub fn ai_remote_key(&self) -> Option<String> {
         if self.ai.client.is_local() {
             None
         } else {
-            Some(format!("{}:{}", self.ai.client.provider().id(), self.ai.client.effective_url()))
+            let data = if self.cfg.ai.read_results { DATA } else { "" };
+            Some(format!("{}:{}{data}", self.ai.client.provider().id(), self.ai.client.effective_url()))
         }
+    }
+
+    /// Whether the user has agreed to send schemas and queries to this AI, and
+    /// rows of results if those are meant to go too.
+    pub fn ai_approved(&self, chat: bool) -> bool {
+        let (Some(k), yes) = (self.ai_remote_key(), self.ai.confirmed_remote.as_deref()) else { return true };
+        let bare = |k: &str| k.trim_end_matches(DATA).to_string();
+        yes == Some(k.as_str()) || !(chat && self.cfg.ai.read_results) && yes.map(bare) == Some(bare(&k))
     }
 
     /// Probes local CLIs (`claude`, `codex`, `gemini`), API keys, and Ollama asynchronously.

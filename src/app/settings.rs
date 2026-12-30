@@ -163,6 +163,10 @@ impl App {
                 self.fetch_models();
             }
         }
+        // It must not read another row.
+        if old.ai.read_results && !self.cfg.ai.read_results && self.ai.work.as_ref().is_some_and(|w| w.notes.is_some()) {
+            self.stop_ai();
+        }
         if !self.cfg.ai.enabled || !self.cfg.ai.ghost {
             self.timers.ghost_at = None;
         }

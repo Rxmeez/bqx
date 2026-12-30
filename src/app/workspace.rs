@@ -143,8 +143,8 @@ impl App {
         if target == self.workspace {
             return self.toast(Tone::Info, format!("Already in workspace \"{target}\""));
         }
-        self.save_tabs();
         self.stop_ai();
+        self.save_tabs();
         self.timers.ghost_at = None;
         self.timers.dry_at = None;
         // Cancel any running BigQuery queries on outgoing workspace tabs so they don't keep billing.

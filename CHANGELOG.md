@@ -2,6 +2,17 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.40.0 — AI That Checks Its Answers
+- **The AI chat can look at the data**, if you allow it: it runs `SELECT`s, reads rows and filters, sorts, counts and describes a result inside of bqx, without another query. It goes on until it is sure, with no fixed number of steps. This is off by default, and as long as it is off no result ever goes to the AI. Turn it on in the first setup, in the settings, with `Space a r` or with `Data off` above the chat. A provider outside of your machine needs your approval again before it gets rows.
+- **A budget for each question**: its queries may scan 1 GB before it has to ask you. The amount is in the setup and in the settings (`ai.budget_gb`; 0 asks before every query that costs money). Each query is dry-run first, only `SELECT` runs, and a cost that is unknown or above your own limit always asks.
+- **You see each step and can join in**: every query and look is listed with what came of it. Type while it works to correct it, open a step with `o` or a click to edit its query in a tab of its own, and press `Esc` to stop; the steps stay, and the chat goes on from there.
+- **What an answer cost**: each one shows the model, effort, time, tokens and dollars, and the chat shows the total. For Claude these are API prices, also when you have a subscription. A price that is not known is never shown as $0.
+- **Ask about a file or a table**: `Ctrl+L` on a local file or a table opens a chat that knows it, even without a Google login.
+- **Small questions to Claude Code cost about a tenth**: it no longer reads your `CLAUDE.md`, memories, skills and hooks for a question about SQL ($0.036 → $0.0036 for the smallest).
+- **Anthropic API fixed**: the default models had been retired. They are now Claude Sonnet 5.6, Opus 5.6 and Haiku 5.5.
+- **Tables in answers** are drawn as tables.
+- Checking data needs a capable model. In a test of three questions with traps in the data, Claude Sonnet and Haiku got 3 of 3 right with a look and 1 of 3 without. Three local models of up to 8 billion parameters got none right either way.
+
 ## v0.39.0 — Sort by Several Columns
 - **`Alt+s` and `Alt+S` add a column to the sort**, ascending and descending. Columns count in the order you picked them, shown as `▲1` `▼2` in the headings. The other key turns a column round where it stands, and the same key again takes it out. `u` takes back the whole sort. On a Mac, Option works without any setting of the terminal.
 - **`s` and `S` sort by one column**, as before; the same key again turns the sort off. A click on a heading does the same: ascending, descending, off. A click with a key such as `Alt` held down keeps the other columns.

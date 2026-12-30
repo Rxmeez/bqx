@@ -357,6 +357,18 @@ impl App {
                         st.confirm_idx = i.min(super::setup::CONFIRM_PRESETS.len() - 1);
                     }
                 }
+                Some((_, Hit::SetupAiData)) => {
+                    if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.ai_touched = true;
+                        st.read_results = !st.read_results;
+                    }
+                }
+                Some((_, Hit::SetupBudget(i))) => {
+                    if let Some(Overlay::Setup(st)) = &mut self.overlay {
+                        st.ai_touched = true;
+                        st.budget_gb = super::setup::BUDGETS.get(i).copied().unwrap_or(1.0);
+                    }
+                }
                 Some((_, Hit::SetupTheme(i))) => {
                     if let Some(Overlay::Setup(mut st)) = self.overlay.take() {
                         st.theme_idx = i.min(crate::ui::theme::NAMES.len() - 1);
@@ -782,6 +794,15 @@ impl App {
                 }
                 return;
             }
+            Hit::AiData => return self.toggle_ai_data(),
+            Hit::AiAllow(a) => return self.answer_ai(a),
+            Hit::AiAct(turn, i) => return self.open_ai_act(turn, i),
+            Hit::AiTurnSteps(idx) => {
+                if let Some(t) = self.q().and_then(|q| q.ai_thread.turns.get_mut(idx)) {
+                    t.show_steps = !t.show_steps;
+                }
+                return;
+            }
             Hit::AiChatSend => {
                 self.focus = Focus::Results;
                 self.ai_chat_key(KeyEvent::from(K::Enter));
@@ -1040,6 +1061,8 @@ impl App {
             | Hit::SetupProject
             | Hit::SetupReadOnly
             | Hit::SetupConfirm(_)
+            | Hit::SetupAiData
+            | Hit::SetupBudget(_)
             | Hit::SetupTheme(_)
             | Hit::SetupVim(_)
             | Hit::SetupNext
