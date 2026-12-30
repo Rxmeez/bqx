@@ -432,7 +432,7 @@ impl App {
 
     fn saved_file_items(&mut self) -> Vec<PickItem> {
         let dir = util::expand_home(&self.cfg.queries_dir);
-        self.saved_files = crate::queries::list(&dir);
+        self.saved_files = crate::queries::list(&dir, std::mem::take(&mut self.saved_files));
         self.saved_files
             .iter()
             .enumerate()

@@ -1,6 +1,7 @@
 //! First-class saved `.sql` files in a user-configured folder (`queries_dir`),
 //! suitable for version control in git alongside personal or team snippets.
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -12,20 +13,24 @@ pub struct SavedFile {
     pub preview: String,
     /// Modified timestamp in epoch milliseconds.
     pub modified: i64,
+    pub size: u64,
 }
 
 /// Recursively lists `*.sql` files under `dir`, skipping hidden directories (like `.git`).
-pub fn list(dir: &Path) -> Vec<SavedFile> {
+/// Only files that are not in `known`, or changed since, are opened: the list
+/// is read again whenever a picker opens.
+pub fn list(dir: &Path, known: Vec<SavedFile>) -> Vec<SavedFile> {
     let mut out = vec![];
     if !dir.is_dir() {
         return out;
     }
-    walk(dir, dir, &mut out);
+    let mut known = known.into_iter().map(|f| (f.path.clone(), f)).collect();
+    walk(dir, dir, &mut known, &mut out);
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.rel.cmp(&b.rel)));
     out
 }
 
-fn walk(root: &Path, cur: &Path, out: &mut Vec<SavedFile>) {
+fn walk(root: &Path, cur: &Path, known: &mut HashMap<PathBuf, SavedFile>, out: &mut Vec<SavedFile>) {
     let Ok(rd) = std::fs::read_dir(cur) else { return };
     for entry in rd.flatten() {
         let path = entry.path();
@@ -34,21 +39,27 @@ fn walk(root: &Path, cur: &Path, out: &mut Vec<SavedFile>) {
         if name_str.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
-            walk(root, &path, out);
+        // Only a link has to be followed to know what it is.
+        let dir = entry.file_type().map_or(true, |t| if t.is_symlink() { path.is_dir() } else { t.is_dir() });
+        if dir {
+            walk(root, &path, known, out);
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sql")) {
+            let meta = std::fs::metadata(&path).ok();
+            let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
             let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            let modified = entry
-                .metadata()
-                .ok()
+            let modified = meta
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_millis() as i64);
+            if let Some(f) = known.remove(&path).filter(|f| (f.modified, f.size) == (modified, size)) {
+                out.push(f);
+                continue;
+            }
             let preview = std::fs::read_to_string(&path)
                 .ok()
                 .map(|s| crate::util::one_line(crate::sql::skip_comments(&s), 100))
                 .unwrap_or_default();
-            out.push(SavedFile { rel, path, preview, modified });
+            out.push(SavedFile { rel, path, preview, modified, size });
         }
     }
 }
@@ -91,10 +102,19 @@ mod tests {
         // Hidden dirs like .git are ignored.
         std::fs::create_dir_all(d.path().join(".git")).unwrap();
         std::fs::write(d.path().join(".git/ignored.sql"), "select 0").unwrap();
-        let files = list(d.path());
+        let files = list(d.path(), vec![]);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].rel, "team/daily_rev.sql");
         assert_eq!(files[0].preview, "select 1");
         assert!(save(d.path(), "../escape", "select 1").is_err());
+
+        // A second look sees what was added, changed and removed.
+        save(d.path(), "b", "select 'b'").unwrap();
+        let files = list(d.path(), files);
+        assert_eq!(files.len(), 2);
+        save(d.path(), "b", "select 'changed'").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let files = list(d.path(), files);
+        assert_eq!(files.iter().map(|f| (f.rel.as_str(), f.preview.as_str())).collect::<Vec<_>>(), [("b.sql", "select 'changed'")]);
     }
 }
