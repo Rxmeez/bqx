@@ -800,6 +800,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let arriving = app.fx.left(|w| *w == What::Rows(tab));
     let [flipped, copied, copied_rows] = [What::Changes, What::Cell, What::CopiedRows].map(|k| app.fx.left(|w| *w == k));
     let Some(g) = app.grid() else { return };
+    let reading = g.reading();
     let s = g.top();
     let show_spark = s.heatmap && r.height >= 4;
     if s.heatmap {
@@ -1071,7 +1072,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             put(b, r.x, y, 1, "▎", t.s(if focused { t.accent } else { t.border }).bg(row_bg));
         }
     }
-    if s.rows.is_empty() {
+    if s.rows.is_empty() && !reading {
         let m = if s.diff.is_some() && s.filters.is_empty() { "No differences" } else if s.filters.is_empty() { "No rows" } else { "No rows match. Press u to remove the last filter" };
         put(b, r.x + gutter, r.y + header_h + 1, r.width.saturating_sub(gutter), m, t.s(t.dim));
     }
@@ -1093,23 +1094,27 @@ fn profile(b: &mut Buffer, r: Rect, t: &Theme, g: &mut Grid, hits: &mut Vec<(Rec
     for y in r.y..r.bottom() {
         put(b, r.x, y, 1, "│", t.s(t.border));
     }
-    let depth = g.sheets.len();
+    let Some(key) = g.profile_key() else { return };
+    let c = key.2;
     let s = g.top();
-    let Some(c) = s.src() else { return };
-    let key = (depth, s.version, c, s.selected.len());
     let (name, ty) = (s.frame.fields[c].name.clone(), s.frame.fields[c].type_label());
-    if g.profile.as_ref().is_none_or(|p| p.0 != key) {
+    let n = s.rows.len();
+    // Many rows are profiled on another thread, see `App::profile_aside`.
+    if g.profile.as_ref().is_none_or(|p| p.0 != key) && n < crate::grid::BIG {
         let s = g.top();
         let rows = s.target_rows();
         let p = ops::profile(&s.frame, c, &rows);
         g.profile = Some((key, p));
     }
-    let p = &g.profile.as_ref().unwrap().1;
     let (x, w) = (r.x + 2, r.width.saturating_sub(3));
     let mut y = r.y;
     let e = put(b, x, y, w, &util::fit(&name, w as usize - 10), t.bold(t.accent));
     put(b, e + 1, y, (r.right() - 1).saturating_sub(e + 1), &ty.to_lowercase(), t.s(t.ty));
     y += 1;
+    let Some((_, p)) = g.profile.as_ref().filter(|p| p.0 == key) else {
+        put(b, x, y, w, &format!("counting {} rows", util::count(n as u64)), t.s(t.dim));
+        return;
+    };
     let nulls = if p.rows == 0 { 0.0 } else { p.nulls as f64 / p.rows as f64 * 100.0 };
     let fmt_stat = |v: f64| format!("{}", (v * 1000.0).round() / 1000.0);
     let has_boxplot = matches!((p.min_num, p.max_num), (Some(lo), Some(hi)) if hi > lo);

@@ -39,7 +39,7 @@ use crate::grid::sheet::{Kind, Sheet};
 use crate::sql;
 use crate::store::{HistoryItem, SavedTab, Store};
 use crate::ui::fx::{Fx, What};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{self, Theme};
 use crate::util;
 pub use action::Action;
 use anyhow::Result;
@@ -83,6 +83,10 @@ pub enum Msg {
     /// What a draft has got to, with the error it is about.
     AiStep { id: u64, step: String, why: Option<String> },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
+    /// The profile of a column with many rows. `id` is the grid's `gen_id`.
+    Profiled { tab: u64, id: u64, key: ProfileKey, profile: crate::grid::ops::Profile },
+    /// The rows of a local file.
+    Opened { tab: u64, res: Result<Box<crate::grid::sheet::Sheet>> },
     /// Ideas for a cheaper query that dry runs confirmed.
     Savings { of: (u64, usize), list: Vec<saver::Saving>, sizes: HashMap<TableRef, Vec<(String, u64)>> },
     /// Columns or price of a comparison made by BigQuery.
@@ -116,15 +120,19 @@ pub enum Msg {
     /// First page of a selected script child job.
     ChildResult { tab: u64, run: u64, idx: usize, job: Job, res: Result<FirstPage> },
     /// Dry run for one widget on a dashboard.
-    DashDry { tab: u64, idx: usize, key: u64, res: Result<DryRun> },
+    DashDry { tab: u64, key: u64, res: Result<DryRun> },
     /// Execution result for one widget on a dashboard.
-    DashResult { tab: u64, idx: usize, run_id: u64, took: i64, res: Result<(JobId, FirstPage)> },
+    DashResult { tab: u64, run_id: u64, took: i64, res: Result<(JobId, FirstPage)> },
     /// Live preview result inside the Widget Studio.
     StudioPreview { run_id: u64, res: Result<FirstPage> },
     /// Dropdown choices fetched by `options_sql` for a dashboard filter.
     DashFilterOptions { tab: u64, idx: usize, res: Result<Vec<String>> },
     /// Cached table schemas loaded asynchronously after the first frame draws.
     CachedSchemas(Vec<TableInfo>),
+    /// The whole history, when the first frame was drawn with a part of it.
+    History(Result<Vec<HistoryItem>>),
+    /// Whether the background of the terminal is light. `None`: it does not say.
+    Background(Option<bool>),
     /// Auto-detected AI providers on this machine.
     Providers(Vec<crate::ai::DetectedProvider>),
     /// Live end-to-end AI provider health check result (elapsed ms on success).
@@ -154,6 +162,17 @@ pub const FIRST_PAGE: u64 = 500;
 /// BigQuery caps each REST response at 10 MB, so requesting 20k rows fetches
 /// 4x fewer round trips on narrow tables while wide tables self-throttle cleanly.
 pub const PAGE: u64 = 20_000;
+
+/// Entries of the history that the first frame waits for.
+const HISTORY_HEAD: usize = 2000;
+
+/// Lines of them that are kept to predict from.
+const MAX_LINES: usize = 20_000;
+
+/// Lines of a query worth predicting.
+fn lines_of(sql: &str) -> impl Iterator<Item = &str> {
+    sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300)
+}
 
 struct ScopeCache {
     tab_id: u64,
@@ -206,9 +225,13 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub toast: Option<Toast>,
     pub history: Vec<HistoryItem>,
+    /// Older entries than those in `history` are still being read.
+    history_partial: bool,
     /// Distinct trimmed lines from past queries, newest first.
     hist_lines: Vec<String>,
     pub exporting: Option<(u64, u64)>,
+    /// A column with many rows is being profiled.
+    profiling: bool,
     export_id: u64,
     pub spend_today: i64,
     pub hist_all: bool,
@@ -266,6 +289,9 @@ impl App {
         } else {
             store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default()
         };
+        if let Some(b) = store.get(&background_key()).filter(|b| b != "none") {
+            theme::set_background(b == "light");
+        }
         let theme = Theme::named(&cfg.theme);
         let ai = Ai::configured(&cfg.ai.url, &cfg.ai.provider, &cfg.ai.api_key_env, &cfg.ai.effort);
         let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), extra: cfg.extra_projects.clone(), ..Default::default() };
@@ -317,8 +343,10 @@ impl App {
             overlay: None,
             toast: None,
             history: vec![],
+            history_partial: false,
             hist_lines: vec![],
             exporting: None,
+            profiling: false,
             export_id: 0,
             spend_today: 0,
             hist_all: false,
@@ -362,7 +390,9 @@ impl App {
         }
         app.active = active.min(app.tabs.len() - 1);
         app.sync_project();
-        app.reload_history();
+        app.history = app.store.history_head(HISTORY_HEAD).unwrap_or_default();
+        app.history_partial = app.history.len() >= HISTORY_HEAD;
+        app.learn_history();
         app.explorer.open.insert(app.project.clone());
         app.rebuild_nodes();
         Ok(app)
@@ -377,7 +407,17 @@ impl App {
                 if !infos.is_empty() {
                     let _ = tx.send(Msg::CachedSchemas(infos));
                 }
+                let _ = Store::prune_cache(&path);
             });
+        }
+        if self.history_partial {
+            match self.store.path().map(std::path::Path::to_path_buf) {
+                Some(path) => {
+                    let tx = self.tx.clone();
+                    self.rt.spawn_blocking(move || _ = tx.send(Msg::History(Store::history_readonly(&path))));
+                }
+                None => self.reload_history(),
+            }
         }
         self.fetch_projects();
         self.open_project(&self.project.clone(), true);
@@ -386,6 +426,11 @@ impl App {
             self.fetch_models();
         }
         self.after_input();
+    }
+
+    /// Whether this terminal was asked for its background before.
+    pub fn background_known(&self) -> bool {
+        self.store.get(&background_key()).is_some()
     }
 
     fn id(&mut self) -> u64 {
@@ -620,16 +665,59 @@ impl App {
         self.reload_jobs();
     }
 
+    /// Opens a local file in a tab. One that takes a moment is read on another
+    /// thread; keys pressed until then are kept for its rows.
     pub fn open_file(&mut self, path: &std::path::Path) -> Result<()> {
-        let f = crate::export::read_file(path)?;
+        const AT_ONCE: u64 = 1 << 20;
+        let size = crate::export::readable(path)?;
         let name = path.file_name().map_or("file".into(), |n| n.to_string_lossy().into_owned());
         let id = self.id();
-        let total = f.len as u64;
-        let mut g = Grid::new(Sheet::new("data", Kind::Data, Arc::new(f)), None, total, id);
+        let read = |path: &std::path::Path| crate::export::read_file(path).map(|f| Box::new(Sheet::new("data", Kind::Data, Arc::new(f))));
+        let mut g = if size <= AT_ONCE {
+            let s = *read(path)?;
+            let rows = s.frame.len as u64;
+            Grid::new(s, None, rows, id)
+        } else {
+            let mut g = Grid::new(Sheet::new("data", Kind::Data, Arc::new(Frame::new(vec![]))), None, 0, id);
+            g.counting = Some(Aside { id, depth: 1, version: None, what: format!("reading {}", util::bytes(size)), step: Some((Arc::new(|_| {}), vec![])) });
+            let (tx, path) = (self.tx.clone(), path.to_path_buf());
+            self.rt.spawn_blocking(move || {
+                _ = tx.send(Msg::Opened { tab: id, res: read(&path) });
+                // The file and its parts took more memory than the rows do. Give
+                // it back now: an idle app never gets around to it.
+                unsafe { mimalloc::sys::mi_collect(true) };
+            });
+            g
+        };
         g.source_file = Some(path.to_path_buf());
         self.tabs.push(Tab { id, title: name, kind: TabKind::File(Box::new(g)) });
         self.switch(self.tabs.len() - 1);
         Ok(())
+    }
+
+    fn opened(&mut self, tab: u64, res: Result<Box<Sheet>>) {
+        let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
+        let Some(g) = self.tabs[at].grid().filter(|g| g.reading()) else { return };
+        match res {
+            Ok(s) => {
+                let keys = g.counting.take().and_then(|a| a.step).map_or(vec![], |s| s.1);
+                let (rows, path) = (s.frame.len as u64, g.source_file.take());
+                *g = Grid::new(*s, None, rows, tab);
+                g.source_file = path;
+                if at == self.active && self.focus == Focus::Results {
+                    keys.into_iter().for_each(|k| self.grid_key(k));
+                }
+            }
+            Err(e) => {
+                if at == self.active {
+                    self.close_tab();
+                } else {
+                    self.tabs.remove(at);
+                    self.active -= usize::from(at < self.active);
+                }
+                self.toast(Tone::Bad, format!("{e:#}"));
+            }
+        }
     }
 
     /// Computes the ambient terminal tab / taskbar progress ring (`OSC 9;4`)
@@ -716,35 +804,65 @@ impl App {
     // ---- history -------------------------------------------------------
 
     pub fn reload_history(&mut self) {
-        let old = std::mem::replace(&mut self.history, self.store.history().unwrap_or_default());
-        // An open picker refers to history by position.
-        if let Some(Overlay::Picker(p)) = &self.overlay
-            && matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything)
-        {
-            let all = p.kind == overlay::PickKind::Anything;
-            let ex = p.ex;
-            let chosen = p.current().filter(|i| i.kind == overlay::PickKind::History).map(|i| old[i.id].sql.clone());
-            let (query, sel) = (p.input.clone(), p.sel);
-            if all { self.omni("", ex) } else { self.history_picker("") }
-            if let Some(Overlay::Picker(p)) = &mut self.overlay {
-                p.input = query;
-                p.refresh();
-                if chosen.is_none() {
-                    p.sel = sel.min(p.view.len().saturating_sub(1));
-                }
-                let same = |i: &overlay::PickItem| i.kind == overlay::PickKind::History && Some(&self.history[i.id].sql) == chosen.as_ref();
-                if let Some(at) = p.view.iter().position(|&v| same(&p.items[v])) {
-                    p.sel = at;
-                }
+        self.set_history(self.store.history().unwrap_or_default());
+        self.learn_history();
+    }
+
+    fn set_history(&mut self, new: Vec<HistoryItem>) {
+        let chosen = self.chosen_past();
+        self.history_partial = false;
+        self.history = new;
+        self.repick(chosen);
+    }
+
+    /// Before anything changes an entry: the one it means may not have been
+    /// read yet, and the answer on its way would undo the change.
+    fn whole_history(&mut self) {
+        if self.history_partial {
+            self.reload_history();
+        }
+    }
+
+    /// The query on the cursor of an open picker, by its id in the store.
+    fn chosen_past(&self) -> Option<i64> {
+        let Some(Overlay::Picker(p)) = &self.overlay else { return None };
+        match p.current() {
+            Some(overlay::Row::Past(i)) => self.history.get(i).map(|h| h.id),
+            _ => None,
+        }
+    }
+
+    /// An open picker refers to history by position, so it starts over when
+    /// that changes. The search and the cursor stay.
+    fn repick(&mut self, chosen: Option<i64>) {
+        let Some(Overlay::Picker(p)) = &self.overlay else { return };
+        let (query, sel, ex) = (p.input.clone(), p.sel, p.ex);
+        match p.kind {
+            overlay::PickKind::Anything => self.omni(&query.text, ex),
+            overlay::PickKind::History => self.history_picker(&query.text),
+            _ => return,
+        }
+        if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            p.input = query;
+            if chosen.is_none() {
+                p.sel = sel.min(p.view.len().saturating_sub(1));
+            }
+            let same = |r: &overlay::Row| matches!(r, overlay::Row::Past(i) if Some(self.history[*i].id) == chosen);
+            if let Some(at) = p.view.iter().position(same) {
+                p.sel = at;
             }
         }
+    }
+
+    /// Tables and lines used lately, for suggestions. `HISTORY_HEAD` entries are enough.
+    fn learn_history(&mut self) {
         self.cat.usage.clear();
         let mut seen = HashSet::new();
         self.hist_lines.clear();
-        for h in self.history.iter().take(2000).filter(|h| h.error.is_none()) {
+        for h in self.history.iter().take(HISTORY_HEAD).filter(|h| h.error.is_none()) {
             self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32);
-            for l in h.sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300) {
-                if self.hist_lines.len() < 20_000 && seen.insert(l.to_lowercase()) {
+            for l in lines_of(&h.sql) {
+                if self.hist_lines.len() < MAX_LINES && seen.insert(l.to_lowercase()) {
                     self.hist_lines.push(l.to_string());
                 }
             }
@@ -809,14 +927,16 @@ impl App {
             q.cte_override = None;
         }
         let key = dry_key(q);
-        let changed = key != q.dry_key;
-        if changed {
-            q.cte_override = None;
-            q.dry_key = dry_key(q);
+        if key != q.dry_key {
+            q.dry_key = if q.cte_override.take().is_some() { dry_key(q) } else { key };
             q.run_after_dry = false;
             let empty = q.statement_text().trim().trim_end_matches(';').is_empty();
             q.dry = if empty { Dry::Idle } else { Dry::Pending };
-            self.timers.dry_at = (!empty).then(|| Instant::now() + Duration::from_millis(280));
+            // The first change after a pause is often the only one, such as a
+            // paste, so it is priced at once. Typing is priced when it stops.
+            let (now, pause) = (Instant::now(), Duration::from_millis(280));
+            let alone = self.timers.changed.replace(now).is_none_or(|t| now - t > pause);
+            self.timers.dry_at = (!empty).then(|| if alone { now } else { now + pause });
         }
         if edited {
             self.queue_save();
@@ -828,12 +948,12 @@ impl App {
         self.timers.ghost_at = None;
         let Some(q) = self.q() else { return };
         q.ghost = None;
-        let (stmt, cur) = (q.ed.statement(), q.ed.cur);
         if q.ed.selection().is_some() || !q.ed.vim.typing() || !q.at_line_end() {
             return;
         }
-        let text = q.ed.text().to_string();
-        if let Some(g) = self.history_ghost(&text, stmt.0.min(cur), cur) {
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return };
+        let (text, stmt, cur) = (q.ed.text(), q.ed.statement(), q.ed.cur);
+        if let Some(g) = self.history_ghost(text, stmt.0.min(cur), cur) {
             self.q().unwrap().ghost = Some((g, true));
         } else if self.ai.ready
             && self.cfg.ai.enabled
@@ -970,6 +1090,31 @@ impl App {
         self.handle(m);
         self.tutorial_observe();
         self.think();
+        self.profile_aside();
+    }
+
+    /// Profiles the column under the cursor on another thread when it has many
+    /// rows. One at a time: whoever runs through the columns, or loads pages,
+    /// gets the profile of where they end up.
+    fn profile_aside(&mut self) {
+        if self.profiling || self.layout.show_profile != Some(true) {
+            return;
+        }
+        let tab = self.tab().id;
+        let Some(g) = self.grid() else { return };
+        let (id, key) = (g.gen_id, g.profile_key());
+        let stale = g.profile.as_ref().map(|p| p.0) != key;
+        let s = g.top();
+        let Some(key) = key.filter(|_| stale && s.kind == Kind::Data && s.rows.len() >= crate::grid::BIG) else { return };
+        let (frame, mut rows, picked) = (s.frame.clone(), s.rows.clone(), s.selected.clone());
+        let tx = self.tx.clone();
+        self.profiling = true;
+        self.rt.spawn_blocking(move || {
+            if !picked.is_empty() {
+                rows.retain(|r| picked.contains(r));
+            }
+            _ = tx.send(Msg::Profiled { tab, id, key, profile: crate::grid::ops::profile(&frame, key.2, &rows) });
+        });
     }
 
     fn handle(&mut self, m: Msg) {
@@ -1267,6 +1412,18 @@ impl App {
                     q.ghost = Some((text, false));
                 }
             }
+            Msg::Background(light) => {
+                let (k, v) = (background_key(), light.map_or("none", |l| if l { "light" } else { "dark" }));
+                if self.store.get(&k).as_deref() != Some(v) {
+                    self.store.set(&k, v);
+                }
+                if let Some(l) = light {
+                    theme::set_background(l);
+                    if self.cfg.theme == "auto" {
+                        self.theme = Theme::named("auto");
+                    }
+                }
+            }
             Msg::ConfigChanged => self.reload_config(),
             Msg::Providers(list) => {
                 self.ai.detected = list;
@@ -1431,6 +1588,13 @@ impl App {
             Msg::SliceJob { tab, key, job } => self.slice_job(tab, key, job),
             Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
             Msg::Derived { tab, id, sheet } => self.derived(tab, id, sheet),
+            Msg::Opened { tab, res } => self.opened(tab, res),
+            Msg::Profiled { tab, id, key, profile } => {
+                self.profiling = false;
+                if let Some(g) = self.tab_grid(tab).filter(|g| g.gen_id == id && g.profile_key() == Some(key)) {
+                    g.profile = Some((key, profile));
+                }
+            }
             Msg::Savings { of, list, sizes } => self.saved(of, list, sizes),
             Msg::Versus { key, res } => self.versus_answer(key, res),
             Msg::Compared { tab, id, res, failed } => self.compared(tab, id, res, failed),
@@ -1439,10 +1603,19 @@ impl App {
             Msg::Materialized { dest, res } => self.materialized(dest, res),
             Msg::ChildJobs { tab, run, res } => self.got_child_jobs(tab, run, res),
             Msg::ChildResult { tab, run, idx, job, res } => self.got_child_result(tab, run, idx, job, res),
-            Msg::DashDry { tab, idx, key, res } => self.got_dash_dry(tab, idx, key, res),
-            Msg::DashResult { tab, idx, run_id, took, res } => self.got_dash_result(tab, idx, run_id, took, res),
+            Msg::DashDry { tab, key, res } => self.got_dash_dry(tab, key, res),
+            Msg::DashResult { tab, run_id, took, res } => self.got_dash_result(tab, run_id, took, res),
             Msg::StudioPreview { run_id, res } => self.got_studio_preview(run_id, res),
             Msg::DashFilterOptions { tab, idx, res } => self.got_dash_filter_options(tab, idx, res),
+            // Anything that changed the history meanwhile has read all of it.
+            Msg::History(res) => {
+                if self.history_partial {
+                    match res {
+                        Ok(v) => self.set_history(v),
+                        Err(_) => self.reload_history(),
+                    }
+                }
+            }
             Msg::CachedSchemas(infos) => {
                 for i in infos {
                     self.cat.infos.entry(i.r.clone()).or_insert_with(|| Arc::new(i));
@@ -1529,40 +1702,40 @@ impl App {
         self.record_run(h);
     }
 
-    /// Incrementally records a completed query run into SQLite and in-memory
-    /// history/usage/line caches without re-reading 100k SQLite rows.
+    /// Records a completed query in SQLite and in what is kept in memory,
+    /// without reading or hashing the whole history again.
     fn record_run(&mut self, mut h: HistoryItem) {
+        self.whole_history();
+        let chosen = self.chosen_past();
         h.sql = h.sql.trim().to_string();
-        let id = self.store.record(&h, false).unwrap_or(0);
-        if matches!(&self.overlay, Some(Overlay::Picker(p)) if matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything)) {
-            self.reload_history();
-            return;
-        }
-        let fp = crate::store::fingerprint(&h.sql);
-        if let Some(pos) = self.history.iter().position(|x| x.project == h.project && crate::store::fingerprint(&x.sql) == fp) {
-            let mut prev = self.history.remove(pos);
-            prev.id = if id > 0 { id } else { prev.id };
-            prev.sql = h.sql.clone();
-            prev.at = h.at;
-            prev.ms = h.ms;
-            prev.bytes = h.bytes;
-            prev.rows = h.rows;
-            prev.error = h.error.clone();
-            prev.runs += 1;
-            self.history.insert(0, prev);
-        } else {
-            h.id = id;
-            h.runs = 1;
-            self.history.insert(0, h.clone());
+        h.id = self.store.record(&h, false).unwrap_or(0);
+        h.from_bqx = true;
+        h.runs = 1;
+        // Without a store the text has to tell whether it ran before.
+        let same = |x: &HistoryItem| if h.id > 0 { x.id == h.id } else { x.project == h.project && x.sql == h.sql };
+        if let Some(pos) = self.history.iter().position(same) {
+            let old = self.history.remove(pos);
+            h = HistoryItem { id: old.id, runs: old.runs + 1, starred: old.starred, name: old.name, ..h };
         }
         if h.error.is_none() {
             self.cat.note_usage(&h.sql, &h.project, 1);
-            for l in h.sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300) {
-                if self.hist_lines.len() < 20_000 && !self.hist_lines.iter().take(64).any(|x| x.eq_ignore_ascii_case(l)) {
-                    self.hist_lines.insert(0, l.to_string());
-                }
+            self.learn_lines(&[&h.sql], true);
+        }
+        self.history.insert(0, h);
+        self.repick(chosen);
+    }
+
+    /// Adds the lines of these queries to those that predictions come from.
+    fn learn_lines(&mut self, sqls: &[&str], newest: bool) {
+        let mut new: Vec<String> = vec![];
+        for l in sqls.iter().flat_map(|s| lines_of(s)) {
+            if !new.iter().rev().chain(&self.hist_lines).take(64).any(|x| x.eq_ignore_ascii_case(l)) {
+                new.push(l.to_string());
             }
         }
+        let at = if newest { 0 } else { self.hist_lines.len() };
+        self.hist_lines.splice(at..at, new);
+        self.hist_lines.truncate(MAX_LINES);
     }
 
     /// What earlier runs of a query took, whatever its literals were. Quick
@@ -1605,9 +1778,10 @@ impl App {
     /// Adds jobs run outside bqx (web UI, bq CLI) to the searchable history.
     fn import(&mut self, project: &str, jobs: Vec<Job>) {
         let mut items = vec![];
+        let mut spend = vec![];
         for j in jobs {
             if j.billed > 0 {
-                let _ = self.store.add_spend(&j.id.id, j.created, j.billed);
+                spend.push((j.id.id.clone(), j.created, j.billed));
             }
             if !j.generated() {
                 items.push(HistoryItem {
@@ -1623,8 +1797,31 @@ impl App {
                 });
             }
         }
-        let _ = self.store.import(&items);
-        self.reload_history();
+        self.whole_history();
+        let chosen = self.chosen_past();
+        let Ok(stored) = self.store.import(&items, &spend) else { return };
+        self.spend_today = self.store.spend_since(util::midnight_ms());
+        if stored.is_empty() {
+            return;
+        }
+        // Pages of 500 jobs arrive one after another: only their rows change.
+        let mut stored: HashMap<i64, HistoryItem> = stored.into_iter().map(|h| (h.id, h)).collect();
+        for h in &mut self.history {
+            if let Some(new) = stored.remove(&h.id) {
+                *h = new;
+            }
+        }
+        let mut new: Vec<HistoryItem> = stored.into_values().collect();
+        new.sort_by_key(|h| std::cmp::Reverse(h.at));
+        // As in `learn_history`, only the newest queries say what is in use.
+        let since = self.history.get(HISTORY_HEAD).map_or(i64::MIN, |h| h.at);
+        let good: Vec<&HistoryItem> = new.iter().filter(|h| h.error.is_none() && h.at > since).collect();
+        good.iter().for_each(|h| self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32));
+        let newest = self.history.first().is_none_or(|h| new.first().is_some_and(|n| n.at > h.at));
+        self.learn_lines(&good.iter().map(|h| h.sql.as_str()).collect::<Vec<_>>(), newest);
+        self.history.extend(new);
+        self.history.sort_by_key(|h| std::cmp::Reverse(h.at));
+        self.repick(chosen);
     }
 
     // ---- explorer ------------------------------------------------------
@@ -1767,15 +1964,10 @@ impl App {
                     out.extend(ts.into_iter().flat_map(|t| catalog::fold_shards(t)).map(|t| Node::Table(TableRef::new(p, d, &t.id), t.into_owned(), false)));
                 }
             }
-            let mut all: Vec<_> = self.cat.each_listed().filter(|(r, _)| !nested.contains(&(&r.project, &r.dataset))).collect();
-            // The current project first, then the tables used most.
-            all.sort_by_cached_key(|(r, _)| (r.project != self.project, std::cmp::Reverse(self.cat.usage.get(r).copied().unwrap_or(0)), r.full()));
-            let names: Vec<String> = all.iter().map(|(r, _)| format!("{}.{}", r.dataset, r.table)).collect();
-            let filter = self.explorer.filter.clone();
-            for i in self.explorer.fuzzy.rank(&filter, names.iter().map(String::as_str)).into_iter().take(500) {
-                let (r, t) = &all[i];
-                out.push(Node::Table(r.clone(), t.clone().into_owned(), true));
-            }
+            let names = self.cat.names(&self.project, false);
+            let found = self.explorer.fuzzy.rank(&self.explorer.filter, names.len(), |i| names.short(i));
+            let found = found.into_iter().map(|i| names.get(i)).filter(|r| !nested.contains(&(&r.project, &r.dataset)));
+            out.extend(found.take(500).filter_map(|r| Some(Node::Table(r.clone(), self.cat.listed(&r)?.into_owned(), true))));
         }
         let e = &mut self.explorer;
         e.nodes = out;
@@ -1807,11 +1999,13 @@ impl App {
         // What people ask first comes first: how big, how fresh, how used.
         let tys = [("table", Ty::String, Unit::Plain), ("dataset", Ty::String, Unit::Plain), ("size", Ty::Int, Unit::Bytes), ("rows", Ty::Int, Unit::Count), ("modified", Ty::Timestamp, Unit::Ago), ("used", Ty::Int, Unit::Count), ("project", Ty::String, Unit::Plain), ("type", Ty::String, Unit::Plain), ("partition", Ty::String, Unit::Plain)];
         let mut f = crate::grid::frame::Frame::new(tys.map(|(n, t, unit)| Field { unit, ..Field::new(n, t) }).into());
-        let mut all: Vec<_> = self.cat.each_listed().filter(|(r, _)| r.project != "bigquery-public-data").map(|(r, t)| (self.cat.usage.get(&r).copied().unwrap_or(0), r, t)).collect();
-        all.sort_by(|a, b| (b.1.project == self.project).cmp(&(a.1.project == self.project)).then(b.0.cmp(&a.0)).then_with(|| (&a.1.project, &a.1.dataset, &a.1.table).cmp(&(&b.1.project, &b.1.dataset, &b.1.table))));
-        for (used, r, t) in all {
-            f.cols[0].push_str(&r.table);
-            f.cols[1].push_str(&r.dataset);
+        self.cat.each(&self.project, false, |l| {
+            if l.project == "bigquery-public-data" {
+                return;
+            }
+            let t = &l.item;
+            f.cols[0].push_str(&t.id);
+            f.cols[1].push_str(l.dataset);
             if t.modified == 0 {
                 (2..5).for_each(|c| f.cols[c].push_null());
             } else {
@@ -1819,15 +2013,15 @@ impl App {
                 f.cols[3].push_int(t.rows);
                 f.cols[4].push_int(t.modified * 1000);
             }
-            f.cols[5].push_int(i64::from(used));
-            f.cols[6].push_str(&r.project);
+            f.cols[5].push_int(i64::from(l.used));
+            f.cols[6].push_str(l.project);
             f.cols[7].push_str(&t.kind.to_lowercase().replace('_', " "));
             match &t.partition {
                 Some(p) => f.cols[8].push_str(&p.to_lowercase()),
                 None => f.cols[8].push_str("–"),
             }
             f.len += 1;
-        }
+        });
         f
     }
 
@@ -1861,7 +2055,7 @@ impl App {
         let tab_id = self.tabs[self.active].id;
         let infos_len = self.cat.infos.len();
         let (ver, stmt) = match &mut self.tabs[self.active].kind {
-            TabKind::Query(q) => (q.ed.version, q.ed.cached_statement()),
+            TabKind::Query(q) => (q.ed.version, q.ed.statement()),
             _ => return vec![],
         };
         if let Some(c) = &self.scope_cache
@@ -2077,13 +2271,20 @@ impl App {
     }
 }
 
+/// Where the background of this terminal is remembered: several may be in use.
+fn background_key() -> String {
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    format!("background/{}/{}", var("TERM_PROGRAM"), var("TERM"))
+}
+
 fn tab_busy(t: &Tab) -> bool {
     match &t.kind {
         TabKind::Query(q) => matches!(q.state, RunState::Running { .. }) || matches!(q.dry, Dry::Pending) || q.grid.as_ref().is_some_and(Grid::busy),
         TabKind::Table(t) => t.grid.as_ref().map_or(t.page == TablePage::Preview && t.error.is_none(), Grid::busy),
         TabKind::Jobs(j) => j.loading,
         TabKind::Dashboard(d) => d.any_running() || d.total_dry().2,
-        TabKind::File(_) | TabKind::Catalog(_) => false,
+        TabKind::File(g) => g.busy(),
+        TabKind::Catalog(_) => false,
     }
 }
 
@@ -2174,6 +2375,9 @@ impl QueryTab {
 /// A statement begins with a keyword; anything else is a typo in progress, and
 /// a model would only build on it.
 fn starts_sane(stmt: &str) -> bool {
+    // The first word is enough; the rest may be thousands of lines.
+    let stmt = sql::skip_comments(stmt);
+    let stmt = &stmt[..stmt.floor_char_boundary(100)];
     sql::lex(stmt).iter().find(|t| t.kind != sql::Kind::Comment).is_some_and(|t| t.kind == sql::Kind::Keyword || t.text(stmt) == "(")
 }
 
@@ -2237,6 +2441,16 @@ fn prefix_end(full: &str, typed: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_draft_needs_a_statement_to_continue() {
+        let long = format!("-- {}\n/* {} */\n", "note ".repeat(60), "more\n".repeat(60));
+        for (s, yes) in [("select a", true), ("(select a", true), ("selec", false), ("", false), ("-- select", false), ("  \n with a as", true)] {
+            assert_eq!(starts_sane(s), yes, "{s}");
+            assert_eq!(starts_sane(&format!("{long}{s}")), yes, "{s} after comments");
+        }
+        assert!(starts_sane(&format!("select '{}'", "é".repeat(300))));
+    }
 
     #[test]
     fn prefix_matching_ignores_layout() {

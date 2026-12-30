@@ -72,6 +72,31 @@ pub fn fingerprint(sql: &str) -> i64 {
     h as i64
 }
 
+/// Cached entries from before this time are too old to use.
+fn cache_cutoff() -> i64 {
+    crate::util::now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000)
+}
+
+const COLUMNS: &str = "id,sql,project,at,ms,bytes,rows,error,runs,starred,name,from_bqx";
+
+/// Reads a row of `COLUMNS`.
+fn read_item(r: &rusqlite::Row) -> rusqlite::Result<HistoryItem> {
+    Ok(HistoryItem {
+        id: r.get(0)?,
+        sql: r.get(1)?,
+        project: r.get(2)?,
+        at: r.get(3)?,
+        ms: r.get::<_, Option<i64>>(4)?.unwrap_or(-1),
+        bytes: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        rows: r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
+        error: r.get(7)?,
+        runs: r.get(8)?,
+        starred: r.get(9)?,
+        name: r.get(10)?,
+        from_bqx: r.get::<_, i64>(11).unwrap_or(0) != 0,
+    })
+}
+
 impl Store {
     pub fn open(dir: &std::path::Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -85,16 +110,30 @@ impl Store {
         self.path.as_deref()
     }
 
+    fn readonly(path: &std::path::Path) -> Result<Connection> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        Ok(db)
+    }
+
     /// Reads cached entries for `prefix` on a separate read-only connection
     /// (used by background startup preloading so the UI thread never blocks).
     pub fn cache_prefix_readonly<T: serde::de::DeserializeOwned>(path: &std::path::Path, prefix: &str) -> Vec<T> {
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let Ok(db) = Connection::open_with_flags(path, flags) else { return vec![] };
-        let _ = db.busy_timeout(std::time::Duration::from_millis(500));
-        let Ok(mut st) = db.prepare("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
-        let hi = format!("{prefix}\u{10FFFF}");
-        let Ok(rows) = st.query_map([prefix, &hi], |r| r.get::<_, String>(0)) else { return vec![] };
-        rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
+        let Ok(db) = Self::readonly(path) else { return vec![] };
+        Self { db, path: None }.cache_prefix(prefix)
+    }
+
+    /// Deletes cached entries that nobody renewed for 30 days, to keep the file
+    /// small. Finding them reads all of the cache: not for the UI thread. It
+    /// does not lock the file while it looks.
+    pub fn prune_cache(path: &std::path::Path) -> Result<usize> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        let cutoff = cache_cutoff();
+        let old: Vec<String> = db.prepare("SELECT k FROM cache WHERE at < ?1")?.query_map([cutoff], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut st = db.prepare("DELETE FROM cache WHERE k = ?1 AND at < ?2")?;
+        old.iter().try_fold(0, |n, k| Ok(n + st.execute(params![k, cutoff])?))
     }
 
     #[cfg(test)]
@@ -121,9 +160,6 @@ impl Store {
         )?;
         let mut s = Self { db, path: None };
         s.migrate()?;
-        // Evict stale SQLite cache entries older than 30 days to keep DB & RAM bounded.
-        let cutoff = crate::util::now_ms().saturating_sub(30 * 24 * 60 * 60 * 1000);
-        let _ = s.db.execute("DELETE FROM cache WHERE at < ?1", [cutoff]);
         Ok(s)
     }
 
@@ -319,42 +355,62 @@ impl Store {
         Ok(id)
     }
 
-    pub fn import(&mut self, items: &[HistoryItem]) -> Result<()> {
+    /// Adds jobs from BigQuery's own list, and `(job, at, bytes)` that they
+    /// cost, all at once. Returns how the queries are stored now.
+    pub fn import(&mut self, items: &[HistoryItem], spend: &[(String, i64, i64)]) -> Result<Vec<HistoryItem>> {
         let tx = self.db.unchecked_transaction()?;
+        for (job, at, bytes) in spend {
+            self.add_spend(job, *at, *bytes)?;
+        }
+        let mut out = Vec::with_capacity(items.len());
+        let mut get = self.db.prepare_cached(&format!("SELECT {COLUMNS} FROM history WHERE fp=?1 AND project=?2"))?;
         for i in items {
             self.record(i, true)?;
+            out.push(get.query_row(params![fingerprint(&i.sql), i.project], read_item)?);
         }
+        drop(get);
         tx.commit()?;
-        Ok(())
+        Ok(out)
     }
 
     pub fn history(&self) -> Result<Vec<HistoryItem>> {
-        let mut st = self.db.prepare_cached(
-            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name,from_bqx FROM history
-             WHERE starred=1 OR at >= ifnull((SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET 99999), 0) ORDER BY at DESC",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok(HistoryItem {
-                id: r.get(0)?,
-                sql: r.get(1)?,
-                project: r.get(2)?,
-                at: r.get(3)?,
-                ms: r.get::<_, Option<i64>>(4)?.unwrap_or(-1),
-                bytes: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
-                rows: r.get::<_, Option<i64>>(6)?.unwrap_or(-1),
-                error: r.get(7)?,
-                runs: r.get(8)?,
-                starred: r.get(9)?,
-                name: r.get(10)?,
-                from_bqx: r.get::<_, i64>(11).unwrap_or(0) != 0,
-            })
-        })?;
+        Self::read_history(
+            &self.db,
+            "starred=1 OR at >= ifnull((SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET ?1), 0)",
+            99_999,
+        )
+    }
+
+    /// The newest `n` entries and all starred ones, without looking at the rest.
+    pub fn history_head(&self, n: usize) -> Result<Vec<HistoryItem>> {
+        Self::read_history(
+            &self.db,
+            "id IN (SELECT id FROM history WHERE starred=1 UNION SELECT id FROM (SELECT id FROM history ORDER BY at DESC LIMIT ?1))",
+            n as i64,
+        )
+    }
+
+    /// `history` on a connection of its own, for a background thread.
+    pub fn history_readonly(path: &std::path::Path) -> Result<Vec<HistoryItem>> {
+        Self { db: Self::readonly(path)?, path: None }.history()
+    }
+
+    fn read_history(db: &Connection, which: &str, n: i64) -> Result<Vec<HistoryItem>> {
+        let mut st = db.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM history WHERE {which} ORDER BY at DESC"
+        ))?;
+        let rows = st.query_map([n], read_item)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn star(&self, id: i64, on: bool) -> Result<()> {
         self.db.prepare_cached("UPDATE history SET starred=?2 WHERE id=?1")?.execute(params![id, on])?;
         Ok(())
+    }
+
+    /// How many queries are remembered, without reading them.
+    pub fn history_len(&self) -> i64 {
+        self.db.query_row("SELECT count(*) FROM history", [], |r| r.get(0)).unwrap_or(0)
     }
 
     pub fn delete(&self, id: i64) -> Result<()> {
@@ -462,25 +518,37 @@ impl Store {
              ON CONFLICT(name) DO UPDATE SET project=excluded.project, active_tab=excluded.active_tab, updated_at=excluded.updated_at",
             params![name, project, active as i64, now],
         )?;
-        tx.execute("DELETE FROM workspace_tabs WHERE workspace=?1", [name])?;
-        for (i, t) in tabs.iter().enumerate() {
-            let kind = if t.kind.is_empty() { "query" } else { t.kind.as_str() };
-            tx.execute(
+        // Runs a second after every edit, so tabs that did not change are left
+        // alone: 40 long ones would be megabytes to write each time.
+        {
+            let mut put = tx.prepare_cached(
                 "INSERT INTO workspace_tabs(workspace, pos, kind, title, sql, cursor, project, path, ai_thread)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![name, i as i64, kind, t.title, t.sql, t.cursor as i64, t.project, t.path, t.ai_thread],
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(workspace, pos) DO UPDATE SET kind=excluded.kind, title=excluded.title, sql=excluded.sql,
+                   cursor=excluded.cursor, project=excluded.project, path=excluded.path, ai_thread=excluded.ai_thread
+                 WHERE (kind, title, sql, cursor, project, path, ai_thread) IS NOT
+                   (excluded.kind, excluded.title, excluded.sql, excluded.cursor, excluded.project, excluded.path, excluded.ai_thread)",
             )?;
+            for (i, t) in tabs.iter().enumerate() {
+                let kind = if t.kind.is_empty() { "query" } else { t.kind.as_str() };
+                put.execute(params![name, i as i64, kind, t.title, t.sql, t.cursor as i64, t.project, t.path, t.ai_thread])?;
+            }
         }
+        tx.execute("DELETE FROM workspace_tabs WHERE workspace=?1 AND pos>=?2", params![name, tabs.len() as i64])?;
         tx.execute("INSERT OR REPLACE INTO kv VALUES('active_workspace', ?1)", [name])?;
         if name == "default" {
-            tx.execute("DELETE FROM tabs", [])?;
-            let mut qpos = 0i64;
-            for t in tabs {
-                if t.kind != "dashboard" {
-                    tx.execute("INSERT INTO tabs VALUES(?1,?2,?3,?4,?5)", params![qpos, t.title, t.sql, t.cursor as i64, t.project])?;
-                    qpos += 1;
+            let queries: Vec<&SavedTab> = tabs.iter().filter(|t| t.kind != "dashboard").collect();
+            {
+                let mut put = tx.prepare_cached(
+                    "INSERT INTO tabs(pos, title, sql, cursor, project) VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(pos) DO UPDATE SET title=excluded.title, sql=excluded.sql, cursor=excluded.cursor, project=excluded.project
+                     WHERE (title, sql, cursor, project) IS NOT (excluded.title, excluded.sql, excluded.cursor, excluded.project)",
+                )?;
+                for (i, t) in queries.iter().enumerate() {
+                    put.execute(params![i as i64, t.title, t.sql, t.cursor as i64, t.project])?;
                 }
             }
+            tx.execute("DELETE FROM tabs WHERE pos>=?1", [queries.len() as i64])?;
             tx.execute("INSERT OR REPLACE INTO kv VALUES('active_tab', ?1)", [active.to_string()])?;
         }
         tx.commit()?;
@@ -550,14 +618,14 @@ impl Store {
     }
 
     pub fn cache_get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
-        let s: String = self.db.prepare_cached("SELECT v FROM cache WHERE k=?1").ok()?.query_row([k], |r| r.get(0)).ok()?;
+        let s: String = self.db.prepare_cached("SELECT v FROM cache WHERE k=?1 AND at >= ?2").ok()?.query_row(params![k, cache_cutoff()], |r| r.get(0)).ok()?;
         serde_json::from_str(&s).ok()
     }
 
     pub fn cache_prefix<T: serde::de::DeserializeOwned>(&self, prefix: &str) -> Vec<T> {
-        let Ok(mut st) = self.db.prepare_cached("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
+        let Ok(mut st) = self.db.prepare_cached("SELECT v FROM cache WHERE k >= ?1 AND k < ?2 AND at >= ?3") else { return vec![] };
         let hi = format!("{prefix}\u{10FFFF}");
-        let Ok(rows) = st.query_map([prefix, &hi], |r| r.get::<_, String>(0)) else { return vec![] };
+        let Ok(rows) = st.query_map(params![prefix, hi, cache_cutoff()], |r| r.get::<_, String>(0)) else { return vec![] };
         rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
     }
 
@@ -682,10 +750,29 @@ mod tests {
     }
 
     #[test]
+    fn old_cache_entries_are_not_used_and_go_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        for k in ["tb/old", "tb/new"] {
+            s.cache_put(k, &k);
+        }
+        s.db.execute("UPDATE cache SET at = ?1 WHERE k = 'tb/old'", [cache_cutoff() - 1000]).unwrap();
+        // Opening again reads nothing of the cache, so the old entry is still there, but not to be seen.
+        let s = Store::open(dir.path()).unwrap();
+        let count = || s.db.query_row("SELECT count(*) FROM cache", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((count(), s.cache_get::<String>("tb/old")), (2, None));
+        assert_eq!(s.cache_prefix::<String>("tb/"), ["tb/new"]);
+        assert_eq!(Store::cache_prefix_readonly::<String>(s.path().unwrap(), "tb/"), ["tb/new"]);
+        assert_eq!(Store::prune_cache(s.path().unwrap()).unwrap(), 1);
+        assert_eq!((count(), s.cache_get::<String>("tb/new").as_deref()), (1, Some("tb/new")));
+    }
+
+    #[test]
     fn import_never_overwrites_newer_local_runs() {
         let mut s = Store::memory().unwrap();
         s.record(&item("select 1", 50), false).unwrap();
-        s.import(&[item("select 1", 40), item("select 3", 5)]).unwrap();
+        let v = s.import(&[item("select 1", 40), item("select 3", 5)], &[("j".into(), 7, 3)]).unwrap();
+        assert_eq!((v[0].at, v[1].at, s.spend_since(0)), (50, 5, 3), "hands back what is stored");
         let h = s.history().unwrap();
         assert_eq!(h.len(), 2);
         assert_eq!((h[0].at, h[0].runs), (50, 1));
@@ -721,6 +808,24 @@ mod tests {
         assert_eq!(s.active_workspace(), "checkout-fix");
         s.delete_workspace("checkout-fix").unwrap();
         assert_eq!(s.list_workspaces().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn saving_tabs_again_writes_only_what_changed() {
+        let mut s = Store::memory().unwrap();
+        let tab = |sql: &str, kind: &str| SavedTab { title: "t".into(), sql: sql.into(), project: "p".into(), kind: kind.into(), ..Default::default() };
+        let mut save = |tabs: &[SavedTab]| {
+            let was = s.db.total_changes();
+            s.save_workspace("default", "p", tabs, 0).unwrap();
+            let sql = |v: Vec<SavedTab>| v.into_iter().map(|t| t.sql).collect::<Vec<_>>();
+            (s.db.total_changes() - was, sql(s.load_workspace("default").unwrap().1), sql(s.tabs().unwrap().0))
+        };
+        // The workspace itself and which tab is active are three more rows.
+        assert_eq!(save(&[tab("a", "query"), tab("", "dashboard"), tab("b", "query")]).0, 3 + 5);
+        assert_eq!(save(&[tab("a", "query"), tab("", "dashboard"), tab("b", "query")]).0, 3);
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(save(&[tab("a", "query"), tab("", "dashboard"), tab("c", "query")]), (3 + 2, v(&["a", "", "c"]), v(&["a", "c"])));
+        assert_eq!(save(&[tab("c", "query")]), (3 + 2 + 2 + 1, v(&["c"]), v(&["c"])), "closed tabs go");
     }
 
     #[test]

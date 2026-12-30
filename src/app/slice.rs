@@ -10,7 +10,7 @@ use crate::grid::BIG;
 use crate::grid::chart::{self, Spec};
 use crate::grid::ops;
 use crate::grid::remote::{self, Remote};
-use crate::grid::sheet::{Filter, Kind, Sheet};
+use crate::grid::sheet::{Filter, Kind, Op, Sheet};
 use crate::ui::fx::What;
 use crate::util;
 use anyhow::Result;
@@ -96,8 +96,10 @@ impl App {
         match op {
             Slice::Filter(v) if v.iter().all(|f| s.filters.contains(f)) => {}
             Slice::Filter(v) => {
+                // Patterns take their time with long texts.
+                let pattern = v.iter().any(|f| matches!(f.op, Op::Regex | Op::NotRegex));
                 let sorted = !s.sorts.is_empty();
-                self.arrange(sorted, move |s| {
+                self.arrange_as(if sorted { "sorting" } else { "filtering" }, sorted || pattern, move |s| {
                     s.mark(false);
                     v.iter().for_each(|f| s.add_filter(f.clone()));
                 });
@@ -120,14 +122,18 @@ impl App {
     /// Changes the order or filters of the sheet on screen, on another thread
     /// when that means sorting many rows. The old view stays until then.
     pub(super) fn arrange(&mut self, sorts: bool, f: impl Fn(&mut Sheet) + Send + Sync + 'static) {
+        self.arrange_as("sorting", sorts, f);
+    }
+
+    fn arrange_as(&mut self, what: &str, slow: bool, f: impl Fn(&mut Sheet) + Send + Sync + 'static) {
         let (id, tab) = (self.id(), self.tab().id);
         let Some(g) = self.grid() else { return };
         // Arriving pages would outdate the answer over and over.
-        if !sorts || g.loading || g.top().frame.len < BIG {
+        if !slow || g.loading || g.top().frame.len < BIG {
             return f(g.top());
         }
         let step: Step = Arc::new(f);
-        let what = format!("sorting {} rows", util::count(g.top().frame.len as u64));
+        let what = format!("{what} {} rows", util::count(g.top().frame.len as u64));
         g.counting = Some(Aside { id, depth: g.sheets.len(), version: Some(g.top().version), what, step: Some((step.clone(), vec![])) });
         let mut s = g.top().clone();
         self.spawn(|tx| async move {
@@ -201,11 +207,8 @@ impl App {
         let (bq, o) = (self.bq.clone(), self.opts(vec![]));
         self.spawn(|tx| async move {
             let res = async {
-                let table = match &remote.base {
-                    Source::Table(t) => t.clone(),
-                    // The answer of a finished query is a table for 24 hours.
-                    Source::Job(j) => bq.job(j).await?.dest.ok_or_else(|| anyhow::anyhow!("The stored result has expired. Run the query again"))?,
-                };
+                // The answer of a finished query is a table for 24 hours.
+                let table = bq.stored(&remote.base).await?.ok_or_else(|| anyhow::anyhow!("The stored result has expired. Run the query again"))?;
                 let sql = write(&format!("`{}`", table.full()), false);
                 let d = bq.dry_run(&project, &sql, &o).await?;
                 let big = d.bytes > remote::MAX_ANSWER;
@@ -452,6 +455,10 @@ impl App {
     /// itself. False when nothing is left to undo.
     pub(super) fn grid_back(&mut self) -> bool {
         let Some(g) = self.grid() else { return false };
+        if g.reading() {
+            self.close_tab();
+            return true;
+        }
         let steps = g.top().steps();
         // The filter of a drill-down that is not in yet: go back to the count.
         let drilling = g.trail.last().is_some_and(|t| t.2 == g.sheets.len() && steps <= t.1);

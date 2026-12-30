@@ -60,7 +60,7 @@ impl Rows {
         let from = f.len as u64;
         if let Some(src) = self.source.filter(|_| from < to) {
             let mut s = pages(bq, src, self.fields, from, to);
-            while let Some((_, page)) = s.next().await {
+            while let Some((_, page, _)) = s.next().await {
                 match page {
                     Ok((p, _)) => f.append(p),
                     Err(_) => return (f, false),

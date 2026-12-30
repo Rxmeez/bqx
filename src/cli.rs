@@ -229,15 +229,13 @@ async fn error_suggestions(err: &str, sql: &str, project: &str, bq: &Client) -> 
     if tables.is_empty() {
         return vec![];
     }
-    let mut cands = vec![];
     let store = Store::open(&config::data_dir()).ok();
-    for tr in tables.into_iter().take(4) {
-        if let Some(info) = store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
-            cands.extend(crate::sql::diag::collect_field_names(info.fields.iter()));
-        } else if let Ok(info) = bq.table(&tr).await {
-            cands.extend(crate::sql::diag::collect_field_names(info.fields.iter()));
-        }
-    }
+    let known: Vec<(TableRef, Option<TableInfo>)> = tables.into_iter().take(4).map(|t| (t.clone(), store.as_ref().and_then(|s| s.cache_get(&format!("ti/{}", t.full()))))).collect();
+    let infos = futures::future::join_all(known.into_iter().map(async |(t, info)| match info {
+        Some(i) => Some(i),
+        None => bq.table(&t).await.ok(),
+    }));
+    let cands: Vec<_> = infos.await.iter().flatten().flat_map(|i| crate::sql::diag::collect_field_names(i.fields.iter())).collect();
     crate::sql::diag::suggest_columns(err, &cands)
 }
 
@@ -265,7 +263,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let max_gb = exec.max_gb.unwrap_or(cfg.max_gb_billed);
         let opts = RunOpts {
             params: exec.params,
@@ -636,7 +634,7 @@ pub fn run_schema(cfg: &Config, table: &str, project: Option<String>, sample: u6
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let info = bq.table(&tr).await?;
         let sample_frame = if sample > 0 && info.previewable() {
             bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), 0, sample.min(500)).await.ok().map(|x| x.0)
@@ -697,7 +695,7 @@ pub fn run_profile(cfg: &Config, table: &str, project: Option<String>, sample: u
     let tr = parse_table_ref(table, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let info = bq.table(&tr).await?;
         anyhow::ensure!(info.previewable(), "{} is a {} and cannot be sampled for free; use `bqx query -e \"SELECT ... LIMIT 500\" --profile`", tr.full(), info.kind);
         let want = sample.clamp(1, 5_000);
@@ -760,19 +758,21 @@ struct SearchHit {
 
 pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usize, as_json: bool) -> Result<()> {
     let store = Store::open(&config::data_dir())?;
-    let mut tables: Vec<(String, String, Vec<TableItem>)> = store.cache_prefix("tb/");
-    let infos: Vec<TableInfo> = store.cache_prefix("ti/");
+    // Project ids are in lower case. The keys tell the project, so nothing of others is read.
+    let filter_proj = project.or_else(|| cfg.project.clone()).map(|p| p.to_ascii_lowercase());
+    let of = |kind: &str| filter_proj.as_ref().map_or(format!("{kind}/"), |p| format!("{kind}/{p}."));
+    let mut tables: Vec<(String, String, Vec<TableItem>)> = store.cache_prefix(&of("tb"));
+    let infos: Vec<TableInfo> = store.cache_prefix(&of("ti"));
     let info_map: HashMap<String, TableInfo> = infos.into_iter().map(|i| (i.r.full(), i)).collect();
 
     // If local cache is empty for the requested project, try fetching dataset/table lists live.
-    let filter_proj = project.or_else(|| cfg.project.clone());
     if tables.is_empty()
         && let Some(p) = filter_proj.clone().or_else(crate::bq::auth::gcloud_project)
     {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         if let Ok(live) = rt.block_on(async {
             use futures::stream::{self, StreamExt};
-            let bq = Client::new()?;
+            let bq = Client::for_command()?;
             let dss = bq.datasets(&p).await?;
             let fetched: Vec<_> = stream::iter(dss.into_iter().take(20).map(|d| {
                 let bq = bq.clone();
@@ -894,7 +894,7 @@ pub fn run_dashboard_validate(cfg: &Config, path: &Path, project: Option<String>
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let report = rt.block_on(async move {
-        let bq = Client::new()?;
+        let bq = Client::for_command()?;
         let today = chrono::Utc::now().date_naive();
         let usd = cfg.usd_per_tib;
         let loc = cfg.location.clone();

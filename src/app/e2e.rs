@@ -60,6 +60,24 @@ impl Rig {
     }
 }
 
+/// What crossterm makes of bytes: it knows no OSC answers, so they are typed text.
+fn typed_events(bytes: &str) -> Vec<Event> {
+    let mut alt = KeyModifiers::NONE;
+    let mut out = vec![];
+    for c in bytes.chars() {
+        let (code, m) = match c {
+            '\x1b' => {
+                alt = KeyModifiers::ALT;
+                continue;
+            }
+            '\x07' => (KeyCode::Char('g'), KeyModifiers::CONTROL),
+            c => (KeyCode::Char(c), if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE }),
+        };
+        out.push(Event::Key(KeyEvent::new(code, m | std::mem::replace(&mut alt, KeyModifiers::NONE))));
+    }
+    out
+}
+
 fn rows(from: i64, n: i64) -> Frame {
     let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("city", Ty::String)]);
     for i in from..from + n {
@@ -119,6 +137,46 @@ fn unset_parameters_never_look_free() {
     assert!(matches!(r.app.q().unwrap().state, RunState::Idle), "the real cost is checked before running");
     r.dry(1 << 40, vec![]);
     assert!(r.screen().contains("Run this query?"));
+}
+
+#[test]
+fn a_paste_is_priced_at_once_and_typing_when_it_stops() {
+    let mut r = Rig::new(120, 40);
+    let wait = |r: &Rig| r.app.timers.dry_at.unwrap().saturating_duration_since(Instant::now()).as_millis();
+    r.app.update(Msg::Input(Event::Paste("select 1".into())));
+    assert_eq!(wait(&r), 0);
+    r.typed("0");
+    assert!(wait(&r) > 200);
+    // Long after that key.
+    r.app.timers.changed = Instant::now().checked_sub(Duration::from_secs(1));
+    r.typed("0");
+    assert_eq!(wait(&r), 0);
+}
+
+/// 120 datasets are read in three batches. One dataset nobody may read fails
+/// its batch, which must not cost the sizes of the others in it.
+#[test]
+fn sizes_survive_an_unreadable_dataset() {
+    let mut r = Rig::new(120, 40);
+    let (base, seen) = r._rt.block_on(crate::bq::client::tests::spawn_mock(|_, _, _, body| {
+        if body.contains(".d7.") {
+            return (403, vec![], r#"{"error":{"message":"Access Denied"}}"#.into());
+        }
+        let row = |d: &str| format!(r#"{{"f":[{{"v":"{d}"}},{{"v":"t"}},{{"v":"1"}},{{"v":"5"}},{{"v":"6"}},{{"v":"7"}}]}}"#);
+        let rows: Vec<_> = body.split("`p.").skip(1).map(|s| row(s.split('.').next().unwrap())).collect();
+        let field = |n: &str, t: &str| format!(r#"{{"name":"{n}","type":"{t}"}}"#);
+        let fields = [field("dataset_id", "STRING"), field("table_id", "STRING"), field("type", "INT64"), field("row_count", "INT64"), field("size_bytes", "INT64"), field("last_modified_time", "INT64")].join(",");
+        (200, vec![], format!(r#"{{"jobComplete":true,"totalRows":"{}","jobReference":{{"jobId":"j"}},"schema":{{"fields":[{fields}]}},"rows":[{}]}}"#, rows.len(), rows.join(",")))
+    }));
+    r.app.bq = Client::with_mock(&base, vec![], 0);
+    r.app.cat.datasets.insert("p".into(), (0..120).map(|i| Dataset { id: format!("d{i}"), location: "EU".into() }).collect());
+    r.app.index(vec!["p".into()], true);
+    let Msg::Sizes { rows, .. } = r._rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("something else arrived") };
+    let mut read: Vec<_> = rows.iter().filter(|(_, t)| (t.rows, t.bytes) == (5, 6)).map(|(d, _)| d.clone()).collect();
+    read.sort();
+    read.dedup();
+    assert_eq!((rows.len(), read.len()), (119, 119));
+    assert_eq!(seen.lock().unwrap().len(), 3 + 50);
 }
 
 #[test]
@@ -268,15 +326,84 @@ fn survives_random_input() {
     }
 }
 
+fn time(name: &str, n: u32, mut f: impl FnMut()) {
+    let t = Instant::now();
+    (0..n).for_each(|_| f());
+    println!("{name:<44}{:>10.3} ms", t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
+}
+
+/// Keys and frames where the text, the tables in scope or the catalog are large.
+#[test]
+#[ignore = "prints timings"]
+fn perf_typing() {
+    let ctes = |n: usize, body: &str| {
+        let one = |i: usize| format!("c{i} as (\n{body}  from {}\n)", if i == 0 { "shop.orders".into() } else { format!("c{}", i - 1) });
+        format!("with {}\nselect  from c{}", (0..n).map(one).collect::<Vec<_>>().join(", "), n - 1)
+    };
+    let open = |sql: &str, at: usize| {
+        let mut r = Rig::new(200, 60);
+        r.app.update(Msg::Input(Event::Paste(sql.into())));
+        r.app.q().unwrap().ed.cur = at;
+        r.screen();
+        r
+    };
+    let model = "  select\n    day, -- of the order\n    country,\n    count(*) as orders,\n    sum(amount) as revenue\n";
+    let rest = "  where status != 'x' and amount > 0\n  group by 1, 2\n";
+    for lines in [1000, 5000, 20_000] {
+        let sql = ctes(lines / 10, model).replace("\n)", &format!("\n{rest})"));
+        let at = sql.len() / 2 + sql[sql.len() / 2..].find("and ").unwrap() + 4;
+        let mut r = open(&sql, at);
+        time(&format!("key and frame, {lines} lines of CTEs"), 50, || {
+            r.typed("a");
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+        });
+        time("  frame alone", 50, || _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap());
+    }
+    let sql = "select a.id,b.city from shop.orders a join shop.customers b on a.id=b.id where a.day>'2026-01-01' union all ".repeat(2800);
+    let mut r = open(&sql, sql.len() / 2 + sql[sql.len() / 2..].find("where ").unwrap() + 6);
+    time("key and frame, one line of 300 KB", 50, || {
+        r.typed("a");
+        r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    });
+    let sql = "select '\u{65e5}\u{672c}\u{8a9e} \u{1f469}\u{200d}\u{1f4bb}' as \u{540d}\u{524d} from shop.orders where city = 'M\u{fc}nchen';\n".repeat(5000);
+    let line = sql.len() / 5000;
+    let mut r = open(&sql, 2500 * line + sql.find("where ").unwrap() + 6);
+    time("key and frame, 5,000 lines of wide text", 50, || {
+        r.typed("a");
+        r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    });
+    for n in [3, 4, 5] {
+        let sql = ctes(n, &format!("  select\n    {}\n", (0..10).map(|i| format!("col_{i}")).collect::<Vec<_>>().join(", ")));
+        let mut r = open(&sql, sql.rfind("  from").unwrap() + 1);
+        time(&format!("key, {n} CTEs of 10 columns in a chain"), 5, || r.typed("c"));
+    }
+    let mut r = open("select * from shop.wide_a a join shop.wide_b b on ", 50);
+    for t in ["wide_a", "wide_b"] {
+        let t = TableRef::new("p", "shop", t);
+        let fields = (0..2000).map(|i| Field::new(&format!("{}_{i}", t.table), Ty::Int)).collect();
+        r.app.cat.infos.insert(t.clone(), Arc::new(TableInfo { r: t, fields, ..Default::default() }));
+    }
+    time("key, joining tables of 2,000 columns", 5, || r.typed("w"));
+    let mut r = open("select * from ", 14);
+    for d in 0..400 {
+        let ids = (0..500).map(|i| format!("{}_{d}_{i}", ["orders", "customers", "events", "sessions"][i % 4]));
+        r.app.cat.tables.insert(("p".into(), format!("dataset_{d}")), ids.map(|id| TableItem { id, kind: "TABLE".into(), ..Default::default() }).collect());
+    }
+    for k in ["o", "r", "d"] {
+        time(&format!("key `{k}`, 200,000 known tables"), 1, || r.typed(k));
+    }
+    let mut r = open(&ctes(500, model), 0);
+    let ed = &mut r.app.q().unwrap().ed;
+    (ed.vim.on, ed.vim.mode) = (true, crate::editor::vim::Mode::Normal);
+    r.ctrl('v');
+    r.typed("G");
+    time("indent a block of 4,000 lines", 1, || r.typed(">"));
+}
+
 /// `cargo test --release perf -- --ignored --nocapture`
 #[test]
 #[ignore = "prints timings"]
 fn perf() {
-    fn time(name: &str, n: u32, mut f: impl FnMut()) {
-        let t = Instant::now();
-        (0..n).for_each(|_| f());
-        println!("{name:<44}{:>10.3} ms", t.elapsed().as_secs_f64() * 1000.0 / f64::from(n));
-    }
     let mut r = Rig::new(200, 60);
     let big = "select a.id, count(*) as n, 'x' -- note\nfrom shop.orders a join shop.customers c on a.id = c.id\n".repeat(500);
     r.app.q().unwrap().ed.insert(&big);
@@ -368,6 +495,203 @@ fn perf() {
     time("filter 1M rows and undo", 3, || r.typed("=u"));
 }
 
+/// What a heavy user has after a year. Everything is made up.
+struct Heavy {
+    projects: usize,
+    datasets: usize,
+    tables: usize,
+    queries: usize,
+    tabs: usize,
+    files: usize,
+    schemas: usize,
+}
+
+impl Heavy {
+    fn table(i: usize) -> String {
+        const A: [&str; 8] = ["orders", "customers", "sessions", "invoices", "payments", "products", "shipments", "refunds"];
+        const B: [&str; 5] = ["raw", "daily", "snapshot", "enriched", "summary"];
+        format!("{}_{}_{i:02}", A[i % 8], B[i / 8 % 5])
+    }
+    fn dataset(i: usize) -> String {
+        const A: [&str; 5] = ["mart", "staging", "finance", "marketing", "logs"];
+        format!("{}_{i:02}", A[i % 5])
+    }
+    fn project(i: usize) -> String {
+        if i == 0 { "p".into() } else { format!("{}-data-{i:03}", ["acme", "globex", "initech", "umbrella"][i % 4]) }
+    }
+    fn sql(&self, i: usize) -> String {
+        let t = |k: usize| format!("`{}.{}.{}`", Self::project(if i % 3 == 0 { k % self.projects } else { 0 }), Self::dataset(k % self.datasets), Self::table(k % self.tables));
+        let mut s = format!(
+            "-- report {i}\nSELECT a.customer_id, a.country, date_trunc(a.created_at, month) AS month,\n  count(*) AS orders_{}, sum(a.net_amount) AS revenue\nFROM {} AS a\nLEFT JOIN {} AS b ON a.customer_id = b.customer_id\nWHERE a.created_at >= '2026-{:02}-{:02}' AND b.city = 'city {i}'\nGROUP BY 1, 2, 3\nORDER BY revenue DESC\nLIMIT {}",
+            i % 97,
+            t(i * 7),
+            t(i * 13 + 1),
+            i % 12 + 1,
+            i % 28 + 1,
+            i % 500 + 1
+        );
+        // One in a hundred is as long as generated SQL gets.
+        while i % 100 == 0 && s.len() < 50_000 {
+            let n = s.len();
+            s += &format!("\nUNION ALL SELECT customer_id_{n}, country, month, orders, revenue FROM {} WHERE region = 'r{n}'", t(n));
+        }
+        s
+    }
+    fn infos(&self) -> Vec<TableInfo> {
+        let fields: Vec<Field> = (0..40).map(|i| Field::new(&format!("column_{i}"), Ty::String)).collect();
+        (0..self.schemas).map(|i| TableInfo { r: TableRef::new(&Self::project(i / self.tables / self.datasets), &Self::dataset(i / self.tables % self.datasets), &Self::table(i % self.tables)), kind: "TABLE".into(), fields: fields.clone(), ..Default::default() }).collect()
+    }
+    fn open(&self, dir: &std::path::Path) -> Rig {
+        let mut store = Store::open(&dir.join("data")).unwrap();
+        for p in 0..self.projects {
+            let name = Self::project(p);
+            let ds: Vec<Dataset> = (0..self.datasets).map(|d| Dataset { id: Self::dataset(d), location: "EU".into() }).collect();
+            store.cache_put(&format!("ds/{name}"), &(&name, &ds));
+            for d in &ds {
+                let ts: Vec<TableItem> = (0..self.tables).map(|t| TableItem { id: Self::table(t), kind: "TABLE".into(), rows: t as i64 * 1000, bytes: 1 << 30, modified: 1_790_000_000_000, ..Default::default() }).collect();
+                store.cache_put(&format!("tb/{name}.{}", d.id), &(&name, &d.id, &ts));
+            }
+        }
+        store.cache_put("projects", &(0..self.projects).map(Self::project).collect::<Vec<_>>());
+        for i in self.infos() {
+            store.cache_put(&format!("ti/{}", i.r.full()), &i);
+        }
+        let now = util::now_ms();
+        let old: Vec<HistoryItem> = (0..self.queries).map(|i| HistoryItem { sql: self.sql(i), project: "p".into(), at: now - i as i64 * 600_000, ms: 1500, bytes: 1 << 30, rows: 10, ..Default::default() }).collect();
+        let spend: Vec<_> = (0..self.queries).map(|i| (format!("job{i}"), now - i as i64 * 600_000, 1 << 30)).collect();
+        store.import(&old, &spend).unwrap();
+        let tabs: Vec<SavedTab> = (0..self.tabs).map(|i| SavedTab { title: format!("tab {i}"), sql: self.sql(i * 100), project: "p".into(), ..Default::default() }).collect();
+        store.save_workspace("default", "p", &tabs, 0).unwrap();
+        let files = dir.join("queries");
+        for i in 0..self.files {
+            crate::queries::save(&files, &format!("team{}/report_{i}", i % 20), &self.sql(i + 1)).unwrap();
+        }
+        drop(store);
+        self.start(dir)
+    }
+    fn start(&self, dir: &std::path::Path) -> Rig {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = Config { project: Some("p".into()), vim: false, queries_dir: dir.join("queries").display().to_string(), dashboards_dir: dir.join("boards").display().to_string(), ..Default::default() };
+        let app = App::new(cfg, Store::open(&dir.join("data")).unwrap(), rt.handle().clone(), tx).unwrap();
+        Rig { app, term: Terminal::new(TestBackend::new(200, 60)).unwrap(), _rt: rt, _rx: rx }
+    }
+}
+
+/// `cargo test --release perf_heavy -- --ignored --nocapture`
+#[test]
+#[ignore = "prints timings"]
+fn perf_heavy() {
+    fn time<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let x = f();
+        println!("{name:<58}{:>10.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+        x
+    }
+    fn keys(r: &mut Rig, name: &str, s: &str) {
+        let mut all = vec![];
+        let mut draw = vec![];
+        for c in s.chars() {
+            let t = Instant::now();
+            r.typed(&c.to_string());
+            all.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+            draw.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let show = |v: &[f64]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join(" ");
+        println!("{name:<44} keys {}  | frames {}", show(&all), show(&draw));
+    }
+    let h = Heavy { projects: 100, datasets: 50, tables: 40, queries: 50_000, tabs: 40, files: 2000, schemas: 3000 };
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = time("create", || h.open(dir.path()));
+    drop(r);
+    r = time("start", || h.start(dir.path()));
+    r.app.update(Msg::CachedSchemas(h.infos()));
+    time("the rest of the history", || r.app.whole_history());
+    assert_eq!(r.app.history.len(), h.queries);
+    let frame = |r: &mut Rig| _ = r.term.draw(|f| crate::ui::draw(f, &mut r.app)).unwrap();
+    time("first frame", || frame(&mut r));
+    time("frame", || frame(&mut r));
+    r.ctrl('t');
+    time("frame, start screen", || frame(&mut r));
+    time("frame, start screen again", || frame(&mut r));
+
+    time("Ctrl+K", || r.ctrl('k'));
+    time("  frame", || frame(&mut r));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    time("Ctrl+K again", || r.ctrl('k'));
+    keys(&mut r, "Ctrl+K orders", "orders");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.ctrl('k');
+    keys(&mut r, "Ctrl+K #customers", "#customers");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    time("Ctrl+R", || r.ctrl('r'));
+    time("  frame", || frame(&mut r));
+    keys(&mut r, "Ctrl+R customers", "customers");
+    r.ctrl('u');
+    keys(&mut r, "Ctrl+R custmers (typo)", "custmers");
+    time("  Down", || r.key(KeyCode::Down, KeyModifiers::NONE));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    time("find table", || r.app.act(Action::FindTable));
+    keys(&mut r, "find table orders", "orders");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    time("Ctrl+E", || r.ctrl('e'));
+    time("  frame", || frame(&mut r));
+    keys(&mut r, "explorer filter", "/orders");
+    let answer = |n: usize| Msg::Tables(Heavy::project(1 + n / 50), Heavy::dataset(n % 50), Ok((0..40).map(|t| TableItem { id: Heavy::table(t), kind: "TABLE".into(), ..Default::default() }).collect()));
+    time("100 listings arrive, explorer filtered", || (0..100).for_each(|n| r.app.update(answer(n))));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.explorer.filter.clear();
+    r.app.focus = Focus::Editor;
+    r.app.rebuild_nodes();
+    time("100 listings arrive", || (0..100).for_each(|n| r.app.update(answer(n))));
+    r.ctrl('k');
+    time("100 listings arrive, Ctrl+K open", || (0..100).for_each(|n| r.app.update(answer(n))));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    keys(&mut r, "editor", "select * from ord");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.ctrl('u');
+    r.typed("select a.customer_id, a.country from mart_00.orders_raw_00 a");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    keys(&mut r, "editor, more of it", " where a.country = 'x'");
+    r.dry(1000, vec![]);
+    time("press run", || r.key(KeyCode::F(5), KeyModifiers::NONE));
+    time("the answer arrives, and goes to history", || r.answer(9, 9));
+    r.app.tabs.truncate(h.tabs);
+    r.app.switch(0);
+    r.typed("x");
+    time("save tabs", || r.app.save_tabs());
+    r.typed("x");
+    time("save tabs again", || r.app.save_tabs());
+    time("switch tab", || r.app.switch(3));
+    let now = util::now_ms();
+    let page = |n: usize| (0..500).map(|i| Job { id: JobId { id: format!("n{n}_{i}"), ..Default::default() }, kind: "QUERY".into(), sql: h.sql(100_000 + n * 500 + i), created: now + i as i64, billed: 1 << 30, ..Default::default() }).collect::<Vec<_>>();
+    time("import 500 jobs", || r.app.update(Msg::Imported("p".into(), page(0))));
+    time("import 500 jobs", || r.app.update(Msg::Imported("p".into(), page(1))));
+    time("import 1 job", || r.app.update(Msg::Imported("p".into(), page(2)[..1].to_vec())));
+    r.ctrl('r');
+    r.typed("cust");
+    time("import 500 jobs, Ctrl+R open", || r.app.update(Msg::Imported("p".into(), page(3))));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    time("spend today", || r.app.store.spend_since(util::midnight_ms()));
+    time("usual", || r.app.usual("select * from shop.orders where id = 3", "p"));
+    time("follow", || r.app.follow("select * from shop.orders where id = 3"));
+    time("vault", || r.app.store.vault_stats(&r.app.history, &r.app.cat.usage));
+    time("browse all tables", || r.app.browse());
+    time("  frame", || frame(&mut r));
+    time("100 listings arrive, browsing", || (0..100).for_each(|n| r.app.update(answer(n))));
+    time("  and the views catch up", || {
+        r.app.timers.catalog_at = Some(Instant::now());
+        r.app.tick();
+    });
+}
+
 #[test]
 fn history_picker_follows_imports() {
     let mut r = Rig::new(140, 40);
@@ -381,6 +705,76 @@ fn history_picker_follows_imports() {
     assert!(s.contains("3 / 3") && s.contains("new_one") && !s.contains("dbt"), "{s}");
     r.typed("\n");
     assert_eq!(r.text(), "select old_one", "the highlighted query stays selected");
+}
+
+/// Runs and imports change a few entries in memory. Reading everything from the
+/// store again must give the same.
+#[test]
+fn history_in_memory_matches_the_store() {
+    let mut r = Rig::new(140, 40);
+    let job = |sql: &str, created| Job { id: JobId { id: format!("{sql}{created}"), ..Default::default() }, kind: "QUERY".into(), sql: sql.into(), created, bytes: created, billed: 7, ..Default::default() };
+    let table = |n: i64| TableRef::new("p", "shop", &format!("t{n}"));
+    let now = util::now_ms();
+    r.app.update(Msg::Imported("p".into(), vec![job("select 1 from shop.t1", now - 50), job("select 2 from shop.t2", now - 60)]));
+    r.app.update(Msg::Imported("p".into(), vec![job("select 3 from shop.t3", now - 70), job("select  2 from shop.t2", now - 40), job("select 2 from shop.t2", now - 90)]));
+    r.typed("select 3 from shop.t3");
+    for _ in 0..2 {
+        r.key(KeyCode::F(5), KeyModifiers::NONE);
+        r.dry(1000, vec![]);
+        r.answer(3, 3);
+    }
+    let star = r.app.history.iter().position(|h| h.sql.contains("t1")).unwrap();
+    r.app.history[star].starred = true;
+    r.app.store.star(r.app.history[star].id, true).unwrap();
+    r.app.update(Msg::Imported("p".into(), vec![job("select 1 from shop.t1", now + 100_000), job("select 4 from shop.t4", now + 200_000)]));
+    let all = |a: &App| a.history.iter().map(|h| format!("{h:?}")).collect::<Vec<_>>();
+    let (kept, spent, used) = (all(&r.app), r.app.spend_today, r.app.cat.usage.clone());
+    assert_eq!(kept.len(), 4);
+    assert!(r.app.history[0].sql.contains("t4") && r.app.history[1].starred && r.app.history[2].runs == 3, "{kept:#?}");
+    assert_eq!(used[&table(2)], 1, "the same query in another layout is not a second one");
+    r.app.reload_history();
+    assert_eq!((all(&r.app), r.app.spend_today, r.app.cat.usage.clone()), (kept, spent, used));
+    r.ctrl('t');
+    r.typed("select 4 fr");
+    assert_eq!(r.app.q().unwrap().ghost.as_ref().unwrap().0, "om shop.t4", "imported queries are predicted");
+}
+
+#[test]
+fn forgetting_a_query_leaves_the_others_in_place() {
+    let mut r = Rig::new(140, 40);
+    let job = |sql: &str, created| Job { kind: "QUERY".into(), sql: sql.into(), created, ..Default::default() };
+    r.app.update(Msg::Imported("p".into(), vec![job("select secret from orders", 30), job("select one from orders", 20), job("select two from orders", 10)]));
+    r.ctrl('r');
+    r.ctrl('d');
+    let s = r.screen();
+    assert!(s.contains("2 / 2") && !s.contains("secret"), "{s}");
+    r.key(KeyCode::Down, KeyModifiers::NONE);
+    r.ctrl('s');
+    assert!(r.screen().contains("★"), "a star shows at once");
+    r.typed("\n");
+    assert_eq!(r.text(), "select two from orders");
+    r.ctrl('u');
+    r.ctrl('k');
+    r.typed("#secret");
+    assert!(r.screen().contains("Nothing matches"), "it stays forgotten");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("select sec");
+    assert!(r.app.q().unwrap().ghost.is_none(), "and is not predicted");
+}
+
+#[test]
+fn an_open_finder_shows_sizes_that_arrive() {
+    let mut r = Rig::new(140, 40);
+    let items = |ids: &[&str], rows| ids.iter().map(|t| TableItem { id: (*t).into(), kind: "TABLE".into(), rows, bytes: 1 << 30, modified: rows, ..Default::default() }).collect::<Vec<_>>();
+    r.ctrl('k');
+    r.typed("@customers");
+    assert!(!r.screen().contains("1.0 GB"));
+    // Another table comes first now; the line still means the same one.
+    r.app.update(Msg::Tables("p".into(), "shop".into(), Ok(items(&["a", "customers", "orders"], 4321))));
+    let s = r.screen();
+    assert!(s.lines().any(|l| l.contains("shop.customers") && l.contains("4,321 rows · 1.0 GB")), "{s}");
+    r.typed("\n");
+    assert!(matches!(&r.app.tab().kind, TabKind::Table(t) if t.r.table == "customers"));
 }
 
 #[test]
@@ -1276,7 +1670,7 @@ fn grid_keys_are_in_the_finder() {
         r.ctrl('k');
         r.typed(typed);
         let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
-        let i = p.current().unwrap();
+        let i = r.app.pick_item(p, p.current().unwrap());
         assert_eq!(crate::app::action::PANE_KEYS[i.id].1, key.to_string(), "{typed} found {}", i.label);
     }
     let mut r = Rig::with_rows(50);
@@ -1405,7 +1799,7 @@ fn everyday_phrases_find_their_command() {
         r.ctrl('k');
         r.typed(typed);
         let Some(Overlay::Picker(p)) = &r.app.overlay else { unreachable!() };
-        assert!(p.view.iter().take(3).map(|&i| &p.items[i]).any(|i| i.kind == PickKind::Commands && SPECS[i.id].action == want), "{typed}");
+        assert!(p.view.iter().take(3).map(|&i| r.app.pick_item(p, i)).any(|i| i.kind == PickKind::Commands && SPECS[i.id].action == want), "{typed}");
     }
 }
 
@@ -2630,7 +3024,7 @@ fn mini_dashboard_studio_multi_series_filters_and_manual_refresh() {
         TabKind::Dashboard(d) => d.widgets[0].dry_key,
         _ => 0,
     };
-    r.app.update(Msg::DashDry { tab: dash_tab, idx: 0, key: dkey, res: Ok(DryRun { bytes: 1 << 40, precise: true, statement: "SELECT".into(), ..Default::default() }) });
+    r.app.update(Msg::DashDry { tab: dash_tab, key: dkey, res: Ok(DryRun { bytes: 1 << 40, precise: true, statement: "SELECT".into(), ..Default::default() }) });
     r.typed("r");
     assert!(r.screen().contains("Refresh dashboard?"));
     r.key(KeyCode::Esc, KeyModifiers::NONE);
@@ -4409,6 +4803,145 @@ fn ui_polish_context_badges_formula_bar_overflow_dry_err_jump_and_splitter_hover
     );
 }
 
+/// Hands the app its messages until one of them makes `done` true.
+fn wait_for(r: &mut Rig, done: impl Fn(&mut App) -> bool) {
+    while !done(&mut r.app) {
+        let m = r._rx.recv_timeout(Duration::from_secs(20)).expect("an answer in time");
+        r.app.update(m);
+    }
+}
+
+#[test]
+fn a_large_file_is_read_behind_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.csv");
+    let mut data = String::from("id,city\n");
+    (0..120_000).for_each(|i| data += &format!("{i},{}\n", ["Oslo", "Rome"][i % 2]));
+    std::fs::write(&path, &data).unwrap();
+    let mut r = Rig::new(120, 30);
+    r.app.open_file(&path).unwrap();
+    let s = r.screen();
+    assert!(s.contains("reading 1.") && s.contains("big.csv") && !s.contains("No rows"), "{s}");
+    // The keys are for the rows to come; exporting nothing is refused.
+    r.typed("jjj");
+    r.app.act(Action::Export);
+    assert!(r.app.overlay.is_none() && r.app.toast.as_ref().unwrap().text.contains("still being read"));
+    wait_for(&mut r, |a| !a.grid().unwrap().reading());
+    let s = r.screen();
+    assert!(s.contains("120,000 rows") && s.contains("Rome") && s.contains("4/120,000"), "{s}");
+    assert_eq!(r.app.grid().unwrap().source_file.as_deref(), Some(path.as_path()));
+
+    // Going back while it is being read closes the tab, and the late answer finds nobody.
+    let tabs = r.app.tabs.len();
+    r.app.open_file(&path).unwrap();
+    r.typed("q");
+    assert_eq!(r.app.tabs.len(), tabs);
+    let m = r._rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    r.app.update(m);
+    assert_eq!(r.app.tabs.len(), tabs);
+
+    // A mistake deep in the file closes the tab and says where it is.
+    let mut bad = data.into_bytes();
+    bad.extend(b"1,\xff\n");
+    std::fs::write(&path, &bad).unwrap();
+    r.app.open_file(&path).unwrap();
+    wait_for(&mut r, |a| a.tabs.len() == tabs);
+    assert!(r.app.toast.as_ref().unwrap().text.contains("120002"), "{}", r.app.toast.as_ref().unwrap().text);
+    // Files that cannot be opened at all are refused at once.
+    assert!(r.app.open_file(&dir.path().join("none.csv")).is_err());
+    assert!(r.app.open_file(&dir.path().join("x.doc")).is_err());
+}
+
+#[test]
+fn a_pattern_over_many_rows_filters_behind_the_screen() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    r.answer(120_000, 120_000);
+    r.app.focus = Focus::Results;
+    r.typed("lf~^o.*o$\n");
+    assert!(r.screen().contains("filtering 120,000 rows"));
+    // The keys pressed meanwhile are for the filtered rows.
+    r.typed("j");
+    wait_for(&mut r, |a| a.grid().unwrap().counting.is_none());
+    let s = r.app.grid().unwrap().top();
+    assert_eq!((s.rows.len(), s.row, s.rows[1]), (40_000, 1, 3));
+    r.typed("u");
+    assert_eq!(r.app.grid().unwrap().top().rows.len(), 120_000);
+}
+
+#[test]
+fn many_rows_are_profiled_behind_the_screen() {
+    let mut r = Rig::new(140, 40);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    r.answer(150_000, 150_000);
+    r.app.focus = Focus::Results;
+    r.typed("i");
+    let s = r.screen();
+    assert!(s.contains("counting 150,000 rows") && !s.contains("distinct"), "{s}");
+    // Moving on while it counts: only the column under the cursor is shown.
+    r.typed("l");
+    wait_for(&mut r, |a| a.grid().unwrap().profile.is_some());
+    let s = r.screen();
+    assert!(s.contains("distinct") && s.contains("100.0k") && !s.contains("counting"), "{s}");
+    let g = r.app.grid().unwrap();
+    assert_eq!((g.profile.as_ref().unwrap().1.distinct, g.profile.as_ref().unwrap().0), (2, g.profile_key().unwrap()));
+    // A selection has its own profile.
+    r.typed("Vj");
+    assert!(r.screen().contains("counting"));
+    wait_for(&mut r, |a| { let g = a.grid().unwrap(); g.profile.as_ref().map(|p| p.0) == g.profile_key() });
+    assert_eq!(r.app.grid().unwrap().profile.as_ref().unwrap().1.rows, 2);
+}
+
+#[test]
+fn an_export_of_many_rows_equals_one_row_after_the_other() {
+    use crate::export::{Format, Writer, read_file};
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("at", Ty::Timestamp), Field::new("no,te", Ty::String), Field::new("x", Ty::Float)]);
+    for i in 0..70_000i64 {
+        f.cols[0].push_int(i);
+        f.cols[1].push_int(i * 1_234_567_891);
+        if i % 7 == 0 { f.cols[2].push_null() } else { f.cols[2].push_str(["plain", "with, comma", "two\nlines", "\"said\"", "", "tab\there"][i as usize % 6]) }
+        f.cols[3].push_float(i as f64 / 3.0);
+    }
+    f.len = 70_000;
+    let mut r = Rig::new(120, 30);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f.clone(), total: 70_000, affected: None }) });
+    for (format, ext) in [(Format::Csv, "csv"), (Format::Jsonl, "jsonl"), (Format::Parquet, "parquet")] {
+        let (whole, single) = (dir.path().join(format!("whole.{ext}")), dir.path().join(format!("single.{ext}")));
+        r.app.export(format, false, whole.clone());
+        wait_for(&mut r, |a| a.exporting.is_none());
+        assert!(r.app.toast.as_ref().unwrap().text.contains("70,000"), "{}", r.app.toast.as_ref().unwrap().text);
+        if format == Format::Parquet {
+            let g = read_file(&whole).unwrap();
+            assert_eq!(g.len, f.len);
+            assert!((0..f.len).step_by(997).all(|r| (0..4).all(|c| g.text(c, r) == f.text(c, r) && g.cols[c].is_null(r) == f.cols[c].is_null(r))));
+            continue;
+        }
+        let mut w = Writer::create(&single, format, &f.fields).unwrap();
+        (0..f.len as u32).for_each(|r| w.write(&f.take(&[0, 1, 2, 3], &[r])).unwrap());
+        w.finish().unwrap();
+        assert!(std::fs::read(&whole).unwrap() == std::fs::read(&single).unwrap(), "{ext} differs");
+    }
+    // The clipboard has the same rows.
+    let csv = std::fs::read_to_string(dir.path().join("single.csv")).unwrap();
+    assert!(crate::export::to_text(&f, "csv") == csv);
+    let json = std::fs::read_to_string(dir.path().join("single.jsonl")).unwrap();
+    assert!(crate::export::to_text(&f, "json") == format!("[\n  {}\n]", json.trim_end().replace("}\n{", "},\n  {")));
+    let tsv = crate::export::to_text(&f, "tsv");
+    assert_eq!(tsv.lines().count(), 70_001);
+    assert_eq!(tsv.lines().nth(3).unwrap(), "2\t1970-01-01 00:41:09.135782\ttwo lines\t0.6666666666666666");
+    let md = crate::export::to_text(&f, "markdown");
+    assert!(md.starts_with("| id | at | no,te | x |\n| --- | --- | --- | --- |\n| 0 | 1970-01-01 00:00:00 |  | 0 |\n"), "{}", &md[..200]);
+}
+
 #[test]
 fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     // 1. Row-number gutter renders 2-digit rows (10, 11, 12) without clipping to `1`.
@@ -5541,6 +6074,23 @@ fn ui_ux_polish_pack_glyphs_markdown_histogram_sticky_cte_and_osc11() {
 }
 
 #[test]
+fn a_cte_header_leads_to_the_statement_under_the_cursor() {
+    let mut r = Rig::new(136, 36);
+    let one = |n: usize| format!("with daily as (\n  select\n{}    1\n  from shop.orders\n)\nselect * from daily;\n", format!("    {n},\n").repeat(40));
+    let sql = one(1) + &one(2);
+    r.app.q().unwrap().ed.set(&sql);
+    let second = sql.rfind("daily as").unwrap();
+    {
+        let ed = &mut r.app.q().unwrap().ed;
+        ed.cur = second + 200;
+        ed.top = ed.line_of(ed.cur) - 2;
+    }
+    let s = r.screen();
+    assert!(s.contains("WITH daily AS (") && s.contains("line 47 · click to jump"), "{s}");
+    assert!(r.app.pointer.hits.iter().any(|h| h.1 == Hit::JumpToOffset(second)), "the first statement has a CTE of the same name");
+}
+
+#[test]
 fn ai_chat_option_ad_user_strip_turn_divider_and_wrapped_markdown() {
     let mut r = Rig::new(136, 36).in_colour();
     let dump_dir = std::env::var("BQX_DUMP_CHAT_AD_SHOTS").ok().map(std::path::PathBuf::from);
@@ -5826,4 +6376,210 @@ fn schema_sidebar_defaults_off_toggle_collapsible_and_join_keys() {
     r.click(MouseButton::Left, &Hit::Do(Action::Columns));
     let s3 = r.screen();
     assert!(!s3.contains("SCHEMA (2)"), "clicking Schema toggle must close sidebar:\n{s3}");
+}
+
+#[test]
+fn a_late_answer_about_the_background_sets_the_theme_and_is_never_typed() {
+    for (bytes, light) in [
+        ("\x1b]11;rgb:fafa/fafa/fafa\x1b\\", true),
+        ("\x1b]11;rgb:FAFA/FAFA/FAFA\x07", true),
+        ("\x1b]11;rgba:1010/1212/1818/ffff\x1b\\", false),
+    ] {
+        let mut r = Rig::new(100, 30);
+        assert!(!r.app.background_known());
+        let mut answer = theme::Answer::default();
+        // Someone types while the answer is on its way.
+        for e in typed_events(&format!("sel{bytes}ect")) {
+            let mut keys = vec![];
+            let light = answer.take(e, &mut keys);
+            keys.into_iter().for_each(|e| r.app.update(Msg::Input(e)));
+            if light.is_some() {
+                r.app.update(Msg::Background(light));
+            }
+        }
+        assert_eq!(r.text(), "select", "{bytes:?}");
+        assert_eq!(r.app.theme.is_light(), light, "{bytes:?}");
+        assert!(r.app.background_known(), "the next start does not wait");
+    }
+}
+
+#[test]
+fn keys_that_look_like_an_answer_are_not_lost() {
+    for typed in ["\x1b]", "\x1b]1", "\x1b]11;x", "\x1b]]11", "\x1b]\x07", "\x1b]11;rgb:\x07", "\x1b]11;11111111111111111111111111111111111111111111111"] {
+        let (mut answer, mut keys) = (theme::Answer::default(), vec![]);
+        let events = typed_events(typed);
+        for e in events.clone() {
+            assert_eq!(answer.take(e, &mut keys), None);
+        }
+        keys.append(&mut answer.release());
+        assert_eq!(keys, events, "{typed:?}");
+    }
+}
+
+#[test]
+fn the_background_of_a_terminal_is_remembered_and_leaves_a_chosen_theme_alone() {
+    let start = |theme: &str, last: Option<&str>| {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let store = Store::memory().unwrap();
+        last.inspect(|l| store.set(&background_key(), l));
+        let cfg = Config { theme: theme.into(), ..Default::default() };
+        App::new(cfg, store, rt.handle().clone(), std::sync::mpsc::channel().0).unwrap()
+    };
+    let mut app = start("auto", Some("light"));
+    assert!(app.background_known() && app.theme.is_light());
+    app.update(Msg::Background(Some(false)));
+    assert!(!app.theme.is_light(), "the terminal changed since the last start");
+    app.update(Msg::Background(None));
+    assert!(!app.theme.is_light() && app.background_known());
+    let mut app = start("daylight", None);
+    app.update(Msg::Background(Some(false)));
+    assert!(app.theme.is_light(), "the user chose this one");
+}
+
+#[test]
+fn a_start_knows_what_was_spent_today() {
+    let dir = tempfile::tempdir().unwrap();
+    for queries in [1, HISTORY_HEAD as i64 + 5] {
+        let mut store = Store::open(dir.path()).unwrap();
+        let items: Vec<_> = (0..queries).map(|i| HistoryItem { sql: format!("select {i}"), project: "p".into(), at: i + 1, ..Default::default() }).collect();
+        store.import(&items, &[("job".into(), util::now_ms(), 70 << 30)]).unwrap();
+        let mut r = Rig::new(140, 40);
+        let (tx, rx) = std::sync::mpsc::channel();
+        r.app = App::new(Config { project: Some("p".into()), vim: false, ..Default::default() }, store, r._rt.handle().clone(), tx).unwrap();
+        r._rx = rx;
+        assert!(r.screen().contains("70.0 GB") && !r.screen().contains("$0 today"), "{}", r.screen());
+        r.app.update(Msg::History(Store::history_readonly(&dir.path().join("bqx.db"))));
+        assert_eq!((r.app.history.len() as i64, r.app.spend_today), (queries, 70 << 30));
+    }
+}
+
+#[test]
+fn a_long_history_is_completed_after_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = "select 'the oldest of all'";
+    let mut items: Vec<_> = (0..HISTORY_HEAD as i64 + 500)
+        .map(|i| HistoryItem { sql: format!("select {i} from shop.orders"), project: "p".into(), at: i + 10, ..Default::default() })
+        .collect();
+    items.push(HistoryItem { sql: old.into(), project: "p".into(), at: 1, ..Default::default() });
+    items.push(HistoryItem { sql: "select 'a favourite'".into(), project: "p".into(), at: 2, ..Default::default() });
+    let mut store = Store::open(dir.path()).unwrap();
+    store.import(&items, &[]).unwrap();
+    store.star(store.history().unwrap().iter().find(|h| h.sql.contains("favourite")).unwrap().id, true).unwrap();
+    let all = store.history().unwrap();
+
+    let start = || {
+        let mut r = Rig::new(120, 40);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = Config { project: Some("p".into()), vim: false, ..Default::default() };
+        r.app = App::new(cfg, Store::open(dir.path()).unwrap(), r._rt.handle().clone(), tx).unwrap();
+        r._rx = rx;
+        r
+    };
+    let mut r = start();
+    assert_eq!(r.app.history.len(), HISTORY_HEAD + 1, "the newest, and what is starred however old it is");
+    assert_eq!(r.app.history[0].sql, all[0].sql);
+    let usage = r.app.cat.usage.clone();
+    // The picker is open before the rest is there, and keeps its place.
+    r.ctrl('r');
+    r.typed("oldest");
+    assert!(!r.screen().contains("the oldest of all"));
+    r.app.update(Msg::History(Store::history_readonly(&dir.path().join("bqx.db"))));
+    assert!(r.screen().contains("the oldest of all"));
+    assert_eq!(r.app.history.iter().map(|h| h.id).collect::<Vec<_>>(), all.iter().map(|h| h.id).collect::<Vec<_>>());
+    assert_eq!(r.app.cat.usage, usage, "suggestions need only the newest");
+
+    // A run that ends before the rest is there is not lost to an older answer.
+    let mut r = start();
+    let late = Store::history_readonly(&dir.path().join("bqx.db"));
+    r.app.record_run(HistoryItem { sql: "select 'just now'".into(), project: "p".into(), at: 1 << 40, ..Default::default() });
+    r.app.update(Msg::History(late));
+    assert_eq!((r.app.history.len(), r.app.history[0].sql.as_str()), (all.len() + 1, "select 'just now'"));
+
+    // Nor is a change to an old query that is not there yet, or a forgotten one.
+    let mut r = start();
+    r.app.record_run(HistoryItem { sql: old.into(), project: "p".into(), at: 1 << 41, ..Default::default() });
+    assert_eq!((r.app.history[0].sql.as_str(), r.app.history[0].runs), (old, 2));
+    let mut r = start();
+    let late = Store::history_readonly(&dir.path().join("bqx.db"));
+    r.ctrl('r');
+    r.typed("just now");
+    r.ctrl('d');
+    r.app.update(Msg::History(late));
+    assert!(!r.app.history.iter().any(|h| h.sql.contains("just now")) && r.app.history.len() == all.len());
+    assert_eq!(r.app.history.iter().map(|h| h.id).collect::<Vec<_>>(), r.app.store.history().unwrap().iter().map(|h| h.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_dashboard_runs_nothing_before_its_price_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = |r: &mut Rig| {
+        let widget = |id: &str, sql: &str| crate::dashboard::WidgetDef { id: id.into(), title: id.into(), sql: sql.into(), ..Default::default() };
+        let def = crate::dashboard::DashboardDef { name: "Sales".into(), project: "p".into(), widgets: vec![widget("w1", "select 1"), widget("w2", "select 2"), widget("w3", "delete from a.b where true")], ..Default::default() };
+        let p = dir.path().join("sales.toml");
+        crate::dashboard::save_at(&p, &def).unwrap();
+        r.app.open_dashboard_path(p);
+        r.app.tab().id
+    };
+    let price = |r: &mut Rig, id: &str, res: Result<u64, &str>| {
+        let tab = r.app.tab().id;
+        let d = r.app.active_dash().unwrap();
+        let i = d.def.widgets.iter().position(|w| w.id == id).unwrap();
+        let key = d.widgets[i].dry_key;
+        let res = res.map(|bytes| DryRun { bytes, precise: true, statement: if id == "w3" { "DELETE" } else { "SELECT" }.into(), ..Default::default() }).map_err(|e| anyhow::anyhow!("{e}"));
+        r.app.update(Msg::DashDry { tab, key, res });
+    };
+    let running = |r: &mut Rig| {
+        let d = r.app.active_dash().unwrap();
+        d.def.widgets.iter().zip(&d.widgets).filter(|(_, w)| w.running).map(|(d, _)| d.id.clone()).collect::<Vec<_>>()
+    };
+    const TIB: u64 = 1 << 40;
+
+    // One widget: `R` waits for its price and for nothing else.
+    let mut r = Rig::new(150, 42);
+    board(&mut r);
+    r.typed("R");
+    assert!(running(&mut r).is_empty(), "no price yet");
+    price(&mut r, "w2", Ok(10));
+    assert!(running(&mut r).is_empty(), "the price of another widget");
+    price(&mut r, "w1", Ok(10));
+    assert_eq!(running(&mut r), ["w1"]);
+
+    // An expensive one asks first, and only a yes runs it, and only that one.
+    let mut r = Rig::new(150, 42);
+    board(&mut r);
+    price(&mut r, "w1", Ok(TIB));
+    price(&mut r, "w2", Ok(TIB));
+    r.typed("R");
+    assert!(r.screen().contains("Refresh widget?") && running(&mut r).is_empty());
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    price(&mut r, "w3", Ok(0));
+    assert!(running(&mut r).is_empty() && r.app.overlay.is_none(), "a no is a no");
+    r.typed("R");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(running(&mut r), ["w1"]);
+
+    // All of them: the last price decides, wherever its card is by then.
+    let mut r = Rig::new(150, 42);
+    board(&mut r);
+    r.typed("r");
+    price(&mut r, "w2", Ok(TIB));
+    r.typed("}");
+    price(&mut r, "w1", Err("Unrecognized name: x"));
+    assert!(running(&mut r).is_empty() && r.app.overlay.is_none());
+    price(&mut r, "w3", Ok(0));
+    assert!(r.screen().contains("Refresh dashboard?"));
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(running(&mut r), ["w2"], "w1 has an error, and w3 writes");
+    let errors: Vec<_> = r.app.active_dash().unwrap().widgets.iter().map(|w| w.error.clone().unwrap_or_default()).collect();
+    assert!(errors[1].contains("Unrecognized name") && errors[2].contains("read_only_guard"), "{errors:?}");
+
+    // A changed filter takes back a refresh that still waits.
+    let mut r = Rig::new(150, 42);
+    let tab = board(&mut r);
+    r.typed("r");
+    r.app.dash_dry_all(tab);
+    for w in ["w1", "w2", "w3"] {
+        price(&mut r, w, Ok(10));
+    }
+    assert!(running(&mut r).is_empty());
 }

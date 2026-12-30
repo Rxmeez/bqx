@@ -1,7 +1,9 @@
 //! Modal surfaces: pickers, prompts and dialogs.
 use super::action::Action;
 use crate::bq::types::{Param, TableRef, Ty};
+use crate::catalog::Names;
 use crate::export::Format;
+use crate::store::HistoryItem;
 use crate::util::Fuzzy;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -677,11 +679,34 @@ pub struct PickItem {
     pub kind: PickKind,
 }
 
+/// A line of a picker. There may be 200,000 tables and 100,000 past queries, of
+/// which thirty are drawn: only those become an item (`App::pick_item`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    /// By position in `Picker::items`.
+    Item(usize),
+    /// By position in `Picker::tables`.
+    Table(usize),
+    /// By position in `App::history`.
+    Past(usize),
+}
+
+/// Everything a picker can offer.
+#[derive(Default)]
+pub struct Offer {
+    pub items: Vec<PickItem>,
+    pub tables: Names,
+    /// How many of the items are listed above the tables.
+    pub above: usize,
+    /// Positions in `App::history`, listed last.
+    pub past: Vec<usize>,
+}
+
 pub struct Picker {
     pub kind: PickKind,
     pub input: Input,
-    pub items: Vec<PickItem>,
-    pub view: Vec<usize>,
+    pub offer: Offer,
+    pub view: Vec<Row>,
     pub sel: usize,
     pub top: usize,
     pub page: usize,
@@ -690,20 +715,46 @@ pub struct Picker {
     fuzzy: Fuzzy,
 }
 
+/// The part of a past query that is shown and compared.
+pub fn past_text(h: &HistoryItem) -> &str {
+    let s = crate::sql::skip_comments(&h.sql);
+    &s[..s.floor_char_boundary(4000)]
+}
+
+pub fn past_label(h: &HistoryItem) -> String {
+    let sql = crate::util::one_line(past_text(h), 4000);
+    h.name.as_ref().map_or_else(|| sql.clone(), |n| format!("{n} · {sql}"))
+}
+
 impl Picker {
-    pub fn new(kind: PickKind, items: Vec<PickItem>) -> Self {
-        let mut p = Self { kind, input: Input::default(), items, view: vec![], sel: 0, top: 0, page: 10, ex: false, fuzzy: Fuzzy::default() };
-        p.refresh();
+    pub fn new(kind: PickKind, offer: Offer, query: Input, history: &[HistoryItem]) -> Self {
+        let mut p = Self { kind, input: query, offer, view: vec![], sel: 0, top: 0, page: 10, ex: false, fuzzy: Fuzzy::default() };
+        p.refresh(history);
         p
     }
-    pub fn refresh(&mut self) {
+
+    /// How many lines there are without a search.
+    pub fn total(&self) -> usize {
+        self.offer.items.len() + self.offer.tables.len() + self.offer.past.len()
+    }
+
+    pub fn refresh(&mut self, history: &[HistoryItem]) {
         let text = self.input.text.trim();
+        let Offer { items, tables, above, past } = &self.offer;
         // Queries are long enough for scattered letters to match nearly all of
         // them, so whole words win, newest first. Fuzzy only rescues typos.
-        let hits = |items: &[PickItem], text: &str| -> Vec<usize> {
+        let hits = |text: &str| -> Vec<Row> {
             let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
-            let hit = |i: &PickItem| words.iter().all(|w| crate::util::contains_ci(&i.label, w));
-            (0..items.len()).filter(|&i| items[i].kind == PickKind::History && hit(&items[i])).collect()
+            let hit = |h: &HistoryItem| {
+                let sql = crate::sql::skip_comments(&h.sql);
+                words.iter().all(|w| crate::util::contains_ci(sql, w) || h.name.as_ref().is_some_and(|n| crate::util::contains_ci(n, w)))
+            };
+            past.iter().filter(|&&i| hit(&history[i])).map(|&i| Row::Past(i)).collect()
+        };
+        let label = |r: Row| match r {
+            Row::Item(i) => items[i].label.as_str(),
+            Row::Table(i) => tables.label(i),
+            Row::Past(i) => past_text(&history[i]),
         };
         if self.kind == PickKind::Anything {
             let (only, rest) = match text.chars().next() {
@@ -714,46 +765,77 @@ impl Picker {
                 Some('/') => (Some(PickKind::Files), text[1..].trim()),
                 _ => (None, text),
             };
-            let pool: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].kind != PickKind::History && only.is_none_or(|k| self.items[i].kind == k || (k == PickKind::Tables && self.items[i].kind == PickKind::Datasets) || (k == PickKind::Commands && self.items[i].kind == PickKind::Keys))).collect();
-            self.view = self.fuzzy.rank(rest, pool.iter().map(|&i| self.items[i].label.as_str())).into_iter().map(|n| pool[n]).collect();
+            let wanted = |i: &usize| only.is_none_or(|k| items[*i].kind == k || (k == PickKind::Tables && items[*i].kind == PickKind::Datasets) || (k == PickKind::Commands && items[*i].kind == PickKind::Keys));
+            let mut pool: Vec<Row> = (0..*above).filter(wanted).map(Row::Item).collect();
+            if only.is_none_or(|k| k == PickKind::Tables) {
+                pool.extend((0..tables.len()).map(Row::Table));
+            }
+            pool.extend((*above..items.len()).filter(wanted).map(Row::Item));
+            self.view = self.fuzzy.rank(rest, pool.len(), |i| label(pool[i])).into_iter().map(|n| pool[n]).collect();
             if rest.len() > 2 {
                 // Commands by another name, as in "download" for export.
                 let words: Vec<String> = rest.to_lowercase().split_whitespace().map(Into::into).collect();
                 let known = |i: &PickItem| !i.also.is_empty() && words.iter().all(|w| i.also.split(' ').any(|a| a.starts_with(w.as_str())) || crate::util::contains_ci(&i.label, w));
-                let more: Vec<usize> = pool.iter().copied().filter(|&i| known(&self.items[i])).collect();
-                self.view.retain(|i| !more.contains(i));
+                let more: Vec<Row> = pool.iter().copied().filter(|r| matches!(r, Row::Item(i) if known(&items[*i]))).collect();
+                self.view.retain(|r| !matches!(r, Row::Item(_)) || !more.contains(r));
                 self.view.splice(0..0, more);
             }
             if only.is_none_or(|k| k == PickKind::History) && (only.is_some() || rest.len() > 1) {
-                self.view.extend(hits(&self.items, rest));
+                self.view.extend(hits(rest));
             }
         } else {
-            self.view = if self.kind == PickKind::History { hits(&self.items, text) } else { vec![] };
+            self.view = hits(text);
             if self.view.is_empty() {
-                self.view = self.fuzzy.rank(text, self.items.iter().map(|i| i.label.as_str()));
+                let pool: Vec<Row> = (0..items.len()).map(Row::Item).chain((0..tables.len()).map(Row::Table)).chain(past.iter().map(|&i| Row::Past(i))).collect();
+                self.view = self.fuzzy.rank(text, pool.len(), |i| label(pool[i])).into_iter().map(|n| pool[n]).collect();
             }
         }
-        self.gather();
+        self.gather(history);
         self.sel = 0;
         self.top = 0;
     }
 
     /// Moves variants of one query next to its newest version. Only the top
     /// of the list, which is all anyone reads.
-    fn gather(&mut self) {
-        let from = self.view.iter().position(|&i| self.items[i].kind == PickKind::History).unwrap_or(self.view.len());
+    fn gather(&mut self, history: &[HistoryItem]) {
+        let from = self.view.iter().position(|r| matches!(r, Row::Past(_))).unwrap_or(self.view.len());
         let to = self.view.len().min(from + 300);
         let mut first: std::collections::HashMap<u64, usize> = Default::default();
-        let mut keyed: Vec<(usize, usize)> = self.view[from..to]
+        let mut keyed: Vec<(usize, Row)> = self.view[from..to]
             .iter()
             .enumerate()
-            .map(|(n, &i)| (*first.entry(crate::sql::shape(&self.items[i].label)).or_insert(n), i))
+            .map(|(n, &r)| {
+                let Row::Past(i) = r else { return (n, r) };
+                let h = &history[i];
+                // A name makes it a query of its own.
+                let shape = if h.name.is_some() { crate::sql::shape(&past_label(h)) } else { crate::sql::shape(past_text(h)) };
+                (*first.entry(shape).or_insert(n), r)
+            })
             .collect();
         keyed.sort_by_key(|k| k.0);
         self.view.splice(from..to, keyed.into_iter().map(|k| k.1));
     }
-    pub fn current(&self) -> Option<&PickItem> {
-        self.view.get(self.sel).map(|&i| &self.items[i])
+
+    /// Takes the selected line off the list.
+    pub fn drop_current(&mut self) {
+        match self.view.remove(self.sel) {
+            Row::Item(i) => {
+                self.offer.items.remove(i);
+                self.view.iter_mut().for_each(|r| if let Row::Item(x) = r { *x -= usize::from(*x > i) });
+            }
+            Row::Past(i) => {
+                self.offer.past.retain(|&x| x != i);
+                let later = |x: &mut usize| *x -= usize::from(*x > i);
+                self.offer.past.iter_mut().for_each(later);
+                self.view.iter_mut().for_each(|r| if let Row::Past(x) = r { later(x) });
+            }
+            Row::Table(_) => {}
+        }
+        self.sel = self.sel.min(self.view.len().saturating_sub(1));
+    }
+
+    pub fn current(&self) -> Option<Row> {
+        self.view.get(self.sel).copied()
     }
     pub fn step(&mut self, d: isize) {
         let n = self.view.len();

@@ -28,8 +28,8 @@ use anyhow::Result;
 use app::{App, Msg};
 use ratatui::crossterm::{cursor, event, execute, terminal};
 use std::io::{IsTerminal, Read, Write, stdout};
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -578,13 +578,11 @@ fn main() -> Result<()> {
         app.maybe_start_setup();
     }
     let mut term = ratatui::init();
-    if app.cfg.theme == "auto"
-        && let Some(light) = ui::theme::probe_terminal_theme()
-    {
-        app.theme = ui::theme::Theme::named(if light { "daylight" } else { "midnight" });
-    }
+    let asked = app.cfg.theme == "auto" && ui::theme::ask_background();
+    let gate = read_terminal(tx.clone(), asked);
     enter(app.cfg.mouse)?;
-    let res = run(&mut term, &mut app, rx, tx);
+    let early = if asked { first_colours(&mut app, &rx) } else { vec![] };
+    let res = run(&mut term, &mut app, early, rx, tx, &gate);
     leave();
     ratatui::restore();
     app.save_tabs();
@@ -646,35 +644,132 @@ fn watch(path: std::path::PathBuf, tx: mpsc::Sender<Msg>) {
     });
 }
 
-fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>) -> Result<()> {
-    draw(term, app)?;
-    app.boot();
-    watch(config::config_path(), tx.clone());
-    let mut mouse = app.cfg.mouse;
-    let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let paused_r = paused.clone();
+/// Keeps the thread that reads the terminal away from it while another program
+/// has it.
+#[derive(Default)]
+struct Gate {
+    /// Whether the gate is closed, and whether the reader waits before it.
+    state: Mutex<(bool, bool)>,
+    turn: Condvar,
+}
+
+impl Gate {
+    /// The reader waits here for as long as the gate is closed.
+    fn pass(&self) {
+        let mut s = self.state.lock().unwrap();
+        while s.0 {
+            s.1 = true;
+            self.turn.notify_all();
+            s = self.turn.wait(s).unwrap();
+        }
+        s.1 = false;
+    }
+
+    /// Returns when nobody reads the terminal any more.
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.0 = true;
+        // The reader sleeps until something happens, and a change of size is
+        // something. Without the signal it looks up after `LOOK_UP`.
+        #[cfg(unix)]
+        let _ = signal_hook::low_level::raise(signal_hook::consts::SIGWINCH);
+        drop(self.turn.wait_timeout_while(s, LOOK_UP + Duration::from_millis(10), |s| !s.1));
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().0 = false;
+        self.turn.notify_all();
+    }
+}
+
+const LOOK_UP: Duration = Duration::from_millis(200);
+
+/// Reads the terminal on a thread of its own. With `asked`, the terminal still
+/// owes an answer about its background, which must not be taken for keys.
+fn read_terminal(tx: mpsc::Sender<Msg>, asked: bool) -> Arc<Gate> {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
     std::thread::spawn(move || {
+        let mut answer = asked.then(ui::theme::Answer::default);
+        // Whatever takes longer than this is not going to come.
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let mut keys = vec![];
         loop {
-            if paused_r.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                continue;
-            }
-            if !event::poll(std::time::Duration::from_millis(200)).unwrap_or(false) {
-                continue;
-            }
-            if paused_r.load(std::sync::atomic::Ordering::Relaxed) {
-                continue;
-            }
-            match event::read() {
-                Ok(e) => {
-                    if tx.send(app::keys::wrap(e)).is_err() {
-                        break;
-                    }
+            g.pass();
+            let holds = answer.as_ref().is_some_and(|a| a.holds());
+            // The parts of an answer arrive together.
+            if event::poll(if holds { Duration::from_millis(50) } else { LOOK_UP }).unwrap_or(false) {
+                if g.state.lock().unwrap().0 {
+                    continue;
                 }
-                Err(_) => break,
+                let Ok(e) = event::read() else { return };
+                match &mut answer {
+                    Some(a) => {
+                        if let Some(light) = a.take(e, &mut keys) {
+                            answer = None;
+                            _ = tx.send(Msg::Background(Some(light)));
+                        }
+                    }
+                    None => keys.push(e),
+                }
+            } else if let Some(a) = &mut answer {
+                keys = a.release();
+                if Instant::now() > give_up {
+                    answer = None;
+                }
+            }
+            for e in keys.drain(..) {
+                if tx.send(app::keys::wrap(e)).is_err() {
+                    return;
+                }
             }
         }
     });
+    gate
+}
+
+/// The first start in a terminal waits a moment for its answer, so that the
+/// colours are right at once. Every later one draws straight away in what the
+/// terminal had last time, and changes when the answer differs.
+/// Returns what else arrived meanwhile.
+fn first_colours(app: &mut App, rx: &mpsc::Receiver<Msg>) -> Vec<Msg> {
+    let mut early = vec![];
+    if app.background_known() {
+        return early;
+    }
+    let until = Instant::now() + Duration::from_millis(40);
+    let answer = loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(m @ Msg::Background(_)) => break m,
+            Ok(m) => early.push(m),
+            Err(_) => break Msg::Background(None),
+        }
+    };
+    app.update(answer);
+    early
+}
+
+/// Hands the terminal to another program and takes it back afterwards.
+fn lend<T>(app: &mut App, rx: &mpsc::Receiver<Msg>, gate: &Gate, f: impl FnOnce(&mut App) -> T) -> T {
+    gate.close();
+    let res = f(app);
+    gate.open();
+    // Discard stray terminal input from suspension, but preserve all completed background messages!
+    while let Ok(m) = rx.try_recv() {
+        if !matches!(m, Msg::Input(_)) {
+            app.update(m);
+        }
+    }
+    app.redraw = true;
+    res
+}
+
+fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, early: Vec<Msg>, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, gate: &Gate) -> Result<()> {
+    draw(term, app)?;
+    app.boot();
+    watch(config::config_path(), tx);
+    let mut mouse = app.cfg.mouse;
+    early.into_iter().for_each(|m| app.update(m));
     while !app.quit {
         // Block until something happens or a timer is due: idle costs nothing.
         let first = match app.next_deadline() {
@@ -688,47 +783,18 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             app.update(m);
         }
         app.tick();
-        if std::mem::take(&mut app.edit_external) {
-            paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(210));
-            let err = open_external_editor(term, app);
-            paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            // Discard stray terminal input from suspension, but preserve all completed background messages!
-            while let Ok(m) = rx.try_recv() {
-                if !matches!(m, app::Msg::Input(_)) {
-                    app.update(m);
-                }
-            }
-            if let Err(e) = err {
-                app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}"));
-            }
-            app.redraw = true;
+        if std::mem::take(&mut app.edit_external)
+            && let Err(e) = lend(app, &rx, gate, |app| open_external_editor(term, app))
+        {
+            app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}"));
         }
         if let Some((prov, cmd)) = app.ai_login_cmd.take() {
-            paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(210));
-            let ok = run_interactive_ai_login(term, app, prov, &cmd);
-            paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            while let Ok(m) = rx.try_recv() {
-                if !matches!(m, app::Msg::Input(_)) {
-                    app.update(m);
-                }
-            }
+            let ok = lend(app, &rx, gate, |app| run_interactive_ai_login(term, app, prov, &cmd));
             app.after_ai_login(prov, ok);
-            app.redraw = true;
         }
         if std::mem::take(&mut app.gcloud_login_cmd) {
-            paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(210));
-            let ok = run_interactive_gcloud_login(term, app);
-            paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            while let Ok(m) = rx.try_recv() {
-                if !matches!(m, app::Msg::Input(_)) {
-                    app.update(m);
-                }
-            }
+            let ok = lend(app, &rx, gate, |app| run_interactive_gcloud_login(term, app));
             app.after_gcloud_login(ok);
-            app.redraw = true;
         }
         if mouse != app.cfg.mouse {
             mouse = app.cfg.mouse;
@@ -903,7 +969,35 @@ fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::args;
+    use super::{Gate, args};
+
+    #[test]
+    fn nobody_reads_the_terminal_while_another_program_has_it() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let (gate, reads) = (Gate::default(), AtomicU64::new(0));
+        let mut leaks = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while reads.load(SeqCst) < 1 << 40 {
+                    gate.pass();
+                    reads.fetch_add(1, SeqCst);
+                    std::thread::yield_now();
+                }
+            });
+            for _ in 0..50 {
+                gate.close();
+                let n = reads.load(SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                leaks += u64::from(reads.load(SeqCst) != n);
+                gate.open();
+                while reads.load(SeqCst) == n {
+                    std::thread::yield_now();
+                }
+            }
+            reads.store(1 << 40, SeqCst);
+        });
+        assert_eq!(leaks, 0, "still reading behind a closed gate");
+    }
 
     #[test]
     fn a_project_can_be_given_in_every_usual_way() {

@@ -63,6 +63,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Late answers: every reply carries a tab id plus `dry_key`, `run_id`, `gen_id` or
   `version`. Check it before applying, or a stale answer overwrites a new one.
 - Pickers point into `App` lists by index. Rebuild an open picker when its list changes.
+- A picker holds `Row`s, not items: 200,000 tables are searched with every key and thirty lines are drawn. Text for a line is made in `App::pick_item` only, and lists of tables come from `Catalog::each`, which does not sort them all.
 - Operations on half-loaded results are wrong. Go through `App::slice`, never straight to `ops`.
 - Generated SQL needs a live check: reserved words and types only fail in BigQuery.
 - `__TABLES__` is free but is a query job; `INFORMATION_SCHEMA` bills at least 10 MB.
@@ -88,9 +89,13 @@ and leave the code simpler than you found it. Keep this file true.
 - In `order by`, BigQuery reads a name as the output column first: `sum(x)` of a column called `x` that is itself a sum fails.
 - Never press run on an expensive query in a test script, not even to see the confirmation; `e2e.rs` covers that dialog.
 - Take a result off the screen with `QueryTab::retire`, never `grid = None`, so that it can be compared later.
-- Counts, groups and describe of 100,000 rows or more run aside (`derive_big`); the answer is dropped if the sheet changed.
+- Counts, groups and describe of 100,000 rows or more run aside (`derive_big`), and so does the profile of a column (`profile_aside`); the answer is dropped if the sheet changed.
+- Nothing may hold up the first frame: it is drawn with the newest `HISTORY_HEAD` queries (`history_partial`) and the last known background of the terminal. The rest of the history, cached schemas and the cache clean-up follow in `App::boot`. `at` lies behind the JSON in `cache`, so any search by age reads the whole table.
+- Whatever changes `App::history` calls `whole_history` first, then changes that entry in the store and in memory. Reading 50,000 queries again for one of them took 45 ms.
+- The answer to "how bright is your background" (OSC 11, theme `auto`) can take as long as a round trip and reaches crossterm as typed text. `theme::Answer` takes it out of the keys; never read the terminal anywhere but in `read_terminal`, and lend it to other programs through `lend`.
 - Settings live in the config file only, never in the store. A new one goes in `Config` and `SETTINGS`, and in `App::apply` if something is built from it. Write through `config::edit`, which keeps the user's comments.
-- Sorting 100,000 rows or more goes through `App::arrange`: the old view stays, and keys pressed meanwhile are held and replayed. Undo restores the rows kept in `View`, it does not sort again.
+- Local files over 1 MB are read on another thread. Until `Msg::Opened` the tab holds a grid without columns (`Grid::reading`); keys are held for its rows.
+- Sorting 100,000 rows or more, or filtering them by a pattern, goes through `App::arrange`: the old view stays, and keys pressed meanwhile are held and replayed. Undo restores the rows kept in `View`, it does not sort again.
 - An animation must say that something changed, last 200 ms at most, only recolour what is already readable, and end at the next key. Start it with `App::show`, which respects the setting and terminals without true colour. When none runs, no timer may.
 - BigQuery updates the plan of a running job every few seconds at best, and many queries stay at 0 of 1 units until they end. Progress must look alive without claiming any.
 - To watch a long query for free: `cross join` two `unnest(generate_array(..))` of 100,000 rows. Give every test run a fresh `BQX_HOME`, or its tab comes back in normal mode.
@@ -102,9 +107,12 @@ and leave the code simpler than you found it. Keep this file true.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` (and create a `v0.X.0` release tag) ONLY for user-facing code/feature/fix changes** — do **not** bump the version or create a release tag for CI-only or docs-only changes.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
+- CLI commands with several requests overlap them (`check::AT_ONCE`). Nothing runs before all dry runs have answered and `cli_ops::cost_guard` agrees, results keep the order of the file, and as soon as one statement writes they run one at a time.
+- Commands that run once share an access token through `google-token.json` in the cache directory (`Client::for_command`): readable by its owner only, tied to the login file it came from, gone within the hour. `doctor` must not use it, or it would call a dead login valid, and neither does the app. Only for `authorized_user`: who the other kinds are also depends on gcloud's settings and on variables.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId` and `materialize` attaches a client `jobId`, so retries cannot execute writes twice.
-- Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http` (per-chunk read timeout, no 90s cap), and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows.
+- Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http`, and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows. The answer of a query (a hidden dataset, `_..`) is read in one stream, or its `order by` is lost.
+- `stream_http` has no read timeout: reqwest counts that from the start of an upload and would end it. `storage::alive` ends silent streams instead.
 - `read_only_guard` (`RO` badge in top bar) is enforced across Editor, Dashboards, Widget Studio, Filter `options_sql`, Verify Refactor (which dry-runs both sides before `no_cache = true`), `bqx load`, and `bqx check`.
 - `Store::init` enforces `user_version <= SCHEMA_VERSION` and prunes SQLite `cache` rows older than 30 days; `config.toml` writes go through atomic temp-file + `rename`; `Sheet::mark` caps undo depth at 32; `ops::describe` bounds worker threads to `min(cpus, 8)`; and AI CLI providers use async `tokio::process::Command` with `kill_on_drop(true)`.
 
@@ -123,7 +131,10 @@ scripts/startup.py target/release/bqx                  # time to first frame, se
 Look at UI changes, do not only test them. `scripts/shot.py` drives the real binary
 in a pseudo terminal and saves PNG and text (needs `pip install pyte pillow`);
 `scripts/shots.sh` runs many scenarios at once; `scripts/sheet.py` tiles the images.
-Set `BQX_HOME` to a scratch directory so real history and config stay untouched.
+Set `BQX_HOME` to a scratch directory so real history and config stay untouched. That
+alone does not hide your Google login: both scripts do unless `LOGIN=1`, and
+`Client::new` in a test is a mock unless `BQX_PROJECT` is set. Do the same when you
+start the binary by hand.
 
 New command: add it to `Action` and `SPECS` (with a leader key), handle it in `App::act`.
 A key that only works in one pane goes in `PANE_KEYS`, so that the finder has it. Every bug fix

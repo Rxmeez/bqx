@@ -1,6 +1,6 @@
 [package]
 name = "bqx"
-version = "0.34.0"
+version = "0.35.0"
 edition = "2024"
 description = "Fast, cost-guarded BigQuery TUI and agent-first CLI"
 license = "MIT"
@@ -26,6 +26,7 @@ flate2 = "1"
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 http = "1"
 http-body-util = "0.1"
+memchr = "2"
 mimalloc = { version = "3", default-features = false }
 nucleo-matcher = "0.3"
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
@@ -40,6 +41,10 @@ toml = "1"
 toml_edit = "0.25.22"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+
+# Already in the tree through crossterm.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,5 +1,7 @@
 //! Colour palettes. Views use these roles, never literal colours.
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -42,13 +44,17 @@ const LIGHT: [u32; 6] = [0x1d63b8, 0xc84b0c, 0x007c64, 0x9e6900, 0xb82e6a, 0x0b7
 
 pub const NAMES: &[&str] = &["auto", "midnight", "mocha", "tokyo", "ember", "forest", "daylight"];
 
-static DETECTED_LIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+thread_local! {
+    /// Whether the terminal has a light background, once known. Only the UI
+    /// thread makes themes.
+    static BACKGROUND: Cell<Option<bool>> = const { Cell::new(None) };
+}
 
 /// Parses an OSC 11 background-color reply (`\x1b]11;rgb:RRRR/GGGG/BBBB\x07` or ST)
 /// and returns `Some(true)` for a light terminal background (`luminance > 0.5`),
 /// `Some(false)` for dark, or `None` if malformed.
 pub fn parse_osc11_light(resp: &str) -> Option<bool> {
-    let rgb = resp.split("rgb:").nth(1)?;
+    let rgb = resp.split_once("rgb:").or_else(|| resp.split_once("rgba:"))?.1;
     let mut parts = rgb.split('/');
     let parse_chan = |raw: &str| -> Option<f64> {
         let hex: String = raw.chars().take_while(|c| c.is_ascii_hexdigit()).take(4).collect();
@@ -66,80 +72,80 @@ pub fn parse_osc11_light(resp: &str) -> Option<bool> {
     Some(lum > 0.5)
 }
 
-/// Probes the terminal background luminance once via OSC 11 (`\x1b]11;?\x1b\\`)
-/// with a strict 40 ms timeout. Call only while raw mode is active at startup.
-/// Returns `Some(true)` for light terminals, `Some(false)` for dark, `None` if unsupported.
-pub fn probe_terminal_theme() -> Option<bool> {
-    if let Some(&v) = DETECTED_LIGHT.get() {
-        return Some(v);
-    }
-    if std::env::var("COLORFGBG").is_ok() || std::env::var("TERM").is_ok_and(|t| t == "dumb") {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::{IsTerminal, Read, Write};
-        use std::os::fd::AsRawFd;
-        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            return None;
-        }
-        #[repr(C)]
-        struct PollFd {
-            fd: i32,
-            events: i16,
-            revents: i16,
-        }
-        unsafe extern "C" {
-            fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-        }
-        let mut out = std::io::stdout();
-        if out.write_all(b"\x1b]11;?\x1b\\").is_err() || out.flush().is_err() {
-            return None;
-        }
-        let mut stdin = std::io::stdin();
-        let fd = stdin.as_raw_fd();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
-        let mut buf = Vec::with_capacity(64);
-        let mut chunk = [0u8; 64];
-        while std::time::Instant::now() < deadline && buf.len() < 128 {
-            let rem = deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(1) as i32;
-            let mut pfd = PollFd { fd, events: 0x0001 /* POLLIN */, revents: 0 };
-            let ready = unsafe { poll(&mut pfd, 1, rem) };
-            if ready <= 0 {
-                break;
-            }
-            let Ok(n) = stdin.read(&mut chunk) else { break };
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.contains(&0x07) || buf.windows(2).any(|w| w == b"\x1b\\") {
-                break;
-            }
-        }
-        let s = String::from_utf8_lossy(&buf);
-        if let Some(light) = parse_osc11_light(&s) {
-            let _ = DETECTED_LIGHT.set(light);
-            return Some(light);
-        }
-    }
-    None
+/// Background colour (0 to 15) that some terminals put in the environment.
+fn colorfgbg() -> Option<u8> {
+    std::env::var("COLORFGBG").ok()?.rsplit(';').next()?.trim().parse().ok()
 }
 
-/// Detects light vs. dark terminal background via `COLORFGBG` or cached OSC 11
-/// startup probe (supported by macOS Terminal, iTerm2, Ghostty, WezTerm, Kitty,
-/// Alacritty, xterm). Defaults to `"midnight"`.
+/// Asks the terminal for its background colour (OSC 11). Raw mode has to be on.
+/// The answer arrives between the keys, where `Answer` finds it.
+/// False when there is nothing to ask.
+pub fn ask_background() -> bool {
+    use std::io::{IsTerminal, Write};
+    if colorfgbg().is_some() || std::env::var("TERM").is_ok_and(|t| t == "dumb") || !std::io::stdin().is_terminal() {
+        return false;
+    }
+    let mut out = std::io::stdout();
+    out.is_terminal() && out.write_all(b"\x1b]11;?\x1b\\").and_then(|()| out.flush()).is_ok()
+}
+
+/// Finds the answer to `ask_background` among the key events. crossterm does not
+/// know such answers and reports them as typed text that starts with `Alt+]`.
+#[derive(Default)]
+pub struct Answer {
+    held: Vec<Event>,
+    text: String,
+}
+
+impl Answer {
+    /// Whether events are kept back because they may belong to an answer.
+    pub fn holds(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Takes the next event; what turns out to be no answer goes to `pass`.
+    pub fn take(&mut self, e: Event, pass: &mut Vec<Event>) -> Option<bool> {
+        let key = match &e {
+            Event::Key(KeyEvent { code: KeyCode::Char(c), modifiers, .. }) => Some((*c, *modifiers - KeyModifiers::SHIFT)),
+            _ => None,
+        };
+        self.held.push(e);
+        match key {
+            Some((']', KeyModifiers::ALT)) if self.held.len() == 1 => return None,
+            // The answer ends with BEL or `ESC \`.
+            Some(('g', KeyModifiers::CONTROL) | ('\\', KeyModifiers::ALT)) if self.text.starts_with("11;") => {
+                if let Some(light) = parse_osc11_light(&self.text) {
+                    self.release();
+                    return Some(light);
+                }
+            }
+            Some((c, KeyModifiers::NONE)) if self.held.len() > 1 && self.text.len() < 40 && (c.is_ascii_hexdigit() || ";:/rg".contains(c)) => {
+                self.text.push(c);
+                return None;
+            }
+            _ => {}
+        }
+        pass.append(&mut self.release());
+        None
+    }
+
+    /// Gives up on an answer: these were keys after all.
+    pub fn release(&mut self) -> Vec<Event> {
+        self.text.clear();
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// What the terminal said about its background, for `auto`.
+pub fn set_background(light: bool) {
+    BACKGROUND.set(Some(light));
+}
+
+/// Light or dark by what the terminal says of itself: `COLORFGBG`, else its
+/// answer to `ask_background`. Dark until something is known.
 pub fn detect_auto() -> &'static str {
-    if let Ok(v) = std::env::var("COLORFGBG")
-        && let Some(bg) = v.rsplit(';').next().and_then(|s| s.trim().parse::<u8>().ok())
-        && (bg == 7 || bg == 15)
-    {
-        return "daylight";
-    }
-    if DETECTED_LIGHT.get().copied() == Some(true) {
-        return "daylight";
-    }
-    "midnight"
+    let light = colorfgbg().map(|bg| bg == 7 || bg == 15).or(BACKGROUND.get());
+    if light == Some(true) { "daylight" } else { "midnight" }
 }
 
 const fn c(h: u32) -> Color {

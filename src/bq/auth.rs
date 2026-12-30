@@ -3,10 +3,16 @@
 //! User credentials (`gcloud auth application-default login`) are refreshed
 //! natively. Every other kind (service account, impersonation, workload
 //! identity) is delegated to `gcloud`, which already implements them all.
+//!
+//! Commands that run once leave their token to the next one (`Kept`).
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 #[derive(Deserialize)]
@@ -25,9 +31,67 @@ struct Token {
     expires_in: u64,
 }
 
+/// The token a command leaves on disk for the next one, so that not each of
+/// them has to ask Google first. It ends within the hour, and lies beside the
+/// login of gcloud, which can make new ones for ever.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    /// Fingerprint of the login it belongs to.
+    login: String,
+    token: String,
+    /// When to stop using it, in seconds since 1970.
+    ends: u64,
+}
+
+impl Kept {
+    /// The token in `path` if it belongs to this login and is still good. Any
+    /// other is deleted.
+    fn read(path: &Path, login: Option<&str>) -> Option<(String, SystemTime)> {
+        let k: Option<Kept> = serde_json::from_slice(&std::fs::read(path).ok()?).ok();
+        let now = SystemTime::now();
+        let good = k.filter(|k| Some(k.login.as_str()) == login).and_then(|k| Some((k.token, UNIX_EPOCH.checked_add(Duration::from_secs(k.ends))?)));
+        // None lasts longer than an hour: then the clock was wrong.
+        let good = good.filter(|(_, end)| end.duration_since(now).is_ok_and(|left| left <= Duration::from_secs(3600)));
+        if good.is_none() {
+            _ = std::fs::remove_file(path);
+        }
+        good
+    }
+
+    /// Readable by its owner only from the start, and never seen half written.
+    fn write(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+        let tmp = path.with_extension(format!("{}.new", std::process::id()));
+        _ = std::fs::remove_file(&tmp);
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let done = o.open(&tmp).and_then(|mut f| f.write_all(&serde_json::to_vec(self)?)).and_then(|()| std::fs::rename(&tmp, path));
+        if done.is_err() {
+            _ = std::fs::remove_file(&tmp);
+        }
+        done
+    }
+}
+
+/// Tells logins apart. Only for a login that is all in its file: the others
+/// also depend on the settings of gcloud, on variables or on the machine, and a
+/// token must never be used for somebody else.
+fn fingerprint(adc: &Path) -> Option<String> {
+    let text = std::fs::read(adc).ok()?;
+    let kind = serde_json::from_slice::<Adc>(&text).ok()?.kind;
+    (kind == "authorized_user").then(|| format!("{:x}", Sha256::digest(&text)))
+}
+
 pub struct Auth {
     http: reqwest::Client,
-    cached: RwLock<Option<(String, Instant)>>,
+    /// The file of the login, and where commands leave their token.
+    kept: Option<(PathBuf, PathBuf)>,
+    /// The token and when it ends, by the clock on the wall: others stand
+    /// still while a laptop sleeps.
+    cached: RwLock<Option<(String, SystemTime)>>,
+    renewing: AtomicBool,
     quota_project: Option<String>,
     #[cfg(test)]
     test_tokens: Option<std::sync::Mutex<std::collections::VecDeque<String>>>,
@@ -100,11 +164,24 @@ impl Auth {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
             http,
+            kept: None,
             cached: RwLock::new(None),
+            renewing: AtomicBool::new(false),
             quota_project: read_quota_project(),
             #[cfg(test)]
             test_tokens: None,
         }
+    }
+
+    /// Starts with the token that an earlier command left, and leaves its own.
+    pub fn sharing(self) -> Self {
+        self.sharing_at(adc_path(), crate::config::cache_dir().join("google-token.json"))
+    }
+
+    fn sharing_at(mut self, adc: PathBuf, path: PathBuf) -> Self {
+        self.cached = RwLock::new(Kept::read(&path, fingerprint(&adc).as_deref()));
+        self.kept = Some((adc, path));
+        self
     }
 
     pub fn quota_project(&self) -> Option<&str> {
@@ -115,7 +192,9 @@ impl Auth {
     pub fn mock(http: reqwest::Client, tokens: Vec<&str>) -> Self {
         Self {
             http,
+            kept: None,
             cached: RwLock::new(None),
+            renewing: AtomicBool::new(false),
             quota_project: None,
             test_tokens: Some(std::sync::Mutex::new(tokens.into_iter().map(String::from).collect())),
         }
@@ -123,33 +202,57 @@ impl Auth {
 
     /// Returns a valid token. Concurrent callers share a read lock on the
     /// cached fast path; a write lock serializes refreshes so a startup burst
-    /// triggers at most one OAuth exchange.
-    pub async fn token(&self) -> Result<String> {
-        {
-            let c = self.cached.read().await;
-            if let Some((t, exp)) = &*c
-                && Instant::now() < *exp
-            {
-                return Ok(t.clone());
+    /// triggers at most one OAuth exchange. A token about to end is renewed
+    /// while it is still in use, so that nobody waits for the next one.
+    pub async fn token(self: &Arc<Self>) -> Result<String> {
+        const SOON: Duration = Duration::from_secs(300);
+        let valid = |c: &Option<(String, SystemTime)>| c.as_ref().and_then(|(t, end)| Some((t.clone(), end.duration_since(SystemTime::now()).ok()?)));
+        let now = valid(&*self.cached.read().await);
+        if let Some((t, left)) = now {
+            if left < SOON && !self.renewing.swap(true, Ordering::Relaxed) {
+                let me = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(new) = me.fetch().await {
+                        *me.cached.write().await = Some(new);
+                    }
+                    me.renewing.store(false, Ordering::Relaxed);
+                });
             }
+            return Ok(t);
         }
         let mut c = self.cached.write().await;
-        if let Some((t, exp)) = &*c
-            && Instant::now() < *exp
-        {
-            return Ok(t.clone());
+        if let Some((t, _)) = valid(&c) {
+            return Ok(t);
         }
-        let t = self.fetch().await?;
-        let ttl = Duration::from_secs(t.expires_in.saturating_sub(120).max(30));
-        *c = Some((t.access_token.clone(), Instant::now() + ttl));
-        Ok(t.access_token)
+        Ok(c.insert(self.fetch().await?).0.clone())
     }
 
-    pub async fn invalidate(&self) {
-        *self.cached.write().await = None;
+    /// Drops a token that BigQuery refused, unless another request already has
+    /// a new one.
+    pub async fn invalidate(&self, refused: &str) {
+        self.cached.write().await.take_if(|(t, _)| t == refused);
+        if let Some((adc, path)) = &self.kept
+            && Kept::read(path, fingerprint(adc).as_deref()).is_some_and(|(t, _)| t == refused)
+        {
+            _ = std::fs::remove_file(path);
+        }
     }
 
-    async fn fetch(&self) -> Result<Token> {
+    /// A new token and when to stop using it.
+    async fn fetch(&self) -> Result<(String, SystemTime)> {
+        // Before the exchange, which may outlast a change of login.
+        let login = self.kept.as_ref().and_then(|(adc, _)| fingerprint(adc));
+        let t = self.exchange().await?;
+        let end = SystemTime::now() + Duration::from_secs(t.expires_in.saturating_sub(120).max(30));
+        if let (Some((_, path)), Some(login)) = (&self.kept, login) {
+            let ends = end.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            // Without it the next command only waits as long as this one did.
+            _ = Kept { login, token: t.access_token.clone(), ends }.write(path);
+        }
+        Ok((t.access_token, end))
+    }
+
+    async fn exchange(&self) -> Result<Token> {
         #[cfg(test)]
         if let Some(q) = &self.test_tokens {
             let tok = q
@@ -171,6 +274,9 @@ impl Auth {
             }
         };
         let adc: Adc = serde_json::from_str(&text).with_context(|| format!("Unreadable credentials: {}", path.display()))?;
+        // The connection to BigQuery opens meanwhile, to be ready when the token is.
+        let hello = self.http.head("https://bigquery.googleapis.com/").send();
+        tokio::spawn(async move { _ = hello.await });
         if adc.kind != "authorized_user" {
             return gcloud_token().await;
         }
@@ -214,4 +320,75 @@ async fn gcloud_token() -> Result<Token> {
         bail!("gcloud: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(Token { access_token: String::from_utf8(out.stdout)?.trim().into(), expires_in: 1800 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn renews_a_token_before_it_ends() {
+        let auth = Arc::new(Auth::mock(reqwest::Client::new(), vec!["new", "third"]));
+        let ends = |s: u64| SystemTime::now() + Duration::from_secs(s);
+        *auth.cached.write().await = Some(("old".into(), ends(200)));
+        assert_eq!(auth.token().await.unwrap(), "old", "nobody waits for the new one");
+        while auth.token().await.unwrap() == "old" {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(auth.token().await.unwrap(), "new");
+        // A laptop slept past the end.
+        *auth.cached.write().await = Some(("old".into(), SystemTime::now() - Duration::from_secs(1)));
+        assert_eq!(auth.token().await.unwrap(), "third");
+    }
+
+    #[tokio::test]
+    async fn commands_share_a_token_of_the_same_login_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adc, path) = (dir.path().join("adc.json"), dir.path().join("cache/token.json"));
+        let login = |kind: &str, who: &str| std::fs::write(&adc, format!(r#"{{"type": "{kind}", "refresh_token": "{who}"}}"#)).unwrap();
+        // Each call is a command of its own, which would get `new` from Google.
+        let command = |new: &str| Arc::new(Auth::mock(reqwest::Client::new(), vec![new]).sharing_at(adc.clone(), path.clone()));
+
+        login("authorized_user", "ann");
+        assert_eq!(command("a").token().await.unwrap(), "a");
+        assert_eq!(command("b").token().await.unwrap(), "a", "left by the first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no other file stays");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("ann"), "{text}");
+
+        // Google refuses it: this command and the next need a new one.
+        let c = command("c");
+        c.invalidate("a").await;
+        assert!(!path.exists());
+        assert_eq!(c.token().await.unwrap(), "c");
+        // An old refusal does not throw away what another command left since.
+        c.invalidate("a").await;
+        assert_eq!(command("d").token().await.unwrap(), "c");
+
+        // Somebody else signs in, or signs out.
+        login("authorized_user", "bob");
+        assert_eq!(command("e").token().await.unwrap(), "e");
+        std::fs::remove_file(&adc).unwrap();
+        command("f");
+        assert!(!path.exists());
+        // Who this is depends on more than the file.
+        login("external_account", "");
+        assert_eq!(command("g").token().await.unwrap(), "g");
+        assert!(!path.exists());
+
+        // Too old, from a clock that was wrong, or not ours.
+        login("authorized_user", "ann");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        for ends in [now - 1, now + 9000, u64::MAX] {
+            Kept { login: fingerprint(&adc).unwrap(), token: "bad".into(), ends }.write(&path).unwrap();
+            assert_eq!(command("h").token().await.unwrap(), "h");
+        }
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(command("i").token().await.unwrap(), "i");
+    }
 }

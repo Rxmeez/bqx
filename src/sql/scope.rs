@@ -2,7 +2,10 @@
 //! and which columns they expose. Works on incomplete SQL.
 use super::lexer::{Kind, Token};
 use crate::bq::types::{Field, TableRef, Ty};
-use std::ops::Range;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::{Deref, Range};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -25,6 +28,31 @@ pub struct Ctx<'a> {
     /// Billing project, used to resolve `dataset.table`.
     pub project: &'a str,
     pub ctes: Vec<(String, Range<usize>)>,
+    /// Where a CTE is in `ctes`, by its name in lower case.
+    named: HashMap<String, usize>,
+    /// Columns already worked out. Every column of a CTE is looked up in the one
+    /// before it, so without this each CTE of a chain multiplies the work by its
+    /// number of columns.
+    made: RefCell<Kept>,
+}
+
+/// Columns by the tokens of the query they come from, and the depth.
+type Kept = HashMap<(Range<usize>, u8), Rc<[Field]>>;
+
+/// Columns of a relation, without copying those of a table.
+pub enum Cols<'c> {
+    Table(&'c [Field]),
+    Made(Rc<[Field]>),
+}
+
+impl Deref for Cols<'_> {
+    type Target = [Field];
+    fn deref(&self) -> &[Field] {
+        match self {
+            Self::Table(f) => f,
+            Self::Made(f) => f,
+        }
+    }
 }
 
 const AFTER_REL: &[&str] = &[
@@ -44,9 +72,16 @@ pub fn parse_path(p: &str, project: &str) -> Option<TableRef> {
 impl<'a> Ctx<'a> {
     pub fn new(sql: &'a str, toks: &[Token], stmt: (usize, usize), project: &'a str) -> Self {
         let toks = toks.iter().filter(|t| t.kind != Kind::Comment && t.start >= stmt.0 && t.end <= stmt.1).copied().collect();
-        let mut c = Self { sql, toks, project, ctes: vec![] };
+        let mut c = Self { sql, toks, project, ctes: vec![], named: HashMap::new(), made: RefCell::default() };
         c.ctes = c.find_ctes();
+        for (i, (n, _)) in c.ctes.iter().enumerate() {
+            c.named.entry(n.to_ascii_lowercase()).or_insert(i);
+        }
         c
+    }
+
+    fn cte(&self, name: &str) -> Option<&(String, Range<usize>)> {
+        self.named.get(&name.to_ascii_lowercase()).map(|&i| &self.ctes[i])
     }
 
     pub fn t(&self, i: usize) -> &'a str {
@@ -158,7 +193,7 @@ impl<'a> Ctx<'a> {
             } else if let Some((p, j)) = self.path(i) {
                 let bare = p.trim_matches('`');
                 let last = bare.rsplit('.').next().unwrap_or("").trim_matches('`').to_string();
-                let cte = self.ctes.iter().find(|c| c.0.eq_ignore_ascii_case(bare));
+                let cte = self.cte(bare);
                 match (cte, parse_path(&p, self.project)) {
                     (Some(c), _) => (Target::Cte(c.0.clone()), j, last),
                     (None, Some(t)) => (Target::Table(t), j, last),
@@ -196,19 +231,23 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// Columns of a relation. `lookup` returns `None` for unknown schemas.
-    pub fn columns<'c>(&self, t: &Target, lookup: &dyn Fn(&TableRef) -> Option<&'c [Field]>, depth: u8) -> Vec<Field> {
-        if depth == 0 {
-            return vec![];
+    /// Columns of a relation. `lookup` returns `None` for unknown schemas; it
+    /// has to be the same for every call, as the answers are kept.
+    pub fn columns<'c>(&self, t: &Target, lookup: &dyn Fn(&TableRef) -> Option<&'c [Field]>, depth: u8) -> Cols<'c> {
+        let query = match t {
+            _ if depth == 0 => None,
+            Target::Table(r) => return Cols::Table(lookup(r).unwrap_or_default()),
+            Target::Sub(r) => Some(r.clone()),
+            Target::Cte(n) => self.cte(n).map(|c| c.1.clone()),
+        };
+        let Some(r) = query else { return Cols::Table(&[]) };
+        let key = (r, depth);
+        if let Some(f) = self.made.borrow().get(&key) {
+            return Cols::Made(f.clone());
         }
-        match t {
-            Target::Table(r) => lookup(r).map(<[Field]>::to_vec).unwrap_or_default(),
-            Target::Sub(r) => self.projected(r.clone(), lookup, depth - 1),
-            Target::Cte(n) => match self.ctes.iter().find(|c| c.0.eq_ignore_ascii_case(n)) {
-                Some(c) => self.projected(c.1.clone(), lookup, depth - 1),
-                None => vec![],
-            },
-        }
+        let f: Rc<[Field]> = self.projected(key.0.clone(), lookup, depth - 1).into();
+        self.made.borrow_mut().insert(key, f.clone());
+        Cols::Made(f)
     }
 
     /// Output columns of the SELECT inside `r`: aliases, bare names, and `*`.
@@ -250,7 +289,7 @@ impl<'a> Ctx<'a> {
                 false => vec![],
             };
             for rel in rels.iter().filter(|x| q.is_none_or(|q| x.alias.eq_ignore_ascii_case(q))) {
-                out.extend(self.columns(&rel.target, lookup, depth).into_iter().filter(|f| !except.contains(&f.name)));
+                out.extend(self.columns(&rel.target, lookup, depth).iter().filter(|f| !except.contains(&f.name)).cloned());
             }
             return;
         }
@@ -261,8 +300,7 @@ impl<'a> Ctx<'a> {
             let q = (r.len() == 3).then(|| self.t(r.start));
             rels.iter()
                 .filter(|x| q.is_none_or(|q| x.alias.eq_ignore_ascii_case(q)))
-                .flat_map(|x| self.columns(&x.target, lookup, depth))
-                .find(|f| f.name.eq_ignore_ascii_case(&name))
+                .find_map(|x| self.columns(&x.target, lookup, depth).iter().find(|f| f.name.eq_ignore_ascii_case(&name)).cloned())
         });
         out.push(known.flatten().unwrap_or_else(|| Field::new(&name, Ty::String)));
     }
@@ -302,10 +340,31 @@ mod tests {
         let c = Ctx::new(sql, &lex(sql), (0, sql.len()), "p");
         let schema = [Field::new("id", Ty::Int), Field::new("x", Ty::Int)];
         let look = |_: &TableRef| Some(&schema[..]);
-        let names = |n: &str| c.columns(&Target::Cte(n.into()), &look, 8).into_iter().map(|f| f.name).collect::<Vec<_>>();
+        let names = |n: &str| c.columns(&Target::Cte(n.into()), &look, 8).iter().map(|f| f.name.clone()).collect::<Vec<_>>();
         assert_eq!(names("a"), ["id", "total"]);
         assert_eq!(names("b"), ["total"]);
         assert_eq!(c.tables(), [TableRef::new("p", "d", "t")]);
+    }
+
+    /// Forty columns through a chain of CTEs: without keeping what was worked
+    /// out this takes forty times as long for each of them.
+    #[test]
+    fn columns_flow_through_a_long_chain() {
+        let cols: Vec<String> = (0..40).map(|i| format!("c{i}")).collect();
+        let mut sql = format!("with a0 as (select {} from d.t)", cols.join(", "));
+        for i in 1..12 {
+            sql += &format!(", a{i} as (select {}, x.c1 as again from a{} x)", cols.join(", "), i - 1);
+        }
+        let c = Ctx::new(&sql, &lex(&sql), (0, sql.len()), "p");
+        let schema: Vec<Field> = cols.iter().map(|n| Field::new(n, Ty::Int)).collect();
+        let look = |_: &TableRef| Some(&schema[..]);
+        let of = |n: &str| c.columns(&Target::Cte(n.into()), &look, 8).iter().map(|f| (f.name.clone(), f.ty)).collect::<Vec<_>>();
+        let a6 = of("A6");
+        assert_eq!(a6.len(), 41);
+        assert!(a6[..40].iter().zip(&cols).all(|(f, n)| f.0 == *n && f.1 == Ty::Int), "{a6:?}");
+        // Too far from the table to know a type, but the names are there.
+        assert_eq!(of("a11")[0], ("c0".into(), Ty::String));
+        assert_eq!(of("a6"), a6, "asking for another CTE in between changes nothing");
     }
 
     #[test]

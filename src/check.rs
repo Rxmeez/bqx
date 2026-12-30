@@ -3,10 +3,12 @@
 //! executing pure row-count / modification-time freshness checks for $0 via
 //! table metadata. Exits non-zero on assertion failure for CI & cron alerts.
 use crate::bq::client::{Client, RunOpts};
+use crate::bq::types::TableRef;
 use crate::cli::parse_table_ref;
 use crate::config::Config;
 use crate::util;
 use anyhow::{Context, Result, bail};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
@@ -206,296 +208,387 @@ pub fn run_check(
         .filter(|p| !p.is_empty())
         .context("No Google Cloud project set in checks.toml, --project, or config")?;
     let loc = location.or(suite.location.clone()).or_else(|| cfg.location.clone());
-    let usd = cfg.usd_per_tib;
-    let limit = max_usd.unwrap_or(cfg.confirm_above_usd);
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    rt.block_on(async move {
-        let bq = Client::new()?;
-        let base_opts = RunOpts {
-            params: vec![],
-            location: loc,
-            max_bytes: (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64),
-            slice: false,
-            no_cache: false,
-        };
+    rt.block_on(async move { check(&Client::for_command()?, cfg, &suite, &proj, loc, max_usd, dry_run_only, yes, allow_write, as_json).await })
+}
 
-        // Plan all SQL queries & dry-run them first to enforce cost guard.
-        let mut table_plans = vec![];
-        for tc in &suite.tables {
-            let tr = parse_table_ref(&tc.table_ref, Some(&proj))?;
+/// A table, its assertions as SQL with the names of its columns, and what that reads.
+type TablePlan<'a> = (&'a TableCheck, TableRef, Option<(String, Vec<String>)>, u64);
+
+/// Requests under way at once.
+pub const AT_ONCE: usize = 6;
+
+#[allow(clippy::too_many_arguments)]
+async fn check(
+    bq: &Client,
+    cfg: &Config,
+    suite: &CheckSuite,
+    proj: &str,
+    loc: Option<String>,
+    max_usd: Option<f64>,
+    dry_run_only: bool,
+    yes: bool,
+    allow_write: bool,
+    as_json: bool,
+) -> Result<()> {
+    let usd = cfg.usd_per_tib;
+    let base_opts = RunOpts {
+        params: vec![],
+        location: loc,
+        max_bytes: (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64),
+        slice: false,
+        no_cache: false,
+    };
+
+    // Plan all SQL queries & dry-run them first to enforce cost guard.
+    let table_plans = futures::stream::iter(&suite.tables)
+        .map(async |tc| {
+            let tr = parse_table_ref(&tc.table_ref, Some(proj))?;
             let sql_opt = build_table_sql(&tr.full(), tc);
-            let bytes = if let Some((sql, _)) = &sql_opt {
-                bq.dry_run(&proj, sql, &base_opts).await?.bytes
-            } else {
-                0
+            let dry = match &sql_opt {
+                Some((sql, _)) => bq.dry_run(proj, sql, &base_opts).await?,
+                None => Default::default(),
             };
-            table_plans.push((tc, tr, sql_opt, bytes));
-        }
-        let mut sql_plans = vec![];
-        for sc in &suite.sql_checks {
-            if cfg.read_only_guard && !allow_write
-                && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sc.sql, "")
-            {
-                bail!(
-                    "sql_check '{}' blocked by read_only_guard ({}). Pass --allow-write to permit non-SELECT checks.",
-                    sc.name,
-                    ops.join(", ")
-                );
-            }
-            let dry = bq.dry_run(&proj, &sc.sql, &base_opts).await?;
-            if cfg.read_only_guard && !allow_write
-                && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sc.sql, &dry.statement)
-            {
-                bail!(
-                    "sql_check '{}' blocked by read_only_guard ({}). Pass --allow-write to permit non-SELECT checks.",
-                    sc.name,
-                    ops.join(", ")
-                );
-            }
-            sql_plans.push((sc, dry.bytes));
-        }
-
-        let total_bytes: u64 = table_plans.iter().map(|x| x.3).sum::<u64>() + sql_plans.iter().map(|x| x.1).sum::<u64>();
-        let total_usd = util::cost(total_bytes, usd);
-
-        if dry_run_only {
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "dry_run": true,
-                        "tables": table_plans.len(),
-                        "sql_checks": sql_plans.len(),
-                        "total_bytes": total_bytes,
-                        "estimated_usd": (total_usd * 1_000_000.0).round() / 1_000_000.0,
-                        "within_limit": total_usd <= limit,
-                    }))?
-                );
-            } else {
-                println!(
-                    "Dry-run OK: {} table suite(s), {} SQL check(s) · total scan {} (~{})",
-                    table_plans.len(),
-                    sql_plans.len(),
-                    util::bytes(total_bytes),
-                    util::usd(total_usd)
-                );
-            }
-            return Ok(());
-        }
-
-        if !yes && total_usd > limit {
+            anyhow::Ok(((tc, tr, sql_opt, dry.bytes), dry.unknown))
+        })
+        .buffered(AT_ONCE)
+        .try_collect::<Vec<_>>();
+    let guard = |sc: &SqlCheck, statement: &str| {
+        let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sc.sql, statement) else { return Ok(false) };
+        if cfg.read_only_guard && !allow_write {
             bail!(
-                "Check suite scans {} (~{}), above limit {}. Pass --max-usd or --yes to run",
-                util::bytes(total_bytes),
-                util::usd(total_usd),
-                util::usd(limit)
+                "sql_check '{}' blocked by read_only_guard ({}). Pass --allow-write to permit non-SELECT checks.",
+                sc.name,
+                ops.join(", ")
             );
         }
+        Ok(true)
+    };
+    let sql_plans = futures::stream::iter(&suite.sql_checks)
+        .map(async |sc| {
+            guard(sc, "")?;
+            let dry = bq.dry_run(proj, &sc.sql, &base_opts).await?;
+            anyhow::Ok(((sc, dry.bytes, guard(sc, &dry.statement)?), dry.unknown))
+        })
+        .buffered(AT_ONCE)
+        .try_collect::<Vec<_>>();
+    let (table_plans, sql_plans) = futures::join!(table_plans, sql_plans);
+    let (table_plans, sql_plans) = (table_plans?, sql_plans?);
+    let unknown = table_plans.iter().any(|x| x.1) || sql_plans.iter().any(|x| x.1);
+    let table_plans: Vec<TablePlan> = table_plans.into_iter().map(|x| x.0).collect();
+    let sql_plans: Vec<_> = sql_plans.into_iter().map(|x| x.0).collect();
 
-        let mut results: Vec<AssertionResult> = vec![];
+    let total_bytes: u64 = table_plans.iter().map(|x| x.3).sum::<u64>() + sql_plans.iter().map(|x| x.1).sum::<u64>();
+    let total_usd = util::cost(total_bytes, usd);
+    // Never show what nobody knows as `$0`.
+    let price = if unknown { "unknown cost".into() } else { format!("{} · ~{}", util::bytes(total_bytes), util::usd(total_usd)) };
 
-        // Execute table checks (metadata $0 checks + batched SQL scan if needed).
-        for (tc, tr, sql_opt, bytes) in table_plans {
-            let target = tr.full();
-            let need_meta = (tc.where_sql.trim().is_empty() && (tc.min_rows.is_some() || tc.max_rows.is_some()))
-                || (tc.freshness_column.is_none() && tc.max_age_minutes.is_some());
-            if need_meta {
-                let info = bq.table(&tr).await?;
-                if tc.where_sql.trim().is_empty() {
-                    if let Some(min_r) = tc.min_rows {
-                        let ok = info.rows >= min_r;
-                        results.push(AssertionResult {
-                            target: target.clone(),
-                            name: format!("min_rows >= {min_r}"),
-                            ok,
-                            detail: format!("{} rows (metadata $0)", util::count(info.rows)),
-                            bytes: 0,
-                        });
-                    }
-                    if let Some(max_r) = tc.max_rows {
-                        let ok = info.rows <= max_r;
-                        results.push(AssertionResult {
-                            target: target.clone(),
-                            name: format!("max_rows <= {max_r}"),
-                            ok,
-                            detail: format!("{} rows (metadata $0)", util::count(info.rows)),
-                            bytes: 0,
-                        });
-                    }
-                }
-                if tc.freshness_column.is_none()
-                    && let Some(max_age) = tc.max_age_minutes
-                {
-                    let age_min = ((util::now_ms() - info.modified).max(0) / 60_000) as u64;
-                    results.push(AssertionResult {
-                        target: target.clone(),
-                        name: format!("freshness <= {max_age}m"),
-                        ok: age_min <= max_age,
-                        detail: format!("modified {age_min}m ago (metadata $0)"),
-                        bytes: 0,
-                    });
-                }
-            }
-
-            if let Some((sql, _)) = sql_opt {
-                let started = bq.start(&proj, &sql, &base_opts, 10).await?;
-                let first = match started.first {
-                    Some(p) => p,
-                    None => bq.wait(&started.job, 10).await?,
-                };
-                let f = first.frame;
-                let get_num = |alias: &str| -> Option<f64> {
-                    let ci = f.fields.iter().position(|c| c.name == alias)?;
-                    (f.len > 0).then(|| f.cols[ci].num(0)).flatten()
-                };
-                if !tc.where_sql.trim().is_empty() {
-                    let rows = get_num("__row_count").unwrap_or(0.0) as u64;
-                    if let Some(min_r) = tc.min_rows {
-                        results.push(AssertionResult {
-                            target: target.clone(),
-                            name: format!("min_rows >= {min_r}"),
-                            ok: rows >= min_r,
-                            detail: format!("{} rows", util::count(rows)),
-                            bytes,
-                        });
-                    }
-                    if let Some(max_r) = tc.max_rows {
-                        results.push(AssertionResult {
-                            target: target.clone(),
-                            name: format!("max_rows <= {max_r}"),
-                            ok: rows <= max_r,
-                            detail: format!("{} rows", util::count(rows)),
-                            bytes,
-                        });
-                    }
-                }
-                if let Some(col) = &tc.freshness_column
-                    && let Some(max_age) = tc.max_age_minutes
-                {
-                    let age = get_num("__age_minutes");
-                    let ok = age.is_some_and(|a| a <= max_age as f64);
-                    results.push(AssertionResult {
-                        target: target.clone(),
-                        name: format!("freshness({col}) <= {max_age}m"),
-                        ok,
-                        detail: age.map_or("NULL max timestamp".into(), |a| format!("{a:.0}m old")),
-                        bytes,
-                    });
-                }
-                for col in &tc.not_null {
-                    let nulls = get_num(&format!("__nulls_{col}")).unwrap_or(0.0) as u64;
-                    results.push(AssertionResult {
-                        target: target.clone(),
-                        name: format!("not_null({col})"),
-                        ok: nulls == 0,
-                        detail: format!("{} nulls", util::count(nulls)),
-                        bytes,
-                    });
-                }
-                for col in &tc.unique {
-                    let dups = get_num(&format!("__dups_{col}")).unwrap_or(0.0) as u64;
-                    results.push(AssertionResult {
-                        target: target.clone(),
-                        name: format!("unique({col})"),
-                        ok: dups == 0,
-                        detail: format!("{} duplicates", util::count(dups)),
-                        bytes,
-                    });
-                }
-                for (col, max_pct) in &tc.max_null_pct {
-                    let pct = get_num(&format!("__nullpct_{col}")).unwrap_or(0.0);
-                    results.push(AssertionResult {
-                        target: target.clone(),
-                        name: format!("null_pct({col}) <= {max_pct:.1}%"),
-                        ok: pct <= *max_pct,
-                        detail: format!("{pct:.2}% null"),
-                        bytes,
-                    });
-                }
-                for (i, r) in tc.rules.iter().enumerate() {
-                    let val = get_num(&format!("__rule_{i}"));
-                    let ok = val.is_some_and(|v| r.min.is_none_or(|lo| v >= lo) && r.max.is_none_or(|hi| v <= hi));
-                    results.push(AssertionResult {
-                        target: target.clone(),
-                        name: r.name.clone(),
-                        ok,
-                        detail: val.map_or("NULL".into(), |v| format!("{v:.4}")),
-                        bytes,
-                    });
-                }
-            }
-        }
-
-        // Execute standalone SQL checks.
-        for (sc, bytes) in sql_plans {
-            let started = bq.start(&proj, &sc.sql, &base_opts, 10).await?;
-            let first = match started.first {
-                Some(p) => p,
-                None => bq.wait(&started.job, 10).await?,
-            };
-            let val = (first.frame.len > 0 && !first.frame.cols.is_empty())
-                .then(|| first.frame.cols[0].num(0))
-                .flatten();
-            let (ok, detail) = if sc.expect_zero {
-                if first.frame.len == 0 {
-                    // Standard dbt-style data tests return 0 failing rows when healthy.
-                    (true, "0 rows".into())
-                } else {
-                    (val.is_some_and(|v| v == 0.0), val.map_or("non-zero rows".into(), |v| format!("{v}")))
-                }
-            } else {
-                (
-                    val.is_some_and(|v| sc.min.is_none_or(|lo| v >= lo) && sc.max.is_none_or(|hi| v <= hi)),
-                    val.map_or("no numeric value".into(), |v| format!("{v}")),
-                )
-            };
-            results.push(AssertionResult {
-                target: "sql_check".into(),
-                name: sc.name.clone(),
-                ok,
-                detail,
-                bytes,
-            });
-        }
-
-        let failed = results.iter().filter(|r| !r.ok).count();
-        let passed = results.len() - failed;
+    if dry_run_only {
         if as_json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "ok": failed == 0,
-                    "passed": passed,
-                    "failed": failed,
+                    "ok": true,
+                    "dry_run": true,
+                    "tables": table_plans.len(),
+                    "sql_checks": sql_plans.len(),
                     "total_bytes": total_bytes,
                     "estimated_usd": (total_usd * 1_000_000.0).round() / 1_000_000.0,
-                    "assertions": results,
+                    "unknown_cost": unknown,
+                    "within_limit": !unknown && total_usd <= max_usd.unwrap_or(cfg.confirm_above_usd),
                 }))?
             );
         } else {
             println!(
-                "bqx check: {passed}/{} passed ({} · ~{})\n",
-                results.len(),
-                util::bytes(total_bytes),
-                util::usd(total_usd)
+                "Dry-run OK: {} table suite(s), {} SQL check(s) · {price}",
+                table_plans.len(),
+                sql_plans.len()
             );
-            for r in &results {
-                let mark = if r.ok { "✓" } else { "✗" };
-                println!("  {mark} {:<44} {:<26} {}", r.target, r.name, r.detail);
+        }
+        return Ok(());
+    }
+
+    crate::cli_ops::cost_guard("Check suite", total_bytes, unknown, cfg, max_usd, yes)?;
+
+    // A check that writes may be what the next one reads: then one at a time.
+    let at_once = if sql_plans.iter().any(|x| x.2) { 1 } else { AT_ONCE };
+    let run = async |sql: &str| {
+        let started = bq.start(proj, sql, &base_opts, 10).await?;
+        match started.first {
+            Some(p) => Ok(p.frame),
+            None => bq.wait(&started.job, 10).await.map(|p| p.frame),
+        }
+    };
+
+    // Execute table checks (metadata $0 checks + batched SQL scan if needed).
+    let of_table = async |(tc, tr, sql_opt, bytes): TablePlan<'_>| {
+        let mut results = vec![];
+        let target = tr.full();
+        let need_meta = (tc.where_sql.trim().is_empty() && (tc.min_rows.is_some() || tc.max_rows.is_some()))
+            || (tc.freshness_column.is_none() && tc.max_age_minutes.is_some());
+        let (info, frame) = futures::join!(
+            async { if need_meta { bq.table(&tr).await.map(Some) } else { Ok(None) } },
+            async { if let Some((sql, _)) = &sql_opt { run(sql).await.map(Some) } else { Ok(None) } }
+        );
+        if let Some(info) = info? {
+            if tc.where_sql.trim().is_empty() {
+                if let Some(min_r) = tc.min_rows {
+                    let ok = info.rows >= min_r;
+                    results.push(AssertionResult {
+                        target: target.clone(),
+                        name: format!("min_rows >= {min_r}"),
+                        ok,
+                        detail: format!("{} rows (metadata $0)", util::count(info.rows)),
+                        bytes: 0,
+                    });
+                }
+                if let Some(max_r) = tc.max_rows {
+                    let ok = info.rows <= max_r;
+                    results.push(AssertionResult {
+                        target: target.clone(),
+                        name: format!("max_rows <= {max_r}"),
+                        ok,
+                        detail: format!("{} rows (metadata $0)", util::count(info.rows)),
+                        bytes: 0,
+                    });
+                }
+            }
+            if tc.freshness_column.is_none()
+                && let Some(max_age) = tc.max_age_minutes
+            {
+                let age_min = ((util::now_ms() - info.modified).max(0) / 60_000) as u64;
+                results.push(AssertionResult {
+                    target: target.clone(),
+                    name: format!("freshness <= {max_age}m"),
+                    ok: age_min <= max_age,
+                    detail: format!("modified {age_min}m ago (metadata $0)"),
+                    bytes: 0,
+                });
             }
         }
-        if failed > 0 {
-            bail!("{failed} data quality assertion(s) failed");
+
+        if let Some(f) = frame? {
+            let get_num = |alias: &str| -> Option<f64> {
+                let ci = f.fields.iter().position(|c| c.name == alias)?;
+                (f.len > 0).then(|| f.cols[ci].num(0)).flatten()
+            };
+            if !tc.where_sql.trim().is_empty() {
+                let rows = get_num("__row_count").unwrap_or(0.0) as u64;
+                if let Some(min_r) = tc.min_rows {
+                    results.push(AssertionResult {
+                        target: target.clone(),
+                        name: format!("min_rows >= {min_r}"),
+                        ok: rows >= min_r,
+                        detail: format!("{} rows", util::count(rows)),
+                        bytes,
+                    });
+                }
+                if let Some(max_r) = tc.max_rows {
+                    results.push(AssertionResult {
+                        target: target.clone(),
+                        name: format!("max_rows <= {max_r}"),
+                        ok: rows <= max_r,
+                        detail: format!("{} rows", util::count(rows)),
+                        bytes,
+                    });
+                }
+            }
+            if let Some(col) = &tc.freshness_column
+                && let Some(max_age) = tc.max_age_minutes
+            {
+                let age = get_num("__age_minutes");
+                let ok = age.is_some_and(|a| a <= max_age as f64);
+                results.push(AssertionResult {
+                    target: target.clone(),
+                    name: format!("freshness({col}) <= {max_age}m"),
+                    ok,
+                    detail: age.map_or("NULL max timestamp".into(), |a| format!("{a:.0}m old")),
+                    bytes,
+                });
+            }
+            for col in &tc.not_null {
+                let nulls = get_num(&format!("__nulls_{col}")).unwrap_or(0.0) as u64;
+                results.push(AssertionResult {
+                    target: target.clone(),
+                    name: format!("not_null({col})"),
+                    ok: nulls == 0,
+                    detail: format!("{} nulls", util::count(nulls)),
+                    bytes,
+                });
+            }
+            for col in &tc.unique {
+                let dups = get_num(&format!("__dups_{col}")).unwrap_or(0.0) as u64;
+                results.push(AssertionResult {
+                    target: target.clone(),
+                    name: format!("unique({col})"),
+                    ok: dups == 0,
+                    detail: format!("{} duplicates", util::count(dups)),
+                    bytes,
+                });
+            }
+            for (col, max_pct) in &tc.max_null_pct {
+                let pct = get_num(&format!("__nullpct_{col}")).unwrap_or(0.0);
+                results.push(AssertionResult {
+                    target: target.clone(),
+                    name: format!("null_pct({col}) <= {max_pct:.1}%"),
+                    ok: pct <= *max_pct,
+                    detail: format!("{pct:.2}% null"),
+                    bytes,
+                });
+            }
+            for (i, r) in tc.rules.iter().enumerate() {
+                let val = get_num(&format!("__rule_{i}"));
+                let ok = val.is_some_and(|v| r.min.is_none_or(|lo| v >= lo) && r.max.is_none_or(|hi| v <= hi));
+                results.push(AssertionResult {
+                    target: target.clone(),
+                    name: r.name.clone(),
+                    ok,
+                    detail: val.map_or("NULL".into(), |v| format!("{v:.4}")),
+                    bytes,
+                });
+            }
         }
-        Ok(())
-    })
+        anyhow::Ok(results)
+    };
+
+    // Execute standalone SQL checks.
+    let of_sql = async |(sc, bytes, _): (&SqlCheck, u64, bool)| {
+        let f = run(&sc.sql).await?;
+        let val = (f.len > 0 && !f.cols.is_empty())
+            .then(|| f.cols[0].num(0))
+            .flatten();
+        let (ok, detail) = if sc.expect_zero {
+            if f.len == 0 {
+                // Standard dbt-style data tests return 0 failing rows when healthy.
+                (true, "0 rows".into())
+            } else {
+                (val.is_some_and(|v| v == 0.0), val.map_or("non-zero rows".into(), |v| format!("{v}")))
+            }
+        } else {
+            (
+                val.is_some_and(|v| sc.min.is_none_or(|lo| v >= lo) && sc.max.is_none_or(|hi| v <= hi)),
+                val.map_or("no numeric value".into(), |v| format!("{v}")),
+            )
+        };
+        anyhow::Ok(vec![AssertionResult {
+            target: "sql_check".into(),
+            name: sc.name.clone(),
+            ok,
+            detail,
+            bytes,
+        }])
+    };
+
+    let all = table_plans.into_iter().map(|x| of_table(x).boxed_local()).chain(sql_plans.into_iter().map(|x| of_sql(x).boxed_local()));
+    let results: Vec<AssertionResult> = futures::stream::iter(all).buffered(at_once).try_concat().await?;
+
+    let failed = results.iter().filter(|r| !r.ok).count();
+    let passed = results.len() - failed;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": failed == 0,
+                "passed": passed,
+                "failed": failed,
+                "total_bytes": total_bytes,
+                "estimated_usd": (total_usd * 1_000_000.0).round() / 1_000_000.0,
+                "unknown_cost": unknown,
+                "assertions": results,
+            }))?
+        );
+    } else {
+        println!(
+            "bqx check: {passed}/{} passed ({price})\n",
+            results.len()
+        );
+        for r in &results {
+            let mark = if r.ok { "✓" } else { "✗" };
+            println!("  {mark} {:<44} {:<26} {}", r.target, r.name, r.detail);
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} data quality assertion(s) failed");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::cli_ops::tests::{Slow, one_number};
+    use std::time::Duration;
+
+    pub(crate) fn suite(tables: usize, queries: usize) -> CheckSuite {
+        CheckSuite {
+            tables: (0..tables).map(|i| TableCheck { table_ref: format!("p.d.t{i}"), min_rows: Some(1), not_null: vec!["id".into()], ..Default::default() }).collect(),
+            sql_checks: (0..queries).map(|i| SqlCheck { name: format!("q{i}"), sql: format!("select {i}"), min: Some(0.0), ..Default::default() }).collect(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) async fn run(bq: &Client, cfg: &Config, s: &CheckSuite) -> Result<()> {
+        check(bq, cfg, s, "p", None, None, false, false, false, true).await
+    }
+
+    #[tokio::test]
+    async fn checks_overlap_but_nothing_runs_before_all_dry_runs_answered() {
+        let (bq, slow) = Slow::start(Duration::from_millis(20), |l, b| {
+            if b.contains("select 7") && l.contains("/jobs") {
+                return json!("first of the bad ones");
+            }
+            if b.contains("select 8") {
+                return json!("second of the bad ones");
+            }
+            if l.starts_with("GET") { json!({"type": "TABLE", "numRows": "5"}) } else { one_number(l, 100, 0) }
+        })
+        .await;
+        let cfg = Config { read_only_guard: true, ..Default::default() };
+        run(&bq, &cfg, &suite(2, 4)).await.unwrap();
+        assert!(slow.at(&["got", "/jobs"]).iter().max() < slow.at(&["ask", "/queries"]).iter().min(), "the cost guard comes first");
+        assert_eq!((slow.at(&["ask", "/jobs"]).len(), slow.at(&["ask", "/queries"]).len(), slow.at(&["ask", "GET"]).len()), (6, 6, 2));
+        assert!(slow.most() >= 6);
+
+        // The first error in the order of the file, and then nothing runs.
+        let e = run(&bq, &cfg, &suite(2, 9)).await.unwrap_err().to_string();
+        assert!(e.contains("first of the bad ones"), "{e}");
+        assert!(check(&bq, &cfg, &suite(1, 1), "p", None, Some(0.0), false, false, false, true).await.unwrap_err().to_string().contains("above limit"));
+        assert_eq!(slow.at(&["ask", "/queries"]).len(), 6);
+
+        // One that writes is refused, or, when that is allowed, has BigQuery for itself.
+        let mut s = suite(1, 3);
+        s.sql_checks[1].sql = "delete from d.t where true".into();
+        assert!(run(&bq, &cfg, &s).await.unwrap_err().to_string().contains("read_only_guard"));
+        assert!(slow.at(&["delete"]).is_empty());
+        let from = slow.log.lock().unwrap().len();
+        check(&bq, &cfg, &s, "p", None, None, false, false, true, true).await.unwrap();
+        let ran: Vec<String> = slow.log.lock().unwrap()[from..].iter().filter(|l| l.contains("/queries")).map(|l| l[..3].into()).collect();
+        assert_eq!(ran, ["ask", "got"].repeat(4));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_cost_is_not_free() {
+        let (bq, slow) = Slow::start(Duration::ZERO, |l, b| {
+            let mut v = one_number(l, 0, 0);
+            if b.contains("select 1") && l.contains("/jobs") {
+                v["statistics"]["query"]["totalBytesProcessedAccuracy"] = json!("UNKNOWN");
+            }
+            v
+        })
+        .await;
+        let cfg = Config::default();
+        let go = |max, yes| {
+            let (bq, cfg) = (&bq, &cfg);
+            async move { check(bq, cfg, &suite(0, 2), "p", None, max, false, yes, false, true).await.map_err(|e| e.to_string()) }
+        };
+        for (max, yes) in [(None, false), (Some(5.0), false), (Some(5.0), true)] {
+            assert!(go(max, yes).await.unwrap_err().contains("unknown cost"), "{max:?} {yes}");
+        }
+        assert!(slow.at(&["/queries"]).is_empty(), "nothing ran");
+        go(None, true).await.unwrap();
+        assert_eq!(slow.at(&["ask", "/queries"]).len(), 2);
+    }
 
     #[test]
     fn parses_starter_suite_and_batches_table_sql() {

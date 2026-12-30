@@ -20,6 +20,9 @@ impl App {
             self.quit = true;
             return;
         }
+        if ctrl && matches!(k.code, K::Char('s' | 'd')) && matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickKind::History) {
+            self.whole_history();
+        }
         let Some(mut o) = self.overlay.take() else { return };
         if let Overlay::Settings(d) = &mut o
             && k.code == K::Esc
@@ -154,7 +157,7 @@ impl App {
                     K::Enter => {
                         let alt = !(k.modifiers & (M::ALT | M::SHIFT | M::CONTROL)).is_empty();
                         let typed = p.input.text.clone();
-                        let hit = p.current().cloned();
+                        let hit = p.current().map(|r| self.pick_item(p, r));
                         let kind = if p.kind == PickKind::Anything { hit.as_ref().map_or(p.kind, |i| i.kind) } else { p.kind };
                         if let Some(i) = hit {
                             self.picked(kind, i, alt);
@@ -179,17 +182,14 @@ impl App {
                         return self.history_picker(&q);
                     }
                     K::Char('s') if ctrl && p.kind == PickKind::History => {
-                        if let Some(id) = p.current().map(|i| i.id) {
-                            let h = &mut self.history[id];
+                        if let Some(Row::Past(i)) = p.current() {
+                            let h = &mut self.history[i];
                             h.starred = !h.starred;
                             let _ = self.store.star(h.id, h.starred);
-                            let on = h.starred;
-                            let i = p.view[p.sel];
-                            p.items[i].icon = if on { "★" } else { "·" };
                         }
                     }
                     K::Char('d') if ctrl && p.kind == PickKind::Dashboards => {
-                        if let Some(id) = p.current().map(|i| i.id).filter(|&id| id != usize::MAX)
+                        if let Some(id) = p.current().map(|r| self.pick_item(p, r).id).filter(|&id| id != usize::MAX)
                             && let Some(d) = self.dashboards.get(id).cloned()
                         {
                             let _ = std::fs::remove_file(&d.path);
@@ -197,14 +197,12 @@ impl App {
                                 self.switch(ti);
                                 self.close_tab();
                             }
-                            let i = p.view.remove(p.sel);
-                            p.items[i].label.clear();
-                            p.sel = p.sel.min(p.view.len().saturating_sub(1));
+                            p.drop_current();
                             self.toast(Tone::Info, format!("Deleted dashboard \"{}\"", d.def.name));
                         }
                     }
                     K::Char('d') if ctrl && p.kind == PickKind::Workspaces => {
-                        if let Some(id) = p.current().map(|i| i.id).filter(|&id| id != usize::MAX)
+                        if let Some(id) = p.current().map(|r| self.pick_item(p, r).id).filter(|&id| id != usize::MAX)
                             && let Some(name) = self.workspace_names.get(id).cloned()
                         {
                             self.delete_workspace(&name);
@@ -213,7 +211,7 @@ impl App {
                         }
                     }
                     K::Char('r') if ctrl && p.kind == PickKind::Workspaces => {
-                        if let Some(id) = p.current().map(|i| i.id).filter(|&id| id != usize::MAX)
+                        if let Some(id) = p.current().map(|r| self.pick_item(p, r).id).filter(|&id| id != usize::MAX)
                             && let Some(name) = self.workspace_names.get(id).cloned()
                         {
                             self.prompt_rename_workspace(name);
@@ -221,15 +219,15 @@ impl App {
                         }
                     }
                     K::Char('d') if ctrl && p.kind == PickKind::History => {
-                        if let Some(id) = p.current().map(|i| i.id) {
-                            let _ = self.store.delete(self.history[id].id);
-                            let i = p.view.remove(p.sel);
-                            p.items[i].label.clear();
-                            p.sel = p.sel.min(p.view.len().saturating_sub(1));
+                        if let Some(Row::Past(i)) = p.current() {
+                            p.drop_current();
+                            let _ = self.store.delete(self.history.remove(i).id);
+                            // Forgotten means that it is not predicted either.
+                            self.learn_history();
                         }
                     }
                     K::Char('y') if ctrl => {
-                        if let Some(i) = p.current() {
+                        if let Some(i) = p.current().map(|r| self.pick_item(p, r)) {
                             let s = match i.kind {
                                 PickKind::History => self.history[i.id].sql.clone(),
                                 PickKind::Tables => i.detail.clone(),
@@ -242,12 +240,12 @@ impl App {
                     }
                     _ => {
                         if p.input.key(k) {
-                            p.refresh();
+                            p.refresh(&self.history);
                         }
                     }
                 }
                 if p.kind == PickKind::Themes
-                    && let Some(i) = p.current()
+                    && let Some(i) = p.current().map(|r| self.pick_item(p, r))
                 {
                     self.theme = theme::Theme::named(&i.label);
                 }

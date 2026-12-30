@@ -124,6 +124,11 @@ pub fn data_dir() -> PathBuf {
     home("data", dirs::home_dir().map(|h| h.join(".local/share")))
 }
 
+/// For what may be deleted at any time and does not belong in a backup.
+pub fn cache_dir() -> PathBuf {
+    home("cache", dirs::cache_dir())
+}
+
 /// How a setting is entered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {

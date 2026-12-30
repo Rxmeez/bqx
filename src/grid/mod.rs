@@ -10,6 +10,8 @@ pub mod sheet;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Fast non-cryptographic hasher (FxHash + SplitMix64 avalanche) for internal,
 /// non-adversarial grid grouping, diffing, profiling, and charting.
@@ -87,7 +89,65 @@ pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// How many threads a job over `n` rows deserves.
 pub(crate) fn threads(n: usize) -> usize {
-    if n < 50_000 { 1 } else { std::thread::available_parallelism().map_or(1, |p| p.get().min(8)) }
+    if n < 50_000 { 1 } else { cores() }
+}
+
+pub(crate) fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |p| p.get().min(8))
+}
+
+/// Maps items on several threads, keeping their order. A thread takes the next
+/// item when it is done with one, so uneven items share the work well.
+pub(crate) fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let n = items.len().min(cores());
+    if n < 2 {
+        return items.into_iter().map(f).collect();
+    }
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let work = || {
+        let mut done = vec![];
+        loop {
+            // The lock is gone before the work starts.
+            let next = queue.lock().expect("taking an item does not panic").next();
+            let Some((i, x)) = next else { return done };
+            done.push((i, f(x)));
+        }
+    };
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..n).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().flat_map(|j| j.join().expect("the work does not panic")).collect()
+    });
+    out.sort_unstable_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
+}
+
+/// The first answer in `range`, as one scan from its start would find it. `f`
+/// scans a block of the range and returns where its first answer is.
+pub(crate) fn par_first<T: Send>(range: Range<usize>, block: usize, f: impl Fn(Range<usize>) -> Option<(usize, T)> + Sync) -> Option<(usize, T)> {
+    let upto = |a: usize| a..(a + block).min(range.end);
+    // Often the answer is near, and threads would only cost time.
+    let first = f(upto(range.start));
+    let from = range.start + block;
+    if first.is_some() || from >= range.end {
+        return first;
+    }
+    let (next, best) = (AtomicUsize::new(from), AtomicUsize::new(usize::MAX));
+    let work = || loop {
+        // Blocks are handed out in order, so all before the best one are taken.
+        let a = next.fetch_add(block, Relaxed);
+        if a >= range.end || a > best.load(Relaxed) {
+            return None;
+        }
+        if let Some(x) = f(upto(a)) {
+            best.fetch_min(x.0, Relaxed);
+            return Some(x);
+        }
+    };
+    let found: Vec<_> = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..cores()).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().filter_map(|j| j.join().expect("the scan does not panic")).collect()
+    });
+    found.into_iter().min_by_key(|x| x.0)
 }
 
 /// Work on more rows than this happens on another thread.
@@ -158,6 +218,13 @@ mod sort_tests {
         super::par_sort(&mut v, &cmp);
         w.sort_by(cmp);
         assert_eq!(v, w);
+    }
+
+    #[test]
+    fn threads_map_in_order() {
+        let v: Vec<usize> = (0..1000).collect();
+        assert_eq!(super::par_map(v.clone(), |x| x * 3), v.iter().map(|x| x * 3).collect::<Vec<_>>());
+        assert!(super::par_map(Vec::<u8>::new(), |x| x).is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Architecture of `bqx`
 
-`bqx` is a single-binary BigQuery terminal client (interactive TUI + agent-first CLI) built in Rust (only a single Unix `poll()` FFI call for startup OSC 11 theme detection; zero `unsafe` in application logic). Its core design principle is **a strictly non-blocking UI loop backed by deterministic state transitions, cost-safe BigQuery execution, and reusable pure engines shared between the TUI and CLI**.
+`bqx` is a single-binary BigQuery terminal client (interactive TUI + agent-first CLI) built in Rust (zero `unsafe`). Its core design principle is **a strictly non-blocking UI loop backed by deterministic state transitions, cost-safe BigQuery execution, and reusable pure engines shared between the TUI and CLI**.
 
 ## High-Level Module Map
 
@@ -49,7 +49,7 @@ flowchart LR
 | `src/app/workspace.rs` | Named Workspaces / tab groups (`Space W`) persisted in SQLite v2 (`workspaces` + `workspace_tabs`) |
 | `src/app/script.rs` | Browse child statements of multi-statement BigQuery `SCRIPT` jobs |
 | `src/app/tutorial.rs` | Non-blocking 5-step onboarding walkthrough on a public dataset (`tutorial = false` on completion) |
-| `src/bq/` | ADC OAuth2 refresh + `X-Goog-User-Project` + GCE/GKE Metadata fallback (`auth.rs`), REST client with job labels, 429/jitter retries, `ARRAY<T>`/typed-`NULL` params, idempotent `materialize`, token-aware lineage, and streaming resumable uploads (`client.rs`), streaming `DeserializeSeed` row decoder (`decode.rs`), recursive `STRUCT` + `view_sql` schema diff (`schema_diff.rs`), and Arrow IPC Storage Read API gRPC client with HTTP/2 trailer inspection (`storage.rs`) |
+| `src/bq/` | ADC OAuth2 refresh + `X-Goog-User-Project` + GCE/GKE Metadata fallback, short-lived token shared between CLI commands (`auth.rs`), REST client with job labels, 429/jitter retries, `ARRAY<T>`/typed-`NULL` params, idempotent `materialize`, token-aware lineage, and streaming resumable uploads (`client.rs`), streaming `DeserializeSeed` row decoder (`decode.rs`), recursive `STRUCT` + `view_sql` schema diff (`schema_diff.rs`), and Arrow IPC Storage Read API gRPC client with HTTP/2 trailer inspection (`storage.rs`) |
 | `src/sql/` | GoogleSQL lexer (with Jinja `{{}}`/`{%%}`/`{##}`), scope/table resolver, pipe (`|>`) & column autocomplete, formatter, keyword dictionary, `classify_write` read-only guard, and typo diagnostics + `OR`-safe partition filter injector (`diag.rs`) |
 | `src/grid/` | Columnar arena `Frame` (`frame.rs`), sheet views with bounded 32-step undo (`sheet.rs`), bounded-worker `ops::describe`, computed column expressions (`expr.rs`), Thompson NFA regex filters (`regex.rs`), remote SQL compilation (`remote.rs`), in-place and BigQuery diffs (`diff.rs`, `join.rs`), and terminal charts with log scale & hover tooltips (`chart.rs`) |
 | `src/ai/` | Multi-provider AI client & async `kill_on_drop` CLI streaming (`mod.rs`), truthful CLI auth probes & SSE/NDJSON stream parsers (`providers.rs`), and Blueprint contract/axis binding (`blueprint.rs`), grounded by `values.rs` and `context.rs` |

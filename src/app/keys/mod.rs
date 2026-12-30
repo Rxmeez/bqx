@@ -36,7 +36,7 @@ impl App {
         match &mut self.overlay {
             Some(Overlay::Picker(p)) => {
                 p.input.paste(s);
-                p.refresh();
+                p.refresh(&self.history);
             }
             Some(Overlay::Prompt { kind: super::overlay::PromptKind::Ask, input, .. }) => input.paste_multiline(s),
             Some(Overlay::Prompt { input, .. } | Overlay::Export { path: input, .. }) => input.paste(s),

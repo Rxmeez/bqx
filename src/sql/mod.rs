@@ -39,9 +39,8 @@ pub fn statement_at(sql: &str, toks: &[Token], pos: usize) -> (usize, usize) {
     (hit.0 + lead, hit.0 + sql[hit.0..hit.1].trim_end().len().max(lead))
 }
 
-/// Fast, zero-copy CTE name lookup under `pos` for rendering the editor header
-/// pill without allocating a full `preview_sql` string on every frame.
-pub fn cte_name_at(sql: &str, toks: &[Token], stmt: (usize, usize), pos: usize) -> Option<String> {
+/// The name of the top-level CTE around `pos`, as the token that defines it.
+pub fn cte_at(sql: &str, toks: &[Token], stmt: (usize, usize), pos: usize) -> Option<Token> {
     let (s0, s1) = stmt;
     let lo = toks.partition_point(|t| t.start < s0);
     let hi = toks.partition_point(|t| t.end <= s1);
@@ -100,7 +99,7 @@ pub fn cte_name_at(sql: &str, toks: &[Token], stmt: (usize, usize), pos: usize) 
         let ci = close_i?;
         let close_end = slice[ci].end;
         if pos >= name_tok.start && pos <= close_end {
-            return Some(name_tok.text(sql).trim_matches('`').to_string());
+            return Some(name_tok);
         }
         // Early stop: CTEs are strictly ordered in the buffer, so once a CTE
         // starts past `pos`, no later CTE can contain `pos`.
@@ -360,6 +359,15 @@ pub fn skip_comments(sql: &str) -> &str {
 pub fn readable(sql: &str, w: usize) -> std::borrow::Cow<'_, str> {
     let s = sql.trim();
     if s.len() < 20_000 && s.lines().any(|l| crate::util::width(l) > w) { format::format(s).into() } else { s.into() }
+}
+
+/// Where `word` first appears, whatever the case of ASCII letters.
+pub fn find_ci(hay: &str, word: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), word.as_bytes());
+    let Some(first) = n.first() else { return Some(0) };
+    let last = h.len().checked_sub(n.len())?;
+    // Nearly every place is ruled out by its first byte.
+    (0..=last).find(|&i| h[i].eq_ignore_ascii_case(first) && h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 pub fn is_ident(b: u8) -> bool {

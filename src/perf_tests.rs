@@ -338,3 +338,182 @@ fn perf_regression_grid_250k_rows_sort_and_undo_cap() {
         assert!(sort_ms < 800.0, "250k sort regressed: {sort_ms:.1} ms");
     }
 }
+
+/// Rows as BigQuery sends them: dates, times and exact numbers.
+fn typed_frame(n: usize) -> Frame {
+    let tys = [Ty::Int, Ty::Timestamp, Ty::Datetime, Ty::Date, Ty::Numeric, Ty::Float, Ty::Bool, Ty::String];
+    let names = ["id", "ts", "day_time", "day", "amount", "revenue", "is_pro", "code"];
+    let mut f = Frame::new(names.iter().zip(tys).map(|(n, t)| Field::new(n, t)).collect());
+    for i in 0..n {
+        let day = format!("2026-{:02}-{:02}", i % 12 + 1, i % 28 + 1);
+        f.cols[0].push_int(i as i64);
+        f.cols[1].push_int(1_780_000_000_000_000 + (i as i64 * 7_919_000_001) % 31_536_000_000_000);
+        f.cols[2].push_str(&format!("{day}T{:02}:{:02}:{:02}", i % 24, i % 60, i * 7 % 60));
+        f.cols[3].push_str(&day);
+        f.cols[4].push_str(&format!("{}.{:02}", (i * 37) % 100_000, i % 100));
+        if i % 97 == 0 { f.cols[5].push_null() } else { f.cols[5].push_float(((i * 7919) % 100_003) as f64 * 0.25) }
+        f.cols[6].push_str(if i % 3 == 0 { "true" } else { "false" });
+        f.cols[7].push_str(&format!("u{:010x}", (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24));
+    }
+    f.len = n;
+    f
+}
+
+/// Timings on a local file (or `typed:1000000` made-up rows), for finding what is slow:
+///   PERF_FILE=big.csv cargo test --release perf_local -- --ignored --nocapture
+#[test]
+#[ignore]
+fn perf_local() {
+    use crate::export::{self, Format};
+    let Ok(path) = std::env::var("PERF_FILE") else { return };
+    let only = std::env::var("PERF_ONLY").unwrap_or_default();
+    let on = |name: &str| only.is_empty() || only.split(',').any(|o| name.starts_with(o));
+    let rss = || {
+        let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) / 1024
+    };
+    // The median of a few runs; a slow step runs less often.
+    let time = |name: &str, f: &mut dyn FnMut()| {
+        if !on(name) {
+            return;
+        }
+        let mut ms = vec![];
+        let start = Instant::now();
+        while ms.len() < 5 && (ms.is_empty() || start.elapsed().as_secs() < 3) {
+            let t = Instant::now();
+            f();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("{name:<34}{:>10.1} ms  ({} runs)", ms[ms.len() / 2], ms.len());
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let before = rss();
+    let t = Instant::now();
+    let f = Arc::new(match path.strip_prefix("typed:") {
+        Some(n) => typed_frame(n.parse().unwrap()),
+        None => export::read_file(std::path::Path::new(&path)).unwrap(),
+    });
+    eprintln!("open {:.0} ms, {} rows x {}, frame {} MB, resident {} MB (was {before})", t.elapsed().as_secs_f64() * 1000.0, f.len, f.cols.len(), f.bytes() >> 20, rss());
+    let new = || Sheet::new("t", SheetKind::Data, f.clone());
+    let at = |name: &str| f.fields.iter().position(|x| x.name == name).unwrap_or(0);
+    time("sheet new", &mut || drop(new()));
+    time("sheet clone", &mut {
+        let s = new();
+        move || drop(s.clone())
+    });
+    let all: Vec<u32> = (0..f.len as u32).collect();
+    let cols: Vec<usize> = (0..f.cols.len()).collect();
+    for (name, fmt) in [("export csv", Format::Csv), ("export jsonl", Format::Jsonl), ("export parquet", Format::Parquet)] {
+        time(name, &mut || export::write_file(&dir.path().join(format!("o.{}", fmt.ext())), fmt, &f.take(&cols, &all)).unwrap());
+    }
+    time("export take", &mut || drop(f.take(&cols, &all)));
+    if on("read parquet") {
+        export::write_file(&dir.path().join("o.parquet"), Format::Parquet, &f).unwrap();
+        time("read parquet", &mut || drop(export::read_file(&dir.path().join("o.parquet")).unwrap()));
+    }
+    let some = &all[..all.len().min(100_000)];
+    for style in ["tsv", "csv", "json", "markdown"] {
+        time(&format!("copy 100k {style}"), &mut || drop(export::to_text(&f.take(&cols, some), style)));
+    }
+    time("copy in", &mut || drop(export::to_text(&f.take(&[at("code")], &all), "in")));
+    let filter = |name: &str, col: &str, text: &str| {
+        time(name, &mut || {
+            let mut s = new();
+            s.add_filter(Filter::parse(at(col), text).unwrap());
+        });
+    };
+    filter("filter contains", "note", "zeta eta");
+    filter("filter number", "revenue", ">500");
+    filter("filter numeric text", "amount", ">500");
+    filter("filter regex short", "code", "~^uff");
+    filter("filter regex long", "note", "~zeta.*said");
+    filter("filter regex plain", "note", "~kappa lambda");
+    filter("filter regex open", "note", "~\\w+ \\w+z$");
+    let mut s = new();
+    s.search = "nothing like this".into();
+    time("find miss", &mut || assert!(!s.find(false, true)));
+    for (name, col) in [("sort int", "id"), ("sort date", "day"), ("sort float", "revenue"), ("sort ts text", "ts"), ("sort numeric", "amount"), ("sort text", "code"), ("sort long text", "note")] {
+        let mut s = new();
+        s.col = at(col);
+        time(name, &mut || {
+            s.sorts.clear();
+            s.sort(true, false);
+        });
+    }
+    let mut s = new();
+    time("sort three keys", &mut || {
+        s.sorts = vec![(at("city"), false), (at("day"), true), (at("amount"), false)];
+        s.rebuild();
+    });
+    time("compute", &mut || drop(crate::grid::expr::eval_column(&f, "x = revenue * 2 + amount").unwrap()));
+    time("compute and copy", &mut || _ = new().add_computed_column("x = revenue * 2").unwrap());
+    for (c, x) in f.fields.iter().enumerate() {
+        time(&format!("profile {}", x.name), &mut || drop(ops::profile(&f, c, &all)));
+    }
+    let s = new();
+    time("describe", &mut || drop(ops::describe(&s)));
+    for col in ["city", "code"] {
+        let mut s = new();
+        s.col = at(col);
+        time(&format!("freq {col}"), &mut || drop(ops::freq(&s)));
+        time(&format!("group {col}"), &mut || drop(ops::group(&s)));
+        time(&format!("facet {col}"), &mut || drop(crate::app::facet::FacetState::from_sheet(&s, at(col))));
+    }
+    let mut s = new();
+    time("heatmap", &mut || {
+        s.version += 1;
+        s.ensure_heatmap();
+    });
+    let mut s = new();
+    time("select all", &mut || {
+        s.selected.clear();
+        s.select_all();
+    });
+    s.selected.clear();
+    s.visual = Some(0);
+    s.row = f.len - 1;
+    time("extend visual", &mut || s.extend_visual());
+    time("targets of a selection", &mut || drop(s.targets()));
+    time("only selected", &mut || drop(ops::only_selected(&s)));
+    if on("append") {
+        let pages: Vec<Frame> = all.chunks(20_000).map(|r| f.take(&cols, r)).collect();
+        let mut s = Sheet::new("t", SheetKind::Data, Arc::new(Frame::new(f.fields.clone())));
+        let mut worst = 0f64;
+        let t = Instant::now();
+        for p in pages {
+            let t = Instant::now();
+            s.append(p);
+            worst = worst.max(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!("append 20k pages: {:.0} ms in all, worst {worst:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    if on("draw") {
+        let (_dir, _rt, mut app) = make_test_app();
+        if let Some(q) = app.q() {
+            q.state = RunState::Done;
+            q.grid = Some(Grid::new(new(), None, f.len as u64, 1));
+        }
+        app.focus = Focus::Results;
+        let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+        time("draw", &mut || _ = term.draw(|x| crate::ui::draw(x, &mut app)).unwrap());
+        // From one text column to the next and back, with the profile open.
+        use ratatui::crossterm::event::{Event, KeyCode};
+        app.layout.show_profile = Some(true);
+        app.grid().unwrap().top().goto_src(at("note"));
+        let mut there = false;
+        time("draw after a move, with profile", &mut || {
+            there = !there;
+            let key = KeyCode::Char(if there { 'l' } else { 'h' });
+            app.update(crate::app::Msg::Input(Event::Key(key.into())));
+            term.draw(|x| crate::ui::draw(x, &mut app)).unwrap();
+        });
+    }
+    if on("drop") {
+        let g = f.take(&cols, &all);
+        let t = Instant::now();
+        drop(g);
+        eprintln!("drop {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    eprintln!("resident at the end {} MB", rss());
+}
