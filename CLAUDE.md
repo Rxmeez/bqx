@@ -104,7 +104,8 @@ and leave the code simpler than you found it. Keep this file true.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId` and `materialize` attaches a client `jobId`, so retries cannot execute writes twice.
-- Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http` (per-chunk read timeout, no 90s cap), and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows.
+- Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http`, and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows. The answer of a query (a hidden dataset, `_..`) is read in one stream, or its `order by` is lost.
+- `stream_http` has no read timeout: reqwest counts that from the start of an upload and would end it. `storage::alive` ends silent streams instead.
 - `read_only_guard` (`RO` badge in top bar) is enforced across Editor, Dashboards, Widget Studio, Filter `options_sql`, Verify Refactor (which dry-runs both sides before `no_cache = true`), `bqx load`, and `bqx check`.
 - `Store::init` enforces `user_version <= SCHEMA_VERSION` and prunes SQLite `cache` rows older than 30 days; `config.toml` writes go through atomic temp-file + `rename`; `Sheet::mark` caps undo depth at 32; `ops::describe` bounds worker threads to `min(cpus, 8)`; and AI CLI providers use async `tokio::process::Command` with `kill_on_drop(true)`.
 
