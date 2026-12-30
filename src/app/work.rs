@@ -138,6 +138,13 @@ impl App {
 
     pub(super) fn fetch_preview(&mut self, r: TableRef) {
         let gen_id = self.id();
+        for t in &mut self.tabs {
+            if let TabKind::Table(tb) = &mut t.kind
+                && tb.r == r
+            {
+                tb.preview_gen_id = gen_id;
+            }
+        }
         let bq = self.bq.clone();
         let known = self.cat.infos.get(&r).cloned();
         self.spawn(|tx| async move {
@@ -461,11 +468,13 @@ impl App {
                 };
                 if let Some(table) = table {
                     let expected = crate::grid::frame::Frame::new((*fields).clone());
-                    let mut seen = 0u64;
-                    let mut delivered = from;
+                    let mut delivered = 0u64;
                     let mut compat_checked = false;
                     let tx_s = tx.clone();
                     let row_limit = (to < total).then_some(to);
+                    // Storage Read API delivers rows across parallel stripes whose order need not match
+                    // REST `startIndex`. Replace the root sheet cleanly starting at row 0 on the first
+                    // Storage batch so rows are never duplicated or dropped.
                     let res = bq
                         .read_table_storage(&billing, &table, &[], row_limit, |f| {
                             if !compat_checked {
@@ -477,25 +486,12 @@ impl App {
                                 anyhow::ensure!(ok, "Storage API schema differs from REST frame");
                                 compat_checked = true;
                             }
-                            let flen = f.len as u64;
-                            if seen + flen <= from {
-                                seen += flen;
-                                return Ok(());
-                            }
-                            let chunk = if seen < from {
-                                let skip = (from - seen) as usize;
-                                let cols: Vec<usize> = (0..f.cols.len()).collect();
-                                let rows: Vec<u32> = (skip as u32..f.len as u32).collect();
-                                f.take(&cols, &rows)
-                            } else {
-                                f
-                            };
-                            seen += flen;
-                            let got = chunk.len as u64;
+                            let got = f.len as u64;
                             if got > 0 {
+                                let reset = delivered == 0;
                                 let start = delivered;
                                 delivered += got;
-                                tx_s.send(Msg::Rows { tab, gen_id, start, res: Ok((chunk, total.max(delivered))), last: false })
+                                tx_s.send(Msg::Rows { tab, gen_id, start, reset, res: Ok((f, total.max(delivered))), last: false })
                                     .map_err(|_| anyhow::anyhow!("UI closed"))?;
                             }
                             Ok(())
@@ -503,7 +499,7 @@ impl App {
                         .await;
                     if res.is_ok() {
                         let empty = crate::grid::frame::Frame::new((*fields).clone());
-                        _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, res: Ok((empty, total.max(delivered))), last: true });
+                        _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, reset: false, res: Ok((empty, total.max(delivered))), last: true });
                         return;
                     }
                     // If the project lacks Storage Read API permissions/enablement, stop retrying it this session.
@@ -513,19 +509,20 @@ impl App {
                             storage_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    // If Storage API failed before delivering any rows (or partway), resume cleanly via REST.
-                    rest_from = delivered;
-                    if rest_from >= to {
-                        let empty = crate::grid::frame::Frame::new((*fields).clone());
-                        _ = tx.send(Msg::Rows { tab, gen_id, start: rest_from, res: Ok((empty, total)), last: true });
+                    // Only fall back to REST `startIndex` when Storage API delivered zero rows (so we
+                    // never mix unordered Storage stripes with sequential REST offsets).
+                    if delivered > 0 {
+                        let err = res.err().unwrap_or_else(|| anyhow::anyhow!("Storage Read API interrupted"));
+                        _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, reset: false, res: Err(err), last: true });
                         return;
                     }
+                    rest_from = from;
                 }
             }
             let mut s = pages(bq, src, fields, rest_from, to);
             while let Some((start, res)) = s.next().await {
                 let (bad, last) = (res.is_err(), start + PAGE >= to);
-                if tx.send(Msg::Rows { tab, gen_id, start, res, last }).is_err() || bad {
+                if tx.send(Msg::Rows { tab, gen_id, start, reset: false, res, last }).is_err() || bad {
                     return;
                 }
             }
@@ -594,18 +591,23 @@ impl App {
     /// optional Storage Read API Arrow stream when enabled) without holding it
     /// in memory; otherwise the current view is written exactly as shown.
     pub fn export(&mut self, format: Format, all: bool, path: PathBuf) {
+        if self.exporting.is_some() {
+            return self.toast(Tone::Warn, "An export is already running — wait for it to finish");
+        }
         let bq = self.bq.clone();
-        let use_storage = self.cfg.storage_read_api;
+        let use_storage = self.cfg.storage_read_api && !self.storage_api_disabled.load(std::sync::atomic::Ordering::Relaxed);
         let billing = self.bill_to();
+        let export_id = self.id();
         let Some(g) = self.grid() else { return };
         let (src, fields, total) = (g.source.clone(), g.fields.clone(), g.total);
         if let (true, Some(src)) = (all, src) {
+            self.export_id = export_id;
             self.exporting = Some((0, total));
             self.spawn(|tx| async move {
                 let res = async {
-                    let mut w = Writer::create(&path, format, &fields)?;
                     let mut n = 0;
                     let mut done_fast = false;
+                    let mut w: Option<Writer> = None;
                     if use_storage {
                         let table = match &src {
                             Source::Table(t) => Some(t.clone()),
@@ -628,7 +630,7 @@ impl App {
                                         };
                                         w.write_arrow_batch(&batch)?;
                                         written += batch.num_rows() as u64;
-                                        _ = tx2.send(Msg::ExportProgress(written, total));
+                                        _ = tx2.send(Msg::ExportProgress(export_id, written, total));
                                     }
                                     if let Some(w) = pw {
                                         w.finish()?;
@@ -653,13 +655,19 @@ impl App {
                                 }
                             } else {
                                 let tx2 = tx.clone();
-                                bq.read_table_storage(&billing, &table, &[], None, |f| {
-                                    n += f.len as u64;
-                                    w.write(&f)?;
-                                    _ = tx2.send(Msg::ExportProgress(n, total));
-                                    Ok(())
-                                })
-                                .await
+                                let mut cw = Writer::create(&path, format, &fields)?;
+                                let r = bq
+                                    .read_table_storage(&billing, &table, &[], None, |f| {
+                                        n += f.len as u64;
+                                        cw.write(&f)?;
+                                        _ = tx2.send(Msg::ExportProgress(export_id, n, total));
+                                        Ok(())
+                                    })
+                                    .await;
+                                if r.is_ok() {
+                                    w = Some(cw);
+                                }
+                                r
                             };
                             if fast.is_ok() {
                                 if format == Format::Parquet {
@@ -669,35 +677,43 @@ impl App {
                             } else {
                                 // Fall back cleanly to REST pagination if Storage API isn't enabled/permitted.
                                 n = 0;
-                                w = Writer::create(&path, format, &fields)?;
+                                w = None;
                             }
                         }
                     }
+                    let mut w = match w {
+                        Some(w) => w,
+                        None => Writer::create(&path, format, &fields)?,
+                    };
                     if !done_fast {
                         let mut s = pages(bq, src, fields, 0, total);
                         while let Some((_, r)) = s.next().await {
                             let (f, _) = r?;
                             n += f.len as u64;
                             w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
-                            _ = tx.send(Msg::ExportProgress(n, total));
+                            _ = tx.send(Msg::ExportProgress(export_id, n, total));
                         }
                     }
                     w.finish()?;
                     anyhow::Ok((path, n))
                 }
                 .await;
-                _ = tx.send(Msg::ExportDone(res));
+                _ = tx.send(Msg::ExportDone(export_id, res));
             });
             return;
         }
-        let s = g.top();
-        let (frame, cols, rows) = (s.frame.clone(), s.visible_src(), s.targets());
+        let (frame, cols, rows) = {
+            let Some(g) = self.grid() else { return };
+            let s = g.top();
+            (s.frame.clone(), s.visible_src(), s.targets())
+        };
+        self.export_id = export_id;
         self.exporting = Some((0, rows.len() as u64));
         let tx = self.tx.clone();
         self.rt.spawn_blocking(move || {
             let f = frame.take(&cols, &rows);
             let res = crate::export::write_file(&path, format, &f).map(|()| (path, f.len as u64));
-            _ = tx.send(Msg::ExportDone(res));
+            _ = tx.send(Msg::ExportDone(export_id, res));
         });
     }
 

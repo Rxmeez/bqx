@@ -222,11 +222,22 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
         anyhow::ensure!(!shared.is_empty(), "No shared named columns between A and B to compare");
         apply_by_keys(&mut shared, &d.by)?;
 
-        let diff_sql = join::sql((&name_a, &sql_a), (&name_b, &sql_b), &shared);
+        let base_diff_sql = join::sql((&name_a, &sql_a), (&name_b, &sql_b), &shared);
         if d.sql_only {
-            println!("{diff_sql}");
+            println!("{base_diff_sql}");
             return Ok(());
         }
+        // Always emit `totals` even when 0 rows differ (identical tables) by left-joining
+        // the 1-row summary CTE onto the differing rows, with zero extra BigQuery scans.
+        let diff_sql = base_diff_sql.replace(
+            "\nselect\n  *,\n  (\n    select as struct\n      countif(change = 'added') as added,\n      countif(change = 'removed') as removed,\n      countif(change = 'changed') as changed,\n      countif(change = 'same') as same\n    from marked\n  ) as totals\nfrom marked\nwhere change != 'same'",
+            "\n, __totals as (\n  select\n    1 as __k,\n    struct(\n      countif(change = 'added') as added,\n      countif(change = 'removed') as removed,\n      countif(change = 'changed') as changed,\n      countif(change = 'same') as same\n    ) as totals\n  from marked\n)\n, __diffs as (\n  select 1 as __k, * from marked where change != 'same'",
+        );
+        let diff_sql = if diff_sql != base_diff_sql {
+            format!("{diff_sql}\n)\nselect __diffs.* except(__k), __totals.totals\nfrom __totals left join __diffs using(__k)")
+        } else {
+            base_diff_sql
+        };
 
         // Step 2: Dry-run generated comparison query & enforce cost guard.
         let dry_cmp = bq.dry_run(&project, &diff_sql, &opts).await?;
@@ -262,14 +273,18 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
             changed = get("changed");
             same = get("same");
         }
-        let equal = added == 0 && removed == 0 && changed == 0 && f.len == 0;
+        let change_col = f.fields.iter().position(|c| c.name == "change");
+        let real_rows: Vec<u32> = (0..f.len)
+            .filter(|&r| change_col.is_none_or(|ci| !f.cols[ci].is_null(r)))
+            .take(want as usize)
+            .map(|r| r as u32)
+            .collect();
+        let equal = added == 0 && removed == 0 && changed == 0 && real_rows.is_empty();
         let keys: Vec<String> = shared.iter().filter(|c| c.role == Role::Match).map(|c| c.b.name.clone()).collect();
 
         // Build compact diff rows excluding internal `totals` struct column.
         let keep_cols: Vec<usize> = (0..f.fields.len()).filter(|&i| f.fields[i].name != "totals").collect();
-        let row_n = f.len.min(want as usize);
-        let rows_idx: Vec<u32> = (0..row_n as u32).collect();
-        let slim = f.take(&keep_cols, &rows_idx);
+        let slim = f.take(&keep_cols, &real_rows);
 
         if d.json {
             let mut diff_rows = Vec::with_capacity(slim.len);
@@ -872,11 +887,33 @@ pub fn run_load(
     location: Option<String>,
     disp: WriteDisposition,
     skip_rows: Option<u32>,
+    allow_write: bool,
     as_json: bool,
 ) -> Result<()> {
     anyhow::ensure!(file.is_file(), "Local file not found: {}", file.display());
     let proj = resolve_project(project, cfg)?;
     let dest = parse_table_ref(dest_raw, Some(&proj))?;
+    if cfg.read_only_guard && !allow_write {
+        let msg = format!(
+            "Blocked by read_only_guard: loading {} into {} ({}) writes data. Pass --allow-write to permit.",
+            file.display(),
+            dest.full(),
+            disp.api()
+        );
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": false,
+                    "blocked": "read_only_guard",
+                    "destination": dest.full(),
+                    "write_disposition": disp.api(),
+                    "error": msg,
+                }))?
+            );
+        }
+        anyhow::bail!("{msg}");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let bq = Client::new()?;

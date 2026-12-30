@@ -386,9 +386,14 @@ pub fn describe(s: &Sheet) -> Sheet {
     let profiles: Vec<Profile> = if rows.len() >= 10_000 && cols.len() > 1 {
         let frame = &s.frame;
         let rows: &[u32] = &rows;
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(cols.len());
+        let chunk_len = cols.len().div_ceil(workers);
         std::thread::scope(|sc| {
-            let jobs: Vec<_> = cols.iter().map(|&c| sc.spawn(move || profile(frame, c, rows))).collect();
-            jobs.into_iter().map(|j| j.join().expect("profile does not panic")).collect()
+            let jobs: Vec<_> = cols
+                .chunks(chunk_len)
+                .map(|chunk| sc.spawn(move || chunk.iter().map(|&c| profile(frame, c, rows)).collect::<Vec<_>>()))
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().expect("profile does not panic")).collect()
         })
     } else {
         cols.iter().map(|&c| profile(&s.frame, c, &rows)).collect()

@@ -229,9 +229,11 @@ pub fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
 
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
-        match std::fs::read_to_string(config_path()) {
-            Ok(s) => Self::parse(&s).map_err(|e| anyhow::anyhow!("{}: {e}", config_path().display())),
-            Err(_) => Ok(Self::default()),
+        let path = config_path();
+        match std::fs::read_to_string(&path) {
+            Ok(s) => Self::parse(&s).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(anyhow::anyhow!("Could not read {}: {e}", path.display())),
         }
     }
 
@@ -240,10 +242,10 @@ impl Config {
             let line = e.span().map(|r| s[..r.start.min(s.len())].matches('\n').count() + 1);
             format!("{}{}", line.map_or(String::new(), |n| format!("line {n}: ")), e.message())
         })?;
-        // `nan` compares as false with everything, which would switch the cost guard off.
+        // `nan` and `inf` would silently disable cost guards.
         for (n, v) in [("usd_per_tib", c.usd_per_tib), ("confirm_above_usd", c.confirm_above_usd), ("max_gb_billed", c.max_gb_billed)] {
-            if v.is_nan() || v < 0.0 {
-                return Err(format!("{n} has to be 0 or more"));
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{n} has to be a finite number 0 or more"));
             }
         }
         Ok(c)
@@ -316,6 +318,8 @@ mod tests {
         }
         // The guard must not be switched off by hand either.
         assert!(Config::parse("confirm_above_usd = nan").is_err());
+        assert!(Config::parse("confirm_above_usd = inf").is_err());
+        assert!(Config::parse("max_gb_billed = inf").is_err());
         assert!(Config::parse("theme = \"a\"\nvim = 3").unwrap_err().starts_with("line 2"));
     }
 

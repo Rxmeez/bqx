@@ -61,7 +61,7 @@ pub enum Msg {
     Started { tab: u64, run: u64, job: JobId },
     Progress { tab: u64, run: u64, job: Job },
     First { tab: u64, run: u64, job: JobId, res: Result<FirstPage> },
-    Rows { tab: u64, gen_id: u64, start: u64, res: Result<(Frame, u64)>, last: bool },
+    Rows { tab: u64, gen_id: u64, start: u64, reset: bool, res: Result<(Frame, u64)>, last: bool },
     JobInfo { tab: u64, run: u64, job: Job },
     Jobs { tab: u64, gen_id: u64, append: bool, res: Result<(Vec<Job>, Option<String>)> },
     JobDetail { tab: u64, job: Job },
@@ -95,7 +95,7 @@ pub enum Msg {
     /// Values that short text columns hold, from the free preview.
     Samples(TableRef, Vec<crate::values::Column>),
     Preview { r: TableRef, res: Result<(Frame, u64)>, gen_id: u64 },
-    ExportProgress(u64, u64),
+    ExportProgress(u64, u64, u64),
     Toast(Tone, String),
     /// Bytes the suggested edit would scan, or `None` when it is invalid.
     NextProof { key: u64, bytes: Option<u64> },
@@ -105,7 +105,7 @@ pub enum Msg {
     Sliced { tab: u64, key: u64, res: Result<(JobId, FirstPage)> },
     /// Sizes of a project's tables, and its datasets when they were unknown.
     Sizes { project: String, datasets: Option<Vec<Dataset>>, rows: Vec<(String, TableItem)> },
-    ExportDone(Result<(std::path::PathBuf, u64)>),
+    ExportDone(u64, Result<(std::path::PathBuf, u64)>),
     /// Dry run result for materializing a query/slice into a BigQuery table.
     SaveTablePriced { key: u64, res: Result<(String, u64)> },
     /// Materialize-to-table job completed.
@@ -113,7 +113,7 @@ pub enum Msg {
     /// Child jobs of a multi-statement BigQuery SCRIPT.
     ChildJobs { tab: u64, run: u64, res: Result<Vec<Job>> },
     /// First page of a selected script child job.
-    ChildResult { tab: u64, idx: usize, job: Job, res: Result<FirstPage> },
+    ChildResult { tab: u64, run: u64, idx: usize, job: Job, res: Result<FirstPage> },
     /// Dry run for one widget on a dashboard.
     DashDry { tab: u64, idx: usize, key: u64, res: Result<DryRun> },
     /// Execution result for one widget on a dashboard.
@@ -138,6 +138,8 @@ pub enum Msg {
     AiDashText { id: u64, idx: usize, text: String },
     /// Final generated AI Mini-Dashboard definition + dry-run estimates.
     AiDashDone { id: u64, res: Result<(crate::dashboard::DashboardDef, Vec<Option<DryRun>>)> },
+    /// Parallel dry-run cost check before executing VerifyRefactor (`no_cache = true`).
+    VerifyRefactorPriced { tab: u64, res: Result<(versus::Operand, versus::Operand, u64, u64, bool)> },
     /// Completed parallel VerifyRefactor run (Before vs After cost, latency & row diff).
     VerifyRefactorDone { tab: u64, res: Result<Box<crate::grid::sheet::Sheet>> },
     /// Completed $0 table schema diff between two BigQuery tables.
@@ -206,6 +208,7 @@ pub struct App {
     /// Distinct trimmed lines from past queries, newest first.
     hist_lines: Vec<String>,
     pub exporting: Option<(u64, u64)>,
+    export_id: u64,
     pub spend_today: i64,
     pub hist_all: bool,
     /// Filter `Ctrl+R` query history to queries executed from `bqx` (hides Sheets/scheduled/console).
@@ -313,6 +316,7 @@ impl App {
             history: vec![],
             hist_lines: vec![],
             exporting: None,
+            export_id: 0,
             spend_today: 0,
             hist_all: false,
             hist_bqx_only,
@@ -536,6 +540,7 @@ impl App {
                 r: r.clone(),
                 page,
                 grid: None,
+                preview_gen_id: 0,
                 error: None,
                 lineage: None,
                 lineage_loading: false,
@@ -1144,11 +1149,16 @@ impl App {
                     }
                 }
             }
-            Msg::Rows { tab, gen_id, start, res, last } => {
+            Msg::Rows { tab, gen_id, start, reset, res, last } => {
                 let Some(g) = self.grid_by(tab, gen_id) else { return };
                 match res {
                     Ok((f, total)) => {
-                        if g.loaded() == start {
+                        if reset {
+                            g.total = g.total.max(total);
+                            let title = g.sheets[0].title.clone();
+                            let kind = g.sheets[0].kind.clone();
+                            g.sheets[0] = Sheet::new(title, kind, Arc::new(f));
+                        } else if g.loaded() == start {
                             g.total = g.total.max(total);
                             g.sheets[0].append(f);
                         }
@@ -1174,9 +1184,9 @@ impl App {
                 }
             }
             Msg::Preview { r, res, gen_id } => {
-                let here = matches!(&self.tabs[self.active].kind, TabKind::Table(x) if x.r == r) && res.is_ok();
+                let here = matches!(&self.tabs[self.active].kind, TabKind::Table(x) if x.r == r && x.preview_gen_id == gen_id) && res.is_ok();
                 let Some(t) = self.tabs.iter_mut().find_map(|t| match &mut t.kind {
-                    TabKind::Table(x) if x.r == r => Some(x),
+                    TabKind::Table(x) if x.r == r && x.preview_gen_id == gen_id => Some(x),
                     _ => None,
                 }) else {
                     return;
@@ -1218,7 +1228,9 @@ impl App {
                 }
             }
             Msg::JobDetail { tab, job } => {
-                if let Some(TabKind::Jobs(j)) = self.tabs.iter_mut().find(|t| t.id == tab).map(|t| &mut t.kind) {
+                if let Some(TabKind::Jobs(j)) = self.tabs.iter_mut().find(|t| t.id == tab).map(|t| &mut t.kind)
+                    && j.current().is_some_and(|c| c.id == job.id)
+                {
                     j.detail = Some(job);
                 }
             }
@@ -1259,6 +1271,7 @@ impl App {
             Msg::AiDashThink { id, text } => self.on_ai_dash_think(id, text),
             Msg::AiDashText { id, idx, text } => self.on_ai_dash_text(id, idx, text),
             Msg::AiDashDone { id, res } => self.on_ai_dash_done(id, res),
+            Msg::VerifyRefactorPriced { tab, res } => self.on_verify_refactor_priced(tab, res),
             Msg::VerifyRefactorDone { tab, res } => self.on_verify_refactor_done(tab, res),
             Msg::SchemaDiffDone(res) => match res {
                 Ok(diff) => {
@@ -1377,8 +1390,15 @@ impl App {
                 }
             }
             Msg::AiChatDone { id, res } => self.finish_ai_chat_turn(id, res),
-            Msg::ExportProgress(a, b) => self.exporting = Some((a, b)),
-            Msg::ExportDone(res) => {
+            Msg::ExportProgress(id, a, b) => {
+                if id == self.export_id {
+                    self.exporting = Some((a, b));
+                }
+            }
+            Msg::ExportDone(id, res) => {
+                if id != self.export_id {
+                    return;
+                }
                 self.exporting = None;
                 match res {
                     Ok((p, n)) => {
@@ -1402,7 +1422,7 @@ impl App {
             Msg::SaveTablePriced { key, res } => self.save_table_priced(key, res),
             Msg::Materialized { dest, res } => self.materialized(dest, res),
             Msg::ChildJobs { tab, run, res } => self.got_child_jobs(tab, run, res),
-            Msg::ChildResult { tab, idx, job, res } => self.got_child_result(tab, idx, job, res),
+            Msg::ChildResult { tab, run, idx, job, res } => self.got_child_result(tab, run, idx, job, res),
             Msg::DashDry { tab, idx, key, res } => self.got_dash_dry(tab, idx, key, res),
             Msg::DashResult { tab, idx, run_id, took, res } => self.got_dash_result(tab, idx, run_id, took, res),
             Msg::StudioPreview { run_id, res } => self.got_studio_preview(run_id, res),

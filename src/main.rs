@@ -438,7 +438,7 @@ fn main() -> Result<()> {
                 return check::run_check_init(path.as_deref());
             }
             let p = path.ok_or_else(|| anyhow::anyhow!("Usage: bqx check <checks.toml>"))?;
-            return check::run_check(&cfg, &p, args.project, args.location, args.max_usd, args.dry_run, args.yes, args.json);
+            return check::run_check(&cfg, &p, args.project, args.location, args.max_usd, args.dry_run, args.yes, args.allow_write, args.json);
         }
         SubCmd::Ls(target) => {
             return cli_ops::run_ls(
@@ -467,7 +467,7 @@ fn main() -> Result<()> {
             return cli_ops::run_spend(&cfg, args.project, args.days.unwrap_or(7), by, args.all_users, args.limit.unwrap_or(20) as usize, args.json);
         }
         SubCmd::Load { file, dest } => {
-            return cli_ops::run_load(&cfg, &file, &dest, args.project, args.location, args.write_disp, args.skip_rows, args.json);
+            return cli_ops::run_load(&cfg, &file, &dest, args.project, args.location, args.write_disp, args.skip_rows, args.allow_write, args.json);
         }
         SubCmd::Schema(tbl) => return cli::run_schema(&cfg, &tbl, args.project, args.sample.unwrap_or(5), args.json),
         SubCmd::Search(term) => return cli::run_search(&cfg, &term, args.project, args.limit.unwrap_or(20) as usize, args.json),
@@ -678,8 +678,12 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             std::thread::sleep(std::time::Duration::from_millis(210));
             let err = open_external_editor(term, app);
             paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            // Drain any stray events that arrived right around suspension.
-            while rx.try_recv().is_ok() {}
+            // Discard stray terminal input from suspension, but preserve all completed background messages!
+            while let Ok(m) = rx.try_recv() {
+                if !matches!(m, app::Msg::Input(_)) {
+                    app.update(m);
+                }
+            }
             if let Err(e) = err {
                 app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}"));
             }
@@ -690,7 +694,11 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             std::thread::sleep(std::time::Duration::from_millis(210));
             let ok = run_interactive_ai_login(term, app, prov, &cmd);
             paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            while rx.try_recv().is_ok() {}
+            while let Ok(m) = rx.try_recv() {
+                if !matches!(m, app::Msg::Input(_)) {
+                    app.update(m);
+                }
+            }
             app.after_ai_login(prov, ok);
             app.redraw = true;
         }

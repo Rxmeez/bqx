@@ -195,6 +195,7 @@ pub fn run_check(
     max_usd: Option<f64>,
     dry_run_only: bool,
     yes: bool,
+    allow_write: bool,
     as_json: bool,
 ) -> Result<()> {
     let suite = load_suite(path)?;
@@ -233,8 +234,26 @@ pub fn run_check(
         }
         let mut sql_plans = vec![];
         for sc in &suite.sql_checks {
-            let bytes = bq.dry_run(&proj, &sc.sql, &base_opts).await?.bytes;
-            sql_plans.push((sc, bytes));
+            if cfg.read_only_guard && !allow_write
+                && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sc.sql, "")
+            {
+                bail!(
+                    "sql_check '{}' blocked by read_only_guard ({}). Pass --allow-write to permit non-SELECT checks.",
+                    sc.name,
+                    ops.join(", ")
+                );
+            }
+            let dry = bq.dry_run(&proj, &sc.sql, &base_opts).await?;
+            if cfg.read_only_guard && !allow_write
+                && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sc.sql, &dry.statement)
+            {
+                bail!(
+                    "sql_check '{}' blocked by read_only_guard ({}). Pass --allow-write to permit non-SELECT checks.",
+                    sc.name,
+                    ops.join(", ")
+                );
+            }
+            sql_plans.push((sc, dry.bytes));
         }
 
         let total_bytes: u64 = table_plans.iter().map(|x| x.3).sum::<u64>() + sql_plans.iter().map(|x| x.1).sum::<u64>();

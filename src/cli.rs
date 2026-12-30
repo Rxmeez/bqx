@@ -142,7 +142,13 @@ fn field_json(f: &Field) -> FieldJson {
     FieldJson {
         name: f.name.clone(),
         ty: f.ty.sql().into(),
-        mode: if f.repeated { "REPEATED".into() } else { "NULLABLE".into() },
+        mode: if f.repeated {
+            "REPEATED".into()
+        } else if f.required {
+            "REQUIRED".into()
+        } else {
+            "NULLABLE".into()
+        },
         fields: f.fields.iter().map(field_json).collect(),
     }
 }
@@ -592,7 +598,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                 };
                 write_header(&mut out, &fields, exec.format)?;
                 if use_storage && let Ok(job) = bq.job(&started.job).await && let Some(dest) = job.dest {
-                    let res = bq.read_table_storage(&project, &dest, &[], None, |f| write_stream_rows(&mut out, &f, exec.format)).await;
+                    let res = bq.read_table_storage(&project, &dest, &[], exec.limit, |f| write_stream_rows(&mut out, &f, exec.format)).await;
                     if res.is_ok() {
                         out.flush()?;
                         return Ok(());

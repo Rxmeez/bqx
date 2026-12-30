@@ -142,7 +142,7 @@ fn aggregates_wait_for_all_rows() {
     r.typed("lF");
     assert_eq!(r.app.grid().unwrap().sheets.len(), 1);
     let (tab, gen_id) = (r.app.tab().id, r.app.grid().unwrap().gen_id);
-    r.app.update(Msg::Rows { tab, gen_id, start: 30, res: Ok((rows(30, 30), 60)), last: true });
+    r.app.update(Msg::Rows { tab, gen_id, start: 30, reset: false, res: Ok((rows(30, 30), 60)), last: true });
     let g = r.app.grid().unwrap();
     assert_eq!((g.sheets.len(), g.top().frame.text(1, 0).as_str()), (2, "40"));
     r.typed("\n");
@@ -838,7 +838,7 @@ fn a_modest_remainder_is_loaded_first() {
     r.typed("lF");
     assert!(r.app.overlay.is_none() && r.app.grid().unwrap().pending.is_some());
     let (tab, gen_id) = (r.app.tab().id, r.app.grid().unwrap().gen_id);
-    r.app.update(Msg::Rows { tab, gen_id, start: 500, res: Ok((rows(500, 100), 600)), last: true });
+    r.app.update(Msg::Rows { tab, gen_id, start: 500, reset: false, res: Ok((rows(500, 100), 600)), last: true });
     let s = r.app.grid().unwrap().top();
     assert_eq!(s.frame.cols[1].num(0).unwrap() + s.frame.cols[1].num(1).unwrap(), 600.0);
 }
@@ -1470,7 +1470,7 @@ fn a_waiting_count_keeps_its_column_and_sheet() {
         r.typed(keys);
         let want = r.app.grid().unwrap().sheets[0].frame.fields[1].name.clone();
         let (tab, gen_id) = (r.app.tab().id, r.app.grid().unwrap().gen_id);
-        r.app.update(Msg::Rows { tab, gen_id, start: 30, res: Ok((rows(30, 30), 60)), last: true });
+        r.app.update(Msg::Rows { tab, gen_id, start: 30, reset: false, res: Ok((rows(30, 30), 60)), last: true });
         let g = r.app.grid().unwrap();
         assert_eq!(g.sheets.len(), sheets, "{keys}");
         let t = &g.top().title;
@@ -2520,7 +2520,8 @@ fn script_child_jobs_browse_and_load_results() {
     assert_eq!(r.text(), "select id, city from shop.orders");
     // Simulate loading a child result back into tab 1.
     r.app.switch(0);
-    r.app.update(Msg::ChildResult { tab, idx: 1, job: child2, res: Ok(FirstPage { frame: rows(0, 3), total: 3, affected: None }) });
+    let run = r.app.q().map_or(0, |q| q.run_id);
+    r.app.update(Msg::ChildResult { tab, run, idx: 1, job: child2, res: Ok(FirstPage { frame: rows(0, 3), total: 3, affected: None }) });
     let s = r.screen();
     assert!(s.contains("step 2/2 (J)") && s.contains("3 rows"), "{s}");
 }

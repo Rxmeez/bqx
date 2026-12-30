@@ -431,7 +431,7 @@ impl App {
         let project = self.project.clone();
         let tab = self.tab().id;
         let usd_per_tib = self.cfg.usd_per_tib;
-        let (mut tables, current, dry_summary, prev_bytes, thread_snap, version) = {
+        let (mut tables, current, dry_summary, prev_bytes, thread_snap, version, params) = {
             let Some(q) = self.q() else { return };
             q.bottom = BottomView::Ai;
             q.ai_thread.pending_user = Some(display_prompt.to_string());
@@ -454,7 +454,8 @@ impl App {
                 ),
                 _ => (String::new(), None),
             };
-            (tbls, cur, ds, pb, q.ai_thread.clone(), q.ed.version)
+            let ps: Vec<Param> = q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect();
+            (tbls, cur, ds, pb, q.ai_thread.clone(), q.ed.version, ps)
         };
         self.focus = Focus::Results;
 
@@ -475,7 +476,7 @@ impl App {
             .collect();
         let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         let id = self.id();
-        let (ai_client, bq, m, o) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(vec![]));
+        let (ai_client, bq, m, o) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone(), self.opts(params));
         let display_user = display_prompt.to_string();
         let request = expanded_prompt.to_string();
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
@@ -619,6 +620,7 @@ impl App {
     pub(super) fn finish_ai_chat_turn(&mut self, id: u64, res: anyhow::Result<Box<AiChatResult>>) {
         let Some(w) = self.ai.work.take_if(|w| w.id == id) else { return };
         let tab = w.tab;
+        let expected_ver = w.version;
         let prov_badge = self.ai.client.provider().badge().to_string();
         let thought_rec = (!w.full_thinking.trim().is_empty()).then(|| {
             let ms = w.thought_ms.unwrap_or_else(|| w.think_since.map_or(0, |t0| t0.elapsed().as_millis() as u64));
@@ -636,6 +638,8 @@ impl App {
                 if let Some(q) = self.q_by(tab) {
                     if let Some(sql) = &done.sql
                         && q.ai_thread.auto_apply
+                        && !done.bad
+                        && q.ed.version == expected_ver
                     {
                         let r = q.ed.statement();
                         q.ed.replace(r.0..r.1, sql);
@@ -833,17 +837,19 @@ impl App {
                         return self.toast(Tone::Info, "AI is still answering — Esc cancels");
                     }
                     let (disp, exp) = match self.q() {
-                        Some(q) => {
-                            let d = q.ai_thread.input.text.trim().to_string();
-                            let e = q.ai_thread.input.expanded().trim().to_string();
-                            if !e.is_empty() {
-                                q.ai_thread.input = Input::default();
-                            }
-                            (d, e)
-                        }
+                        Some(q) => (
+                            q.ai_thread.input.text.trim().to_string(),
+                            q.ai_thread.input.expanded().trim().to_string(),
+                        ),
                         None => return,
                     };
                     if !exp.is_empty() {
+                        if !self.need_ai(Action::Ask) {
+                            return;
+                        }
+                        if let Some(q) = self.q() {
+                            q.ai_thread.input = Input::default();
+                        }
                         self.ask_thread(&disp, &exp);
                     }
                 }

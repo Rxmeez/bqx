@@ -67,6 +67,9 @@ pub struct TableLineage {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// Streaming HTTP client with no total request timeout (only connect + per-chunk read idle timeout)
+    /// so large Storage Read API streams and resumable uploads never abort at 90s.
+    stream_http: reqwest::Client,
     auth: Arc<Auth>,
     base: String,
     upload_base: String,
@@ -160,9 +163,17 @@ impl Client {
             .pool_idle_timeout(Duration::from_secs(120))
             .http2_adaptive_window(true)
             .build()?;
+        let stream_http = reqwest::Client::builder()
+            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(120))
+            .http2_adaptive_window(true)
+            .build()?;
         Ok(Self {
             auth: Arc::new(Auth::new(http.clone())),
             http,
+            stream_http,
             base: BASE.into(),
             upload_base: UPLOAD_BASE.into(),
             resumable_threshold: RESUMABLE_THRESHOLD,
@@ -177,6 +188,7 @@ impl Client {
             .unwrap();
         Self {
             auth: Arc::new(Auth::mock(http.clone(), tokens)),
+            stream_http: http.clone(),
             http,
             base: format!("{base}/bigquery/v2"),
             upload_base: format!("{base}/upload/bigquery/v2"),
@@ -185,7 +197,7 @@ impl Client {
     }
 
     async fn call(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>) -> Result<bytes::Bytes> {
-        let mut attempt = 0;
+        let mut attempt = 0u32;
         loop {
             let token = self.auth.token().await?;
             let mut rq = self.http.request(method.clone(), format!("{}/{path}", self.base)).bearer_auth(token).query(query);
@@ -193,10 +205,26 @@ impl Client {
                 rq = rq.json(b);
             }
             attempt += 1;
-            let (status, bytes) = match rq.send().await {
-                Ok(r) => (r.status(), r.bytes().await?),
-                Err(e) if attempt < 4 && (e.is_connect() || e.is_request()) => {
-                    tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
+            let (status, retry_after, bytes) = match rq.send().await {
+                Ok(r) => {
+                    let st = r.status();
+                    let ra = r
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| Duration::from_secs(s.min(30)));
+                    match r.bytes().await {
+                        Ok(b) => (st, ra, b),
+                        Err(_) if attempt < 4 && method == Method::GET => {
+                            tokio::time::sleep(backoff_delay(attempt, None)).await;
+                            continue;
+                        }
+                        Err(e) => return Err(anyhow!("Network read error: {}", e.without_url())),
+                    }
+                }
+                Err(e) if attempt < 4 && (e.is_connect() || e.is_request() || (method == Method::GET && e.is_timeout())) => {
+                    tokio::time::sleep(backoff_delay(attempt, None)).await;
                     continue;
                 }
                 Err(e) => return Err(anyhow!("Network error: {}", e.without_url())),
@@ -210,9 +238,11 @@ impl Client {
                 self.auth.invalidate().await;
                 continue;
             }
-            let retry = status.is_server_error() || matches!(reason, "rateLimitExceeded" | "backendError" | "jobRateLimitExceeded");
+            let retry = status.is_server_error()
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || matches!(reason, "rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded" | "backendError" | "jobRateLimitExceeded");
             if retry && attempt < 5 {
-                tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                tokio::time::sleep(backoff_delay(attempt, retry_after)).await;
                 continue;
             }
             let msg = v["error"]["message"].as_str().map_or_else(|| format!("BigQuery returned {status}"), Into::into);
@@ -499,15 +529,20 @@ impl Client {
         if o.no_cache {
             query["useQueryCache"] = false.into();
         }
-        let mut body = json!({
+        let mut job_ref = json!({
+            "projectId": billing,
+            "jobId": format!("bqx_mat_{}", request_id()),
+        });
+        if let Some(l) = &o.location {
+            job_ref["location"] = l.clone().into();
+        }
+        let body = json!({
+            "jobReference": job_ref,
             "configuration": {
                 "query": query,
                 "labels": job_labels(o.slice),
             }
         });
-        if let Some(l) = &o.location {
-            body["jobReference"] = json!({"projectId": billing, "location": l});
-        }
         let v = self.json(Method::POST, &format!("projects/{}/jobs", seg(billing)), &[], Some(&body)).await?;
         let mut job = Job::from_api(&v);
         if let Some(e) = &job.error {
@@ -659,7 +694,7 @@ impl Client {
 
         let file = tokio::fs::File::open(path).await.with_context(|| format!("Could not open {}", path.display()))?;
         let resp = self
-            .http
+            .stream_http
             .put(&session_uri)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .header(reqwest::header::CONTENT_LENGTH, file_len.to_string())
@@ -779,7 +814,7 @@ impl Client {
         limit: Option<u64>,
         on_batch: impl FnMut(Frame) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table(&self.http, &self.auth, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table(&self.stream_http, &self.auth, billing, table, selected_fields, limit, on_batch).await
     }
 
     /// Streams raw Arrow `RecordBatch`es of `table` via the BigQuery Storage Read API
@@ -792,7 +827,7 @@ impl Client {
         limit: Option<u64>,
         on_batch: impl FnMut(Arc<arrow_schema::Schema>, arrow_array::RecordBatch) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table_batches(&self.http, &self.auth, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table_batches(&self.stream_http, &self.auth, billing, table, selected_fields, limit, on_batch).await
     }
 }
 
@@ -820,6 +855,17 @@ fn request_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let r = || std::collections::hash_map::RandomState::new().build_hasher().finish();
     format!("bqx-{:016x}{:016x}", r(), r())
+}
+
+/// Exponential backoff with jitter, honoring `Retry-After` when present.
+fn backoff_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra;
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(6));
+    let jitter_ms = std::collections::hash_map::RandomState::new().build_hasher().finish() % (base_ms / 2).max(1);
+    Duration::from_millis((base_ms + jitter_ms).min(15_000))
 }
 
 pub fn load_format_for(path: &std::path::Path) -> Result<(&'static str, Option<&'static str>)> {

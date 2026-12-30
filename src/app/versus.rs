@@ -204,31 +204,11 @@ impl App {
     pub(super) fn verify_refactor_pair(&mut self, name_a: String, sql_a: String, name_b: String, sql_b: String) {
         let a = Operand { name: name_a, sql: clean(&sql_a).into() };
         let b = Operand { name: name_b, sql: clean(&sql_b).into() };
-        self.pending_refactor = Some((a, b));
-        let usd = self.cfg.usd_per_tib;
-        let limit = self.cfg.confirm_above_usd;
-        let cur_bytes = self.q().and_then(|q| match &q.dry {
-            Dry::Ok(d) => Some(d.bytes),
-            _ => None,
-        });
-        if let Some(nb) = cur_bytes
-            && util::cost(nb * 2, usd) > limit
-        {
-            self.overlay = Some(Overlay::Confirm {
-                title: "Verify refactor in parallel?".into(),
-                body: vec![
-                    "Runs both queries in parallel with BigQuery query cache disabled to measure exact cost, latency, and row-level equivalence.".into(),
-                    format!("Estimated new query scan: {} (~{}).", util::bytes(nb), util::usd(util::cost(nb, usd))),
-                ],
-                yes: super::Action::ForceVerifyRefactor,
-            });
-            return;
-        }
-        self.launch_verify_refactor();
+        self.price_verify_refactor(a, b);
     }
 
-    /// Runs a free parallel dry-run on Before and After, asks for confirmation if combined cost
-    /// exceeds `confirm_above_usd`, and otherwise launches the parallel execution immediately.
+    /// Runs a free parallel dry-run on Before and After, enforces `read_only_guard`,
+    /// asks for confirmation if combined cost exceeds `confirm_above_usd`, and otherwise launches.
     pub(super) fn verify_refactor_with(&mut self, i: usize) {
         let list = std::mem::take(&mut self.versus_with);
         let Some(a) = list.into_iter().nth(i) else { return };
@@ -236,28 +216,91 @@ impl App {
         let Some(q) = self.q() else { return };
         let name = if a.name == "Before" { "After".into() } else { title };
         let b = Operand { name, sql: clean(q.statement_text()).into() };
-        self.pending_refactor = Some((a, b));
-        let usd = self.cfg.usd_per_tib;
-        let limit = self.cfg.confirm_above_usd;
-        // If current dry-run already exceeds limit, ask confirmation upfront; otherwise run!
-        let cur_bytes = self.q().and_then(|q| match &q.dry {
-            Dry::Ok(d) => Some(d.bytes),
-            _ => None,
+        self.price_verify_refactor(a, b);
+    }
+
+    fn price_verify_refactor(&mut self, a: Operand, b: Operand) {
+        if self.cfg.read_only_guard {
+            for (label, sql) in [(&a.name, &a.sql), (&b.name, &b.sql)] {
+                if let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(sql, "") {
+                    self.toast(
+                        Tone::Warn,
+                        format!("Verify Refactor blocked by read_only_guard: '{label}' contains {}", ops.join(", ")),
+                    );
+                    return;
+                }
+            }
+        }
+        let tab = self.tab().id;
+        let project = self.bill_to();
+        let bq = self.bq.clone();
+        let params: Vec<crate::bq::types::Param> = self
+            .q()
+            .map(|q| q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect())
+            .unwrap_or_default();
+        let opts = self.opts(params);
+        let read_only = self.cfg.read_only_guard;
+        self.toast(Tone::Info, format!("Dry-running '{}' and '{}' ($0) before Verify Refactor…", a.name, b.name));
+        self.spawn(|tx| async move {
+            let res = async {
+                let (da, db) = tokio::try_join!(bq.dry_run(&project, &a.sql, &opts), bq.dry_run(&project, &b.sql, &opts))?;
+                if read_only {
+                    for (label, sql, stmt) in [(&a.name, &a.sql, &da.statement), (&b.name, &b.sql, &db.statement)] {
+                        if let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(sql, stmt) {
+                            anyhow::bail!("Verify Refactor blocked by read_only_guard: '{label}' is {}", ops.join(", "));
+                        }
+                    }
+                }
+                anyhow::Ok((a, b, da.bytes, db.bytes, da.unknown || db.unknown))
+            }
+            .await;
+            _ = tx.send(Msg::VerifyRefactorPriced { tab, res });
         });
-        if let Some(nb) = cur_bytes
-            && util::cost(nb * 2, usd) > limit
-        {
-            self.overlay = Some(Overlay::Confirm {
-                title: "Verify refactor in parallel?".into(),
-                body: vec![
-                    "Runs both queries in parallel with BigQuery query cache disabled to measure exact cost, latency, and row-level equivalence.".into(),
-                    format!("Estimated new query scan: {} (~{}).", util::bytes(nb), util::usd(util::cost(nb, usd))),
-                ],
-                yes: super::Action::ForceVerifyRefactor,
-            });
+    }
+
+    pub(super) fn on_verify_refactor_priced(
+        &mut self,
+        tab: u64,
+        res: anyhow::Result<(Operand, Operand, u64, u64, bool)>,
+    ) {
+        if self.tab().id != tab {
             return;
         }
-        self.launch_verify_refactor();
+        match res {
+            Ok((a, b, bytes_a, bytes_b, unknown)) => {
+                let usd = self.cfg.usd_per_tib;
+                let limit = self.cfg.confirm_above_usd;
+                let total_bytes = bytes_a.saturating_add(bytes_b);
+                let total_cost = util::cost(total_bytes, usd);
+                self.pending_refactor = Some((a.clone(), b.clone()));
+                if unknown || total_cost > limit {
+                    let mut body = vec![
+                        "Runs both queries in parallel with BigQuery query cache disabled to measure exact cost, latency, and row-level equivalence.".into(),
+                        format!(
+                            "'{}': {} (~{}) · '{}': {} (~{})",
+                            a.name,
+                            util::bytes(bytes_a),
+                            util::usd(util::cost(bytes_a, usd)),
+                            b.name,
+                            util::bytes(bytes_b),
+                            util::usd(util::cost(bytes_b, usd)),
+                        ),
+                        format!("Combined scan: {} (~{}).", util::bytes(total_bytes), util::usd(total_cost)),
+                    ];
+                    if unknown {
+                        body.push("One or both queries have unknown cost (script/dynamic SQL).".into());
+                    }
+                    self.overlay = Some(Overlay::Confirm {
+                        title: "Verify refactor in parallel?".into(),
+                        body,
+                        yes: super::Action::ForceVerifyRefactor,
+                    });
+                    return;
+                }
+                self.launch_verify_refactor();
+            }
+            Err(e) => self.toast(Tone::Bad, format!("Verify refactor preflight failed: {e}")),
+        }
     }
 
     pub(super) fn launch_verify_refactor(&mut self) {
@@ -265,7 +308,11 @@ impl App {
         let tab = self.tab().id;
         let project = self.bill_to();
         let bq = self.bq.clone();
-        let mut opts = self.opts(vec![]);
+        let params: Vec<crate::bq::types::Param> = self
+            .q()
+            .map(|q| q.param_list().into_iter().filter(|p| !p.value.is_empty()).collect())
+            .unwrap_or_default();
+        let mut opts = self.opts(params);
         opts.no_cache = true;
         self.toast(Tone::Info, format!("Running '{}' and '{}' in parallel to verify refactor…", a.name, b.name));
         self.spawn(|tx| async move {
