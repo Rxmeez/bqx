@@ -106,6 +106,7 @@ and leave the code simpler than you found it. Keep this file true.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` (and create a `v0.X.0` release tag) ONLY for user-facing code/feature/fix changes** — do **not** bump the version or create a release tag for CI-only or docs-only changes.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
+- CLI commands with several requests overlap them (`check::AT_ONCE`). Nothing runs before all dry runs have answered, results keep the order of the file, and as soon as one statement writes they run one at a time.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId` and `materialize` attaches a client `jobId`, so retries cannot execute writes twice.
 - Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http` (per-chunk read timeout, no 90s cap), and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows.

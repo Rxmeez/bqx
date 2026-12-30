@@ -1286,9 +1286,87 @@ complete -F _bqx_completions bqx
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bq::types::{Field, Ty};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Stands for BigQuery, `delay` away. It answers any number of requests at
+    /// once and notes when each came and was answered, and the most at a time.
+    #[derive(Default)]
+    pub(crate) struct Slow {
+        pub log: Mutex<Vec<String>>,
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Slow {
+        /// `answer` gets the request line and the body.
+        pub(crate) async fn start(delay: Duration, answer: impl Fn(&str, &str) -> Value + Send + Sync + 'static) -> (Client, Arc<Self>) {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bq = Client::with_mock(&format!("http://{}", listener.local_addr().unwrap()), vec![], u64::MAX);
+            let (me, answer) = (Arc::new(Self::default()), Arc::new(answer));
+            let slow = me.clone();
+            tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    let (slow, answer) = (slow.clone(), answer.clone());
+                    tokio::spawn(async move {
+                        let mut sock = BufReader::new(sock);
+                        let (mut first, mut len) = (String::new(), 0);
+                        sock.read_line(&mut first).await.unwrap();
+                        loop {
+                            let mut l = String::new();
+                            sock.read_line(&mut l).await.unwrap();
+                            if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                                len = n.trim().parse().unwrap();
+                            }
+                            if l.trim().is_empty() {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        sock.read_exact(&mut body).await.unwrap();
+                        let body = String::from_utf8(body).unwrap();
+                        let what = |s: &str| format!("{s} {} {body}", first.split(" HTTP").next().unwrap().replace("/bigquery/v2/projects/", ""));
+                        slow.log.lock().unwrap().push(what("ask"));
+                        slow.most.fetch_max(slow.now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        slow.now.fetch_sub(1, Ordering::SeqCst);
+                        slow.log.lock().unwrap().push(what("got"));
+                        let (code, v) = match answer(&first, &body) {
+                            Value::String(e) => (400, json!({"error": {"message": e}})),
+                            v => (200, v),
+                        };
+                        let v = v.to_string();
+                        sock.write_all(format!("HTTP/1.1 {code} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{v}", v.len()).as_bytes()).await.unwrap();
+                    });
+                }
+            });
+            (bq, me)
+        }
+        pub(crate) fn most(&self) -> usize {
+            self.most.load(Ordering::SeqCst)
+        }
+        /// Positions of log entries with all of these words.
+        pub(crate) fn at(&self, words: &[&str]) -> Vec<usize> {
+            self.log.lock().unwrap().iter().enumerate().filter(|(_, l)| words.iter().all(|w| l.contains(w))).map(|(i, _)| i).collect()
+        }
+    }
+
+    /// The answer to a dry run or a query of one number, `n`.
+    pub(crate) fn one_number(line: &str, bytes: u64, n: i64) -> Value {
+        if line.contains("/jobs") {
+            return json!({"statistics": {"query": {"totalBytesProcessed": bytes.to_string(), "statementType": "SELECT"}}});
+        }
+        json!({
+            "jobComplete": true, "totalRows": "1", "jobReference": {"projectId": "p", "jobId": "j"},
+            "schema": {"fields": [{"name": "n", "type": "INTEGER"}]}, "rows": [{"f": [{"v": n.to_string()}]}],
+        })
+    }
+
 
     #[test]
     fn audits_unfiltered_partition_and_select_star() {
