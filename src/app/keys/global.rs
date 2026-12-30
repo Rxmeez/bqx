@@ -263,8 +263,8 @@ impl App {
     fn command_items(&self) -> Vec<PickItem> {
         let keys = |s: &super::super::action::Spec| match (s.key, s.leader) {
             (k, "") => k.to_string(),
-            ("", l) => format!("␣{l}"),
-            (k, l) => format!("{k}  ␣{l}"),
+            ("", l) => format!("Space {l}"),
+            (k, l) => format!("{k}  Space {l}"),
         };
         let edits = self.focus == Focus::Editor;
         let pane = match &self.tabs[self.active].kind {

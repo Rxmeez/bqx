@@ -240,7 +240,19 @@ impl Editor {
     /// The position under a cell of the last frame.
     pub fn at_cell(&self, row: usize, col: usize) -> usize {
         match self.rows.get(row) {
-            Some(r) => self.at_width(r.clone(), col, r.end < self.line(self.line_of(r.start)).end),
+            Some(r) => {
+                let len = self.text.len();
+                let mut start = r.start.min(len);
+                while start > 0 && !self.text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = r.end.min(len).max(start);
+                while end > start && !self.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let line_end = self.line(self.line_of(start)).end;
+                self.at_width(start..end, col, end < line_end)
+            }
             None => self.at_col(self.line_count() - 1, col),
         }
     }

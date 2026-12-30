@@ -12,7 +12,33 @@ pub struct Dialog {
     pub sel: usize,
     pub top: usize,
     pub edit: Option<Input>,
+    pub filter: Input,
+    pub filtering: bool,
+    pub preview_theme: bool,
     pub error: Option<String>,
+}
+
+impl Dialog {
+    /// Returns indices into [`SETTINGS`] matching the current filter query.
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let q = self.filter.text.trim();
+        if q.is_empty() {
+            return (0..SETTINGS.len()).collect();
+        }
+        SETTINGS
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                q.split_whitespace().all(|w| {
+                    crate::util::contains_ci(s.name, w)
+                        || crate::util::contains_ci(s.section, w)
+                        || crate::util::contains_ci(s.help, w)
+                        || crate::util::contains_ci(s.key, w)
+                })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
 }
 
 impl App {
@@ -144,6 +170,43 @@ impl App {
     }
 
     pub(super) fn settings_key(&mut self, k: KeyEvent, d: &mut Dialog) {
+        if d.filtering {
+            match k.code {
+                K::Enter => {
+                    d.filtering = false;
+                }
+                K::Down | K::Tab => {
+                    let vis = d.visible_indices();
+                    if !vis.is_empty() {
+                        let pos = vis.iter().position(|&i| i == d.sel).map_or(0, |p| (p + 1) % vis.len());
+                        d.sel = vis[pos];
+                        d.preview_theme = false;
+                    }
+                }
+                K::Up | K::BackTab => {
+                    let vis = d.visible_indices();
+                    if !vis.is_empty() {
+                        let pos = vis.iter().position(|&i| i == d.sel).map_or(0, |p| (p + vis.len() - 1) % vis.len());
+                        d.sel = vis[pos];
+                        d.preview_theme = false;
+                    }
+                }
+                _ => {
+                    d.filter.key(k);
+                    let vis = d.visible_indices();
+                    if !vis.is_empty() && !vis.contains(&d.sel) {
+                        d.sel = vis[0];
+                    }
+                    d.top = 0;
+                    d.preview_theme = false;
+                }
+            }
+            return;
+        }
+        let vis = d.visible_indices();
+        if !vis.is_empty() && !vis.contains(&d.sel) {
+            d.sel = vis[0];
+        }
         let set = &SETTINGS[d.sel];
         if let Some(i) = &mut d.edit {
             match k.code {
@@ -162,6 +225,11 @@ impl App {
             return;
         }
         d.error = None;
+        if k.code == K::Char('/') {
+            d.filtering = true;
+            d.preview_theme = false;
+            return;
+        }
         let now = self.cfg.get(set.key);
         // The value next to the one in effect, of a list that has a few.
         let turn = |v: &[String], by: isize| {
@@ -170,16 +238,54 @@ impl App {
         };
         let by = if matches!(k.code, K::Left | K::Char('h')) { -1 } else { 1 };
         match k.code {
-            K::Down | K::Char('j') | K::Tab => d.sel = (d.sel + 1) % SETTINGS.len(),
-            K::Up | K::Char('k') | K::BackTab => d.sel = (d.sel + SETTINGS.len() - 1) % SETTINGS.len(),
-            K::Home | K::Char('g') => d.sel = 0,
-            K::End | K::Char('G') => d.sel = SETTINGS.len() - 1,
-            K::Char('r') => d.error = self.enter(set.key, ""),
+            K::Down | K::Char('j') | K::Tab => {
+                if !vis.is_empty() {
+                    let pos = vis.iter().position(|&i| i == d.sel).map_or(0, |p| (p + 1) % vis.len());
+                    d.sel = vis[pos];
+                    if d.sel != 0 {
+                        d.preview_theme = false;
+                    }
+                }
+            }
+            K::Up | K::Char('k') | K::BackTab => {
+                if !vis.is_empty() {
+                    let pos = vis.iter().position(|&i| i == d.sel).map_or(0, |p| (p + vis.len() - 1) % vis.len());
+                    d.sel = vis[pos];
+                    if d.sel != 0 {
+                        d.preview_theme = false;
+                    }
+                }
+            }
+            K::Home | K::Char('g') => {
+                if let Some(&first) = vis.first() {
+                    d.sel = first;
+                    if d.sel != 0 {
+                        d.preview_theme = false;
+                    }
+                }
+            }
+            K::End | K::Char('G') => {
+                if let Some(&last) = vis.last() {
+                    d.sel = last;
+                    if d.sel != 0 {
+                        d.preview_theme = false;
+                    }
+                }
+            }
+            K::Char('r') => {
+                d.error = self.enter(set.key, "");
+                if set.key == "theme" {
+                    d.preview_theme = true;
+                }
+            }
             K::Char('y') => {
                 crate::util::copy(&config::config_path().display().to_string());
                 self.toast(Tone::Good, "Copied the path of the config file");
             }
             K::Enter | K::Char(' ' | 'h' | 'l') | K::Left | K::Right => {
+                if vis.is_empty() {
+                    return;
+                }
                 let step = k.code != K::Enter;
                 let v = match set.kind {
                     Kind::Bool => Some((now != "true").to_string()),
@@ -188,7 +294,12 @@ impl App {
                     _ => None,
                 };
                 match v {
-                    Some(v) => d.error = self.enter(set.key, &v),
+                    Some(v) => {
+                        d.error = self.enter(set.key, &v);
+                        if set.key == "theme" {
+                            d.preview_theme = true;
+                        }
+                    }
                     None if step && k.code != K::Char(' ') => {}
                     None => d.edit = Some(Input::new(now)),
                 }

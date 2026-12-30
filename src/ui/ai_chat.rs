@@ -352,7 +352,14 @@ fn draw_empty_welcome(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: 
     let prov = app.ai.client.provider();
     let x = r.x + 2;
     let w = r.width.saturating_sub(4);
-    let top_pad = if r.height >= 8 { 2 } else if r.height >= 5 { 1 } else { 0 };
+    // Vertically balance the 4-row welcome block slightly toward the composer card below
+    // so the empty pane feels intentional instead of hollow.
+    let content_h = 4u16;
+    let top_pad = if r.height > content_h {
+        ((r.height - content_h) * 3) / 5
+    } else {
+        0
+    };
     let mut y = r.y + top_pad;
 
     let lead = format!(" {} ", prov.icon());

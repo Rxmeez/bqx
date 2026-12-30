@@ -237,7 +237,7 @@ pub const SPECS: &[Spec] = &[
     s(A::CopyMarkdown, "Copy rows as Markdown", "", "ym", "Results"),
     s(A::CopyJson, "Copy rows as JSON", "", "yj", "Results"),
     s(A::CopyIn, "Copy column as SQL IN (…) list", "", "yi", "Results"),
-    s(A::Palette, "Find anything", "Ctrl+K / Ctrl+Shift+P / :", " ", "App"),
+    s(A::Palette, "Find anything", "Ctrl+K / Ctrl+Shift+P", " ", "App"),
     s(A::Config, "Settings", "", ",", "App"),
     s(A::Help, "Keyboard shortcuts", "F1 / ?", "?", "App"),
     s(A::Tutorial, "Start walkthrough tutorial", "", "", "App"),

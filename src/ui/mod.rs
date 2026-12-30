@@ -399,9 +399,13 @@ pub fn title(b: &mut Buffer, r: Rect, t: &Theme, name: &str, focused: bool) -> u
 
 /// Pane heading with a custom focused accent bar colour (e.g. Vim mode).
 pub fn title_colored(b: &mut Buffer, r: Rect, t: &Theme, name: &str, focused: bool, bar_color: Color) -> u16 {
-    let (bar, st) = if focused { ("▌", t.bold(t.text)) } else { (" ", t.s(t.dim)) };
-    put(b, r.x, r.y, 1, bar, t.s(bar_color));
-    put(b, r.x + 1, r.y, r.width.saturating_sub(2), name, st) + 2
+    let (bar, bc, st) = if focused {
+        ("▌", bar_color, t.bold(t.text))
+    } else {
+        ("▎", t.border, t.s(t.dim))
+    };
+    put(b, r.x, r.y, 1, bar, t.s(bc));
+    put(b, r.x + 2, r.y, r.width.saturating_sub(3), name, st) + 2
 }
 
 pub fn scrollbar(b: &mut Buffer, r: Rect, t: &Theme, top: usize, len: usize) {
@@ -409,10 +413,14 @@ pub fn scrollbar(b: &mut Buffer, r: Rect, t: &Theme, top: usize, len: usize) {
     if len <= h || h == 0 {
         return;
     }
+    let rx = r.right() - 1;
+    for i in 0..h {
+        put(b, rx, r.y + i as u16, 1, "│", t.s(t.border));
+    }
     let size = (h * h / len).max(1);
     let at = top * (h - size) / (len - h).max(1);
     for i in 0..size {
-        put(b, r.right() - 1, r.y + (at + i).min(h - 1) as u16, 1, "▐", t.s(t.border));
+        put(b, rx, r.y + (at + i).min(h - 1) as u16, 1, "▐", t.s(t.dim));
     }
 }
 
@@ -583,7 +591,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 | crate::app::overlay::Overlay::Facet(_)
         )
     );
-    if !modal_full && (app.tutorial.is_none() || app.overlay.is_some()) {
+    let dup_editor_err = !(app.layout.zoom && app.focus == Focus::Results)
+        && app.toast.as_ref().is_some_and(|m| {
+            m.tone == Tone::Bad
+                && matches!(
+                    &app.tabs[app.active].kind,
+                    TabKind::Query(q) if matches!(&q.dry, Dry::Err(e, _) if e.trim() == m.text.trim())
+                )
+        });
+    if !modal_full && !dup_editor_err && (app.tutorial.is_none() || app.overlay.is_some()) {
         toast(b, area, app);
     }
     if app.tutorial.is_some() && app.overlay.is_none() {
@@ -735,10 +751,48 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
         }
     }
     v.sort_by_key(|x| (!x.2, x.0.to_ascii_lowercase()));
-    let cols = (area.width.saturating_sub(4) / 38).clamp(1, 4);
-    let cw = (area.width.saturating_sub(4) / cols).min(50);
-    let rows = (v.len() as u16).div_ceil(cols);
-    let h = rows + 3;
+    let inner_w = area.width.saturating_sub(4);
+    let cols = (inner_w / 42).clamp(1, 4) as usize;
+    let rows = v.len().div_ceil(cols).max(1);
+    let key_str = |c: char| if c == ' ' { "Space".to_string() } else { c.to_string() };
+    // Size each column proportionally to its actual content so narrow group columns
+    // don't leave a blank chasm while wider action descriptions get clipped.
+    let mut col_key_w = vec![1usize; cols];
+    let mut col_need = vec![0usize; cols];
+    for (i, (c, n, _)) in v.iter().enumerate() {
+        let ci = i / rows;
+        let kw = width(&key_str(*c));
+        col_key_w[ci] = col_key_w[ci].max(kw);
+        col_need[ci] = col_need[ci].max(kw + 2 + width(n) + 3);
+    }
+    let total_need: usize = col_need.iter().sum();
+    let avail = inner_w as usize;
+    let mut col_w = vec![0u16; cols];
+    if total_need <= avail {
+        let extra = (avail - total_need) / cols;
+        for ci in 0..cols {
+            col_w[ci] = (col_need[ci] + extra.min(10)) as u16;
+        }
+    } else {
+        for ci in 0..cols {
+            let share = (col_need[ci] * avail / total_need.max(1)).max(16);
+            col_w[ci] = share as u16;
+        }
+        let sum: u16 = col_w.iter().sum();
+        if sum > inner_w {
+            let mut over = sum - inner_w;
+            for cw in col_w.iter_mut().rev() {
+                let cut = over.min(cw.saturating_sub(14));
+                *cw -= cut;
+                over -= cut;
+            }
+        }
+    }
+    let mut col_x = vec![area.x + 2; cols];
+    for ci in 1..cols {
+        col_x[ci] = col_x[ci - 1] + col_w[ci - 1];
+    }
+    let h = rows as u16 + 3;
     let r = Rect { x: area.x, y: area.bottom().saturating_sub(h), width: area.width, height: h };
     fill(b, r, t.raised);
     for x in r.x..r.right() {
@@ -748,10 +802,18 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
     runs(b, r.x + 2, r.y + 1, r.right(), &[("Space ", t.bold(t.accent)), (typed, t.bold(t.accent)), (if name.is_empty() { "" } else { "  " }, t.s(t.dim)), (name, t.s(t.dim))]);
     put_right(b, r.x + 30, r.right() - 2, r.y + 1, "Esc cancels", t.s(t.faint));
     for (i, (c, n, group)) in v.iter().enumerate() {
-        let (cx, cy) = (r.x + 2 + (i as u16 / rows) * cw, r.y + 2 + i as u16 % rows);
-        let k = if *c == ' ' { "␣".to_string() } else { c.to_string() };
-        runs(b, cx, cy, (cx + cw - 1).min(r.right()), &[(&k, t.bold(if *group { t.accent2 } else { t.accent })), ("  ", Style::new()), (n, t.s(if *group { t.accent2 } else { t.text }))]);
-        app.pointer.hits.push((Rect { x: cx, y: cy, width: cw - 2, height: 1 }, Hit::Leader(*c)));
+        let ci = i / rows;
+        let ri = i % rows;
+        let cx = col_x[ci];
+        let cy = r.y + 2 + ri as u16;
+        let cw = col_w[ci];
+        let k = key_str(*c);
+        let kw = col_key_w[ci];
+        let pad = " ".repeat(kw.saturating_sub(width(&k)) + 2);
+        let desc_room = (cw as usize).saturating_sub(kw + 4).max(4);
+        let desc = util::fit(n, desc_room);
+        runs(b, cx, cy, (cx + cw).min(r.right().saturating_sub(1)), &[(&k, t.bold(if *group { t.accent2 } else { t.accent })), (&pad, Style::new()), (&desc, t.s(if *group { t.accent2 } else { t.text }))]);
+        app.pointer.hits.push((Rect { x: cx, y: cy, width: cw.saturating_sub(2), height: 1 }, Hit::Leader(*c)));
     }
 }
 
@@ -1642,7 +1704,8 @@ fn tutorial_card(b: &mut Buffer, area: Rect, app: &mut App) {
     let info = &STEP_INFO[step];
     let t = app.theme;
 
-    let w = 64u16.min(area.width.saturating_sub(4));
+    let target_w = if area.width < 120 { (area.width / 2).clamp(42, 52) } else { 64 };
+    let w = target_w.min(area.width.saturating_sub(4));
     if w < 32 || area.height < 12 {
         return;
     }
@@ -1653,7 +1716,7 @@ fn tutorial_card(b: &mut Buffer, area: Rect, app: &mut App) {
     } else {
         wrap(info.try_hint, inner_w)
     };
-    let h = (6 + body_lines.len() + try_lines.len()).min(area.height.saturating_sub(4) as usize) as u16;
+    let h = (7 + body_lines.len() + try_lines.len()).min(area.height.saturating_sub(4) as usize) as u16;
     let r = Rect {
         x: area.right().saturating_sub(w + 2),
         y: area.bottom().saturating_sub(h + 2),
@@ -1699,10 +1762,10 @@ fn tutorial_card(b: &mut Buffer, area: Rect, app: &mut App) {
     }
 
     // Try-it status line.
-    if y + 2 <= r.bottom() {
+    if y + 3 <= r.bottom() {
         let tst = if tried { t.bold(t.good) } else { t.s(t.accent) };
         for l in &try_lines {
-            if y + 1 >= r.bottom() {
+            if y + 2 >= r.bottom() {
                 break;
             }
             put(b, x, y, right.saturating_sub(x), l, tst);
@@ -1710,8 +1773,8 @@ fn tutorial_card(b: &mut Buffer, area: Rect, app: &mut App) {
         }
     }
 
-    // Bottom navigation buttons.
-    let by = r.bottom() - 1;
+    // Bottom navigation buttons (with 1-row bottom card padding matching all other modals).
+    let by = r.bottom() - 2;
     let mut bx = x;
     if step > 0 {
         let prev = " ← Back ";
@@ -1745,14 +1808,10 @@ fn toast(b: &mut Buffer, area: Rect, app: &mut App) {
     let lines = wrap(&m.text, max);
     let w = lines.iter().map(|l| width(l)).max().unwrap_or(0) as u16 + 8;
     let h = lines.len().min(5) as u16;
-    // On Query/Table/Grid tabs anchor top-right below the header row so bottom data rows stay clear;
-    // on Dashboards anchor bottom-right so the top filter & Refresh bar stays clear.
-    let on_dash = matches!(app.tabs[app.active].kind, TabKind::Dashboard(_));
-    let y = if on_dash {
-        area.bottom().saturating_sub(h + 2)
-    } else {
-        (area.y + 2).min(area.bottom().saturating_sub(h + 1))
-    };
+    // Anchor bottom-right cleanly above the status bar & Results footer so toasts
+    // never cover SQL lines, column headers, or dashboard filter bars.
+    let pad = if area.height >= 12 { 3 } else { 2 };
+    let y = area.bottom().saturating_sub(h + pad);
     let r = Rect { x: area.right().saturating_sub(w + 2), y, width: w, height: h };
     fill(b, r, t.raised);
     for (i, l) in lines.iter().take(5).enumerate() {
