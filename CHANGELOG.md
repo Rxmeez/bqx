@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.36.0 — `bqx update` No Longer Goes Backwards
+- **The newest version, at once**: `bqx update` took the rolling build of `main`, which is made once a day. For up to a day after a release it therefore put an older version over a newer one, such as 0.26.0 over 0.34.0. It now installs the newest release and never one older than what you have.
+- **For the versions that still look there**, every release renews the rolling build too.
+- **A program that does not start on your machine** is no longer put in place of the one that does.
+
 ## v0.35.0 — Speed Where You Wait, and a Stricter Cost Guard
 Times are medians before → after on an Apple silicon laptop. Those of BigQuery and the CLI come from a local server that answers after 40 to 80 ms.
 - **Start**: the first frame no longer waits for a terminal that never reports its background colour (49 → 8 ms) nor for a long history (50,000 queries: 35 → 18 ms). `$EDITOR` opens in 31 ms instead of 250.

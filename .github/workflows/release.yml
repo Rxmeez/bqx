@@ -5,7 +5,7 @@ on:
     tags:
       - "v*"
   # Publish the rolling `latest` build once per day instead of rebuilding it
-  # for every main push. Versioned tags still publish immediately.
+  # for every main push. Versioned tags publish at once, `latest` with them.
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
@@ -159,26 +159,26 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ needs.plan.outputs.tag }}"
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          if [ "${{ needs.plan.outputs.rolling }}" = "true" ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git tag -f "$TAG" "$GITHUB_SHA"
-            git push -f origin "refs/tags/${TAG}"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release upload "$TAG" artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/COMMIT.txt --clobber
-              gh release edit "$TAG" \
-                --title "bqx latest (${SHORT_SHA})" \
-                --notes "Rolling pre-built binaries from \`main\` commit \`${GITHUB_SHA}\`."
-            else
-              gh release create "$TAG" artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/COMMIT.txt \
-                --title "bqx latest (${SHORT_SHA})" \
-                --notes "Rolling pre-built binaries from \`main\` commit \`${GITHUB_SHA}\`."
+          FILES="artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/COMMIT.txt"
+          if [ "${{ needs.plan.outputs.rolling }}" != "true" ]; then
+            gh release create "$TAG" $FILES artifacts/bqx.rb --title "bqx $TAG" --generate-notes
+            # `bqx update` of versions up to 0.35 takes the rolling release, so
+            # it must never be older than a version. A fix to an older version
+            # leaves it alone.
+            if git rev-parse -q --verify refs/tags/latest >/dev/null && ! git merge-base --is-ancestor refs/tags/latest "$GITHUB_SHA"; then
+              echo "'latest' is not behind $TAG: left as it is."
+              exit 0
             fi
+          fi
+          TITLE="bqx latest (${GITHUB_SHA:0:7})"
+          NOTES="Rolling pre-built binaries from \`main\` commit \`${GITHUB_SHA}\`."
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest $FILES --clobber
+            gh release edit latest --title "$TITLE" --notes "$NOTES"
           else
-            gh release create "$TAG" artifacts/bqx-*.tar.gz artifacts/SHA256SUMS.txt artifacts/COMMIT.txt artifacts/bqx.rb \
-              --title "bqx $TAG" \
-              --generate-notes
+            gh release create latest $FILES --title "$TITLE" --notes "$NOTES" --latest=false
           fi
       - name: Update Homebrew tap (optional, versioned tags only)
         if: needs.plan.outputs.rolling != 'true'
