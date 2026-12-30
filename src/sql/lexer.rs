@@ -61,8 +61,12 @@ pub fn lex(s: &str) -> Vec<Token> {
                 i = s[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2);
                 Kind::Comment
             }
-            b'{' if next == b'{' || next == b'%' => {
-                let close = if next == b'{' { "}}" } else { "%}" };
+            b'{' if next == b'{' || next == b'%' || next == b'#' => {
+                let close = match next {
+                    b'{' => "}}",
+                    b'%' => "%}",
+                    _ => "#}",
+                };
                 i = s[i + 2..].find(close).map_or(b.len(), |n| i + 2 + n + 2);
                 Kind::Template
             }

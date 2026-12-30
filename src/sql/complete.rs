@@ -145,6 +145,39 @@ pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat
         |c| c.is_ascii_lowercase(),
     );
 
+    // BigQuery pipe syntax (`|>`): suggest pipe operators instead of falling back to FROM tables.
+    if prev == "|>" {
+        const PIPE_OPS: &[(&str, &str)] = &[
+            ("WHERE", "filter rows"),
+            ("SELECT", "project columns"),
+            ("EXTEND", "add computed columns"),
+            ("AGGREGATE", "group and aggregate"),
+            ("SET", "replace column values"),
+            ("DROP", "remove columns"),
+            ("RENAME", "rename columns"),
+            ("AS", "alias piped table"),
+            ("ORDER BY", "sort rows"),
+            ("LIMIT", "limit output rows"),
+            ("JOIN", "join another table"),
+            ("UNION ALL", "append rows"),
+            ("TABLESAMPLE", "sample rows"),
+            ("CALL", "invoke TVF"),
+        ];
+        for &(op, desc) in PIPE_OPS {
+            if let Some(sc) = quality(op, &typed) {
+                let text = if lower { op.to_ascii_lowercase() } else { op.to_string() };
+                out.items.push(Item {
+                    label: text.clone(),
+                    insert: format!("{text} "),
+                    detail: desc.into(),
+                    kind: ItemKind::Keyword,
+                    score: sc + 200,
+                });
+            }
+        }
+        return finish(out);
+    }
+
     if table_ctx {
         let ready = manual || !typed.is_empty() || b.get(pos.wrapping_sub(1)) == Some(&b' ') || quoted.is_some();
         if !ready {

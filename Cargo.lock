@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "bqx"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3048,6 +3048,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-link 0.101.0",

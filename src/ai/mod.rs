@@ -11,8 +11,7 @@ use crate::values::{self, Column};
 use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 /// One message in a multi-turn AI conversation.
@@ -124,7 +123,16 @@ impl Ai {
         } else {
             self.url.as_str()
         };
-        if base.ends_with("/v1") { base.to_string() } else { format!("{base}/v1") }
+        let trimmed = base.trim_end_matches('/');
+        if trimmed.ends_with("/v1")
+            || trimmed.ends_with("/v2")
+            || trimmed.contains("/v1beta")
+            || trimmed.contains("/openai")
+        {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/v1")
+        }
     }
 
     fn anthropic_url(&self) -> String {
@@ -556,95 +564,74 @@ impl Ai {
             _ => unreachable!(),
         };
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<CliChunk>>();
-        let bin_s = bin.to_string();
-        let handle = tokio::task::spawn_blocking(move || {
-            let mut child = match StdCommand::new(&bin_s)
-                .args(&args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    _ = tx.send(Err(anyhow::anyhow!("Could not start `{bin_s}`: {e}")));
-                    return;
-                }
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                _ = stdin.write_all(stdin_payload.as_bytes());
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+        let mut child = tokio::process::Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Could not start `{bin}`: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let stderr = child.stderr.take();
+        let err_task = tokio::spawn(async move {
+            let mut s = String::new();
+            if let Some(mut e) = stderr {
+                let _ = e.read_to_string(&mut s).await;
             }
-            let stderr = child.stderr.take();
-            let err_thread = std::thread::spawn(move || {
-                let mut s = String::new();
-                if let Some(mut e) = stderr {
-                    let _ = std::io::Read::read_to_string(&mut e, &mut s);
-                }
-                s
-            });
-            let mut streamed = false;
-            if let Some(stdout) = child.stdout.take() {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    let Ok(line) = line else { break };
-                    let parsed = match kind {
-                        Provider::ClaudeCli => parse_claude_stream_line(&line, streamed),
-                        Provider::CodexCli => parse_codex_stream_line(&line),
-                        Provider::Antigravity => parse_agy_stream_line(&line, streamed),
-                        _ => Ok(None),
-                    };
-                    match parsed {
-                        Ok(Some(chunk)) => {
-                            if matches!(chunk, CliChunk::Delta(_)) {
-                                streamed = true;
-                            }
-                            if tx.send(Ok(chunk)).is_err() {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            _ = tx.send(Err(e));
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return;
-                        }
-                    }
-                }
-            }
-            let status = child.wait();
-            let stderr_txt = err_thread.join().unwrap_or_default();
-            if let Ok(st) = status
-                && !st.success()
-            {
-                let msg = stderr_txt.trim();
-                let msg = if msg.is_empty() { format!("`{bin_s}` exited with {st}") } else { format!("`{bin_s}` failed: {}", msg.lines().last().unwrap_or(msg)) };
-                _ = tx.send(Err(anyhow::anyhow!(msg)));
-            }
+            s
         });
-
         let mut out = String::new();
-        while let Some(item) = rx.recv().await {
-            match item? {
-                CliChunk::Delta(t) => {
-                    out.push_str(&t);
-                    on(&t);
-                }
-                CliChunk::Thinking(th) => {
-                    on_think(&th);
-                }
-                CliChunk::Full(t) => {
-                    if out.is_empty() {
-                        on(&t);
-                        out = t;
+        let mut streamed = false;
+        if let Some(stdout) = child.stdout.take() {
+            let mut lines = AsyncBufReader::new(stdout).lines();
+            while let Some(line) = tokio::time::timeout(Duration::from_secs(120), lines.next_line())
+                .await
+                .map_err(|_| anyhow::anyhow!("`{bin}` timed out waiting for output (120s idle)"))??
+            {
+                let parsed = match kind {
+                    Provider::ClaudeCli => parse_claude_stream_line(&line, streamed),
+                    Provider::CodexCli => parse_codex_stream_line(&line),
+                    Provider::Antigravity => parse_agy_stream_line(&line, streamed),
+                    _ => Ok(None),
+                }?;
+                if let Some(chunk) = parsed {
+                    match chunk {
+                        CliChunk::Delta(t) => {
+                            streamed = true;
+                            out.push_str(&t);
+                            on(&t);
+                        }
+                        CliChunk::Thinking(th) => {
+                            on_think(&th);
+                        }
+                        CliChunk::Full(t) => {
+                            if !streamed {
+                                on(&t);
+                                out = t;
+                            }
+                        }
                     }
                 }
             }
         }
-        let _ = handle.await;
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .map_err(|_| anyhow::anyhow!("`{bin}` did not exit cleanly"))??;
+        let stderr_txt = err_task.await.unwrap_or_default();
+        if !status.success() {
+            let msg = stderr_txt.trim();
+            let msg = if msg.is_empty() {
+                format!("`{bin}` exited with {status}")
+            } else {
+                format!("`{bin}` failed: {}", msg.lines().last().unwrap_or(msg))
+            };
+            bail!("{msg}");
+        }
         if out.trim().is_empty() {
             bail!("`{bin}` returned an empty response (check that you are signed in)");
         }
@@ -905,25 +892,39 @@ pub fn split_reply_and_sql(raw: &str) -> (String, Option<String>) {
     if trimmed.is_empty() {
         return (String::new(), None);
     }
-    if let Some((before, after)) = trimmed.split_once("```") {
-        let (inside, rest) = after.split_once("```").map_or((after, ""), |(a, b)| (a, b));
+    // Scan all fenced blocks and pick the last explicit SQL block (or last untagged SQL block).
+    let mut blocks: Vec<(usize, usize, String, bool)> = vec![];
+    let mut cur = 0usize;
+    while let Some(open_rel) = trimmed[cur..].find("```") {
+        let open = cur + open_rel;
+        let after_open = open + 3;
+        let (inside, end) = match trimmed[after_open..].find("```") {
+            Some(close_rel) => (&trimmed[after_open..after_open + close_rel], after_open + close_rel + 3),
+            None => (&trimmed[after_open..], trimmed.len()),
+        };
         let (lang, body) = inside
             .split_once('\n')
             .filter(|(l, _)| l.trim().chars().all(char::is_alphanumeric))
             .map_or(("", inside), |(l, b)| (l.trim(), b));
         let sql = body.trim();
-        let looks_sql = lang.is_empty() || lang.eq_ignore_ascii_case("sql") || lang.eq_ignore_ascii_case("googlesql") || lang.eq_ignore_ascii_case("bigquery");
+        let explicit_sql = lang.eq_ignore_ascii_case("sql") || lang.eq_ignore_ascii_case("googlesql") || lang.eq_ignore_ascii_case("bigquery");
+        let looks_sql = explicit_sql || lang.is_empty();
         if looks_sql && !sql.is_empty() && !is_prose(sql) {
-            let mut prose = before.trim().to_string();
-            let tail = rest.trim();
-            if !tail.is_empty() {
-                if !prose.is_empty() {
-                    prose.push(' ');
-                }
-                prose.push_str(tail);
-            }
-            return (prose, Some(sql.to_string()));
+            blocks.push((open, end, sql.to_string(), explicit_sql));
         }
+        cur = end;
+    }
+    if let Some((open, end, sql, _)) = blocks.iter().rfind(|b| b.3).or_else(|| blocks.last()).cloned() {
+        let before = trimmed[..open].trim();
+        let after = trimmed[end..].trim();
+        let mut prose = before.to_string();
+        if !after.is_empty() {
+            if !prose.is_empty() {
+                prose.push(' ');
+            }
+            prose.push_str(after);
+        }
+        return (prose, Some(sql));
     }
     if crate::sql::runnable(trimmed) && !is_prose(trimmed) {
         return (String::new(), Some(trimmed.to_string()));

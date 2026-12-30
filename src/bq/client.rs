@@ -149,7 +149,29 @@ fn seg(s: &str) -> String {
 fn params_json(ps: &[Param]) -> Value {
     ps.iter()
         .map(|p| {
-            json!({"name": p.name, "parameterType": {"type": p.ty.sql()}, "parameterValue": {"value": p.value}})
+            // Support typed NULL when non-STRING parameter has empty value (e.g. dashboard "All" filter),
+            // and comma-separated ARRAY<T> parameters when value starts with `[` or ends with `]`.
+            if p.value.is_empty() && p.ty != Ty::String {
+                json!({
+                    "name": p.name,
+                    "parameterType": {"type": p.ty.sql()},
+                    "parameterValue": {"value": Value::Null}
+                })
+            } else if let Some(inner) = p.value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let items: Vec<Value> = inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| json!({"value": s.trim_matches('"').trim_matches('\'')}))
+                    .collect();
+                json!({
+                    "name": p.name,
+                    "parameterType": {"type": "ARRAY", "arrayType": {"type": p.ty.sql()}},
+                    "parameterValue": {"arrayValues": items}
+                })
+            } else {
+                json!({"name": p.name, "parameterType": {"type": p.ty.sql()}, "parameterValue": {"value": p.value}})
+            }
         })
         .collect()
 }
@@ -201,6 +223,9 @@ impl Client {
         loop {
             let token = self.auth.token().await?;
             let mut rq = self.http.request(method.clone(), format!("{}/{path}", self.base)).bearer_auth(token).query(query);
+            if let Some(qp) = self.auth.quota_project() {
+                rq = rq.header("X-Goog-User-Project", qp);
+            }
             if let Some(b) = body {
                 rq = rq.json(b);
             }
@@ -495,13 +520,26 @@ impl Client {
 
     /// Lists child jobs of a multi-statement SCRIPT job (free API), in execution order.
     pub async fn child_jobs(&self, project: &str, parent_job_id: &str) -> Result<Vec<Job>> {
-        let q = [
-            ("parentJobId", parent_job_id.to_string()),
-            ("projection", "full".to_string()),
-            ("maxResults", "200".to_string()),
-        ];
-        let v = self.json(Method::GET, &format!("projects/{}/jobs", seg(project)), &q, None).await?;
-        let mut jobs: Vec<Job> = v["jobs"].as_array().map_or(vec![], |a| a.iter().map(Job::from_api).collect());
+        let mut jobs = vec![];
+        let mut page: Option<String> = None;
+        loop {
+            let mut q = vec![
+                ("parentJobId", parent_job_id.to_string()),
+                ("projection", "full".to_string()),
+                ("maxResults", "200".to_string()),
+            ];
+            if let Some(pt) = page.take() {
+                q.push(("pageToken", pt));
+            }
+            let v = self.json(Method::GET, &format!("projects/{}/jobs", seg(project)), &q, None).await?;
+            if let Some(a) = v["jobs"].as_array() {
+                jobs.extend(a.iter().map(Job::from_api));
+            }
+            match v["nextPageToken"].as_str() {
+                Some(t) if !t.is_empty() => page = Some(t.into()),
+                _ => break,
+            }
+        }
         jobs.sort_by_key(|j| (j.created, j.started));
         Ok(jobs)
     }
@@ -733,7 +771,6 @@ impl Client {
         if let Ok(items) = self.tables(&tr.project, &tr.dataset).await {
             use futures::stream::{self, StreamExt};
             let needle_full = tr.full().to_ascii_lowercase();
-            let needle_short = format!("{}.{}", tr.dataset, tr.table).to_ascii_lowercase();
             let views: Vec<TableRef> = items
                 .into_iter()
                 .filter(|t| matches!(t.kind.as_str(), "VIEW" | "MATERIALIZED_VIEW") && !t.id.eq_ignore_ascii_case(&tr.table))
@@ -749,8 +786,13 @@ impl Client {
             .collect()
             .await;
             for (vr, vsql) in fetched.into_iter().flatten() {
-                let lo = vsql.to_ascii_lowercase();
-                if lo.contains(&needle_full) || lo.contains(&needle_short) {
+                let toks = crate::sql::lex(&vsql);
+                let refs = crate::sql::scope::Ctx::new(&vsql, &toks, (0, vsql.len()), &tr.project).tables();
+                let matches_ref = refs.iter().any(|r| {
+                    r.full().eq_ignore_ascii_case(&needle_full)
+                        || (r.dataset.eq_ignore_ascii_case(&tr.dataset) && r.table.eq_ignore_ascii_case(&tr.table))
+                });
+                if matches_ref {
                     downstream_views.push(LineageView {
                         table: vr.full(),
                         snippet: crate::util::one_line(&vsql, 120),

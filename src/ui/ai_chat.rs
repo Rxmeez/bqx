@@ -643,12 +643,47 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         } else {
             "(empty response)".into()
         };
+        let mut in_fence = false;
+        let mut prev_blank = false;
         for raw_l in prose.lines() {
             let trimmed = raw_l.trim();
-            if trimmed.is_empty() {
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                prev_blank = false;
                 continue;
             }
-            for spans in wrap_md_paragraph(trimmed, text_w) {
+            if trimmed.is_empty() {
+                if !prev_blank && !rows.is_empty() {
+                    rows.push(ChatRow::Blank);
+                    prev_blank = true;
+                }
+                continue;
+            }
+            prev_blank = false;
+            if in_fence {
+                for line in wrap(raw_l, text_w.saturating_sub(2).max(12)) {
+                    rows.push(ChatRow::AssistantLine { spans: vec![(MdStyle::Code, format!("  {line}"))], selected });
+                }
+                continue;
+            }
+            if let Some(heading) = trimmed
+                .strip_prefix("### ")
+                .or_else(|| trimmed.strip_prefix("## "))
+                .or_else(|| trimmed.strip_prefix("# "))
+            {
+                for line in wrap(heading.trim(), text_w) {
+                    rows.push(ChatRow::AssistantLine { spans: vec![(MdStyle::Bold, line)], selected });
+                }
+                continue;
+            }
+            // Preserve indentation for nested list items (`  - item`, `    * item`).
+            let indent = raw_l.len().saturating_sub(raw_l.trim_start().len()).min(8);
+            let para = if indent >= 2 && (trimmed.starts_with("- ") || trimmed.starts_with("* ")) {
+                format!("{}{}", " ".repeat(indent), trimmed)
+            } else {
+                trimmed.to_string()
+            };
+            for spans in wrap_md_paragraph(&para, text_w) {
                 rows.push(ChatRow::AssistantLine { spans, selected });
             }
         }

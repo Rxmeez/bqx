@@ -438,16 +438,24 @@ pub fn run_check(
             let val = (first.frame.len > 0 && !first.frame.cols.is_empty())
                 .then(|| first.frame.cols[0].num(0))
                 .flatten();
-            let ok = if sc.expect_zero {
-                val.is_some_and(|v| v == 0.0)
+            let (ok, detail) = if sc.expect_zero {
+                if first.frame.len == 0 {
+                    // Standard dbt-style data tests return 0 failing rows when healthy.
+                    (true, "0 rows".into())
+                } else {
+                    (val.is_some_and(|v| v == 0.0), val.map_or("non-zero rows".into(), |v| format!("{v}")))
+                }
             } else {
-                val.is_some_and(|v| sc.min.is_none_or(|lo| v >= lo) && sc.max.is_none_or(|hi| v <= hi))
+                (
+                    val.is_some_and(|v| sc.min.is_none_or(|lo| v >= lo) && sc.max.is_none_or(|hi| v <= hi)),
+                    val.map_or("no numeric value".into(), |v| format!("{v}")),
+                )
             };
             results.push(AssertionResult {
                 target: "sql_check".into(),
                 name: sc.name.clone(),
                 ok,
-                detail: val.map_or("no numeric value".into(), |v| format!("{v}")),
+                detail,
                 bytes,
             });
         }

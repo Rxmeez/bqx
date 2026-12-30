@@ -229,7 +229,7 @@ static F: Set = LazyLock::new(|| FUNCTIONS.iter().map(|f| f.0.to_string()).colle
 
 /// Upper-cases on the stack: these lookups run for every word on every keystroke.
 fn has(set: &HashSet<String>, w: &str) -> bool {
-    let mut buf = [0u8; 28];
+    let mut buf = [0u8; 48];
     let Some(b) = buf.get_mut(..w.len()) else { return false };
     b.copy_from_slice(w.as_bytes());
     b.make_ascii_uppercase();
@@ -240,7 +240,11 @@ pub fn is_reserved(w: &str) -> bool {
     has(&R, w)
 }
 pub fn is_keyword(w: &str) -> bool {
-    (has(&R, w) && !matches!(w.len(), 5 if w.eq_ignore_ascii_case("ARRAY") || w.eq_ignore_ascii_case("RANGE"))) || has(&S, w)
+    let is_generic_type = w.eq_ignore_ascii_case("ARRAY")
+        || w.eq_ignore_ascii_case("RANGE")
+        || w.eq_ignore_ascii_case("STRUCT")
+        || w.eq_ignore_ascii_case("INTERVAL");
+    (has(&R, w) && !is_generic_type) || has(&S, w)
 }
 pub fn is_type(w: &str) -> bool {
     has(&T, w)

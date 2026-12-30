@@ -147,7 +147,7 @@ pub fn parse_blueprint(raw: &str) -> Result<Blueprint> {
 }
 
 /// Builds the per-widget SQL prompt enforcing bqx's shared dashboard filter parameters.
-pub fn widget_sql_prompt(tables_notes: &str, value_notes: &str, date_range: &str, filters: &[DashFilter], w: &BlueprintWidget) -> String {
+pub fn widget_sql_prompt(tables_notes: &str, value_notes: &str, team_ctx: &str, date_range: &str, filters: &[DashFilter], w: &BlueprintWidget) -> String {
     let kind_hint = match w.kind_enum() {
         (WidgetKind::Tile, _) => "Output 1 row with 1-2 headline numeric columns (e.g. total value, optionally a comparison/secondary column).",
         (WidgetKind::Chart, false) => "Output a time-series or ordered X column first (DATE/TIMESTAMP), a numeric metric column, and optionally 1 low-cardinality STRING series column. Order by the X column ascending.",
@@ -158,10 +158,15 @@ pub fn widget_sql_prompt(tables_notes: &str, value_notes: &str, date_range: &str
         "Shared dashboard parameters (always bound at runtime):\n- @start_date (DATE) and @end_date (DATE), currently covering {date_range}. Filter the main date/timestamp column using `DATE(col) BETWEEN @start_date AND @end_date` when a date/timestamp column exists."
     );
     for f in filters {
-        param_rules += &format!("\n- @{} ({}): optional filter. If you use it, handle empty string with `(@{} = '' OR col = @{})`.", f.name, f.ty, f.name, f.name);
+        if f.ty.eq_ignore_ascii_case("STRING") {
+            param_rules += &format!("\n- @{} (STRING): optional filter. Handle empty string with `(@{} = '' OR col = @{})`.", f.name, f.name, f.name);
+        } else {
+            param_rules += &format!("\n- @{} ({}): optional filter. Handle NULL with `(@{} IS NULL OR col = @{})`.", f.name, f.ty, f.name, f.name);
+        }
     }
+    let ctx_block = if team_ctx.trim().is_empty() { String::new() } else { format!("\n\n{team_ctx}") };
     format!(
-        "Tables:\n{tables_notes}{value_notes}\n{param_rules}\n\nWidget: {}\nLayout requirement: {kind_hint}\n{}Request: {}",
+        "Tables:\n{tables_notes}{value_notes}{ctx_block}\n{param_rules}\n\nWidget: {}\nLayout requirement: {kind_hint}\n{}Request: {}",
         w.title,
         recipes(&w.goal),
         w.goal
@@ -174,11 +179,17 @@ pub fn bind_widget_from_fields(fields: &[Field], kind_hint: (WidgetKind, bool)) 
     if kind != WidgetKind::Chart {
         return (kind, None);
     }
-    let x_idx = fields
-        .iter()
-        .position(|f| matches!(f.ty, Ty::Date | Ty::Timestamp | Ty::Datetime))
-        .or_else(|| fields.iter().position(|f| matches!(f.ty, Ty::String) && !f.repeated))
-        .unwrap_or(0);
+    // For bar charts, respect an explicit leading STRING category column instead of
+    // hijacking X with a trailing `updated_at` timestamp column.
+    let x_idx = if bars && fields.first().is_some_and(|f| matches!(f.ty, Ty::String) && !f.repeated) {
+        0
+    } else {
+        fields
+            .iter()
+            .position(|f| matches!(f.ty, Ty::Date | Ty::Timestamp | Ty::Datetime))
+            .or_else(|| fields.iter().position(|f| matches!(f.ty, Ty::String) && !f.repeated))
+            .unwrap_or(0)
+    };
     let num_cols: Vec<usize> = fields.iter().enumerate().filter(|(i, f)| *i != x_idx && f.ty.numeric() && !f.repeated).map(|(i, _)| i).collect();
     if num_cols.is_empty() {
         return (WidgetKind::Table, None);
