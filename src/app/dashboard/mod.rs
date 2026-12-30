@@ -312,6 +312,13 @@ impl App {
         self.dash_dry(tab, |_| true);
     }
 
+    /// Runs a free dry run for a single widget index on dashboard `tab`.
+    pub(crate) fn dash_dry_one(&mut self, tab: u64, idx: usize) {
+        let key_match = self.dash_by(tab).and_then(|d| d.widgets.get(idx).map(|w| w.dry_key));
+        let Some(old_key) = key_match else { return };
+        self.dash_dry(tab, |w| w.dry_key == old_key);
+    }
+
     fn dash_dry(&mut self, tab: u64, which: impl Fn(&WidgetRun) -> bool) {
         let fallback_proj = self.project.clone();
         let Some(d) = self.dash_by(tab) else { return };
@@ -469,15 +476,7 @@ impl App {
         let bq = self.bq.clone();
         let started_at = std::time::Instant::now();
         self.spawn(|tx| async move {
-            let res = async {
-                let s = bq.start(&project, &wdef.sql, &o, 2000).await?;
-                let first = match s.first {
-                    Some(p) => p,
-                    None => bq.wait(&s.job, 2000).await?,
-                };
-                anyhow::Ok((s.job, first))
-            }
-            .await;
+            let res = bq.start_wait(&project, &wdef.sql, &o, 2000).await;
             let took = started_at.elapsed().as_millis() as i64;
             _ = tx.send(Msg::DashResult { tab, run_id, took, res });
         });

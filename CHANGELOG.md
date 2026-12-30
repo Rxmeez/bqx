@@ -2,6 +2,19 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.37.0 — Faster Exports, Large Results and Large Catalogs, and Correct Streamed Values
+Times are before → after on an Apple silicon laptop, medians of three runs unless they come from BigQuery itself.
+- **Exports from BigQuery**: 3 million rows arrive in about half the time (Parquet 8.0 → 3.7 s, CSV 7.6 → 3.7 s), because the rows are sent compressed and the file is written while they arrive. Where the Storage Read API is off, pages of wide rows come side by side (49 MB: 10.5 → 6.7 s).
+- **Large results** (1 million rows): counting nearly unique values 232 → 10 ms, sorting text 56 → 9 ms, describing all columns 133 → 37 ms, writing Parquet 326 → 50 ms. A regular expression over 100,000 long texts takes 50 ms instead of 632.
+- **Large catalogs** (200,000 tables): choosing tables for an AI question 572 → 3 ms, searching the explorer 73 → 12 ms, opening `Ctrl+K` 21 → 8 ms, start 71 → 34 ms.
+- **Editor** (20,000 lines): a key takes 2.0 ms instead of 4.9, indenting a visual block 5.5 instead of 160. Charts of 10,000 points draw 3.5 times as fast, and moving the mouse over cells draws nothing.
+- **CLI**: `bqx ls --limit` stops asking when it has enough, and `bqx schema` and `bqx head` take one round trip instead of two.
+- **Crash fixed**: `(` on a `STRUCT` column ended bqx after all rows of a large result were loaded, and on structs of local Parquet files.
+- **Results of more than 20,000 rows show the right values**: `INTERVAL` read `<Interval(MonthDayNano)>`, `RANGE` looked like a struct, and JSON columns became text. Times and numbers inside of arrays and structs were written differently than in small results, so equal results could look changed in a comparison.
+- **`bqx query --limit`** gives exactly that many rows. Above 20,000 it could be some thousand more.
+- **Ranges of timestamps** show times instead of microseconds, and `DATETIME` and `TIME` always have the six digits of BigQuery.
+- **Other fixes**: a key pressed while the mouse moves is drawn at once; completion inside of one part of a `UNION` offers the columns of that part only; a sign-in check of an AI provider that hangs is given up after ten seconds; a stream that sends nothing for a minute ends.
+
 ## v0.36.0 — `bqx update` No Longer Goes Backwards
 - **The newest version, at once**: `bqx update` took the rolling build of `main`, which is made once a day. For up to a day after a release it therefore put an older version over a newer one, such as 0.26.0 over 0.34.0. It now installs the newest release and never one older than what you have.
 - **For the versions that still look there**, every release renews the rolling build too.

@@ -376,9 +376,13 @@ mod tests {
         std::fs::remove_file(&adc).unwrap();
         command("f");
         assert!(!path.exists());
-        // Who this is depends on more than the file.
-        login("external_account", "");
-        assert_eq!(command("g").token().await.unwrap(), "g");
+        // Who this is depends on more than the file: gcloud makes the token of a
+        // service account, and its settings can name another one to act as.
+        for kind in ["external_account", "service_account"] {
+            login(kind, "");
+            assert_eq!(command("g").token().await.unwrap(), "g");
+            assert_eq!(command("h").token().await.unwrap(), "h");
+        }
         assert!(!path.exists());
 
         // Too old, from a clock that was wrong, or not ours.

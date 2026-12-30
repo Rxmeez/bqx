@@ -5,7 +5,7 @@
 //! avoiding heavy protobuf/tonic build dependencies while decoding Arrow
 //! `RecordBatch`es directly into columnar `Frame` storage.
 use super::auth::Auth;
-use super::types::TableRef;
+use super::types::{Field, TableRef};
 use crate::grid::frame::Frame;
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array as aa;
@@ -30,7 +30,7 @@ async fn alive<T>(f: impl Future<Output = T>) -> Result<T> {
 
 /// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API,
 /// streaming raw Arrow `RecordBatch`es concurrently across up to 4 gRPC streams.
-/// The answer of a query comes in one, because several lose its `order by`.
+/// They lose the order of the rows, so `ordered` asks for a single one.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_table_batches(
     http: &reqwest::Client,
@@ -38,17 +38,16 @@ pub async fn read_table_batches(
     endpoint: &str,
     billing_project: &str,
     table: &TableRef,
-    selected_fields: &[String],
     limit: Option<u64>,
+    ordered: bool,
     mut on_batch: impl FnMut(Arc<Schema>, aa::RecordBatch) -> Result<()>,
 ) -> Result<u64> {
     let mut attempt = 0;
     let (token, resp) = loop {
         attempt += 1;
         let token = auth.token().await?;
-        // BigQuery keeps answers in hidden datasets, whose names start with `_`.
-        let max_streams = if table.dataset.starts_with('_') || limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
-        let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
+        let max_streams = if ordered || limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
+        let req_bytes = encode_create_session(billing_project, table, max_streams);
         let rq = http
             .post(format!("{endpoint}{CREATE_SESSION}"))
             .bearer_auth(&token)
@@ -123,7 +122,12 @@ pub async fn read_table_batches(
     let mut err: Option<anyhow::Error> = None;
     while let Some(item) = rx.recv().await {
         match item {
-            Ok((schema, batch)) => {
+            Ok((schema, mut batch)) => {
+                // Batches come whole, and the last one can go past the limit.
+                let room = limit.map_or(u64::MAX, |m| m - total_rows);
+                if batch.num_rows() as u64 > room {
+                    batch = batch.slice(0, room as usize);
+                }
                 let got = batch.num_rows() as u64;
                 if got > 0 {
                     if let Err(e) = on_batch(schema, batch) {
@@ -205,7 +209,7 @@ async fn read_one_stream(
             if buf.len() < 5 + len {
                 break;
             }
-            let frame_bytes = buf.split_to(5 + len);
+            let frame_bytes = buf.split_to(5 + len).freeze();
             if compressed != 0 {
                 bail!("Storage Read API: compressed gRPC frames are not supported");
             }
@@ -213,9 +217,9 @@ async fn read_one_stream(
             if batch_slice.is_empty() {
                 continue;
             }
-            let mut bb = aa::builder::BufferBuilder::<u8>::new(batch_slice.len());
-            bb.append_slice(batch_slice);
-            let mut bbuf = bb.finish();
+            // Zero-copy slice into `frame_bytes` avoids copying every Arrow IPC batch.
+            let off = batch_slice.as_ptr() as usize - frame_bytes.as_ptr() as usize;
+            let mut bbuf = arrow_buffer::Buffer::from(frame_bytes.slice(off..off + batch_slice.len()));
             while !bbuf.is_empty() {
                 if let Some(batch) = decoder.decode(&mut bbuf).context("Storage Read API: failed to decode Arrow batch")? {
                     let rows = batch.num_rows() as u64;
@@ -240,7 +244,8 @@ async fn read_one_stream(
 }
 
 /// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API.
-/// Streams Arrow IPC record batches straight into `on_batch` as columnar `Frame`s.
+/// Streams Arrow IPC record batches straight into `on_batch` as columnar `Frame`s
+/// with these `fields`: Arrow does not tell JSON from text, or a range from a struct.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_table(
     http: &reqwest::Client,
@@ -248,12 +253,20 @@ pub async fn read_table(
     endpoint: &str,
     billing_project: &str,
     table: &TableRef,
-    selected_fields: &[String],
+    fields: &[Field],
     limit: Option<u64>,
+    ordered: bool,
     mut on_batch: impl FnMut(Frame) -> Result<()>,
 ) -> Result<u64> {
-    read_table_batches(http, auth, endpoint, billing_project, table, selected_fields, limit, |schema, batch| {
-        let mut frame = crate::export::frame_from_arrow_schema(&schema);
+    let mut known = false;
+    read_table_batches(http, auth, endpoint, billing_project, table, limit, ordered, |schema, batch| {
+        let mut frame = Frame::new(fields.to_vec());
+        if !known {
+            let arrow = crate::export::frame_from_arrow_schema(&schema);
+            let kinds = |f: &Frame| f.cols.iter().map(|c| std::mem::discriminant(&c.data)).collect::<Vec<_>>();
+            anyhow::ensure!(kinds(&arrow) == kinds(&frame), "Storage Read API: other columns than expected");
+            known = true;
+        }
         crate::export::append_arrow_batch(&mut frame, &batch);
         on_batch(frame)
     })
@@ -383,19 +396,19 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire: u32) -> Result<()> {
 /// - read_session (2):
 ///   - data_format (3): `2` (ARROW)
 ///   - table (6): `projects/{p}/datasets/{d}/tables/{t}`
-///   - read_options (7): repeated `selected_fields` (1)
+///   - read_options (7):
+///     - `arrow_serialization_options` (3): `buffer_compression` (2) = `1` (LZ4_FRAME)
 /// - max_stream_count (3): `streams`
-fn encode_create_session(billing: &str, table: &TableRef, selected_fields: &[String], max_streams: u32) -> Vec<u8> {
+fn encode_create_session(billing: &str, table: &TableRef, max_streams: u32) -> Vec<u8> {
     let mut session = Vec::new();
     pb_int(&mut session, 3, 2); // DataFormat::ARROW = 2
     pb_string(&mut session, 6, &format!("projects/{}/datasets/{}/tables/{}", table.project, table.dataset, table.table));
-    if !selected_fields.is_empty() {
-        let mut opts = Vec::new();
-        for f in selected_fields {
-            pb_string(&mut opts, 1, f);
-        }
-        pb_bytes(&mut session, 7, &opts);
-    }
+    let mut opts = Vec::new();
+    // Request LZ4_FRAME Arrow IPC buffer compression (3-6x smaller WAN transfers).
+    let mut arrow_opts = Vec::new();
+    pb_int(&mut arrow_opts, 2, 1); // ArrowSerializationOptions.buffer_compression = LZ4_FRAME (1)
+    pb_bytes(&mut opts, 3, &arrow_opts);
+    pb_bytes(&mut session, 7, &opts);
     let mut req = Vec::new();
     pb_string(&mut req, 1, &format!("projects/{billing}"));
     pb_bytes(&mut req, 2, &session);
@@ -512,13 +525,16 @@ fn decode_read_rows_resp(buf: &[u8]) -> Result<ReadRowsMsg> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::bq::types::Ty;
     use arrow_array as aa;
     use arrow_schema::{DataType, Field as AField, Schema};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A Storage Read API whose table counts from 0 in batches of `rows`. Each
-    /// answer takes `delay`, and later parts of the table come sooner.
+    /// A Storage Read API whose tables count from 0 in batches of `rows`. Each
+    /// answer takes `delay`, and later parts of the table come sooner. The
+    /// streams of a table called `broken` end halfway, `closed` has none. The
+    /// same rows also come as pages of JSON, as the answer of any job too.
     pub async fn mock(batches: usize, rows: usize, delay: Duration) -> String {
         let schema = Arc::new(Schema::new(vec![AField::new("id", DataType::Int64, true), AField::new("note", DataType::Utf8, true)]));
         let mut w = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
@@ -543,16 +559,27 @@ pub mod tests {
                 msg
             };
             // A stream is called `s<number>/<count>`; a session ends with how many are wanted.
-            let name = String::from_utf8_lossy(asked).split_once('s').and_then(|(_, n)| n.split_once('/').and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))));
+            let text = String::from_utf8_lossy(asked);
+            let name = text.split_once(['s', 'b']).and_then(|(_, n)| n.split_once('/').and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))));
             let Some((i, n)) = name.filter(|_| asked.len() < 20) else {
                 let n = *asked.last().unwrap();
                 let mut session = nested(5, &parts[0]);
-                (0..n).for_each(|i| session.extend(nested(10, format!("s{i}/{n}").as_bytes())));
-                return (0, grpc_frame(&session));
+                let kind = if text.contains("tables/broken") { 'b' } else { 's' };
+                (0..n).for_each(|i| session.extend(nested(10, format!("{kind}{i}/{n}").as_bytes())));
+                return (0, grpc_frame(&session), text.contains("tables/closed"));
             };
             let each = batches.div_ceil(n);
             parts[1..].iter().skip(i * each).take(each).for_each(|b| out.extend(grpc_frame(&nested(4, b))));
-            (n - 1 - i, out)
+            (n - 1 - i, out, text.contains('b'))
+        };
+        let page = move |line: &str| {
+            let arg = |k: &str| line.split(['?', '&', ' ']).find_map(|x| x.strip_prefix(k)).and_then(|n| n.parse::<usize>().ok());
+            let (Some(from), Some(want)) = (arg("startindex="), arg("maxresults=")) else {
+                return r#"{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon","tableId":"t"}}}}"#.to_string();
+            };
+            let all = batches * rows;
+            let rows: Vec<_> = (from..all.min(from + want.min(20_000))).map(|i| format!(r#"{{"f":[{{"v":"{i}"}},{{"v":"a note about {i}"}}]}}"#)).collect();
+            format!(r#"{{"totalRows":"{all}","rows":[{}]}}"#, rows.join(","))
         };
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -565,10 +592,23 @@ pub mod tests {
                     while c.read_buf(&mut b).await.is_ok_and(|n| n > 0) {
                         let Some(p) = b.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) else { continue };
                         let head = String::from_utf8_lossy(&b[..p]).to_lowercase();
+                        if head.starts_with("get ") {
+                            let body = page(head.lines().next().unwrap());
+                            b.clear();
+                            _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+                            continue;
+                        }
                         let n: usize = head.split("content-length: ").nth(1).and_then(|s| s.lines().next()?.parse().ok()).unwrap();
                         if b.len() < p + n { continue }
-                        let (late, body) = answer(&b[p + 5..p + n]);
+                        let (late, body, broken) = answer(&b[p + 5..p + n]);
                         b.clear();
+                        if broken {
+                            // A session is refused, rows stop in the middle of a batch.
+                            let half = if body.len() < 5000 { 0 } else { body.len() / 2 + 7 };
+                            _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes()).await;
+                            _ = c.write_all(&body[..half]).await;
+                            return;
+                        }
                         tokio::time::sleep(delay + Duration::from_millis(late as u64 * 20)).await;
                         _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes()).await;
                         _ = c.write_all(&body).await;
@@ -580,29 +620,45 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn the_answer_of_a_query_keeps_its_order() {
+    async fn one_stream_keeps_the_order_and_several_lose_no_row() {
         let base = mock(40, 10, Duration::ZERO).await;
         let http = reqwest::Client::new();
         let auth = Arc::new(Auth::mock(http.clone(), vec![]));
-        for (dataset, ordered) in [("_anon", true), ("shop", false)] {
+        let fields = [Field::new("id", Ty::Int), Field::new("note", Ty::Json)];
+        let table = TableRef::new("p", "shop", "t");
+        // Batches have ten rows, and a limit may end within one.
+        for (ordered, limit) in [(true, None), (false, None), (true, Some(123)), (true, Some(130))] {
             let mut ids = vec![];
-            let table = TableRef::new("p", dataset, "t");
-            let n = read_table(&http, &auth, &base, "p", &table, &[], None, |f| {
+            let n = read_table(&http, &auth, &base, "p", &table, &fields, limit, ordered, |f| {
+                assert_eq!(f.fields, fields);
                 ids.extend((0..f.len).map(|r| f.cols[0].num(r).unwrap() as i64));
                 Ok(())
             });
-            assert_eq!(n.await.unwrap(), 400);
-            assert_eq!(ids.is_sorted(), ordered, "{dataset}");
+            let want = limit.unwrap_or(400);
+            assert_eq!(n.await.unwrap(), want);
+            assert_eq!(ids.is_sorted(), ordered);
             ids.sort_unstable();
-            assert!(ids.into_iter().eq(0..400), "every row once");
+            assert!(ids.into_iter().eq(0..want as i64), "every row once");
+        }
+        // Whoever expects other columns reads pages instead.
+        for other in [vec![], vec![Field::new("id", Ty::String), Field::new("note", Ty::String)]] {
+            assert!(read_table(&http, &auth, &base, "p", &table, &other, None, true, |_| panic!("no rows")).await.is_err());
         }
     }
 
     #[test]
     fn grpc_and_protobuf_wire_round_trips() {
-        let req = encode_create_session("bill", &TableRef::new("p", "d", "t"), &["id".into()], 2);
+        let req = encode_create_session("bill", &TableRef::new("p", "d", "t"), 2);
         let framed = grpc_frame(&req);
         assert_eq!(unwrap_grpc_frame(&framed), Some(req.as_slice()));
+        // Verify LZ4_FRAME (arrow_serialization_options field 3 -> buffer_compression field 2 = 1)
+        // is encoded and max_stream_count (field 3 = 2) stays at the tail.
+        assert_eq!(req[req.len() - 2..], [(3 << 3), 2]);
+        assert!(req.windows(4).any(|w| w == [(3 << 3) | 2, 2, (2 << 3), 1]), "missing LZ4_FRAME compression option");
+
+        let rr = encode_read_rows("s0", 1234);
+        assert!(rr.windows(2).any(|w| w[0] == (2 << 3)), "offset field must be encoded when > 0");
+        assert_eq!(encode_read_rows("s0", 0).len(), 4);
 
         // Synthesize a ReadSession protobuf with arrow_schema + 1 stream.
         let mut schema_msg = vec![];
@@ -650,5 +706,74 @@ pub mod tests {
         assert_eq!(frame.text(0, 0), "10");
         assert_eq!(frame.text(1, 0), "Oslo");
         assert!(frame.cols[1].is_null(1));
+    }
+
+    /// Rows of every type, read from BigQuery in one stream, in several and in
+    /// pages: all must hold the same. The rows are made up, so nothing is billed.
+    /// BQX_PROJECT=.. [ROWS=60000] cargo test --release live_rows -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs BigQuery"]
+    fn live_rows() {
+        use crate::bq::client::{Client, RunOpts, Source};
+        use crate::grid::frame::Frame;
+        use futures::StreamExt;
+        let project = std::env::var("BQX_PROJECT").unwrap();
+        let rows: u64 = std::env::var("ROWS").map_or(60_000, |r| r.parse().unwrap());
+        let sql = include_str!("live_rows.sql").replace("@thousands", &(rows / 1000).to_string());
+        let lines = |f: &Frame, name: &str| {
+            let path = std::env::temp_dir().join(format!("bqx-live-{}-{name}.jsonl", std::process::id()));
+            let mut w = crate::export::Writer::create(&path, crate::export::Format::Jsonl, &f.fields).unwrap();
+            w.write(f).unwrap();
+            w.finish().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            text.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // More than nothing may never be billed, whatever the query says.
+            let (bq, o) = (Client::new().unwrap(), RunOpts { max_bytes: Some(1), ..Default::default() });
+            let dry = bq.dry_run(&project, &sql, &o).await.unwrap();
+            assert!(dry.bytes == 0 && !dry.unknown && dry.statement == "SELECT", "not free");
+            let (job, first) = bq.start_wait(&project, &sql, &o, 0).await.unwrap();
+            assert_eq!(first.total, rows);
+            let (src, fields) = (Source::Job(job), Arc::new(first.frame.fields.clone()));
+            let table = bq.stored(&src).await.unwrap().unwrap();
+
+            let at = std::time::Instant::now();
+            let mut pages = Frame::new((*fields).clone());
+            let mut s = bq.rows_stream(src, fields.clone(), 0, rows);
+            while let Some((start, res, _)) = s.next().await {
+                assert_eq!(start, pages.len as u64);
+                pages.append(res.unwrap().0);
+            }
+            println!("pages: {} rows in {:?}", pages.len, at.elapsed());
+            let want = lines(&pages, "pages");
+            assert_eq!(want.len() as u64, rows);
+
+            for (name, ordered, limit) in [("one", true, None), ("several", false, None), ("part", true, Some(rows / 3))] {
+                let at = std::time::Instant::now();
+                let (mut all, mut batches) = (Frame::new((*fields).clone()), 0);
+                let n = bq
+                    .read_table_storage(&project, &table, &fields, limit, ordered, |f| {
+                        assert_eq!(f.fields, all.fields);
+                        batches += 1;
+                        all.append(f);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                println!("{name}: {n} rows in {batches} batches, {:?}", at.elapsed());
+                let (mut got, mut want) = (lines(&all, name), want[..limit.unwrap_or(rows) as usize].to_vec());
+                println!("{name}: in the order of the pages: {}", got == want);
+                if !ordered {
+                    got.sort_unstable();
+                    want.sort_unstable();
+                }
+                assert_eq!(got.len(), want.len());
+                if let Some((g, w)) = got.iter().zip(&want).find(|(g, w)| g != w) {
+                    panic!("{name} differs\nstream {g}\npages  {w}");
+                }
+            }
+        });
     }
 }

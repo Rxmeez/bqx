@@ -175,47 +175,98 @@ pub struct ColumnProfileJson {
     pub top_values: Vec<(String, usize)>,
 }
 
-/// Profiles every column of `frame` using `crate::grid::ops::profile`.
+/// Profiles every column of `frame` using `crate::grid::ops::profile` in parallel.
 pub fn profile_frame(frame: &Frame) -> Vec<ColumnProfileJson> {
     let rows: Vec<u32> = (0..frame.len as u32).collect();
-    frame
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(c, field)| {
-            let p = ops::profile(frame, c, &rows);
-            let null_pct = if p.rows == 0 { 0.0 } else { (p.nulls as f64 / p.rows as f64 * 1000.0).round() / 10.0 };
-            ColumnProfileJson {
-                name: field.name.clone(),
-                ty: field.type_label(),
-                rows: p.rows,
-                nulls: p.nulls,
-                null_pct,
-                distinct: p.distinct,
-                min: p.min,
-                max: p.max,
-                sum: p.sum,
-                mean: p.mean,
-                median: p.median,
-                stddev: p.stddev,
-                top_values: p.bins.into_iter().take(10).collect(),
-            }
-        })
-        .collect()
+    let cols: Vec<usize> = (0..frame.fields.len()).collect();
+    crate::grid::par_map(cols, |c| {
+        let field = &frame.fields[c];
+        let p = ops::profile(frame, c, &rows);
+        let null_pct = if p.rows == 0 { 0.0 } else { (p.nulls as f64 / p.rows as f64 * 1000.0).round() / 10.0 };
+        ColumnProfileJson {
+            name: field.name.clone(),
+            ty: field.type_label(),
+            rows: p.rows,
+            nulls: p.nulls,
+            null_pct,
+            distinct: p.distinct,
+            min: p.min,
+            max: p.max,
+            sum: p.sum,
+            mean: p.mean,
+            median: p.median,
+            stddev: p.stddev,
+            top_values: p.bins.into_iter().take(10).collect(),
+        }
+    })
 }
 
-fn frame_to_json_rows(f: &Frame, limit: Option<usize>) -> Vec<Value> {
-    let n = limit.map_or(f.len, |l| f.len.min(l));
-    let mut out = Vec::with_capacity(n);
-    let mut buf = String::with_capacity(f.cols.len() * 24);
-    for r in 0..n {
-        buf.clear();
-        crate::export::write_json_row(f, r, &mut buf);
-        if let Ok(v) = serde_json::from_str::<Value>(&buf) {
-            out.push(v);
-        }
+/// Zero-DOM `serde::Serialize` wrapper streaming a `Frame`'s rows directly as a JSON array
+/// of objects without building intermediate `String`s or `serde_json::Value` trees.
+pub struct FrameJsonRows<'a> {
+    frame: &'a Frame,
+    limit: usize,
+}
+
+impl<'a> FrameJsonRows<'a> {
+    pub fn new(frame: &'a Frame, limit: Option<usize>) -> Self {
+        Self { frame, limit: limit.map_or(frame.len, |l| frame.len.min(l)) }
     }
-    out
+}
+
+struct FrameJsonRow<'a>(&'a Frame, usize);
+
+impl serde::Serialize for FrameJsonRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::grid::frame::Data;
+        use serde::ser::SerializeMap;
+        let (f, r) = (self.0, self.1);
+        let mut map = serializer.serialize_map(Some(f.cols.len()))?;
+        let mut ts_buf = String::new();
+        for (field, c) in f.fields.iter().zip(&f.cols) {
+            if c.is_null(r) {
+                map.serialize_entry(&field.name, &None::<()>)?;
+                continue;
+            }
+            match &c.data {
+                Data::Int(v) => map.serialize_entry(&field.name, &v[r])?,
+                Data::Float(v) => {
+                    if v[r].is_finite() {
+                        map.serialize_entry(&field.name, &v[r])?;
+                    } else {
+                        map.serialize_entry(&field.name, &None::<()>)?;
+                    }
+                }
+                Data::Bool(v) => map.serialize_entry(&field.name, &v[r])?,
+                Data::Ts(v) => {
+                    ts_buf.clear();
+                    crate::grid::frame::write_ts(v[r], &mut ts_buf);
+                    map.serialize_entry(&field.name, &ts_buf)?;
+                }
+                Data::Text(t) if field.repeated || matches!(field.ty, Ty::Record | Ty::Json) => {
+                    let raw = t.get(r);
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                        map.serialize_entry(&field.name, &v)?;
+                    } else {
+                        map.serialize_entry(&field.name, raw)?;
+                    }
+                }
+                Data::Text(t) => map.serialize_entry(&field.name, t.get(r))?,
+            }
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for FrameJsonRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.limit))?;
+        for r in 0..self.limit {
+            seq.serialize_element(&FrameJsonRow(self.frame, r))?;
+        }
+        seq.end()
+    }
 }
 
 /// Fetches candidate column names for tables referenced in `sql` (from local SQLite cache
@@ -229,7 +280,7 @@ async fn error_suggestions(err: &str, sql: &str, project: &str, bq: &Client) -> 
     if tables.is_empty() {
         return vec![];
     }
-    let store = Store::open(&config::data_dir()).ok();
+    let store = Store::open_readonly(&config::data_dir()).ok();
     let known: Vec<(TableRef, Option<TableInfo>)> = tables.into_iter().take(4).map(|t| (t.clone(), store.as_ref().and_then(|s| s.cache_get(&format!("ti/{}", t.full()))))).collect();
     let infos = futures::future::join_all(known.into_iter().map(async |(t, info)| match info {
         Some(i) => Some(i),
@@ -263,7 +314,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let max_gb = exec.max_gb.unwrap_or(cfg.max_gb_billed);
         let opts = RunOpts {
             params: exec.params,
@@ -454,69 +505,99 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
             return Ok(());
         }
 
-        let page_size = exec.limit.map_or(20_000, |l| l.clamp(1, 20_000));
-        let started = match bq.start(&project, &exec.sql, &opts, page_size).await {
-            Ok(s) => s,
+        // Avoid downloading & decoding up to 10 MB of JSON rows only to discard them when
+        // exporting Parquet via Storage Read API (or explicit `--storage-api` file export).
+        let skip_first_rows = (exec.format == OutFormat::Parquet || (exec.storage_api && exec.output.is_some()))
+            && exec.limit.is_none_or(|l| l > 20_000)
+            && !exec.json
+            && !exec.profile;
+        let page_size = if skip_first_rows { 0 } else { exec.limit.map_or(20_000, |l| l.clamp(1, 20_000)) };
+        let (job, first) = match bq.start_wait(&project, &exec.sql, &opts, page_size).await {
+            Ok(x) => x,
             Err(e) => {
                 let msg = e.to_string();
                 let sugg = error_suggestions(&msg, &exec.sql, &project, &bq).await;
                 return Err(emit_sql_error(&msg, &sugg, exec.json || exec.format == OutFormat::Json));
             }
         };
-        let first = match started.first {
-            Some(p) => p,
-            None => match bq.wait(&started.job, page_size).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let msg = e.to_string();
-                    let sugg = error_suggestions(&msg, &exec.sql, &project, &bq).await;
-                    return Err(emit_sql_error(&msg, &sugg, exec.json || exec.format == OutFormat::Json));
-                }
-            },
-        };
 
         let fields = Arc::new(first.frame.fields.clone());
         let total = first.total;
         let cap = exec.limit.map_or(total, |l| l.min(total));
+        let ordered = crate::sql::ordered(&exec.sql);
 
         // Structured JSON mode (`--json` or `--format=json` or `--profile`).
         if exec.json || exec.format == OutFormat::Json || exec.profile {
-            let mut full = first.frame;
-            if let Some(lim) = exec.limit
-                && full.len as u64 > lim
-            {
-                let cols: Vec<usize> = (0..full.cols.len()).collect();
-                let rows: Vec<u32> = (0..lim as u32).collect();
-                full = full.take(&cols, &rows);
-            }
-            let src = Source::Job(started.job);
-            while (full.len as u64) < cap {
-                let want = 20_000.min(cap - full.len as u64);
-                let (f, _) = bq.rows(&src, &fields, full.len as u64, want).await?;
-                if f.len == 0 {
-                    break;
+            let mut full = first.frame.head(cap);
+            let src = Source::Job(job);
+            if (full.len as u64) < cap {
+                let want_storage = (exec.storage_api || cfg.storage_read_api) && (cap - full.len as u64) >= 40_000;
+                let mut loaded_storage = false;
+                if want_storage
+                    && let Ok(Some(dest)) = bq.stored(&src).await
+                {
+                    let mut sf = Frame::new((*fields).clone());
+                    let res = bq
+                        .read_table_storage(&project, &dest, &fields, exec.limit, ordered, |batch| {
+                            sf.append(batch);
+                            Ok(())
+                        })
+                        .await;
+                    if res.is_ok() {
+                        full = sf;
+                        loaded_storage = true;
+                    }
                 }
-                full.append(f);
+                if !loaded_storage {
+                    let mut stream = bq.rows_stream(src, fields.clone(), full.len as u64, cap);
+                    while let Some((_, res, _)) = stream.next().await {
+                        let (f, _) = res?;
+                        if f.len == 0 {
+                            break;
+                        }
+                        full.append(f);
+                    }
+                }
             }
             let prof = exec.profile.then(|| profile_frame(&full));
             if exec.json || exec.format == OutFormat::Json {
-                let mut payload = json!({
-                    "ok": true,
-                    "total_rows": total,
-                    "returned_rows": full.len,
-                    "affected_rows": first.affected,
-                    "bytes_estimated": dry.bytes,
-                    "estimated_usd": (cost * 1_000_000.0).round() / 1_000_000.0,
-                    "schema": fields.iter().map(field_json).collect::<Vec<_>>(),
-                    "rows": frame_to_json_rows(&full, None),
-                });
-                if let Some(p) = prof {
-                    payload["profile"] = serde_json::to_value(p)?;
+                #[derive(Serialize)]
+                struct QueryJsonOut<'a> {
+                    ok: bool,
+                    total_rows: u64,
+                    returned_rows: usize,
+                    affected_rows: Option<i64>,
+                    bytes_estimated: u64,
+                    estimated_usd: f64,
+                    schema: Vec<FieldJson>,
+                    rows: FrameJsonRows<'a>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    profile: Option<Vec<ColumnProfileJson>>,
                 }
-                let text = serde_json::to_string_pretty(&payload)?;
+                let payload = QueryJsonOut {
+                    ok: true,
+                    total_rows: total,
+                    returned_rows: full.len,
+                    affected_rows: first.affected,
+                    bytes_estimated: dry.bytes,
+                    estimated_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
+                    schema: fields.iter().map(field_json).collect(),
+                    rows: FrameJsonRows::new(&full, None),
+                    profile: prof,
+                };
                 match exec.output {
-                    Some(p) => std::fs::write(p, text)?,
-                    None => println!("{text}"),
+                    Some(p) => {
+                        let mut w = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(p)?);
+                        serde_json::to_writer_pretty(&mut w, &payload)?;
+                        w.write_all(b"\n")?;
+                        w.flush()?;
+                    }
+                    None => {
+                        let mut w = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+                        serde_json::to_writer_pretty(&mut w, &payload)?;
+                        w.write_all(b"\n")?;
+                        w.flush()?;
+                    }
                 }
             } else if let Some(p) = prof {
                 print_profile_text("query result", full.len, total, &p);
@@ -532,6 +613,7 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
         }
 
         let use_storage = ((exec.storage_api || cfg.storage_read_api) || exec.format == OutFormat::Parquet) && total > first.frame.len as u64;
+        let src = Source::Job(job);
 
         match exec.output {
             Some(path) if exec.format != OutFormat::Tsv => {
@@ -541,85 +623,37 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
                     OutFormat::Parquet => Format::Parquet,
                     OutFormat::Tsv | OutFormat::Json => unreachable!(),
                 };
-                if use_storage && let Ok(job) = bq.job(&started.job).await && let Some(dest) = job.dest {
-                    if fmt == Format::Parquet {
-                        let mut pw: Option<Writer> = None;
-                        let res = bq
-                            .read_table_storage_batches(&project, &dest, &[], exec.limit, |schema, batch| {
-                                let w = match pw.as_mut() {
-                                    Some(w) => w,
-                                    None => pw.insert(Writer::create_parquet_arrow(&path, schema)?),
-                                };
-                                w.write_arrow_batch(&batch)
-                            })
-                            .await;
-                        if res.is_ok() {
-                            if let Some(w) = pw {
-                                w.finish()?;
-                            }
-                            return Ok(());
-                        }
-                    } else {
-                        let mut w = Writer::create(&path, fmt, &fields)?;
-                        let res = bq.read_table_storage(&project, &dest, &[], exec.limit, |f| w.write(&f)).await;
-                        if res.is_ok() {
-                            w.finish()?;
-                            return Ok(());
-                        }
-                    }
+                if use_storage
+                    && let Ok(Some(dest)) = bq.stored(&src).await
+                    && crate::export::stream(&bq, &project, &dest, exec.limit, ordered, &path, fmt, &fields, |_| {}).await.is_ok()
+                {
+                    return Ok(());
                 }
                 let mut w = Writer::create(&path, fmt, &fields)?;
-                let mut have = first.frame.len as u64;
-                if have > cap {
-                    let cols: Vec<usize> = (0..first.frame.cols.len()).collect();
-                    let rows: Vec<u32> = (0..cap as u32).collect();
-                    w.write(&first.frame.take(&cols, &rows))?;
-                    have = cap;
-                } else {
-                    w.write(&first.frame)?;
+                let head = first.frame.head(cap);
+                let have = head.len as u64;
+                if have > 0 {
+                    w.write(&head)?;
                 }
-                let src = Source::Job(started.job);
-                while have < cap {
-                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(cap - have)).await?;
-                    if f.len == 0 {
-                        break;
+                if have < cap {
+                    let mut stream = bq.rows_stream(src, fields.clone(), have, cap);
+                    while let Some((_, res, _)) = stream.next().await {
+                        let (f, _) = res?;
+                        if f.len == 0 {
+                            break;
+                        }
+                        w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
                     }
-                    have += f.len as u64;
-                    w.write(&f)?;
                 }
                 w.finish()?;
             }
             other => {
                 let mut out: Box<dyn Write> = match other {
-                    Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(&p)?)),
-                    None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
+                    Some(p) => Box::new(std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(p)?)),
+                    None => Box::new(std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock())),
                 };
-                write_header(&mut out, &fields, exec.format)?;
-                if use_storage && let Ok(job) = bq.job(&started.job).await && let Some(dest) = job.dest {
-                    let res = bq.read_table_storage(&project, &dest, &[], exec.limit, |f| write_stream_rows(&mut out, &f, exec.format)).await;
-                    if res.is_ok() {
-                        out.flush()?;
-                        return Ok(());
-                    }
-                }
-                let mut have = first.frame.len as u64;
-                if have > cap {
-                    let cols: Vec<usize> = (0..first.frame.cols.len()).collect();
-                    let rows: Vec<u32> = (0..cap as u32).collect();
-                    write_stream_rows(&mut out, &first.frame.take(&cols, &rows), exec.format)?;
-                    have = cap;
-                } else {
-                    write_stream_rows(&mut out, &first.frame, exec.format)?;
-                }
-                let src = Source::Job(started.job);
-                while have < cap {
-                    let (f, _) = bq.rows(&src, &fields, have, 20_000.min(cap - have)).await?;
-                    if f.len == 0 {
-                        break;
-                    }
-                    have += f.len as u64;
-                    write_stream_rows(&mut out, &f, exec.format)?;
-                }
+                let stream = use_storage.then_some(project.as_str());
+                text_rows(&bq, stream, src, first.frame.head(cap), cap, ordered, &mut out, exec.format).await?;
                 out.flush()?;
             }
         }
@@ -632,31 +666,51 @@ pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
 pub fn run_schema(cfg: &Config, table: &str, project: Option<String>, sample: u64, as_json: bool) -> Result<()> {
     let fallback = resolve_project(project, cfg).ok();
     let tr = parse_table_ref(table, fallback.as_deref())?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
-        let info = bq.table(&tr).await?;
-        let sample_frame = if sample > 0 && info.previewable() {
-            bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), 0, sample.min(500)).await.ok().map(|x| x.0)
+        let bq = Client::new()?;
+        let (info, sample_frame) = if sample > 0 {
+            let (info, rows) = bq.table_with_rows(&tr, 0, sample.min(500)).await?;
+            (info, rows.ok().map(|r| r.0))
         } else {
-            None
+            (bq.table(&tr).await?, None)
         };
         if as_json {
-            let payload = json!({
-                "ok": true,
-                "table": tr.full(),
-                "kind": info.kind,
-                "rows": info.rows,
-                "bytes": info.bytes,
-                "bytes_human": util::bytes(info.bytes),
-                "location": info.location,
-                "description": info.description,
-                "partition": info.partition.as_ref().map(|(c, g)| json!({"column": c, "grain": g})),
-                "clustering": info.clustering,
-                "fields": info.fields.iter().map(field_json).collect::<Vec<_>>(),
-                "sample": sample_frame.as_ref().map(|f| frame_to_json_rows(f, Some(sample as usize))).unwrap_or_default(),
-            });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            let empty_frame = Frame::new(vec![]);
+            let sf = sample_frame.as_ref().unwrap_or(&empty_frame);
+            #[derive(Serialize)]
+            struct SchemaJsonOut<'a> {
+                ok: bool,
+                table: String,
+                kind: &'a str,
+                rows: u64,
+                bytes: u64,
+                bytes_human: String,
+                location: &'a str,
+                description: &'a str,
+                partition: Option<Value>,
+                clustering: &'a [String],
+                fields: Vec<FieldJson>,
+                sample: FrameJsonRows<'a>,
+            }
+            let payload = SchemaJsonOut {
+                ok: true,
+                table: tr.full(),
+                kind: &info.kind,
+                rows: info.rows,
+                bytes: info.bytes,
+                bytes_human: util::bytes(info.bytes),
+                location: &info.location,
+                description: &info.description,
+                partition: info.partition.as_ref().map(|(c, g)| json!({"column": c, "grain": g})),
+                clustering: &info.clustering,
+                fields: info.fields.iter().map(field_json).collect(),
+                sample: FrameJsonRows::new(sf, Some(sample as usize)),
+            };
+            let mut w = std::io::BufWriter::new(std::io::stdout().lock());
+            serde_json::to_writer_pretty(&mut w, &payload)?;
+            w.write_all(b"\n")?;
+            w.flush()?;
         } else {
             println!("{} ({}) · {} rows · {}", tr.full(), info.kind, util::count(info.rows), util::bytes(info.bytes));
             if let Some((col, grain)) = &info.partition {
@@ -693,13 +747,12 @@ pub fn run_schema(cfg: &Config, table: &str, project: Option<String>, sample: u6
 pub fn run_profile(cfg: &Config, table: &str, project: Option<String>, sample: u64, as_json: bool) -> Result<()> {
     let fallback = resolve_project(project, cfg).ok();
     let tr = parse_table_ref(table, fallback.as_deref())?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
-        let info = bq.table(&tr).await?;
-        anyhow::ensure!(info.previewable(), "{} is a {} and cannot be sampled for free; use `bqx query -e \"SELECT ... LIMIT 500\" --profile`", tr.full(), info.kind);
+        let bq = Client::new()?;
         let want = sample.clamp(1, 5_000);
-        let (frame, total) = bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), 0, want).await?;
+        let (info, rows) = bq.table_with_rows(&tr, 0, want).await?;
+        let (frame, total) = rows?;
         let cols = profile_frame(&frame);
         if as_json {
             let payload = json!({
@@ -757,24 +810,38 @@ struct SearchHit {
 }
 
 pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usize, as_json: bool) -> Result<()> {
-    let store = Store::open(&config::data_dir())?;
+    #[derive(serde::Deserialize)]
+    struct FieldName {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct LightInfo {
+        r: TableRef,
+        #[serde(default)]
+        fields: Vec<FieldName>,
+    }
+
+    let store = Store::open_readonly(&config::data_dir()).ok();
     // Project ids are in lower case. The keys tell the project, so nothing of others is read.
     let filter_proj = project.or_else(|| cfg.project.clone()).map(|p| p.to_ascii_lowercase());
     let of = |kind: &str| filter_proj.as_ref().map_or(format!("{kind}/"), |p| format!("{kind}/{p}."));
-    let mut tables: Vec<(String, String, Vec<TableItem>)> = store.cache_prefix(&of("tb"));
-    let infos: Vec<TableInfo> = store.cache_prefix(&of("ti"));
-    let info_map: HashMap<String, TableInfo> = infos.into_iter().map(|i| (i.r.full(), i)).collect();
+    let mut tables: Vec<(String, String, Vec<TableItem>)> = store.as_ref().map_or_else(Vec::new, |s| s.cache_prefix(&of("tb")));
+    let infos: Vec<LightInfo> = store.as_ref().map_or_else(Vec::new, |s| s.cache_prefix(&of("ti")));
+    let info_map: HashMap<String, Vec<String>> = infos
+        .into_iter()
+        .map(|i| (i.r.full(), i.fields.into_iter().map(|f| f.name).collect()))
+        .collect();
 
     // If local cache is empty for the requested project, try fetching dataset/table lists live.
     if tables.is_empty()
         && let Some(p) = filter_proj.clone().or_else(crate::bq::auth::gcloud_project)
     {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         if let Ok(live) = rt.block_on(async {
             use futures::stream::{self, StreamExt};
-            let bq = Client::for_command()?;
-            let dss = bq.datasets(&p).await?;
-            let fetched: Vec<_> = stream::iter(dss.into_iter().take(20).map(|d| {
+            let bq = Client::new()?;
+            let dss = bq.datasets_limit(&p, Some(20)).await?;
+            let fetched: Vec<_> = stream::iter(dss.into_iter().map(|d| {
                 let bq = bq.clone();
                 let p = p.clone();
                 async move {
@@ -794,6 +861,7 @@ pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usiz
     let q = term.trim().to_ascii_lowercase();
     let words: Vec<&str> = q.split_whitespace().collect();
     let mut scored: Vec<(i32, SearchHit)> = vec![];
+    let mut full_buf = String::new();
 
     for (p, d, ts) in tables {
         if let Some(fp) = &filter_proj
@@ -802,26 +870,30 @@ pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usiz
             continue;
         }
         for t in ts {
-            let full = format!("{p}.{d}.{}", t.id);
-            let full_lo = full.to_ascii_lowercase();
-            let info = info_map.get(&full);
+            full_buf.clear();
+            full_buf.push_str(&p);
+            full_buf.push('.');
+            full_buf.push_str(&d);
+            full_buf.push('.');
+            full_buf.push_str(&t.id);
             let mut matched_columns = vec![];
-            if let Some(inf) = info {
-                for f in &inf.fields {
-                    let fl = f.name.to_ascii_lowercase();
-                    if !words.is_empty() && words.iter().all(|w| fl.contains(w)) {
-                        matched_columns.push(f.name.clone());
+            if !words.is_empty()
+                && let Some(fields) = info_map.get(&full_buf)
+            {
+                for f in fields {
+                    if words.iter().all(|w| util::contains_ci(f, w)) {
+                        matched_columns.push(f.clone());
                     }
                 }
             }
-            let table_hit = words.is_empty() || words.iter().all(|w| full_lo.contains(w));
+            let table_hit = words.is_empty() || words.iter().all(|w| util::contains_ci(&full_buf, w));
             if !table_hit && matched_columns.is_empty() {
                 continue;
             }
             let mut score = 0i32;
             if t.id.eq_ignore_ascii_case(&q) {
                 score += 1000;
-            } else if t.id.to_ascii_lowercase().contains(&q) {
+            } else if util::contains_ci(&t.id, &q) {
                 score += 400;
             } else if table_hit {
                 score += 200;
@@ -833,7 +905,7 @@ pub fn run_search(cfg: &Config, term: &str, project: Option<String>, limit: usiz
             scored.push((
                 score,
                 SearchHit {
-                    table: full,
+                    table: full_buf.clone(),
                     project: p.clone(),
                     dataset: d.clone(),
                     name: t.id,
@@ -894,14 +966,14 @@ pub fn run_dashboard_validate(cfg: &Config, path: &Path, project: Option<String>
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let report = rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let today = chrono::Utc::now().date_naive();
         let usd = cfg.usd_per_tib;
         let loc = cfg.location.clone();
         let range = def.date_range.clone();
         let filters = def.filters.clone();
 
-        let checks = def.widgets.iter().map(|w| {
+        let checks = def.widgets.iter().enumerate().map(|(idx, w)| {
             let bq = bq.clone();
             let proj = proj.clone();
             let loc = loc.clone();
@@ -948,20 +1020,25 @@ pub fn run_dashboard_validate(cfg: &Config, path: &Path, project: Option<String>
                     }
                 }
                 let cost = util::cost(bytes, usd);
-                WidgetValidation {
-                    id: w.id,
-                    title: w.title,
-                    kind: format!("{:?}", w.kind).to_lowercase(),
-                    ok: errors.is_empty(),
-                    bytes,
-                    estimated_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
-                    columns,
-                    errors,
-                    suggestions,
-                }
+                (
+                    idx,
+                    WidgetValidation {
+                        id: w.id,
+                        title: w.title,
+                        kind: format!("{:?}", w.kind).to_lowercase(),
+                        ok: errors.is_empty(),
+                        bytes,
+                        estimated_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
+                        columns,
+                        errors,
+                        suggestions,
+                    },
+                )
             }
         });
-        let results: Vec<WidgetValidation> = futures::stream::iter(checks).buffered(6).collect().await;
+        let mut indexed: Vec<(usize, WidgetValidation)> = futures::stream::iter(checks).buffer_unordered(6).collect().await;
+        indexed.sort_by_key(|x| x.0);
+        let results: Vec<WidgetValidation> = indexed.into_iter().map(|x| x.1).collect();
         anyhow::Ok((def.name, results))
     })?;
 
@@ -1296,6 +1373,41 @@ pub fn run_skill(install: bool, target: Option<&str>, dir: Option<&Path>) -> Res
 
 // ---- Row Writers -------------------------------------------------------
 
+/// Writes `cap` rows of an answer that begins with `head` as text. `stream` is
+/// the project that asks for them with the Storage Read API.
+#[allow(clippy::too_many_arguments)]
+async fn text_rows(bq: &Client, stream: Option<&str>, src: Source, head: Frame, cap: u64, ordered: bool, out: &mut dyn Write, format: OutFormat) -> Result<()> {
+    let fields = Arc::new(head.fields.clone());
+    write_header(out, &fields, format)?;
+    let mut have = 0;
+    if let Some(project) = stream
+        && let Ok(Some(table)) = bq.stored(&src).await
+    {
+        let write = |f: Frame| write_stream_rows(out, &f, format).map(|()| have += f.len as u64);
+        match bq.read_table_storage(project, &table, &fields, Some(cap), ordered, write).await {
+            Ok(_) => return Ok(()),
+            // What is written stays written, and nobody knows which rows are missing.
+            Err(e) if have > 0 && !ordered => return Err(e.context(format!("The answer broke off after {have} rows"))),
+            Err(_) => {}
+        }
+    }
+    if have == 0 && head.len > 0 {
+        write_stream_rows(out, &head, format)?;
+        have = head.len as u64;
+    }
+    if have < cap {
+        let mut pages = bq.rows_stream(src, fields, have, cap);
+        while let Some((_, res, _)) = pages.next().await {
+            let (f, _) = res?;
+            if f.len == 0 {
+                break;
+            }
+            write_stream_rows(out, &f, format)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_header(out: &mut dyn Write, fields: &[Field], fmt: OutFormat) -> Result<()> {
     match fmt {
         OutFormat::Csv => {
@@ -1314,21 +1426,9 @@ fn write_header(out: &mut dyn Write, fields: &[Field], fmt: OutFormat) -> Result
 
 pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Result<()> {
     match fmt {
-        OutFormat::Csv => {
-            let mut w = csv::WriterBuilder::new().from_writer(out);
-            let mut buf = String::new();
-            for r in 0..f.len {
-                for c in &f.cols {
-                    buf.clear();
-                    c.write(r, &mut buf);
-                    w.write_field(&buf)?;
-                }
-                w.write_record(None::<&[u8]>)?;
-            }
-            w.flush()?;
-        }
+        OutFormat::Csv => crate::export::write_csv_rows(out, f),
         OutFormat::Tsv => {
-            let mut buf = String::new();
+            let mut buf = String::with_capacity(f.cols.len() * 16);
             for r in 0..f.len {
                 for (i, c) in f.cols.iter().enumerate() {
                     if i > 0 {
@@ -1345,19 +1445,11 @@ pub fn write_stream_rows(out: &mut dyn Write, f: &Frame, fmt: OutFormat) -> Resu
                 }
                 out.write_all(b"\n")?;
             }
+            Ok(())
         }
-        OutFormat::Jsonl => {
-            let mut buf = String::with_capacity(f.cols.len() * 24);
-            for r in 0..f.len {
-                buf.clear();
-                crate::export::write_json_row(f, r, &mut buf);
-                buf.push('\n');
-                out.write_all(buf.as_bytes())?;
-            }
-        }
+        OutFormat::Jsonl => crate::export::write_jsonl_rows(out, f),
         OutFormat::Json | OutFormat::Parquet => bail!("Format cannot stream row-by-row"),
     }
-    Ok(())
 }
 
 /// Returns `Some((ops, reason))` when `cfg.read_only_guard` blocks a non-SELECT
@@ -1390,6 +1482,27 @@ pub fn write_guard_violation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream that breaks off must neither repeat nor lose a row.
+    #[tokio::test]
+    async fn printed_rows_survive_a_broken_stream() {
+        let base = crate::bq::storage::tests::mock(100, 700, std::time::Duration::ZERO).await;
+        let bq = Client::with_mock(&base, vec![], u64::MAX);
+        let all: String = std::iter::once("id\tnote\n".to_string()).chain((0..70_000).map(|i| format!("{i}\ta note about {i}\n"))).collect();
+        for (table, ordered, stream) in [("t", true, true), ("broken", true, true), ("closed", true, true), ("closed", false, true), ("t", false, false)] {
+            let src = Source::Table(TableRef::new("p", "d", table));
+            let fields = Arc::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
+            let (head, _) = bq.rows(&src, &fields, 0, 1000).await.unwrap();
+            let mut out = vec![];
+            text_rows(&bq, stream.then_some("p"), src, head, 70_000, ordered, &mut out, OutFormat::Tsv).await.unwrap();
+            assert!(String::from_utf8(out).unwrap() == all, "{table} {ordered} {stream}");
+        }
+        // Without an order there is no telling which rows are missing.
+        let src = Source::Table(TableRef::new("p", "d", "broken"));
+        let head = Frame::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
+        let e = text_rows(&bq, Some("p"), src, head, 70_000, false, &mut vec![], OutFormat::Tsv).await.unwrap_err();
+        assert!(e.to_string().starts_with("The answer broke off after "), "{e}");
+    }
 
     #[test]
     fn parses_formats_params_and_table_refs() {

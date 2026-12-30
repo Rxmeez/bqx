@@ -147,7 +147,7 @@ async fn collect_report(cfg: &Config, explicit_project: Option<String>, live_ai:
 
     // 3. Local SQLite store
     let data_dir = config::data_dir();
-    match Store::open(&data_dir) {
+    match Store::open_readonly(&data_dir).or_else(|_| Store::open(&data_dir)) {
         Ok(store) => {
             let hist = store.history_len();
             checks.push(DoctorCheck {
@@ -226,7 +226,7 @@ async fn collect_report(cfg: &Config, explicit_project: Option<String>, live_ai:
 
     let bq_fut = async {
         let t0 = Instant::now();
-        let client = match Client::new() {
+        let client = match Client::live_check() {
             Ok(c) => c,
             Err(e) => return (Err(e), None, 0u64),
         };

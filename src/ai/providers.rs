@@ -2,7 +2,8 @@
 use super::Ai;
 use anyhow::{Result, bail};
 use serde_json::Value;
-use std::process::{Command as StdCommand, Stdio};
+use std::process::{Command as StdCommand, Output, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
@@ -199,6 +200,21 @@ pub fn which_bin(bin: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// What a program says, or nothing when it takes so long that something is wrong.
+fn ask_cli(prog: &str, args: &[&str]) -> std::io::Result<Option<Output>> {
+    let mut child = StdCommand::new(prog).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while child.try_wait()?.is_none() {
+        if Instant::now() > until {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    child.wait_with_output().map(Some)
+}
+
 /// Truthful auth status probe for CLI providers (`agy`, `claude`, `codex`).
 /// Runs with `stdin(Stdio::null())` so it can never block waiting for input.
 pub fn cli_auth_status(provider: Provider) -> (ProviderStatus, String) {
@@ -213,29 +229,21 @@ pub fn cli_auth_status(provider: Provider) -> (ProviderStatus, String) {
         };
         return (ProviderStatus::Unavailable, hint);
     }
+    let (status, login) = match provider {
+        Provider::Antigravity => (["login", "--status"], "agy login"),
+        Provider::ClaudeCli => (["auth", "status"], "claude auth login"),
+        _ => (["login", "status"], "codex login"),
+    };
+    let o = match ask_cli(bin, &status) {
+        Ok(Some(o)) => o,
+        Ok(None) => return (ProviderStatus::Unavailable, format!("`{bin} {}` gave no answer", status.join(" "))),
+        Err(_) => return (ProviderStatus::NeedsLogin, format!("Not signed in yet · run `{login}`")),
+    };
+    let (ok, out, err) = (o.status.success(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     match provider {
-        Provider::Antigravity => {
-            let out = StdCommand::new("agy").args(["login", "--status"]).stdin(Stdio::null()).output();
-            match out {
-                Ok(o) => parse_agy_auth_output(o.status.success(), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)),
-                Err(_) => (ProviderStatus::NeedsLogin, "Not signed in yet · run `agy login`".into()),
-            }
-        }
-        Provider::ClaudeCli => {
-            let out = StdCommand::new("claude").args(["auth", "status"]).stdin(Stdio::null()).output();
-            match out {
-                Ok(o) => parse_claude_auth_output(o.status.success(), &String::from_utf8_lossy(&o.stdout)),
-                Err(_) => (ProviderStatus::NeedsLogin, "Not signed in yet · run `claude auth login`".into()),
-            }
-        }
-        Provider::CodexCli => {
-            let out = StdCommand::new("codex").args(["login", "status"]).stdin(Stdio::null()).output();
-            match out {
-                Ok(o) => parse_codex_auth_output(o.status.success(), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr)),
-                Err(_) => (ProviderStatus::NeedsLogin, "Not signed in yet · run `codex login`".into()),
-            }
-        }
-        _ => (ProviderStatus::Unavailable, String::new()),
+        Provider::Antigravity => parse_agy_auth_output(ok, &out, &err),
+        Provider::ClaudeCli => parse_claude_auth_output(ok, &out),
+        _ => parse_codex_auth_output(ok, &out, &err),
     }
 }
 
@@ -589,6 +597,14 @@ pub fn parse_agy_stream_line(line: &str, already_streamed: bool) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn asks_a_program() {
+        let o = ask_cli("sh", &["-c", "echo in; echo no >&2; exit 3"]).unwrap().unwrap();
+        assert_eq!((o.status.code(), &o.stdout[..], &o.stderr[..]), (Some(3), &b"in\n"[..], &b"no\n"[..]));
+        assert!(ask_cli("bqx-no-such-program", &[]).is_err());
+    }
 
     #[test]
     fn parses_cli_auth_outputs_truthfully() {

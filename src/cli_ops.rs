@@ -5,7 +5,7 @@
 //! - `bqx load`: smart local Parquet/CSV/TSV/JSONL upload into BigQuery
 //! - `bqx ls` / `bqx head` / `bqx show` / `bqx cancel` / `bqx wait`: thin wrappers over existing `Client` endpoints
 //! - `bqx context [init]`: inspect or scaffold `.bqx/context.md` semantic memory
-use crate::bq::client::{Client, RunOpts, Source, WriteDisposition};
+use crate::bq::client::{Client, RunOpts, WriteDisposition};
 use crate::bq::types::{DryRun, Job, JobId, TableInfo, TableRef};
 use crate::check::AT_ONCE;
 use crate::cli::{OutFormat, parse_table_ref, resolve_project, write_stream_rows};
@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
 
 // ---- Query Cost / Partition Audit (`bqx dry-run --audit`) --------------
 
@@ -129,7 +128,7 @@ pub async fn audit_query(
     usd_per_tib: f64,
     max_usd: f64,
 ) -> Vec<AuditFinding> {
-    let store = Store::open(&config::data_dir()).ok();
+    let store = Store::open_readonly(&config::data_dir()).ok();
     let (mut infos, mut asked) = (HashMap::new(), vec![]);
     for tr in dry.tables.iter().take(6) {
         match store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
@@ -206,7 +205,7 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let opts = RunOpts {
             params: vec![],
             location: d.location.or_else(|| cfg.location.clone()),
@@ -247,11 +246,7 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
 
         // Step 3: Run diff query and collect totals + top diff rows.
         let want = d.limit.clamp(1, 5_000);
-        let started = bq.start(&project, &diff_sql, &opts, want).await?;
-        let first = match started.first {
-            Some(p) => p,
-            None => bq.wait(&started.job, want).await?,
-        };
+        let (_, first) = bq.start_wait(&project, &diff_sql, &opts, want).await?;
         let f = first.frame;
         let (mut added, mut removed, mut changed, mut same) = (0u64, 0u64, 0u64, 0u64);
         if f.len > 0
@@ -278,15 +273,6 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
         let slim = f.take(&keep_cols, &real_rows);
 
         if d.json {
-            let mut diff_rows = Vec::with_capacity(slim.len);
-            let mut buf = String::new();
-            for r in 0..slim.len {
-                buf.clear();
-                crate::export::write_json_row(&slim, r, &mut buf);
-                if let Ok(v) = serde_json::from_str::<Value>(&buf) {
-                    diff_rows.push(v);
-                }
-            }
             let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
             let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
             let cost_delta_pct = if dry_a.bytes > 0 {
@@ -294,27 +280,51 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
             } else {
                 None
             };
-            let payload = json!({
-                "ok": true,
-                "equal": equal,
-                "a": name_a,
-                "b": name_b,
-                "a_bytes": dry_a.bytes,
-                "b_bytes": dry_b.bytes,
-                "a_estimated_usd": (a_usd * 1_000_000.0).round() / 1_000_000.0,
-                "b_estimated_usd": (b_usd * 1_000_000.0).round() / 1_000_000.0,
-                "cost_delta_pct": cost_delta_pct,
-                "keys": keys,
-                "added": added,
-                "removed": removed,
-                "changed": changed,
-                "same": same,
-                "bytes": dry_cmp.bytes,
-                "estimated_usd": (cost * 1_000_000.0).round() / 1_000_000.0,
-                "notes": notes,
-                "diffs": diff_rows,
-            });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            #[derive(Serialize)]
+            struct DiffJsonOut<'a> {
+                ok: bool,
+                equal: bool,
+                a: &'a str,
+                b: &'a str,
+                a_bytes: u64,
+                b_bytes: u64,
+                a_estimated_usd: f64,
+                b_estimated_usd: f64,
+                cost_delta_pct: Option<f64>,
+                keys: &'a [String],
+                added: u64,
+                removed: u64,
+                changed: u64,
+                same: u64,
+                bytes: u64,
+                estimated_usd: f64,
+                notes: &'a [String],
+                diffs: crate::cli::FrameJsonRows<'a>,
+            }
+            let payload = DiffJsonOut {
+                ok: true,
+                equal,
+                a: &name_a,
+                b: &name_b,
+                a_bytes: dry_a.bytes,
+                b_bytes: dry_b.bytes,
+                a_estimated_usd: (a_usd * 1_000_000.0).round() / 1_000_000.0,
+                b_estimated_usd: (b_usd * 1_000_000.0).round() / 1_000_000.0,
+                cost_delta_pct,
+                keys: &keys,
+                added,
+                removed,
+                changed,
+                same,
+                bytes: dry_cmp.bytes,
+                estimated_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
+                notes: &notes,
+                diffs: crate::cli::FrameJsonRows::new(&slim, None),
+            };
+            let mut w = std::io::BufWriter::new(std::io::stdout().lock());
+            serde_json::to_writer_pretty(&mut w, &payload)?;
+            w.write_all(b"\n")?;
+            w.flush()?;
         } else {
             let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
             let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
@@ -370,9 +380,9 @@ pub fn run_ls(
     limit: usize,
     as_json: bool,
 ) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         if jobs {
             let proj = resolve_project(project.or_else(|| target.map(String::from)), cfg)?;
             let (mut list, _) = bq.jobs(&proj, all_users, None, limit.clamp(1, 500) as u32).await?;
@@ -431,8 +441,7 @@ pub fn run_ls(
             }
             Some(s) if s.contains('.') => {
                 let (p, d) = s.split_once('.').unwrap();
-                let mut ts = bq.tables(p, d).await?;
-                ts.truncate(limit.max(1));
+                let ts = bq.tables_limit(p, d, Some(limit.max(1))).await?;
                 if as_json {
                     let items: Vec<Value> = ts
                         .iter()
@@ -447,8 +456,7 @@ pub fn run_ls(
             }
             other => {
                 let proj = other.map(String::from).or(project).unwrap();
-                let mut dss = bq.datasets(&proj).await?;
-                dss.truncate(limit.max(1));
+                let dss = bq.datasets_limit(&proj, Some(limit.max(1))).await?;
                 if as_json {
                     let items: Vec<Value> = dss.iter().map(|d| json!({"dataset": format!("{proj}.{}", d.id), "id": d.id, "location": d.location})).collect();
                     println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "project": proj, "datasets": items }))?);
@@ -476,34 +484,34 @@ pub fn run_head(
 ) -> Result<()> {
     let fallback = resolve_project(project, cfg).ok();
     let tr = parse_table_ref(table, fallback.as_deref())?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
-        let info = bq.table(&tr).await?;
-        anyhow::ensure!(info.previewable(), "{} is a {} and cannot be read with free tabledata.list; use `bqx query`", tr.full(), info.kind);
+        let bq = Client::new()?;
         let want = rows.clamp(1, 10_000);
-        let (frame, total) = bq.rows(&Source::Table(tr.clone()), &Arc::new(info.fields.clone()), start_row, want).await?;
+        let (info, rows) = bq.table_with_rows(&tr, start_row, want).await?;
+        let (frame, total) = rows?;
         if as_json || format == OutFormat::Json {
-            let mut out_rows = Vec::with_capacity(frame.len);
-            let mut buf = String::new();
-            for r in 0..frame.len {
-                buf.clear();
-                crate::export::write_json_row(&frame, r, &mut buf);
-                if let Ok(v) = serde_json::from_str::<Value>(&buf) {
-                    out_rows.push(v);
-                }
+            #[derive(Serialize)]
+            struct HeadJsonOut<'a> {
+                ok: bool,
+                table: String,
+                start_row: u64,
+                returned_rows: usize,
+                total_rows: u64,
+                rows: crate::cli::FrameJsonRows<'a>,
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "table": tr.full(),
-                    "start_row": start_row,
-                    "returned_rows": frame.len,
-                    "total_rows": total.max(info.rows),
-                    "rows": out_rows,
-                }))?
-            );
+            let payload = HeadJsonOut {
+                ok: true,
+                table: tr.full(),
+                start_row,
+                returned_rows: frame.len,
+                total_rows: total.max(info.rows),
+                rows: crate::cli::FrameJsonRows::new(&frame, None),
+            };
+            let mut w = std::io::BufWriter::new(std::io::stdout().lock());
+            serde_json::to_writer_pretty(&mut w, &payload)?;
+            w.write_all(b"\n")?;
+            w.flush()?;
         } else {
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
             if format == OutFormat::Csv {
@@ -549,9 +557,9 @@ pub fn run_show(
     as_json: bool,
 ) -> Result<()> {
     let fallback_proj = resolve_project(project.clone(), cfg).ok();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         if is_job {
             let proj = fallback_proj.context("Job inspection needs --project or configured gcloud project")?;
             let jid = parse_job_id(target, &proj, location.as_deref().or(cfg.location.as_deref()));
@@ -622,12 +630,21 @@ pub fn run_show(
             return Ok(());
         }
 
-        // Dataset vs Table: `project:dataset` or `project.dataset` (2 segments) -> dataset, 3 segments -> table.
+        // Dataset vs Table: `project:dataset` or `project.dataset` (2 segments) -> try dataset
+        // and fallback table concurrently so `dataset.table` never pays a sequential 404 RTT.
         let norm = target.trim().trim_matches('`').replace(':', ".");
         let segs: Vec<&str> = norm.split('.').filter(|s| !s.is_empty()).collect();
+        let mut prefetched_table: Option<(TableRef, Result<TableInfo>)> = None;
         if segs.len() == 2 && project.is_none() && !ddl_only {
-            // Try dataset first; if that fails and we have a default project, fall back to table!
-            if let Ok(ds) = bq.dataset(segs[0], segs[1]).await {
+            let tr_guess = parse_table_ref(target, fallback_proj.as_deref()).ok();
+            let (ds_res, tbl_res) = match &tr_guess {
+                Some(tr) => {
+                    let (d, t) = tokio::join!(bq.dataset(segs[0], segs[1]), bq.table(tr));
+                    (d, Some(t))
+                }
+                None => (bq.dataset(segs[0], segs[1]).await, None),
+            };
+            if let Ok(ds) = ds_res {
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&ds)?);
                 } else {
@@ -642,10 +659,19 @@ pub fn run_show(
                 }
                 return Ok(());
             }
+            if let (Some(tr), Some(res)) = (tr_guess, tbl_res) {
+                prefetched_table = Some((tr, res));
+            }
         }
 
-        let tr = parse_table_ref(target, fallback_proj.as_deref())?;
-        let info = bq.table(&tr).await?;
+        let (tr, info) = match prefetched_table {
+            Some((tr, res)) => (tr, res?),
+            None => {
+                let tr = parse_table_ref(target, fallback_proj.as_deref())?;
+                let info = bq.table(&tr).await?;
+                (tr, info)
+            }
+        };
         if ddl_only {
             if let Some(vsql) = &info.view_sql {
                 println!("{vsql}");
@@ -693,9 +719,9 @@ pub fn run_show(
 pub fn run_cancel(cfg: &Config, raw_job: &str, project: Option<String>, location: Option<String>, as_json: bool) -> Result<()> {
     let proj = resolve_project(project, cfg)?;
     let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         bq.cancel(&jid).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "cancelled": jid.id, "project": jid.project, "location": jid.location}))?);
@@ -709,12 +735,18 @@ pub fn run_cancel(cfg: &Config, raw_job: &str, project: Option<String>, location
 pub fn run_wait(cfg: &Config, raw_job: &str, project: Option<String>, location: Option<String>, as_json: bool) -> Result<()> {
     let proj = resolve_project(project, cfg)?;
     let jid = parse_job_id(raw_job, &proj, location.as_deref().or(cfg.location.as_deref()));
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let mut job = bq.job(&jid).await?;
+        if job.running() && job.kind == "QUERY" {
+            let _ = bq.wait_done(&jid).await;
+            job = bq.job(&jid).await?;
+        }
+        let mut wait_ms = 200u64;
         while job.running() {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            wait_ms = (wait_ms * 2).min(1500);
             job = bq.job(&jid).await?;
         }
         let cost = util::cost(job.billed.max(0) as u64, cfg.usd_per_tib);
@@ -819,9 +851,9 @@ pub fn run_spend(
         other => bail!("Unknown --by '{other}'. Use shape, user, or table"),
     };
     let since_ms = util::now_ms().saturating_sub((days.max(1) as i64) * 86_400_000);
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let mut all_jobs = vec![];
         let mut page = None;
         for _ in 0..8 {
@@ -907,7 +939,7 @@ pub fn run_load(
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let job = bq
             .load_file(&proj, &dest, file, disp, skip_rows, location.as_deref().or(cfg.location.as_deref()))
             .await?;
@@ -974,9 +1006,9 @@ pub fn run_context(init: bool, as_json: bool) -> Result<()> {
 pub fn run_lineage(cfg: &Config, table: &str, project: Option<String>, days: u64, as_json: bool) -> Result<()> {
     let proj = resolve_project(project, cfg)?;
     let tr = parse_table_ref(table, Some(&proj))?;
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let lin = bq.table_lineage(&proj, &tr, days).await?;
         if as_json {
             println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "lineage": lin}))?);
@@ -1056,7 +1088,7 @@ async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDe
         }
     }
 
-    // 1. Dry-run all widgets first for cost guard.
+    // 1. Dry-run all widgets first for cost guard (buffer_unordered avoids HoL blocking).
     let plans: Vec<(u64, bool)> = futures::stream::iter(&def.widgets)
         .map(async |w| {
             if w.sql.trim().is_empty() {
@@ -1065,7 +1097,7 @@ async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDe
             let dry = bq.dry_run(proj, &w.sql, &options(w, None)).await?;
             anyhow::Ok((dry.bytes, dry.unknown))
         })
-        .buffered(AT_ONCE)
+        .buffer_unordered(AT_ONCE)
         .try_collect()
         .await?;
     let bytes: u64 = plans.iter().map(|p| p.0).sum();
@@ -1076,23 +1108,20 @@ async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDe
     // may be what the next one reads: then one at a time.
     let at_once = if writes { 1 } else { AT_ONCE };
     let max_bytes = (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64);
-    let mut ran = futures::stream::iter(&def.widgets)
-        .map(async |w| {
+    let mut ran: Vec<(usize, &crate::dashboard::WidgetDef, Result<Option<crate::grid::frame::Frame>>)> = futures::stream::iter(def.widgets.iter().enumerate())
+        .map(async |(idx, w)| {
             if w.sql.trim().is_empty() {
-                return (w, Ok(None));
+                return (idx, w, Ok(None));
             }
-            let res = async {
-                let s = bq.start(proj, &w.sql, &options(w, max_bytes), 2_000).await?;
-                match s.first {
-                    Some(p) => anyhow::Ok(p.frame),
-                    None => Ok(bq.wait(&s.job, 2_000).await?.frame),
-                }
-            };
-            (w, res.await.map(Some))
+            let res = bq.start_wait(proj, &w.sql, &options(w, max_bytes), 2_000).await.map(|(_, p)| Some(p.frame));
+            (idx, w, res)
         })
-        .buffered(at_once);
+        .buffer_unordered(at_once)
+        .collect()
+        .await;
+    ran.sort_by_key(|x| x.0);
     let mut out = Snapshot { frames: Vec::with_capacity(def.widgets.len()), alerts: vec![], bytes, unknown, errors: vec![] };
-    while let Some((w, res)) = ran.next().await {
+    for (_, w, res) in ran {
         match &res {
             Ok(Some(frame)) => {
                 if let Some(msg) = crate::dashboard::evaluate_alert(w, frame) {
@@ -1125,7 +1154,7 @@ pub fn run_dashboard_snapshot(
         .context("No Google Cloud project set in dashboard TOML, --project, or config")?;
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::for_command()?, cfg, &def, &proj, max_usd, yes).await })?;
+    let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::new()?, cfg, &def, &proj, max_usd, yes).await })?;
 
     let refs: Vec<Option<&crate::grid::frame::Frame>> = frames.iter().map(|f| f.as_ref()).collect();
     let md = crate::dashboard::snapshot_markdown(&def, &refs);
@@ -1177,7 +1206,7 @@ pub fn run_schema_diff(
     let tb = parse_table_ref(b, fallback.as_deref())?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
-        let bq = Client::for_command()?;
+        let bq = Client::new()?;
         let (ia, ib) = tokio::try_join!(bq.table(&ta), bq.table(&tb))?;
         let diff = crate::bq::schema_diff::diff_tables(&ia, &ib);
         let equal = diff.is_schema_equal();
@@ -1303,6 +1332,7 @@ complete -F _bqx_completions bqx
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Arc;
     use crate::bq::types::{Field, Ty};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1482,6 +1512,107 @@ pub(crate) mod tests {
         time!("check, 6 tables and 6 queries", crate::check::tests::run(&bq, &cfg, &large));
         time!("lineage, 12 views", bq.table_lineage("p", &t, 7));
         time!("dry-run --audit, 6 tables not cached", audit_query("select 1", &dry, &bq, 6.25, 1.0));
+    }
+
+    /// Comprehensive v0.37 before/after network & CLI round-trip benchmark.
+    ///   cargo test --release perf_v37_net -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "prints timings"]
+    async fn perf_v37_net() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        // 1. Bimodal server: query 0 takes 400ms, others take 60ms -> exposes .buffered(6) HoL blocking
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut sock = BufReader::new(sock);
+                    let (mut first, mut len) = (String::new(), 0);
+                    if sock.read_line(&mut first).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut l = String::new();
+                        if sock.read_line(&mut l).await.unwrap_or(0) == 0 || l.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = sock.read_exact(&mut body).await;
+                    let body = String::from_utf8_lossy(&body);
+                    let delay = if body.contains("slow_0") { Duration::from_millis(400) } else { Duration::from_millis(60) };
+                    tokio::time::sleep(delay).await;
+                    let v = one_number(&first, 100, 1).to_string();
+                    let _ = sock
+                        .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{v}", v.len()).as_bytes())
+                        .await;
+                });
+            }
+        });
+        let bq_bimodal = Client::with_mock(&format!("http://{addr}"), vec![], u64::MAX);
+        let cfg = Config::default();
+        let mut sqls = vec!["select 0 as slow_0"];
+        sqls.extend(["select 1"; 11]);
+        let b_bimodal = board(&sqls);
+        let mut ms = vec![];
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let _ = snapshot(&bq_bimodal, &cfg, &b_bimodal, "p", None, true).await.unwrap();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("BENCH|bimodal_dashboard_12_widgets|{:.3}", ms[1]);
+
+        // 2. Paginated ls (20 pages x 100 tables), sequential rows (6 pages), schema+head RTTs
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_c = reqs.clone();
+        let (bq, _slow) = Slow::start(Duration::from_millis(60), move |l, _| {
+            reqs_c.fetch_add(1, Ordering::SeqCst);
+            let path = l.split([' ', '?']).nth(1).unwrap();
+            if path.ends_with("/tables") {
+                let page: usize = l.split("pageToken=p").nth(1).and_then(|s| s.split(['&', ' ']).next()?.parse().ok()).unwrap_or(0);
+                let tables: Vec<Value> = (0..100)
+                    .map(|i| json!({"tableReference": {"projectId": "p", "datasetId": "d", "tableId": format!("t_{page}_{i}")}, "type": "TABLE"}))
+                    .collect();
+                if page < 19 {
+                    json!({"tables": tables, "nextPageToken": format!("p{}", page + 1)})
+                } else {
+                    json!({"tables": tables})
+                }
+            } else if path.ends_with("/data") {
+                let number = |name: &str| l.split(name).nth(1).and_then(|s| s.split(['&', ' ']).next()?.parse::<u64>().ok());
+                let start = number("startIndex=").unwrap_or(0);
+                let rows: Vec<Value> = (0..number("maxResults=").unwrap_or(100).min(100)).map(|i| json!({"f": [{"v": (start + i).to_string()}]})).collect();
+                json!({"totalRows": "600", "rows": rows})
+            } else {
+                json!({"type": "TABLE", "numRows": "600", "schema": {"fields": [{"name": "id", "type": "INT64"}]}})
+            }
+        })
+        .await;
+
+        let t = std::time::Instant::now();
+        reqs.store(0, Ordering::SeqCst);
+        let ts = bq.tables_limit("p", "d", Some(100)).await.unwrap();
+        assert_eq!(ts.len(), 100);
+        eprintln!("BENCH|ls_20_pages_limit_100_ms|{:.3}", t.elapsed().as_secs_f64() * 1000.0);
+        eprintln!("BENCH|ls_20_pages_limit_100_reqs|{}", reqs.load(Ordering::SeqCst));
+
+        let tr = TableRef::new("p", "d", "t");
+        let fields = Arc::new(vec![Field::new("id", Ty::Int)]);
+        let t = std::time::Instant::now();
+        let (f, _) = bq.rows(&crate::bq::client::Source::Table(tr.clone()), &fields, 0, 600).await.unwrap();
+        assert_eq!(f.len, 600);
+        eprintln!("BENCH|client_rows_6_pages_ms|{:.3}", t.elapsed().as_secs_f64() * 1000.0);
+
+        // Schema + sample RTT (real codepath used by run_schema / run_head / run_profile)
+        let t = std::time::Instant::now();
+        let (_info, rows) = bq.table_with_rows(&tr, 0, 5).await.unwrap();
+        assert_eq!(rows.unwrap().0.len, 5);
+        eprintln!("BENCH|schema_plus_sample_ms|{:.3}", t.elapsed().as_secs_f64() * 1000.0);
     }
 
     #[test]

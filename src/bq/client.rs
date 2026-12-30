@@ -1,12 +1,13 @@
 use super::auth::Auth;
-use super::decode::{RowsPage, decode_rows_page, into_frame};
+use super::decode::{decode_first_page, decode_rows_page};
 use super::types::*;
 use crate::grid::frame::Frame;
 use anyhow::{Context, Result, anyhow};
+use futures::{StreamExt, stream::FuturesUnordered};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
@@ -68,8 +69,8 @@ pub struct TableLineage {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    /// For Storage Read API streams and uploads, which may take any time.
-    stream_http: reqwest::Client,
+    /// Lazily built for Storage Read API streams and uploads, which may take any time.
+    stream_http: Arc<OnceLock<reqwest::Client>>,
     auth: Arc<Auth>,
     base: String,
     upload_base: String,
@@ -78,6 +79,9 @@ pub struct Client {
     /// Where jobs put their answers, by job id.
     stored: Arc<Mutex<HashMap<String, TableRef>>>,
 }
+
+/// Where a page starts, its rows with the number of all rows, and whether it is the last.
+pub type Page = (u64, Result<(Frame, u64)>, bool);
 
 /// Anything whose rows can be paged for free.
 #[derive(Clone, Debug)]
@@ -187,34 +191,48 @@ fn params_json(ps: &[Param]) -> Value {
 /// until each has timed out. BigQuery holds a long poll for 20 seconds, so a
 /// healthy one is never pinged; servers may refuse clients that ping a lot.
 /// `second` is shorter in tests.
-fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<(reqwest::Client, reqwest::Client)> {
-    let common = |pong| {
-        tweak(reqwest::Client::builder())
-            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
-            .pool_idle_timeout(second * 120)
-            .http2_initial_stream_window_size(8 << 20)
-            .http2_initial_connection_window_size(16 << 20)
-            .http2_keep_alive_interval(second * 25)
-            .http2_keep_alive_timeout(second * pong)
-    };
-    let calls = common(10).connect_timeout(second * 10).timeout(second * 90).build()?;
+fn http_common(second: Duration, pong: u32, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    // Google's BigQuery REST frontend requires both `Accept-Encoding: gzip`
+    // (sent by reqwest's `gzip` feature) and `gzip` in `User-Agent` to compress responses.
+    tweak(reqwest::Client::builder())
+        .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION"), " (gzip)"))
+        .pool_idle_timeout(second * 120)
+        .http2_initial_stream_window_size(8 << 20)
+        .http2_initial_connection_window_size(16 << 20)
+        .http2_keep_alive_interval(second * 25)
+        .http2_keep_alive_timeout(second * pong)
+}
+
+fn call_http_client(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<reqwest::Client> {
+    Ok(http_common(second, 10, tweak).connect_timeout(second * 10).timeout(second * 90).build()?)
+}
+
+fn stream_http_client(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<reqwest::Client> {
     // These may take any time. A read timeout would limit uploads too, because
     // reqwest counts it from their start. On a slow line a ping waits behind
     // the megabytes on their way.
-    let streams = common(60).connect_timeout(second * 15).build()?;
-    Ok((calls, streams))
+    Ok(http_common(second, 60, tweak).connect_timeout(second * 15).build()?)
+}
+
+#[cfg(test)]
+fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<(reqwest::Client, reqwest::Client)> {
+    Ok((call_http_client(second, tweak)?, stream_http_client(second, tweak)?))
 }
 
 impl Client {
+    /// Shares its access token with other runs of bqx (see `Auth::sharing`).
     pub fn new() -> Result<Self> {
+        Self::open(true)
+    }
+
+    /// Asks for a token of its own, which tells whether the login still works.
+    pub fn live_check() -> Result<Self> {
         Self::open(false)
     }
 
-    /// For a command that runs once: uses the token that an earlier one left. Not
-    /// for `doctor`, which is there to try the login itself, nor for the app,
-    /// which keeps its token in memory.
-    pub fn for_command() -> Result<Self> {
-        Self::open(true)
+    fn stream_client(&self) -> &reqwest::Client {
+        self.stream_http
+            .get_or_init(|| stream_http_client(Duration::from_secs(1), |b| b).unwrap_or_else(|_| self.http.clone()))
     }
 
     fn open(share_token: bool) -> Result<Self> {
@@ -224,12 +242,12 @@ impl Client {
         if std::env::var_os("BQX_PROJECT").is_none() {
             return Ok(Self::with_mock("http://127.0.0.1:9", vec![], 0));
         }
-        let (http, stream_http) = http_clients(Duration::from_secs(1), |b| b)?;
+        let http = call_http_client(Duration::from_secs(1), |b| b)?;
         let auth = Auth::new(http.clone());
         Ok(Self {
             auth: Arc::new(if share_token { auth.sharing() } else { auth }),
             http,
-            stream_http,
+            stream_http: Arc::new(OnceLock::new()),
             base: BASE.into(),
             upload_base: UPLOAD_BASE.into(),
             storage_base: super::storage::ENDPOINT.into(),
@@ -246,7 +264,7 @@ impl Client {
             .unwrap();
         Self {
             auth: Arc::new(Auth::mock(http.clone(), tokens)),
-            stream_http: http.clone(),
+            stream_http: Arc::new(OnceLock::from(http.clone())),
             http,
             base: format!("{base}/bigquery/v2"),
             upload_base: format!("{base}/upload/bigquery/v2"),
@@ -317,8 +335,8 @@ impl Client {
         Ok(serde_json::from_slice(&self.call(method, path, query, body).await?)?)
     }
 
-    /// Follows `nextPageToken`/`pageToken` until the list ends.
-    async fn list(&self, path: &str, key: &str, query: &[(&str, String)]) -> Result<Vec<Value>> {
+    /// Follows `nextPageToken`/`pageToken` until the list ends or `limit` items are collected.
+    async fn list(&self, path: &str, key: &str, query: &[(&str, String)], limit: Option<usize>) -> Result<Vec<Value>> {
         let mut out = vec![];
         let mut token: Option<String> = None;
         loop {
@@ -327,6 +345,12 @@ impl Client {
             let mut v = self.json(Method::GET, path, &q, None).await?;
             if let Value::Array(a) = v[key].take() {
                 out.extend(a);
+            }
+            if let Some(lim) = limit
+                && out.len() >= lim
+            {
+                out.truncate(lim);
+                return Ok(out);
             }
             match v["nextPageToken"].as_str() {
                 Some(t) if !t.is_empty() => token = Some(t.into()),
@@ -340,13 +364,22 @@ impl Client {
     }
 
     pub async fn projects(&self) -> Result<Vec<String>> {
-        let v = self.list("projects", "projects", &[("maxResults", "1000".into())]).await?;
+        let v = self.list("projects", "projects", &[("maxResults", "1000".into()), ("fields", "nextPageToken,projects(id)".into())], None).await?;
         Ok(v.iter().map(|p| str_of(&p["id"])).collect())
     }
 
     pub async fn datasets(&self, project: &str) -> Result<Vec<Dataset>> {
+        self.datasets_limit(project, None).await
+    }
+
+    pub async fn datasets_limit(&self, project: &str, limit: Option<usize>) -> Result<Vec<Dataset>> {
         let path = format!("projects/{}/datasets", seg(project));
-        let v = self.list(&path, "datasets", &[("maxResults", "1000".into())]).await?;
+        let max_res = limit.map_or(1000, |l| l.clamp(1, 1000));
+        let q = [
+            ("maxResults", max_res.to_string()),
+            ("fields", "nextPageToken,datasets(datasetReference/datasetId,location)".into()),
+        ];
+        let v = self.list(&path, "datasets", &q, limit).await?;
         Ok(v.iter()
             .map(|d| Dataset { id: str_of(&d["datasetReference"]["datasetId"]), location: str_of(&d["location"]) })
             .collect())
@@ -357,12 +390,17 @@ impl Client {
     }
 
     pub async fn tables(&self, project: &str, dataset: &str) -> Result<Vec<TableItem>> {
+        self.tables_limit(project, dataset, None).await
+    }
+
+    pub async fn tables_limit(&self, project: &str, dataset: &str, limit: Option<usize>) -> Result<Vec<TableItem>> {
         let path = format!("projects/{}/datasets/{}/tables", seg(project), seg(dataset));
+        let max_res = limit.map_or(1000, |l| l.clamp(1, 1000));
         let q = [
-            ("maxResults", "1000".into()),
+            ("maxResults", max_res.to_string()),
             ("fields", "nextPageToken,tables(tableReference/tableId,type,timePartitioning/field,timePartitioning/type)".into()),
         ];
-        let v = self.list(&path, "tables", &q).await?;
+        let v = self.list(&path, "tables", &q, limit).await?;
         Ok(v.iter()
             .map(|t| TableItem {
                 id: str_of(&t["tableReference"]["tableId"]),
@@ -379,15 +417,11 @@ impl Client {
         let one = |d: &String| format!("select dataset_id, table_id, type, row_count, size_bytes, last_modified_time from `{project}.{d}.__TABLES__`");
         let sql = datasets.iter().map(one).collect::<Vec<_>>().join("\nunion all\n");
         let o = RunOpts { params: vec![], location: Some(location.into()), max_bytes: Some(1), slice: true, no_cache: false };
-        let s = self.start(billing, &sql, &o, 5000).await?;
-        let mut p = match s.first {
-            Some(p) => p,
-            None => self.wait(&s.job, 5000).await?,
-        };
+        let (job, mut p) = self.start_wait(billing, &sql, &o, 5000).await?;
         let have = p.frame.len as u64;
         if have < p.total {
             let fields = Arc::new(p.frame.fields.clone());
-            p.frame.append(self.rows(&Source::Job(s.job), &fields, have, p.total - have).await?.0);
+            p.frame.append(self.rows(&Source::Job(job), &fields, have, p.total - have).await?.0);
         }
         let f = p.frame;
         let n = |c: usize, r: usize| f.cols[c].num(r).unwrap_or(0.0) as i64;
@@ -410,6 +444,11 @@ impl Client {
         Ok(TableInfo::from_api(&self.json(Method::GET, &path, &[], None).await?))
     }
 
+    async fn table_fields(&self, r: &TableRef, fields: &str) -> Result<TableInfo> {
+        let path = format!("projects/{}/datasets/{}/tables/{}", seg(&r.project), seg(&r.dataset), seg(&r.table));
+        Ok(TableInfo::from_api(&self.json(Method::GET, &path, &[("fields", fields.into())], None).await?))
+    }
+
     pub async fn dry_run(&self, project: &str, sql: &str, o: &RunOpts) -> Result<DryRun> {
         let mut query = json!({"query": sql, "useLegacySql": false});
         if !o.params.is_empty() {
@@ -420,7 +459,13 @@ impl Client {
         if let Some(l) = &o.location {
             body["jobReference"] = json!({"projectId": project, "location": l});
         }
-        let v = self.json(Method::POST, &format!("projects/{}/jobs", seg(project)), &[], Some(&body)).await?;
+        // Project only statistics so BigQuery doesn't echo huge SQL texts back over the wire.
+        let q_fields = [(
+            "fields",
+            "statistics(totalBytesProcessed,query(totalBytesProcessed,totalBytesProcessedAccuracy,statementType,schema,referencedTables,undeclaredQueryParameters))"
+                .into(),
+        )];
+        let v = self.json(Method::POST, &format!("projects/{}/jobs", seg(project)), &q_fields, Some(&body)).await?;
         let q = &v["statistics"]["query"];
         let accuracy = q["totalBytesProcessedAccuracy"].as_str().unwrap_or("PRECISE");
         let statement = str_of(&q["statementType"]);
@@ -439,11 +484,26 @@ impl Client {
         })
     }
 
-    /// Starts a query through `jobs.query`, the lowest-latency path. Returns
-    /// quickly either with the first page or with a job id to poll and cancel.
+    /// Starts a query through `jobs.query` with a short 800ms timeout (for interactive
+    /// TUI runs that need a `JobId` quickly to support cancellation and live stage progress).
     pub async fn start(&self, project: &str, sql: &str, o: &RunOpts, page: u64) -> Result<Started> {
+        self.start_timeout(project, sql, o, page, 800).await
+    }
+
+    /// Starts a query through `jobs.query` with a 20s timeout and long-polls until
+    /// done, avoiding an extra round trip on non-interactive queries lasting 0.8s–20s.
+    pub async fn start_wait(&self, project: &str, sql: &str, o: &RunOpts, page: u64) -> Result<(JobId, FirstPage)> {
+        let s = self.start_timeout(project, sql, o, page, 20_000).await?;
+        let first = match s.first {
+            Some(p) => p,
+            None => self.wait(&s.job, page).await?,
+        };
+        Ok((s.job, first))
+    }
+
+    async fn start_timeout(&self, project: &str, sql: &str, o: &RunOpts, page: u64, timeout_ms: u64) -> Result<Started> {
         let mut body = json!({
-            "query": sql, "useLegacySql": false, "maxResults": page, "timeoutMs": 800,
+            "query": sql, "useLegacySql": false, "maxResults": page, "timeoutMs": timeout_ms,
             "requestId": request_id(), "formatOptions": {"useInt64Timestamp": true}, "labels": job_labels(o.slice),
         });
         if !o.params.is_empty() {
@@ -463,6 +523,22 @@ impl Client {
         parse_first(b, project).await
     }
 
+    /// Long-polls until a query job finishes, without fetching any rows.
+    pub async fn wait_done(&self, job: &JobId) -> Result<()> {
+        loop {
+            let q = [
+                ("location", job.location.clone()),
+                ("maxResults", "0".into()),
+                ("timeoutMs", "20000".into()),
+                ("fields", "jobComplete".into()),
+            ];
+            let v = self.json(Method::GET, &format!("projects/{}/queries/{}", seg(&job.project), seg(&job.id)), &q, None).await?;
+            if v["jobComplete"].as_bool() == Some(true) {
+                return Ok(());
+            }
+        }
+    }
+
     /// Long-polls until the job finishes, then returns the first page.
     pub async fn wait(&self, job: &JobId, page: u64) -> Result<FirstPage> {
         loop {
@@ -480,11 +556,19 @@ impl Client {
     }
 
     async fn page_json(&self, src: &Source, start: u64, want: u64) -> Result<bytes::Bytes> {
+        self.page_json_of(src, "", start, want).await
+    }
+
+    /// `only` names columns, separated by commas; none means all.
+    async fn page_json_of(&self, src: &Source, only: &str, start: u64, want: u64) -> Result<bytes::Bytes> {
         let mut q = vec![
             ("startIndex", start.to_string()),
             ("maxResults", want.to_string()),
             ("formatOptions.useInt64Timestamp", "true".into()),
         ];
+        if !only.is_empty() {
+            q.push(("selectedFields", only.to_string()));
+        }
         let path = match src {
             Source::Job(j) => {
                 q.push(("location", j.location.clone()));
@@ -496,24 +580,132 @@ impl Client {
         self.call(Method::GET, &path, &q, None).await
     }
 
+    /// Rows of a table with some of its columns only, which leaves the big ones
+    /// out. All columns come when the names of `some` do not fit into an address.
+    pub async fn page_of(&self, t: &TableRef, all: &[Field], some: &[Field], start: u64, want: u64) -> Result<Frame> {
+        let only = some.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(",");
+        let (only, fields) = if only.len() > 4_000 { ("", all) } else { (only.as_str(), some) };
+        let b = self.page_json_of(&Source::Table(t.clone()), only, start, want).await?;
+        Ok(decode(b, Arc::new(fields.to_vec())).await?.0)
+    }
+
     /// Asks once for rows `[start, start+want)`. BigQuery ends a response at
     /// 10 MB, so it may hold fewer. The second value is the number of all rows.
     pub async fn page(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
         decode(self.page_json(src, start, want).await?, fields.clone()).await
     }
 
-    /// Fetches rows `[start, start+want)`, with as many requests as that takes.
+    /// Ordered stream of row pages, six requests in flight. BigQuery ends a
+    /// response at 10 MB. What a page of wide rows did bring is passed on at once,
+    /// and the rest is asked for in pieces of that size, side by side.
+    pub fn rows_stream(&self, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
+        const FLIGHTS: usize = 6;
+        const PAGE: u64 = 20_000;
+        struct State<F> {
+            /// Rows nobody asked for yet, as start and end.
+            todo: BTreeMap<u64, u64>,
+            flying: FuturesUnordered<F>,
+            /// Answers that wait for an earlier one.
+            done: BTreeMap<u64, Result<(Frame, u64)>>,
+            /// The next row to pass on, and how many to ask for at once.
+            at: u64,
+            step: u64,
+        }
+        let bq = self.clone();
+        let ask = move |start: u64, n: u64| {
+            let (bq, src, fields) = (bq.clone(), src.clone(), fields.clone());
+            async move { (start, n, bq.page(&src, &fields, start, n).await) }
+        };
+        let state = State { todo: BTreeMap::from([(from, to)]), flying: FuturesUnordered::new(), done: BTreeMap::new(), at: from, step: PAGE };
+        futures::stream::unfold(state, move |mut s| {
+            let ask = ask.clone();
+            async move {
+                while s.at < to {
+                    if let Some(res) = s.done.remove(&s.at) {
+                        let start = s.at;
+                        let (got, total) = res.as_ref().map_or((0, 0), |(f, total)| (f.len as u64, *total));
+                        s.at = if got == 0 || start + got >= total { to } else { start + got };
+                        let last = s.at >= to;
+                        return Some(((start, res, last), s));
+                    }
+                    // Always launch the next needed rows; limit lookahead while answers wait.
+                    while s.flying.len() < FLIGHTS
+                        && let Some((start, end)) = s.todo.pop_first()
+                    {
+                        if start != s.at && s.done.len() >= FLIGHTS {
+                            s.todo.insert(start, end);
+                            break;
+                        }
+                        let n = s.step.min(end - start);
+                        s.flying.push(ask(start, n));
+                        if start + n < end {
+                            s.todo.insert(start + n, end);
+                        }
+                    }
+                    let (start, n, res) = s.flying.next().await?;
+                    if let Ok((f, total)) = &res {
+                        let got = f.len as u64;
+                        let until = to.min(*total);
+                        if until < to {
+                            s.todo.split_off(&until);
+                            s.todo.values_mut().for_each(|z| *z = (*z).min(until));
+                        }
+                        if got > 0 && got < n && start + got < until {
+                            s.todo.insert(start + got, (start + n).min(until));
+                            s.step = got;
+                        } else if n >= s.step {
+                            s.step = (s.step + s.step.div_ceil(4)).min(PAGE);
+                        }
+                    }
+                    s.done.insert(start, res);
+                }
+                None
+            }
+        })
+        .boxed()
+    }
+
+    /// Fetches rows `[start, start+want)`, overlapping up to 6 concurrent pages in order
+    /// when a single response doesn't return all requested rows.
     pub async fn rows(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
         let (mut out, mut total) = self.page(src, fields, start, want).await?;
-        let mut got = out.len as u64;
-        while got > 0 && (out.len as u64) < want && start + (out.len as u64) < total {
-            let have = out.len as u64;
-            let (f, t) = self.page(src, fields, start + have, want - have).await?;
-            got = f.len as u64;
+        let got = out.len as u64;
+        if got == 0 || got >= want || start + got >= total {
+            return Ok((out, total));
+        }
+        let target_end = (start + want).min(total);
+        let mut s = self.rows_stream(src.clone(), fields.clone(), start + got, target_end);
+        while let Some((_, res, _)) = s.next().await {
+            let (f, t) = res?;
             total = total.max(t);
+            if f.len == 0 {
+                break;
+            }
             out.append(f);
         }
         Ok((out, total))
+    }
+
+    /// What is known about a table and `want` of its rows, both asked for at the
+    /// same time. Views have no rows that could be read for free.
+    pub async fn table_with_rows(&self, r: &TableRef, start: u64, want: u64) -> Result<(TableInfo, Result<(Frame, u64)>)> {
+        let src = Source::Table(r.clone());
+        let (info_res, page_res) = tokio::join!(self.table(r), self.page_json(&src, start, want));
+        let info = info_res?;
+        let rows = async {
+            anyhow::ensure!(info.previewable(), "{} is a {} and cannot be previewed for free; use `bqx query`", r.full(), info.kind);
+            let fields = Arc::new(info.fields.clone());
+            let (mut frame, mut total) = decode(page_res?, fields.clone()).await?;
+            let got = frame.len as u64;
+            if got > 0 && got < want && start + got < total {
+                let (more, t) = self.rows(&src, &fields, start + got, want - got).await?;
+                total = total.max(t);
+                frame.append(more);
+            }
+            Ok((frame, total))
+        };
+        let rows = rows.await;
+        Ok((info, rows))
     }
 
     /// The first rows of a table. When its columns are not known yet, they are
@@ -533,7 +725,16 @@ impl Client {
     }
 
     pub async fn job(&self, j: &JobId) -> Result<Job> {
-        let q = [("location", j.location.clone())];
+        let q = [
+            ("location", j.location.clone()),
+            // Omit unbounded `statistics.query.timeline` while keeping queryPlan/stages.
+            (
+                "fields",
+                "jobReference,status,user_email,configuration,statistics(creationTime,startTime,endTime,totalBytesProcessed,totalSlotMs,numChildJobs,\
+                 query(statementType,totalBytesBilled,totalSlotMs,cacheHit,referencedTables,queryPlan))"
+                    .into(),
+            ),
+        ];
         let job = Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?);
         if let Some(t) = &job.dest {
             self.stored.lock().unwrap().insert(j.id.clone(), t.clone());
@@ -549,10 +750,20 @@ impl Client {
             Source::Job(j) => j,
         };
         let known = self.stored.lock().unwrap().get(&j.id).cloned();
-        Ok(match known {
-            None => self.job(j).await?.dest,
-            known => known,
-        })
+        if known.is_some() {
+            return Ok(known);
+        }
+        let q = [
+            ("location", j.location.clone()),
+            ("fields", "configuration/query/destinationTable".into()),
+        ];
+        let v = self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?;
+        let d = &v["configuration"]["query"]["destinationTable"];
+        let dest = d["tableId"].as_str().map(|_| TableRef::from_api(d));
+        if let Some(t) = &dest {
+            self.stored.lock().unwrap().insert(j.id.clone(), t.clone());
+        }
+        Ok(dest)
     }
 
     pub async fn cancel(&self, j: &JobId) -> Result<()> {
@@ -597,6 +808,13 @@ impl Client {
                 ("parentJobId", parent_job_id.to_string()),
                 ("projection", "full".to_string()),
                 ("maxResults", "200".to_string()),
+                (
+                    "fields",
+                    "nextPageToken,jobs(jobReference,state,status,errorResult,user_email,configuration(jobType,labels,query(query,destinationTable,maximumBytesBilled)),\
+                     statistics(creationTime,startTime,endTime,totalBytesProcessed,totalSlotMs,\
+                     query(statementType,totalBytesBilled,totalSlotMs,cacheHit,referencedTables)))"
+                        .into(),
+                ),
             ];
             if let Some(pt) = page.take() {
                 q.push(("pageToken", pt));
@@ -656,9 +874,16 @@ impl Client {
         if let Some(e) = &job.error {
             return Err(anyhow!("{e}"));
         }
-        while job.running() {
-            tokio::time::sleep(Duration::from_millis(600)).await;
+        if job.running() {
+            // Long-poll `getQueryResults?maxResults=0` so completion returns immediately instead of sleeping 600ms.
+            let _ = self.wait_done(&job.id).await;
             job = self.job(&job.id).await?;
+            let mut wait_ms = 200u64;
+            while job.running() {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                wait_ms = (wait_ms * 2).min(1200);
+                job = self.job(&job.id).await?;
+            }
         }
         if let Some(e) = &job.error {
             return Err(anyhow!("{e}"));
@@ -727,7 +952,7 @@ impl Client {
                 let token = self.auth.token().await?;
                 attempt += 1;
                 let resp = self
-                    .stream_http
+                    .stream_client()
                     .post(&url)
                     .bearer_auth(&token)
                     .header(reqwest::header::CONTENT_TYPE, format!("multipart/related; boundary={boundary}"))
@@ -754,8 +979,10 @@ impl Client {
         if let Some(e) = &job.error {
             return Err(anyhow!("{e}"));
         }
+        let mut wait_ms = 200u64;
         while job.running() {
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            wait_ms = (wait_ms * 2).min(1200);
             job = self.job(&job.id).await?;
         }
         if let Some(e) = &job.error {
@@ -766,13 +993,15 @@ impl Client {
 
     async fn load_resumable(&self, billing: &str, meta: &Value, path: &std::path::Path, file_len: u64) -> Result<Value> {
         let init_url = format!("{}/projects/{}/jobs?uploadType=resumable", self.upload_base, seg(billing));
+        let stream_http = self.stream_client();
         let mut attempt = 0;
         let session_uri = loop {
             let token = self.auth.token().await?;
             attempt += 1;
-            let resp = self
-                .http
+            // Use `stream_http` for both init POST and PUT so they reuse one TCP+TLS connection.
+            let resp = stream_http
                 .post(&init_url)
+                .timeout(Duration::from_secs(90))
                 .bearer_auth(&token)
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", file_len.to_string())
@@ -801,8 +1030,7 @@ impl Client {
         };
 
         let file = tokio::fs::File::open(path).await.with_context(|| format!("Could not open {}", path.display()))?;
-        let resp = self
-            .stream_http
+        let resp = stream_http
             .put(&session_uri)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .header(reqwest::header::CONTENT_LENGTH, file_len.to_string())
@@ -860,7 +1088,7 @@ impl Client {
                 .map(|t| TableRef::new(&tr.project, &tr.dataset, &t.id))
                 .collect();
             let fetched: Vec<_> = stream::iter(views.into_iter().map(|vr| async move {
-                let vi = self.table(&vr).await.ok()?;
+                let vi = self.table_fields(&vr, "type,view/query,materializedView/query").await.ok()?;
                 let vsql = vi.view_sql?;
                 Some((vr, vsql))
             }))
@@ -925,29 +1153,50 @@ impl Client {
         frequent_queries
     }
 
-    /// Streams rows of `table` via the BigQuery Storage Read API (Arrow IPC over gRPC).
+    #[allow(clippy::too_many_arguments)]
     pub async fn read_table_storage(
         &self,
         billing: &str,
         table: &TableRef,
-        selected_fields: &[String],
+        fields: &[Field],
         limit: Option<u64>,
+        ordered: bool,
         on_batch: impl FnMut(Frame) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table(&self.stream_http, &self.auth, &self.storage_base, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table(
+            self.stream_client(),
+            &self.auth,
+            &self.storage_base,
+            billing,
+            table,
+            fields,
+            limit,
+            ordered,
+            on_batch,
+        )
+        .await
     }
 
-    /// Streams raw Arrow `RecordBatch`es of `table` via the BigQuery Storage Read API
-    /// (zero-copy fast path for Parquet exports).
+    #[allow(clippy::too_many_arguments)]
     pub async fn read_table_storage_batches(
         &self,
         billing: &str,
         table: &TableRef,
-        selected_fields: &[String],
         limit: Option<u64>,
+        ordered: bool,
         on_batch: impl FnMut(Arc<arrow_schema::Schema>, arrow_array::RecordBatch) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table_batches(&self.stream_http, &self.auth, &self.storage_base, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table_batches(
+            self.stream_client(),
+            &self.auth,
+            &self.storage_base,
+            billing,
+            table,
+            limit,
+            ordered,
+            on_batch,
+        )
+        .await
     }
 }
 
@@ -957,21 +1206,7 @@ async fn decode(b: bytes::Bytes, fields: Arc<Vec<Field>>) -> Result<(Frame, u64)
 
 async fn parse_first(b: bytes::Bytes, project: &str) -> Result<Started> {
     let project = project.to_string();
-    tokio::task::spawn_blocking(move || {
-        let p: RowsPage = serde_json::from_slice(&b).context("Unexpected query response")?;
-        let r = p.job_reference.unwrap_or_default();
-        let job = JobId { project, id: str_of(&r["jobId"]), location: str_of(&r["location"]) };
-        let first = (p.job_complete == Some(true)).then(|| {
-            let fields = Field::from_api(&p.schema.unwrap_or_default());
-            FirstPage {
-                frame: into_frame(&fields, &p.rows),
-                total: p.total_rows.and_then(|t| t.parse().ok()).unwrap_or(0),
-                affected: p.num_dml_affected_rows.and_then(|t| t.parse().ok()),
-            }
-        });
-        Ok(Started { job, first })
-    })
-    .await?
+    tokio::task::spawn_blocking(move || decode_first_page(&b, &project).context("Unexpected query response")).await?
 }
 
 /// Makes retries of `jobs.query` idempotent: a repeated id never runs twice.
@@ -1220,9 +1455,9 @@ pub mod tests {
         let file = dir.path().join("a.csv");
         std::fs::write(&file, "a\n1\n").unwrap();
         let mut bq = Client::with_mock(&base, vec!["tok"], RESUMABLE_THRESHOLD);
-        bq.stream_http = http_clients(Duration::from_millis(20), |b| b).unwrap().1;
+        bq.stream_http = Arc::new(OnceLock::from(http_clients(Duration::from_millis(20), |b| b).unwrap().1));
         assert_eq!(bq.load_file("p", &TableRef::new("p", "d", "t"), &file, WriteDisposition::Append, None, None).await.unwrap().id.id, "POS");
-        let put = bq.stream_http.put(&base).body(reqwest::Body::from(tokio::fs::File::open(&file).await.unwrap())).send().await;
+        let put = bq.stream_client().put(&base).body(reqwest::Body::from(tokio::fs::File::open(&file).await.unwrap())).send().await;
         assert!(put.unwrap().text().await.unwrap().contains("PUT"));
     }
 
@@ -1263,6 +1498,8 @@ pub mod tests {
         let bq = Client::with_mock(&base, vec![], RESUMABLE_THRESHOLD);
         let j = JobId { project: "p".into(), id: "j1".into(), location: "EU".into() };
         bq.job(&j).await.unwrap();
+        // `Job::from_api` needs it to know a script, and the answer has only what was named.
+        assert!(seen.lock().unwrap()[0].0.contains("numChildJobs"));
         for _ in 0..2 {
             assert_eq!(bq.clone().stored(&Source::Job(j.clone())).await.unwrap(), Some(TableRef::new("p", "_a", "r")));
         }

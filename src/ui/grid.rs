@@ -803,9 +803,6 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let reading = g.reading();
     let s = g.top();
     let show_spark = s.heatmap && r.height >= 4;
-    if s.heatmap {
-        s.ensure_heatmap();
-    }
     let header_h: u16 = 1 + u16::from(show_spark);
     // Reserve 1 col for focus rail, digits.max(2) cols for row numbers, 1 col gutter gap, 1 col cell pad.
     let gutter = (s.rows.len().max(1).to_string().len() as u16).max(2) + 3;
@@ -838,6 +835,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         if ci >= pinned {
             drawn_scroll += 1;
         }
+        let col_heat = if s.heatmap { s.heat(s.cols[vis[ci]].src) } else { None };
         let cv = &s.cols[vis[ci]];
         let f = &s.frame.fields[cv.src];
         let col = &s.frame.cols[cv.src];
@@ -892,9 +890,8 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             hits.push((edge_r, Hit::HeadEdge(ci)));
         }
         // Optional 1-row inline numeric distribution sparkline right under column headers!
-        let col_heat = s.heatmap.then(|| s.col_heat(cv.src)).flatten();
         if show_spark
-            && let Some(ch) = col_heat
+            && let Some(ch) = &col_heat
             && w >= 3
         {
             const SPARK: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
@@ -940,7 +937,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             // Subtle 24-bit numeric heatmap tinting (never overrides active cursor cell).
             if !(on_row && on_col && focused)
                 && t.blends()
-                && let Some(ch) = col_heat
+                && let Some(ch) = &col_heat
                 && let Some(v) = col.num(src)
                 && v.is_finite()
                 && (ch.max - ch.min).abs() > 0.0
@@ -986,7 +983,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
                 continue;
             }
             buf.clear();
-            match col.num(src).and_then(|n| f.unit.write(n)) {
+            match s.frame.with_unit(cv.src, src) {
                 Some(t) => buf += &t,
                 None => col.write(src, &mut buf),
             }

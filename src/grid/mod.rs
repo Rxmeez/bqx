@@ -8,12 +8,13 @@ pub mod ops;
 pub mod remote;
 pub mod sheet;
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Fast non-cryptographic hasher (FxHash + SplitMix64 avalanche) for internal,
+/// Fast non-cryptographic hasher (folded multiply + SplitMix64 avalanche) for internal,
 /// non-adversarial grid grouping, diffing, profiling, and charting.
 #[derive(Default)]
 pub(crate) struct FxHasher(u64);
@@ -21,9 +22,12 @@ pub(crate) struct FxHasher(u64);
 const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 impl FxHasher {
+    /// Both halves of the product, or a difference in the last letter of eight
+    /// could be undone by the next one: rows are compared by this number alone.
     #[inline]
     fn mix(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(FX_K);
+        let x = u128::from(self.0 ^ v ^ 0x9e37_79b9_7f4a_7c15) * u128::from(FX_K);
+        self.0 = x as u64 ^ (x >> 64) as u64;
     }
 }
 
@@ -84,8 +88,9 @@ impl Hasher for FxHasher {
     }
 }
 
-pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxBuild = BuildHasherDefault<FxHasher>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuild>;
+pub(crate) type FxHashSet<K> = HashSet<K, FxBuild>;
 
 /// How many threads a job over `n` rows deserves.
 pub(crate) fn threads(n: usize) -> usize {
@@ -153,58 +158,131 @@ pub(crate) fn par_first<T: Send>(range: Range<usize>, block: usize, f: impl Fn(R
 /// Work on more rows than this happens on another thread.
 pub const BIG: usize = 100_000;
 
-/// A stable sort on several threads using a single ping-pong scratch buffer.
-fn par_sort(v: &mut Vec<u32>, cmp: &(dyn Fn(&u32, &u32) -> std::cmp::Ordering + Sync)) {
-    let n = threads(v.len());
+/// `0..n` in as many parts as it deserves threads, at least one.
+pub(crate) fn parts(n: usize) -> Vec<Range<usize>> {
+    let size = n.div_ceil(threads(n)).max(1);
+    (0..n.max(1)).step_by(size).map(|a| a..(a + size).min(n)).collect()
+}
+
+/// A stable sort on several threads.
+pub(crate) fn par_sort<T: Copy + Default + Send + Sync>(v: &mut Vec<T>, cmp: impl Fn(&T, &T) -> Ordering + Sync) {
+    let (len, n, cmp) = (v.len(), threads(v.len()), &cmp);
     if n == 1 {
         return v.sort_by(cmp);
     }
-    let len = v.len();
     let mut run = len.div_ceil(n);
     std::thread::scope(|s| v.chunks_mut(run).for_each(|c| _ = s.spawn(move || c.sort_by(cmp))));
-    let mut scratch = vec![0u32; len];
-    let mut in_v = true;
+    let mut to = vec![T::default(); len];
     while run < len {
         let step = run * 2;
-        let (src, dst): (&[u32], &mut [u32]) = if in_v { (v.as_slice(), scratch.as_mut_slice()) } else { (scratch.as_slice(), v.as_mut_slice()) };
+        // The last merges are few but long, so all threads share each of them.
+        let ways = n.div_ceil(len.div_ceil(step));
         std::thread::scope(|s| {
-            for (src_pair, dst_pair) in src.chunks(step).zip(dst.chunks_mut(step)) {
-                s.spawn(move || {
-                    if src_pair.len() <= run {
-                        dst_pair.copy_from_slice(src_pair);
-                    } else {
-                        let (a, b) = src_pair.split_at(run);
-                        merge_into(a, b, dst_pair, cmp);
-                    }
-                });
+            for (pair, out) in v.chunks(step).zip(to.chunks_mut(step)) {
+                let (a, b) = pair.split_at(run.min(pair.len()));
+                merge(s, a, b, out, cmp, ways);
             }
         });
-        in_v = !in_v;
+        std::mem::swap(v, &mut to);
         run = step;
-    }
-    if !in_v {
-        *v = scratch;
     }
 }
 
-fn merge_into(a: &[u32], b: &[u32], out: &mut [u32], cmp: &(dyn Fn(&u32, &u32) -> std::cmp::Ordering + Sync)) {
-    let (mut i, mut j, mut k) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        // Equal rows keep their order: the left run came first.
-        if cmp(&b[j], &a[i]).is_lt() {
-            out[k] = b[j];
-            j += 1;
-        } else {
-            out[k] = a[i];
-            i += 1;
+/// Merges two sorted runs, sharing the work out among `ways` threads.
+fn merge<'s, T: Copy + Send + Sync, F: Fn(&T, &T) -> Ordering + Sync>(
+    s: &'s std::thread::Scope<'s, '_>,
+    a: &'s [T],
+    b: &'s [T],
+    out: &'s mut [T],
+    cmp: &'s F,
+    ways: usize,
+) {
+    if ways > 1 && !a.is_empty() {
+        let mid = a.len() / 2;
+        // Equal rows of `b` go after this one of `a`: the left run came first.
+        let at = b.partition_point(|x| cmp(x, &a[mid]).is_lt());
+        let ((a, a2), (b, b2)) = (a.split_at(mid), b.split_at(at));
+        let (out, out2) = out.split_at_mut(mid + at);
+        merge(s, a, b, out, cmp, ways / 2);
+        return merge(s, a2, b2, out2, cmp, ways - ways / 2);
+    }
+    s.spawn(move || {
+        let (mut i, mut j) = (0, 0);
+        for o in out {
+            if i == a.len() || j < b.len() && cmp(&b[j], &a[i]).is_lt() {
+                *o = b[j];
+                j += 1;
+            } else {
+                *o = a[i];
+                i += 1;
+            }
         }
-        k += 1;
+    });
+}
+
+/// Sorts rows by one column like `Col::cmp`, keeping the order of equal ones.
+/// Comparing a number next to the row is much quicker than fetching both cells.
+pub(crate) fn sort_by_col(rows: &mut Vec<u32>, f: &frame::Frame, c: usize, desc: bool) {
+    use frame::Data;
+    let col = &f.cols[c];
+    let mut nulls = vec![];
+    if col.has_nulls() {
+        rows.retain(|&r| {
+            let null = col.is_null(r as usize);
+            if null {
+                nulls.push(r);
+            }
+            !null
+        });
     }
-    if i < a.len() {
-        out[k..k + (a.len() - i)].copy_from_slice(&a[i..]);
-    } else if j < b.len() {
-        out[k..k + (b.len() - j)].copy_from_slice(&b[j..]);
+    let sign = |x: i64| x as u64 ^ 1 << 63;
+    // The order of `f64::total_cmp`.
+    let float = |x: f64| {
+        let bits = x.to_bits() as i64;
+        sign(bits ^ ((bits >> 63) as u64 >> 1) as i64)
+    };
+    match &col.data {
+        Data::Int(v) | Data::Ts(v) => sort_by_key(rows, desc, |r| sign(v[r]), None),
+        Data::Float(v) => sort_by_key(rows, desc, |r| float(v[r]), None),
+        Data::Bool(v) => sort_by_key(rows, desc, |r| v[r].into(), None),
+        Data::Text(_) if f.numeric_text(c) => sort_by_key(rows, desc, |r| float(col.num(r).unwrap_or(f64::NAN)), None),
+        Data::Text(t) => {
+            // What all values start with says nothing.
+            let first = rows.first().map_or(&[][..], |&r| t.bytes_at(r as usize));
+            let same = par_map(parts(rows.len()), |p| {
+                rows[p].iter().fold(first.len(), |n, &r| first[..n].iter().zip(t.bytes_at(r as usize)).take_while(|(a, b)| a == b).count())
+            });
+            let skip = same.into_iter().min().unwrap_or(0);
+            let key = |r| {
+                let (mut b, rest) = ([0; 8], &t.bytes_at(r)[skip..]);
+                let n = rest.len().min(8);
+                b[..n].copy_from_slice(&rest[..n]);
+                u64::from_be_bytes(b)
+            };
+            sort_by_key(rows, desc, key, Some(&|a, b| t.bytes_at(a)[skip..].cmp(&t.bytes_at(b)[skip..])));
+        }
     }
+    // Nulls sort first ascending, matching GoogleSQL.
+    if desc {
+        rows.append(&mut nulls);
+    } else if !nulls.is_empty() {
+        nulls.append(rows);
+        *rows = nulls;
+    }
+}
+
+/// `tie` decides between rows with the same key.
+fn sort_by_key(rows: &mut [u32], desc: bool, key: impl Fn(usize) -> u64 + Sync, tie: Option<&(dyn Fn(usize, usize) -> Ordering + Sync)>) {
+    let mut v: Vec<(u64, u32)> = par_map(parts(rows.len()), |p| rows[p].iter().map(|&r| (key(r as usize), r)).collect::<Vec<_>>()).concat();
+    match (tie, desc) {
+        (None, false) => par_sort(&mut v, |a, b| a.0.cmp(&b.0)),
+        (None, true) => par_sort(&mut v, |a, b| b.0.cmp(&a.0)),
+        (Some(tie), _) => par_sort(&mut v, |a, b| {
+            let (a, b) = if desc { (b, a) } else { (a, b) };
+            a.0.cmp(&b.0).then_with(|| tie(a.1 as usize, b.1 as usize))
+        }),
+    }
+    rows.iter_mut().zip(v).for_each(|(r, x)| *r = x.1);
 }
 
 #[cfg(test)]
@@ -215,7 +293,7 @@ mod sort_tests {
         let mut v: Vec<u32> = (0..200_003u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
         let mut w = v.clone();
         let cmp = |a: &u32, b: &u32| (a % 97).cmp(&(b % 97));
-        super::par_sort(&mut v, &cmp);
+        super::par_sort(&mut v, cmp);
         w.sort_by(cmp);
         assert_eq!(v, w);
     }
@@ -237,5 +315,17 @@ mod sort_tests {
             buckets[(h.finish() & 63) as usize] = true;
         }
         assert!(buckets.iter().filter(|&&b| b).count() > 48, "f64 bits should spread across low buckets");
+    }
+
+    /// `1234567a` and `1234567A` then `a` and `u` gave the same number before.
+    #[test]
+    fn similar_texts_have_different_hashes() {
+        use std::hash::{Hash, Hasher};
+        let mut seen = std::collections::HashSet::new();
+        for (x, y) in (b' '..b'~').flat_map(|x| (b' '..b'~').map(move |y| (x, y))) {
+            let mut h = super::FxHasher::default();
+            format!("1234567{}{}2345678", x as char, y as char).hash(&mut h);
+            assert!(seen.insert(h.finish()), "{} {}", x as char, y as char);
+        }
     }
 }

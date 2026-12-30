@@ -2,7 +2,8 @@
 //! scope elsewhere, and predicted join conditions after ON.
 use super::lexer::{Kind as Tk, Token};
 use super::scope::{Cols, Ctx, Rel, Target};
-use super::{dict, find_ci, is_ident, quote_path};
+use super::{dict, is_ident, quote_path};
+use crate::util::find_ci;
 use crate::bq::types::{Field, TableItem, TableRef, Ty};
 use crate::catalog::Catalog;
 use std::borrow::Cow;
@@ -67,15 +68,18 @@ fn quality(name: &str, typed: &str) -> Option<i32> {
 /// A table that matches, before anything is written about it.
 struct Found<'a> {
     score: i32,
-    /// What stands before the name in the label, with its dot.
-    path: std::rc::Rc<str>,
+    /// What stands before the name in the label: the project, unless it goes
+    /// without saying, and the dataset.
+    path: (Option<&'a str>, &'a str),
     used: u32,
     t: Cow<'a, TableItem>,
 }
 
 impl Found<'_> {
     fn label(&self) -> impl Iterator<Item = u8> {
-        self.path.bytes().chain(self.t.id.bytes())
+        let (project, dataset) = self.path;
+        let project = project.into_iter().flat_map(|p| p.bytes().chain(*b"."));
+        project.chain(dataset.bytes()).chain(*b".").chain(self.t.id.bytes())
     }
 }
 
@@ -120,7 +124,7 @@ fn clause(c: &Ctx, at: usize, from: usize) -> Option<usize> {
 }
 
 pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat: &Catalog, project: &str, manual: bool) -> Option<Completion> {
-    let inside = toks.iter().find(|t| t.start < pos && pos <= t.end);
+    let inside = toks.get(toks.partition_point(|t| t.end < pos)).filter(|t| t.start < pos);
     let mut quoted = None;
     if let Some(t) = inside {
         let closed = t.end - t.start > 1 && matches!(sql.as_bytes()[t.end - 1], b'\'' | b'"' | b'`');
@@ -164,8 +168,7 @@ pub fn complete(sql: &str, toks: &[Token], pos: usize, stmt: (usize, usize), cat
         while far > stmt.0 && (is_ident(b[far - 1]) || matches!(b[far - 1], b'.' | b'-' | b'`')) {
             far -= 1;
         }
-        let dashed = place(far);
-        if far < start && dashed.5 {
+        if let Some(dashed) = (far < start).then(|| place(far)).filter(|d| d.5) {
             (start, found) = (far, dashed);
         } else if inside.is_some_and(|t| t.kind == Tk::Number) {
             return None;
@@ -355,26 +358,22 @@ fn tables<'a>(ctx: &Ctx, typed: &str, cat: &'a Catalog, project: &str, quoted: b
     let olow = owner.to_ascii_lowercase();
     // Typing a date asks for one shard; otherwise they are one table.
     let raw = last.bytes().any(|b| b.is_ascii_digit());
-    let mut used: HashMap<(&str, &str), HashMap<&str, u32>> = HashMap::new();
-    for (r, n) in &cat.usage {
-        used.entry((&r.project, &r.dataset)).or_default().insert(&r.table, *n);
-    }
-    let mut best: BinaryHeap<Found> = BinaryHeap::new();
-    for ((p, d), ts) in &cat.tables {
+    let used = cat.used();
+    let look = |best: &mut BinaryHeap<Found<'a>>, p: &'a str, d: &'a str, ts: &'a [TableItem]| {
         let own = p == project;
         // With a qualifier typed, only matching datasets qualify.
-        let ds = d.to_ascii_lowercase();
-        if !owner.is_empty() && olow != ds && !(olow.len() == p.len() + 1 + d.len() && olow == format!("{}.{ds}", p.to_ascii_lowercase())) {
-            continue;
+        let named = || olow.split_once('.').is_some_and(|(a, b)| a.eq_ignore_ascii_case(p) && b.eq_ignore_ascii_case(d));
+        if !owner.is_empty() && !olow.eq_ignore_ascii_case(d) && !named() {
+            return;
         }
-        let path: std::rc::Rc<str> = if !own || olow.contains('.') { format!("{p}.{d}.") } else { format!("{d}.") }.into();
+        let path = ((!own || olow.contains('.')).then_some(p), d);
         let by_dataset = if owner.is_empty() { quality(d, last).map(|q| q / 3) } else { None };
-        let used = used.get(&(p.as_str(), d.as_str()));
+        let used = used.get(&(p, d));
         let mut see = |t: Cow<'a, TableItem>| {
             let Some(q) = quality(&t.id, last).or(by_dataset) else { return };
             let used = used.and_then(|u| u.get(t.id.as_str())).copied().unwrap_or(0);
             let boost = if used > 0 { (f64::from(used + 1).ln() * 60.0) as i32 } else { 0 } + if own { 100 } else { 0 };
-            let f = Found { score: q * 10 + boost, path: path.clone(), used, t };
+            let f = Found { score: q * 10 + boost, path, used, t };
             if best.len() < MOST {
                 best.push(f);
             } else if let Some(mut worst) = best.peek_mut().filter(|w| f < **w) {
@@ -388,9 +387,17 @@ fn tables<'a>(ctx: &Ctx, typed: &str, cat: &'a Catalog, project: &str, quoted: b
         } else {
             crate::catalog::fold_shards(ts).into_iter().for_each(see);
         }
-    }
-    for Found { score, path, used, t } in best {
-        let label = format!("{path}{}", t.id);
+    };
+    let best = cat.each_part(|part| {
+        let mut best = BinaryHeap::new();
+        part.iter().for_each(|&(p, d, ts)| look(&mut best, p, d, ts));
+        best.into_vec()
+    });
+    let mut best: Vec<Found> = best.into_iter().flatten().collect();
+    best.sort_unstable();
+    best.truncate(MOST);
+    for Found { score, path: (p, d), used, t } in best {
+        let label = p.map_or_else(|| format!("{d}.{}", t.id), |p| format!("{p}.{d}.{}", t.id));
         let view = t.kind.contains("VIEW");
         let mut detail = if view { "view".to_string() } else { "table".into() };
         if let Some(g) = &t.partition {
@@ -602,6 +609,36 @@ mod tests {
         assert_eq!(labels("select address.| from shop.customers c"), ["city", "zip"]);
         let l = labels("select * from shop.orders o join shop.customers c on o.customer_id=c.id where i|");
         assert!(l.contains(&"o.id".to_string()) && l.contains(&"c.id".to_string()), "ambiguous names are qualified: {l:?}");
+    }
+
+    #[test]
+    fn queries_beside_each_other_have_their_own_tables() {
+        assert_eq!(labels("select am| from shop.orders union all select 1 from shop.customers")[0], "amount");
+        assert!(!labels("select am| from shop.customers union all select id from shop.orders").contains(&"amount".into()));
+        assert!(!labels("select id from shop.orders union all select am| from shop.customers").contains(&"amount".into()));
+        assert!(!labels("select id from (select 1 from shop.orders intersect distinct (select am| from shop.customers))").contains(&"amount".into()));
+        // A pipe goes on with the rows it was given, and a select list may leave some out.
+        let pipe = "from shop.orders |> union all (select 1) |> where am";
+        let c = complete(pipe, &lex(pipe), pipe.len(), (0, pipe.len()), &cat(), "p", false).unwrap();
+        assert_eq!(c.items[0].label, "amount");
+        assert_eq!(labels("select * except (id), am| from shop.orders")[0], "amount");
+    }
+
+    /// Many tables are searched on several threads.
+    #[test]
+    fn finds_the_best_of_many_tables() {
+        let mut c = cat();
+        for d in 0..60 {
+            let id = |i| TableItem { id: format!("order_{i:03}"), kind: "TABLE".into(), ..Default::default() };
+            c.tables.insert(("other-proj".into(), format!("d{d:02}")), (0..500).map(id).collect());
+        }
+        c.usage.insert(TableRef::new("other-proj", "d41", "order_123"), 9);
+        let toks = lex("select * from ord");
+        let l: Vec<String> = complete("select * from ord", &toks, 17, (0, 17), &c, "p", false).unwrap().items.into_iter().map(|i| i.label).collect();
+        assert_eq!(l.len(), MOST);
+        assert_eq!(l[..5], ["other-proj.d41.order_123", "shop.orders", "shop.order_items", "other-proj.d00.order_000", "other-proj.d00.order_001"]);
+        let l = |s: &str| complete(s, &lex(s), s.len(), (0, s.len()), &c, "p", false).unwrap().items.into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(l("select * from `other-proj.D07.order_00")[0], "other-proj.d07.order_000");
     }
 
     #[test]

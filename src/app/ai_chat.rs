@@ -8,7 +8,6 @@ use super::overlay::Input;
 use super::state::*;
 use super::{App, Msg, Tone};
 use crate::ai::{self, ChatMsg};
-use crate::bq::client::Source;
 use crate::bq::types::*;
 use crate::util;
 use crate::values::Column;
@@ -17,7 +16,6 @@ use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 fn default_auto_apply() -> bool {
     true
@@ -506,7 +504,7 @@ impl App {
                 let bq = bq.clone();
                 async move { super::work::fetch_table_or_shard(&bq, t).await }
             }))
-            .buffer_unordered(8);
+            .buffer_unordered(24);
             while let Some((i, orig, resolved)) = found.next().await {
                 if let Ok(i) = i {
                     let arc = Arc::new(i.clone());
@@ -521,17 +519,9 @@ impl App {
             let every: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
             let reads: Vec<_> = every
                 .iter()
-                .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none())
+                .filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none() && !crate::values::string_fields(&infos[*t]).is_empty())
                 .take(8)
-                .map(|t| {
-                    let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
-                    async move {
-                        let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
-                        let parts = futures::future::join_all(crate::values::places(i.rows).into_iter().map(|(at, n)| bq.rows(&src, &fields, at, n)));
-                        let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
-                        Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
-                    }
-                })
+                .map(|t| super::work::sample_values(bq.clone(), t.clone(), infos[t].clone(), t.sql(&project), 5))
                 .collect();
             let mut reads = futures::stream::iter(reads).buffer_unordered(8);
             while let Some(r) = reads.next().await {

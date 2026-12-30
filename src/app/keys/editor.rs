@@ -192,7 +192,7 @@ impl App {
                 return;
             }
             K::Char(' ') if ctrl => return self.suggest(true),
-            K::Char(c @ ('c' | 'x')) if ctrl && q.ed.block().is_some() => {
+            K::Char(c @ ('c' | 'x')) if ctrl && q.ed.in_block() => {
                 q.ed.vim_key(KeyEvent::from(K::Char(if c == 'c' { 'y' } else { 'd' })));
                 let s = q.ed.vim.taken().to_string();
                 util::copy(&s);

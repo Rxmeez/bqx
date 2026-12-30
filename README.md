@@ -62,7 +62,7 @@ bqx                 # launch the interactive TUI
 >
 > **First-run setup:** First launch opens a 3-step setup (BigQuery & guardrails, AI provider, editor & theme) that you can skip and open again with `bqx --setup`.
 >
-> **What stays on disk:** `bqx` never copies your Google login. CLI commands leave each other the short-lived access token made from it (`bqx/google-token.json` in your cache directory, readable only by you, valid for less than an hour), so that running several in a row does not ask Google for a new one each time. It is deleted when the login changes, and you can delete it at any time.
+> **What stays on disk:** `bqx` never copies your Google login. It keeps the short-lived access token made from it for the next start and the next CLI command (`bqx/google-token.json` in your cache directory, readable only by you, valid for less than an hour), so that not each of them asks Google for a new one. It is deleted when the login changes, and you can delete it at any time.
 >
 > **Offline local files:** You can open local files without GCP credentials at all: `bqx data.parquet` or `bqx report.csv`.
 

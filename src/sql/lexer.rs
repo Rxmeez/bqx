@@ -2,6 +2,7 @@
 //! the end of input, which is exactly how they should be coloured while typing.
 use super::dict;
 use super::is_ident;
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -37,9 +38,48 @@ impl Token {
 }
 
 pub fn lex(s: &str) -> Vec<Token> {
+    let mut out = Vec::with_capacity(s.len() / 4);
+    lex_from(s, 0, None, |t| {
+        out.push(t);
+        true
+    });
+    out
+}
+
+/// Brings the tokens of a text up to date after `old` of it was replaced and
+/// now ends at `end`. Only those around the edit are read again, until one is
+/// met that was there before: what follows depends on nothing else. Returns the
+/// tokens that went, as they were, and how many are in their place at the index.
+pub fn relex(s: &str, toks: &mut Vec<Token>, old: Range<usize>, end: usize) -> (Vec<Token>, Range<usize>) {
+    let moved = |t: Token| Token { start: t.start + end - old.end, end: t.end + end - old.end, ..t };
+    // A token looks at the byte behind it, and a word at the next token, for a `(`.
+    let keep = toks.partition_point(|t| t.end < old.start).saturating_sub(1);
+    let last = keep.checked_sub(1).map(|i| toks[i]);
+    let (mut new, mut same) = (vec![], keep);
+    let met = lex_from(s, last.map_or(0, |t| t.end), last, |t| {
+        while toks.get(same).is_some_and(|x| x.start < old.end || moved(*x).start < t.start) {
+            same += 1;
+        }
+        if t.start >= end && toks.get(same).is_some_and(|x| moved(*x) == t) {
+            return false;
+        }
+        new.push(t);
+        true
+    });
+    if !met {
+        same = toks.len();
+    }
+    if end != old.end {
+        toks[same..].iter_mut().for_each(|t| *t = moved(*t));
+    }
+    let now = keep..keep + new.len();
+    (toks.splice(keep..same, new).collect(), now)
+}
+
+/// Hands over the tokens from `i` on, behind the token `last`, until `take`
+/// refuses one. Says whether it did.
+fn lex_from(s: &str, mut i: usize, mut last: Option<Token>, mut take: impl FnMut(Token) -> bool) -> bool {
     let b = s.as_bytes();
-    let mut out: Vec<Token> = Vec::with_capacity(b.len() / 4);
-    let mut i = 0;
     while i < b.len() {
         let start = i;
         let c = b[i];
@@ -96,7 +136,7 @@ pub fn lex(s: &str) -> Vec<Token> {
                 i = number_end(b, i);
                 Kind::Number
             }
-            b'.' if next.is_ascii_digit() && !out.last().is_some_and(|t| t.end == i && matches!(t.kind, Kind::Ident | Kind::Quoted)) => {
+            b'.' if next.is_ascii_digit() && !last.is_some_and(|t| t.end == i && matches!(t.kind, Kind::Ident | Kind::Quoted)) => {
                 i = number_end(b, i);
                 Kind::Number
             }
@@ -110,7 +150,7 @@ pub fn lex(s: &str) -> Vec<Token> {
                     i = string_end(b, i);
                     Kind::Str
                 } else {
-                    let after_dot = out.last().is_some_and(|t| t.end == start && b[t.start] == b'.' && t.end - t.start == 1);
+                    let after_dot = last.is_some_and(|t| t.end == start && b[t.start] == b'.' && t.end - t.start == 1);
                     let call = b[i..].iter().find(|x| !x.is_ascii_whitespace()) == Some(&b'(');
                     classify(w, after_dot, call)
                 }
@@ -128,9 +168,13 @@ pub fn lex(s: &str) -> Vec<Token> {
                 Kind::Op
             }
         };
-        out.push(Token { kind, start, end: i });
+        let t = Token { kind, start, end: i };
+        if !take(t) {
+            return true;
+        }
+        last = Some(t);
     }
-    out
+    false
 }
 
 fn classify(w: &str, after_dot: bool, call: bool) -> Kind {
@@ -138,16 +182,13 @@ fn classify(w: &str, after_dot: bool, call: bool) -> Kind {
         // Namespaced functions such as NET.HOST or ML.PREDICT.
         return if call { Kind::Function } else { Kind::Ident };
     }
-    if call && dict::is_function(w) {
-        return Kind::Function;
+    match dict::kinds(w) {
+        (.., true) if call => Kind::Function,
+        (true, ..) => Kind::Keyword,
+        (_, true, _) => Kind::Type,
+        _ if call => Kind::Function,
+        _ => Kind::Ident,
     }
-    if dict::is_keyword(w) {
-        return Kind::Keyword;
-    }
-    if dict::is_type(w) {
-        return Kind::Type;
-    }
-    if call { Kind::Function } else { Kind::Ident }
 }
 
 fn line_end(b: &[u8], i: usize) -> usize {

@@ -229,6 +229,9 @@ pub struct App {
     history_partial: bool,
     /// Distinct trimmed lines from past queries, newest first.
     hist_lines: Vec<String>,
+    /// `sql::shape` of queries on the start screen, by their id. A query with an
+    /// id never changes.
+    shapes: std::cell::RefCell<HashMap<i64, u64>>,
     pub exporting: Option<(u64, u64)>,
     /// A column with many rows is being profiled.
     profiling: bool,
@@ -345,6 +348,7 @@ impl App {
             history: vec![],
             history_partial: false,
             hist_lines: vec![],
+            shapes: Default::default(),
             exporting: None,
             profiling: false,
             export_id: 0,
@@ -421,8 +425,9 @@ impl App {
         }
         self.fetch_projects();
         self.open_project(&self.project.clone(), true);
-        self.fetch_providers();
+        // Asks other programs whether they are signed in, for nothing without AI.
         if self.cfg.ai.enabled {
+            self.fetch_providers();
             self.fetch_models();
         }
         self.after_input();
@@ -857,10 +862,15 @@ impl App {
     /// Tables and lines used lately, for suggestions. `HISTORY_HEAD` entries are enough.
     fn learn_history(&mut self) {
         self.cat.usage.clear();
+        self.cat.changes += 1;
         let mut seen = HashSet::new();
         self.hist_lines.clear();
-        for h in self.history.iter().take(HISTORY_HEAD).filter(|h| h.error.is_none()) {
-            self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32);
+        let good: Vec<&HistoryItem> = self.history.iter().take(HISTORY_HEAD).filter(|h| h.error.is_none()).collect();
+        // The first frame waits for this.
+        let read = |part: &[&HistoryItem]| part.iter().map(|h| catalog::tables_in(&h.sql, &h.project)).collect::<Vec<_>>();
+        let tables = crate::grid::par_map(good.chunks(100).collect(), read);
+        for (h, tables) in good.into_iter().zip(tables.into_iter().flatten()) {
+            self.cat.note_tables(tables, h.runs.max(1) as u32);
             for l in lines_of(&h.sql) {
                 if self.hist_lines.len() < MAX_LINES && seen.insert(l.to_lowercase()) {
                     self.hist_lines.push(l.to_string());
@@ -877,7 +887,7 @@ impl App {
         let next = &self.history[i.checked_sub(1)?];
         let near = next.at - self.history[i].at < 30 * 60_000 && next.error.is_none() && next.project == self.history[i].project;
         // Only a step in the same work, not whatever happened to come next.
-        let tables = |s: &str| sql::scope::Ctx::new(s, &sql::lex(s), (0, s.len()), &self.project).tables();
+        let tables = |s: &str| catalog::tables_in(s, &self.project);
         let mine = tables(sql);
         (near && next.sql != sql && tables(&next.sql).iter().any(|t| mine.contains(t))).then(|| next.sql.clone())
     }
@@ -1029,7 +1039,8 @@ impl App {
             Some(overlay::Overlay::Setup(_)) => self.ai.detected.is_empty(),
             _ => false,
         };
-        let busy = pricing || self.ai.work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
+        let listing = !self.explorer.loading.is_empty() && (self.layout.show_explorer || self.focus == Focus::Explorer);
+        let busy = pricing || listing || self.ai.work.is_some() || self.exporting.is_some() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let wave = self.cfg.animations && matches!(&self.tabs[self.active].kind, TabKind::Query(q) if matches!(q.state, RunState::Running { .. }));
         let anim = busy.then(|| Instant::now() + Duration::from_millis(if wave { 50 } else { 80 }));
@@ -1151,6 +1162,7 @@ impl App {
                         let eager = v.len() <= 60;
                         let ids: Vec<String> = v.iter().map(|d| d.id.clone()).collect();
                         self.cat.tables.retain(|(tp, td), _| *tp != p || ids.contains(td));
+                        self.cat.changes += 1;
                         self.cat.datasets.insert(p.clone(), v);
                         if p == self.project {
                             self.index(vec![p.clone()], false);
@@ -1725,6 +1737,21 @@ impl App {
         self.repick(chosen);
     }
 
+    /// Keeps a query under a name.
+    pub(super) fn save_named(&mut self, project: &str, sql: &str, name: &str) -> Result<()> {
+        self.whole_history();
+        let h = self.store.save_named(project, sql, name)?;
+        match self.history.iter_mut().find(|x| x.id == h.id) {
+            Some(old) => *old = h,
+            None => {
+                self.cat.note_usage(&h.sql, &h.project, 1);
+                self.learn_lines(&[&h.sql], true);
+                self.history.insert(0, h);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the lines of these queries to those that predictions come from.
     fn learn_lines(&mut self, sqls: &[&str], newest: bool) {
         let mut new: Vec<String> = vec![];
@@ -1796,6 +1823,9 @@ impl App {
                     ..Default::default()
                 });
             }
+        }
+        if items.is_empty() && spend.is_empty() {
+            return;
         }
         self.whole_history();
         let chosen = self.chosen_past();
@@ -1896,15 +1926,8 @@ impl App {
     /// Tables the user actually queries in this project.
     pub fn favourites(&self) -> Vec<(TableRef, TableItem)> {
         let mut v: Vec<_> = self.cat.usage.iter().filter(|(r, n)| r.project == self.project && **n > 1).collect();
-        v.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.full().cmp(&b.0.full())));
-        v.into_iter()
-            .filter_map(|(r, _)| {
-                let ts = self.cat.tables.get(&(r.project.clone(), r.dataset.clone()))?;
-                let t = catalog::fold_shards(ts).into_iter().find(|t| t.id == r.table)?;
-                Some((r.clone(), t.into_owned()))
-            })
-            .take(12)
-            .collect()
+        v.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| (&a.0.dataset, &a.0.table).cmp(&(&b.0.dataset, &b.0.table))));
+        v.into_iter().filter_map(|(r, _)| Some((r.clone(), self.cat.listed(r)?.into_owned()))).take(12).collect()
     }
 
     pub fn rebuild_nodes(&mut self) {
@@ -1989,7 +2012,9 @@ impl App {
         });
         self.switch(i);
         self.focus = Focus::Results;
-        self.refresh_browse();
+        if at.is_some() {
+            self.refresh_browse();
+        }
         let mut all = vec![self.project.clone()];
         all.extend(self.cat.projects.iter().chain(&self.cfg.extra_projects).filter(|p| **p != self.project && *p != "bigquery-public-data").cloned());
         self.index(all, false);
@@ -1999,6 +2024,7 @@ impl App {
         // What people ask first comes first: how big, how fresh, how used.
         let tys = [("table", Ty::String, Unit::Plain), ("dataset", Ty::String, Unit::Plain), ("size", Ty::Int, Unit::Bytes), ("rows", Ty::Int, Unit::Count), ("modified", Ty::Timestamp, Unit::Ago), ("used", Ty::Int, Unit::Count), ("project", Ty::String, Unit::Plain), ("type", Ty::String, Unit::Plain), ("partition", Ty::String, Unit::Plain)];
         let mut f = crate::grid::frame::Frame::new(tys.map(|(n, t, unit)| Field { unit, ..Field::new(n, t) }).into());
+        let mut kind = (String::new(), String::new());
         self.cat.each(&self.project, false, |l| {
             if l.project == "bigquery-public-data" {
                 return;
@@ -2015,7 +2041,10 @@ impl App {
             }
             f.cols[5].push_int(i64::from(l.used));
             f.cols[6].push_str(l.project);
-            f.cols[7].push_str(&t.kind.to_lowercase().replace('_', " "));
+            if kind.0 != t.kind {
+                kind = (t.kind.clone(), t.kind.to_lowercase().replace('_', " "));
+            }
+            f.cols[7].push_str(&kind.1);
             match &t.partition {
                 Some(p) => f.cols[8].push_str(&p.to_lowercase()),
                 None => f.cols[8].push_str("–"),
@@ -2171,13 +2200,13 @@ impl App {
     }
 
     /// Advice from cached schemas: partitioned tables read without a filter.
-    pub fn lint(&self) -> Option<String> {
+    pub fn lint(&self, target: Option<&(String, String, Ty)>) -> Option<String> {
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
         let Dry::Ok(d) = &q.dry else { return None };
         if d.statement != "SELECT" || d.bytes <= next::MIN_BILL {
             return None;
         }
-        let (table, col, _) = self.lint_target()?;
+        let (table, col, _) = target?;
         Some(format!("{table} is partitioned by {col}: filter on it to scan less"))
     }
 
@@ -2186,12 +2215,11 @@ impl App {
     pub fn lint_target(&self) -> Option<(String, String, Ty)> {
         let TabKind::Query(q) = &self.tabs[self.active].kind else { return None };
         let sql = q.statement_text();
-        let sql_lo = sql.to_lowercase();
-        let after = sql_lo.split_once("where").map_or("", |x| x.1);
         let tables: Vec<TableRef> = match &q.dry {
             Dry::Ok(d) if d.statement == "SELECT" => d.tables.clone(),
             _ => {
-                if !sql_lo.trim_start().starts_with("select") && !sql_lo.trim_start().starts_with("with") {
+                let first = sql.trim_start().as_bytes();
+                if !["select", "with"].iter().any(|w| first.get(..w.len()).is_some_and(|f| f.eq_ignore_ascii_case(w.as_bytes()))) {
                     return None;
                 }
                 sql::scope::Ctx::new(q.ed.text(), q.ed.toks(), q.ed.statement(), &self.project).tables()
@@ -2200,7 +2228,7 @@ impl App {
         tables.iter().find_map(|t| {
             let i = self.cat.infos.get(&self.cat.concrete(t))?;
             let (c, _) = i.partition.as_ref()?;
-            if after.contains(&c.to_lowercase()) || i.bytes == 0 {
+            if i.bytes == 0 || util::find_ci(sql, "where").is_some_and(|at| util::contains_ci(&sql[at..], &c.to_lowercase())) {
                 return None;
             }
             let ty = i
@@ -2296,7 +2324,7 @@ impl QueryTab {
     }
     /// The selection if it can run by itself, else the statement under the cursor.
     pub fn target(&self) -> (usize, usize) {
-        self.ed.selection().filter(|_| self.ed.block().is_none()).filter(|r| sql::runnable(&self.ed.text()[r.clone()])).map_or_else(|| self.ed.statement(), |r| (r.start, r.end))
+        self.ed.selection().filter(|_| !self.ed.in_block()).filter(|r| sql::runnable(&self.ed.text()[r.clone()])).map_or_else(|| self.ed.statement(), |r| (r.start, r.end))
     }
     pub fn statement_text(&self) -> &str {
         let (a, b) = self.target();

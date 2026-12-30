@@ -8,11 +8,11 @@ use crate::ai;
 use crate::bq::client::{RunOpts, Source};
 use crate::bq::types::*;
 use crate::export::{Format, Writer};
-use crate::util;
+use crate::util::{self, Needle};
 use crate::values::Column;
-use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -285,7 +285,7 @@ impl App {
                     } else {
                         body.push(format!("Scans {} for about {}.", util::bytes(d.bytes), util::usd(cost)));
                     }
-                    body.extend(self.lint());
+                    body.extend(self.lint(self.lint_target().as_ref()));
                     self.overlay = Some(Overlay::Confirm { title: "Run this query?".into(), body, yes: super::Action::ForceRun });
                     return;
                 }
@@ -367,7 +367,10 @@ impl App {
             let waited = job.clone();
             let wait = bq.wait(&waited, FIRST_PAGE);
             tokio::pin!(wait);
-            let mut every = tokio::time::interval(Duration::from_millis(1200));
+            let mut every = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_millis(1200),
+                Duration::from_millis(1200),
+            );
             loop {
                 tokio::select! {
                     res = &mut wait => {
@@ -442,44 +445,31 @@ impl App {
         let use_storage = self.cfg.storage_read_api && !self.storage_api_disabled.load(std::sync::atomic::Ordering::Relaxed);
         let storage_flag = self.storage_api_disabled.clone();
         let billing = self.bill_to();
-        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
-        let Some(g) = t.grid() else { return };
+        let Some(g) = self.tabs.iter_mut().find(|t| t.id == tab).and_then(|t| t.grid()) else { return };
         let (from, total) = (g.loaded(), g.total);
         let to = total.min(upto);
         let Some(src) = g.source.clone().filter(|_| !g.loading && from < to) else { return };
         g.loading = true;
         let (gen_id, fields, bq) = (g.gen_id, g.fields.clone(), self.bq.clone());
-        let try_storage = use_storage && to.saturating_sub(from) >= PAGE * 2;
+        // A stream can only begin at the first row, so it pays when most rows are missing.
+        let try_storage = use_storage && to - from >= from.max(PAGE * 2);
         self.spawn(|tx| async move {
-            let mut rest_from = from;
             if try_storage {
                 let table = bq.stored(&src).await.ok().flatten();
                 if let Some(table) = table {
-                    let expected = crate::grid::frame::Frame::new((*fields).clone());
                     let mut delivered = 0u64;
-                    let mut compat_checked = false;
                     let tx_s = tx.clone();
-                    let row_limit = (to < total).then_some(to);
-                    // Storage Read API delivers rows across parallel stripes whose order need not match
-                    // REST `startIndex`. Replace the root sheet cleanly starting at row 0 on the first
-                    // Storage batch so rows are never duplicated or dropped.
+                    // Answers lie in hidden datasets. The rows on screen are the first ones
+                    // of theirs and have to stay that, whatever the query looks like.
+                    let ordered = matches!(src, Source::Job(_)) || table.dataset.starts_with('_');
                     let res = bq
-                        .read_table_storage(&billing, &table, &[], row_limit, |f| {
-                            if !compat_checked {
-                                let ok = f.cols.len() == expected.cols.len()
-                                    && f.cols
-                                        .iter()
-                                        .zip(&expected.cols)
-                                        .all(|(a, b)| std::mem::discriminant(&a.data) == std::mem::discriminant(&b.data));
-                                anyhow::ensure!(ok, "Storage API schema differs from REST frame");
-                                compat_checked = true;
-                            }
+                        .read_table_storage(&billing, &table, &fields, (to < total).then_some(to), ordered, |f| {
                             let got = f.len as u64;
                             if got > 0 {
-                                let reset = delivered == 0;
-                                let start = delivered;
+                                let (reset, start) = (delivered == 0, delivered);
                                 delivered += got;
-                                tx_s.send(Msg::Rows { tab, gen_id, start, reset, res: Ok((f, total.max(delivered))), last: false })
+                                let seen_total = total.max(delivered);
+                                tx_s.send(Msg::Rows { tab, gen_id, start, reset, res: Ok((f, seen_total)), last: false })
                                     .map_err(|_| anyhow::anyhow!("UI closed"))?;
                             }
                             Ok(())
@@ -497,17 +487,14 @@ impl App {
                             storage_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    // Only fall back to REST `startIndex` when Storage API delivered zero rows (so we
-                    // never mix unordered Storage stripes with sequential REST offsets).
                     if delivered > 0 {
                         let err = res.err().unwrap_or_else(|| anyhow::anyhow!("Storage Read API interrupted"));
                         _ = tx.send(Msg::Rows { tab, gen_id, start: delivered, reset: false, res: Err(err), last: true });
                         return;
                     }
-                    rest_from = from;
                 }
             }
-            let mut s = pages(bq, src, fields, rest_from, to);
+            let mut s = bq.rows_stream(src, fields, from, to);
             while let Some((start, res, last)) = s.next().await {
                 if tx.send(Msg::Rows { tab, gen_id, start, reset: false, res, last }).is_err() {
                     return;
@@ -585,98 +572,32 @@ impl App {
         let use_storage = self.cfg.storage_read_api && !self.storage_api_disabled.load(std::sync::atomic::Ordering::Relaxed);
         let billing = self.bill_to();
         let export_id = self.id();
+        let sql = self.q().map(|q| q.sql.clone());
         let Some(g) = self.grid() else { return };
         let (src, fields, total) = (g.source.clone(), g.fields.clone(), g.total);
+        // The rows of a slice come from another query, which may well sort them.
+        let ordered = sql.is_some_and(|s| g.parent.is_some() || g.remote.is_some() || crate::sql::ordered(&s));
         if let (true, Some(src)) = (all, src) {
             self.export_id = export_id;
             self.exporting = Some((0, total));
             self.spawn(|tx| async move {
                 let res = async {
-                    let mut n = 0;
-                    let mut done_fast = false;
-                    let mut w: Option<Writer> = None;
-                    if use_storage {
-                        let table = bq.stored(&src).await.ok().flatten();
-                        if let Some(table) = table {
-                            let fast = if format == Format::Parquet {
-                                // Direct Arrow RecordBatch -> Parquet writer on a dedicated blocking thread
-                                // so network streaming and Snappy compression overlap with zero Frame round-trip.
-                                let (btx, brx) = std::sync::mpsc::sync_channel::<(Arc<arrow_schema::Schema>, arrow_array::RecordBatch)>(8);
-                                let p2 = path.clone();
-                                let tx2 = tx.clone();
-                                let writer_task = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
-                                    let mut pw: Option<Writer> = None;
-                                    let mut written = 0u64;
-                                    while let Ok((schema, batch)) = brx.recv() {
-                                        let w = match pw.as_mut() {
-                                            Some(w) => w,
-                                            None => pw.insert(Writer::create_parquet_arrow(&p2, schema)?),
-                                        };
-                                        w.write_arrow_batch(&batch)?;
-                                        written += batch.num_rows() as u64;
-                                        _ = tx2.send(Msg::ExportProgress(export_id, written, total));
-                                    }
-                                    if let Some(w) = pw {
-                                        w.finish()?;
-                                    }
-                                    Ok(written)
-                                });
-                                let stream_res = bq
-                                    .read_table_storage_batches(&billing, &table, &[], None, |schema, batch| {
-                                        btx.send((schema, batch)).map_err(|_| anyhow::anyhow!("Parquet writer stopped"))
-                                    })
-                                    .await;
-                                drop(btx);
-                                match (stream_res, writer_task.await) {
-                                    (Ok(_), Ok(Ok(written))) => {
-                                        n = written;
-                                        done_fast = true;
-                                        Ok(written)
-                                    }
-                                    (Err(e), _) => Err(e),
-                                    (_, Ok(Err(e))) => Err(e),
-                                    (_, Err(e)) => Err(e.into()),
-                                }
-                            } else {
-                                let tx2 = tx.clone();
-                                let mut cw = Writer::create(&path, format, &fields)?;
-                                let r = bq
-                                    .read_table_storage(&billing, &table, &[], None, |f| {
-                                        n += f.len as u64;
-                                        cw.write(&f)?;
-                                        _ = tx2.send(Msg::ExportProgress(export_id, n, total));
-                                        Ok(())
-                                    })
-                                    .await;
-                                if r.is_ok() {
-                                    w = Some(cw);
-                                }
-                                r
-                            };
-                            if fast.is_ok() {
-                                if format == Format::Parquet {
-                                    return anyhow::Ok((path, n));
-                                }
-                                done_fast = true;
-                            } else {
-                                // Fall back cleanly to REST pagination if Storage API isn't enabled/permitted.
-                                n = 0;
-                                w = None;
-                            }
+                    if use_storage && let Some(table) = bq.stored(&src).await.ok().flatten() {
+                        let tx = tx.clone();
+                        let progress = move |n| _ = tx.send(Msg::ExportProgress(export_id, n, total));
+                        // Pages are always possible, streams need the Storage API.
+                        if let Ok(n) = crate::export::stream(&bq, &billing, &table, None, ordered, &path, format, &fields, progress).await {
+                            return anyhow::Ok((path, n));
                         }
                     }
-                    let mut w = match w {
-                        Some(w) => w,
-                        None => Writer::create(&path, format, &fields)?,
-                    };
-                    if !done_fast {
-                        let mut s = pages(bq, src, fields, 0, total);
-                        while let Some((_, r, _)) = s.next().await {
-                            let (f, _) = r?;
-                            n += f.len as u64;
-                            w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
-                            _ = tx.send(Msg::ExportProgress(export_id, n, total));
-                        }
+                    let mut w = Writer::create(&path, format, &fields)?;
+                    let mut n = 0;
+                    let mut s = bq.rows_stream(src, fields, 0, total);
+                    while let Some((_, r, _)) = s.next().await {
+                        let (f, _) = r?;
+                        n += f.len as u64;
+                        w = tokio::task::spawn_blocking(move || w.write(&f).map(|()| w)).await??;
+                        _ = tx.send(Msg::ExportProgress(export_id, n, total));
                     }
                     w.finish()?;
                     anyhow::Ok((path, n))
@@ -833,7 +754,7 @@ impl App {
                 let bq = bq.clone();
                 async move { fetch_table_or_shard(&bq, t).await }
             }))
-            .buffer_unordered(8);
+            .buffer_unordered(24);
             while let Some((i, orig, resolved)) = found.next().await {
                 if let Ok(i) = i {
                     let arc = Arc::new(i.clone());
@@ -846,15 +767,7 @@ impl App {
             }
             // Rows are free to read and show how values are spelled.
             let every: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).filter(|t| infos.contains_key(t)).cloned().collect();
-            let reads: Vec<_> = every.iter().filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none()).map(|t| {
-                let (bq, t, i, name) = (bq.clone(), t.clone(), infos[t].clone(), t.sql(&project));
-                async move {
-                    let (src, fields) = (Source::Table(t.clone()), Arc::new(i.fields.clone()));
-                    let parts = futures::future::join_all(crate::values::places(i.rows).into_iter().map(|(at, n)| bq.rows(&src, &fields, at, n)));
-                    let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(5), parts).await.ok()?.into_iter().filter_map(|r| Some(r.ok()?.0)).collect();
-                    Some((t, crate::values::columns(&name, &parts, i.rows <= 500)))
-                }
-            }).collect();
+            let reads: Vec<_> = every.iter().filter(|t| !sampled.contains_key(t) && infos[*t].view_sql.is_none()).map(|t| sample_values(bq.clone(), t.clone(), infos[t].clone(), t.sql(&project), 5)).collect();
             let mut reads = futures::stream::iter(reads).buffer_unordered(8);
             while let Some(r) = reads.next().await {
                 if let Some((t, c)) = r {
@@ -1040,71 +953,16 @@ impl App {
     }
 }
 
-/// Where a page starts, its rows with the number of all rows, and whether it is the last.
-type Page = (u64, anyhow::Result<(crate::grid::frame::Frame, u64)>, bool);
-
-/// Ordered stream of row pages, six requests in flight. BigQuery ends a
-/// response at 10 MB. What a page of wide rows did bring is passed on at once,
-/// and the rest is asked for in pieces of that size, side by side.
-pub(super) fn pages(bq: crate::bq::Client, src: Source, fields: Arc<Vec<Field>>, from: u64, to: u64) -> futures::stream::BoxStream<'static, Page> {
-    const FLIGHTS: usize = 6;
-    struct State<F> {
-        /// Rows nobody asked for yet, as start and end.
-        todo: BTreeMap<u64, u64>,
-        flying: FuturesUnordered<F>,
-        /// Answers that wait for an earlier one.
-        done: BTreeMap<u64, anyhow::Result<(crate::grid::frame::Frame, u64)>>,
-        /// The next row to pass on, and how many to ask for at once.
-        at: u64,
-        step: u64,
+/// The values of text columns with few of them. They are read for free from
+/// several places of a table, and `None` when that takes too long.
+pub(super) async fn sample_values(bq: crate::bq::Client, t: TableRef, info: Arc<TableInfo>, name: String, secs: u64) -> Option<(TableRef, Vec<Column>)> {
+    let texts = crate::values::string_fields(&info);
+    if texts.is_empty() {
+        return None;
     }
-    let ask = move |start: u64, n: u64| {
-        let (bq, src, fields) = (bq.clone(), src.clone(), fields.clone());
-        async move { (start, n, bq.page(&src, &fields, start, n).await) }
-    };
-    let state = State { todo: BTreeMap::from([(from, to)]), flying: FuturesUnordered::new(), done: BTreeMap::new(), at: from, step: PAGE };
-    futures::stream::unfold(state, move |mut s| {
-        let ask = ask.clone();
-        async move {
-            while s.at < to {
-                if let Some(res) = s.done.remove(&s.at) {
-                    let start = s.at;
-                    let (got, total) = res.as_ref().map_or((0, 0), |(f, total)| (f.len as u64, *total));
-                    s.at = if got == 0 || start + got >= total { to } else { start + got };
-                    let last = s.at >= to;
-                    return Some(((start, res, last), s));
-                }
-                // The next rows are always asked for, others only while few answers wait.
-                while s.flying.len() < FLIGHTS
-                    && let Some((start, end)) = s.todo.pop_first()
-                {
-                    if start != s.at && s.done.len() >= FLIGHTS {
-                        s.todo.insert(start, end);
-                        break;
-                    }
-                    let n = s.step.min(end - start);
-                    s.flying.push(ask(start, n));
-                    if start + n < end {
-                        s.todo.insert(start + n, end);
-                    }
-                }
-                let (start, n, res) = s.flying.next().await?;
-                if let Ok((f, total)) = &res {
-                    let got = f.len as u64;
-                    if got > 0 && got < n && start + got < *total {
-                        s.todo.insert(start + got, start + n);
-                        s.step = got;
-                    } else if n >= s.step {
-                        // Rows further on may be narrower.
-                        s.step = (s.step + s.step.div_ceil(4)).min(PAGE);
-                    }
-                }
-                s.done.insert(start, res);
-            }
-            None
-        }
-    })
-    .boxed()
+    let parts = futures::future::join_all(crate::values::places(info.rows).into_iter().map(|(at, n)| bq.page_of(&t, &info.fields, &texts, at, n)));
+    let parts: Vec<_> = tokio::time::timeout(Duration::from_secs(secs), parts).await.ok()?.into_iter().flatten().collect();
+    Some((t, crate::values::columns(&name, &parts, info.rows <= 500)))
 }
 
 /// One line for a model: the table, its columns (including nested STRUCTs) and its partition.
@@ -1321,73 +1179,100 @@ pub(crate) fn prompt_tokens(request: &str) -> (Vec<String>, Vec<String>) {
     (intact, sub)
 }
 
-fn score_table_name(r: &TableRef, active_project: &str, usage: u32, intact: &[String], words: &[String]) -> u32 {
-    let tbl = r.table.to_ascii_lowercase();
-    let tbl_stem = tbl.trim_end_matches('*').trim_end_matches('_');
-    let tbl_sing = tbl_stem.trim_end_matches('s');
-    let ds = r.dataset.to_ascii_lowercase();
-    let mut score = 0u32;
-    for tok in intact {
-        let tok_sing = tok.trim_end_matches('s');
-        if tbl == *tok || tbl_stem == *tok || (tok_sing.len() > 2 && tbl_sing == tok_sing) {
-            score += 1000;
-        } else if tbl.contains(tok.as_str()) {
-            score += 180;
-        } else if ds.contains(tok.as_str()) {
-            score += 50;
-        }
-    }
-    for w in words {
-        if tbl.contains(w.as_str()) {
-            score += 90;
-        } else if ds.contains(w.as_str()) {
-            score += 40;
-        }
-    }
-    if score > 0 || usage > 0 {
-        if r.project == active_project {
-            score += 40;
-        }
-        score += usage.min(80);
-    } else if r.project == active_project {
-        score += 10;
-    }
-    score
+/// The words of a request, to be looked for in the names of many tables.
+struct Wanted {
+    intact: Vec<Needle>,
+    words: Vec<Needle>,
 }
 
-/// Ranks candidate tables across ALL cached projects (with date shards folded),
-/// query history usage, and SQLite schema cache. Preserves `snake_case` tokens
-/// so bare table names like `clickouts` and `session_started` match cleanly.
+impl Wanted {
+    fn new(intact: &[String], words: &[String]) -> Self {
+        let needles = |v: &[String]| v.iter().map(|w| Needle::new(w)).collect();
+        Self { intact: needles(intact), words: needles(words) }
+    }
+
+    /// How well a table fits. `own`: it is in the project in use.
+    fn score(&self, own: bool, dataset: &str, table: &str, usage: u32) -> u32 {
+        fn one(s: &str) -> &str {
+            s.trim_end_matches(['s', 'S'])
+        }
+        let stem = table.trim_end_matches('*').trim_end_matches('_');
+        let mut score = 0;
+        for n in &self.intact {
+            let w = n.lower();
+            score += if table.eq_ignore_ascii_case(w) || stem.eq_ignore_ascii_case(w) || (one(w).len() > 2 && one(stem).eq_ignore_ascii_case(one(w))) {
+                1000
+            } else if n.is_in(table) {
+                180
+            } else if n.is_in(dataset) {
+                50
+            } else {
+                0
+            };
+        }
+        for n in &self.words {
+            score += if n.is_in(table) { 90 } else if n.is_in(dataset) { 40 } else { 0 };
+        }
+        match score > 0 || usage > 0 {
+            true => score + usage.min(80) + if own { 40 } else { 0 },
+            false => if own { 10 } else { 0 },
+        }
+    }
+}
+
+/// The tables whose names fit a request best, those already `pinned` left out.
 pub(crate) fn rank_catalog_tables(
     cat: &crate::catalog::Catalog,
     request: &str,
     project: &str,
     pinned: &[TableRef],
 ) -> (Vec<(u32, TableRef)>, Vec<String>, Vec<String>) {
+    use std::cmp::Reverse;
+    const MOST: usize = 24;
     let (intact, words) = prompt_tokens(request);
-    let mut seen: HashSet<TableRef> = pinned.iter().cloned().collect();
-    let mut ranked: Vec<(u32, TableRef)> = Vec::new();
-    let mut consider = |raw: TableRef| {
-        let usage = cat.usage.get(&raw).copied().unwrap_or(0);
-        let concrete = cat.concrete(&raw);
-        let usage = usage.max(cat.usage.get(&concrete).copied().unwrap_or(0));
-        if !seen.insert(concrete.clone()) {
+    let (wanted, used) = (Wanted::new(&intact, &words), cat.used());
+    // `real` is the table itself, `raw` may stand for its shards.
+    let rank = |best: &mut BinaryHeap<_>, p, d, raw: &str, real| {
+        let of = |t: &str| used.get(&(p, d)).and_then(|u| u.get(t)).copied().unwrap_or(0);
+        let score = |t, usage| wanted.score(p == project, d, t, usage);
+        let score = if raw == real { score(real, of(real)) } else { let n = of(raw).max(of(real)); score(raw, n).max(score(real, n)) };
+        let x = (Reverse(score), p, d, real);
+        // A table comes up to five times: listed, used and opened, some as `name_*`.
+        let full = best.len() == MOST * 5;
+        if full && best.peek().is_some_and(|worst| *worst <= x) || pinned.iter().any(|t| (&*t.project, &*t.dataset, &*t.table) == (p, d, real)) {
             return;
         }
-        let sc = score_table_name(&raw, project, usage, &intact, &words).max(score_table_name(&concrete, project, usage, &intact, &words));
-        ranked.push((sc, concrete));
+        if full {
+            best.pop();
+        }
+        best.push(x);
     };
-    for (r, _) in cat.each_listed() {
-        consider(r);
+    let listed = cat.each_part(|part| {
+        let mut best = BinaryHeap::new();
+        for &(p, d, ts) in part {
+            for t in crate::catalog::fold_shards(ts) {
+                match t {
+                    Cow::Borrowed(t) => rank(&mut best, p, d, &t.id, &*t.id),
+                    Cow::Owned(t) => {
+                        let newest = t.id.strip_suffix('*').and_then(|stem| crate::catalog::newest_shard(ts, stem));
+                        newest.into_iter().for_each(|real| rank(&mut best, p, d, &t.id, real));
+                    }
+                }
+            }
+        }
+        best.into_vec()
+    });
+    let mut other = BinaryHeap::new();
+    for r in cat.usage.keys().chain(cat.infos.keys()) {
+        let ts = r.table.strip_suffix('*').and_then(|stem| Some((stem, cat.tables.get(&(r.project.clone(), r.dataset.clone()))?)));
+        let real = ts.and_then(|(stem, ts)| crate::catalog::newest_shard(ts, stem)).unwrap_or(&r.table);
+        rank(&mut other, &r.project, &r.dataset, &r.table, real);
     }
-    for r in cat.usage.keys() {
-        consider(r.clone());
-    }
-    for r in cat.infos.keys() {
-        consider(r.clone());
-    }
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
-    ranked.truncate(24);
+    let mut ranked: Vec<_> = listed.into_iter().flatten().chain(other).collect();
+    ranked.sort_unstable();
+    let mut seen = HashSet::new();
+    ranked.retain(|x| seen.insert((x.1, x.2, x.3)));
+    let ranked = ranked.into_iter().take(MOST).map(|(s, p, d, t)| (s.0, TableRef::new(p, d, t))).collect();
     (ranked, intact, words)
 }
 
@@ -1427,13 +1312,14 @@ pub(super) async fn discover_in_unloaded_datasets(
     });
     let mut stream = futures::stream::iter(futs).buffer_unordered(8);
     let mut hits = Vec::new();
+    let wanted = Wanted::new(intact, words);
     let deadline = Instant::now() + Duration::from_secs(4);
     while let Ok(Some((p, d, res))) = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), stream.next()).await {
         if let Ok(ts) = res {
             let folded = crate::catalog::fold_shards(&ts);
             for item in &folded {
                 let raw = TableRef::new(&p, &d, &item.id);
-                let sc = score_table_name(&raw, active_project, 0, intact, words);
+                let sc = wanted.score(p == active_project, &d, &item.id, 0);
                 if sc >= 130 {
                     // Resolve wildcard `name_*` to the newest concrete shard in `ts`.
                     let concrete = if let Some(stem) = item.id.strip_suffix('*') {
@@ -1545,7 +1431,7 @@ mod tests {
         .await;
         let bq = crate::bq::Client::with_mock(&base, vec![], 1);
         let fields = Arc::new(vec![Field::new("id", Ty::Int)]);
-        let mut s = pages(bq, Source::Table(TableRef::new("p", "d", "t")), fields, 500, ALL);
+        let mut s = bq.rows_stream(Source::Table(TableRef::new("p", "d", "t")), fields, 500, ALL);
         let mut next = 500;
         while let Some((start, res, last)) = s.next().await {
             let (f, total) = res.unwrap();
@@ -1615,6 +1501,21 @@ mod tests {
         cat.put_tables("active-proj", "analytics", vec![TableItem { id: "clickouts".into(), ..Default::default() }]);
         let (ranked2, _, _) = rank_catalog_tables(&cat, "clicks from clickouts", "active-proj", &[]);
         assert_eq!(ranked2[0].1, TableRef::new("active-proj", "analytics", "clickouts"));
+
+        // Among many, on several threads: each table once, and none already chosen.
+        for d in 0..60 {
+            cat.put_tables("big", &format!("d{d:02}"), (0..500).map(|i| TableItem { id: format!("Clickouts_{i}"), ..Default::default() }).collect());
+        }
+        cat.infos.insert(TableRef::new("big", "d07", "Clickouts_9"), Default::default());
+        cat.usage.insert(TableRef::new("big", "d07", "Clickouts_9"), 5);
+        cat.usage.insert(TableRef::new("active-proj", "logs", "noise_*"), 5);
+        let pin = TableRef::new("active-proj", "analytics", "clickouts");
+        let (all, _, _) = rank_catalog_tables(&cat, "clicks from clickouts", "active-proj", std::slice::from_ref(&pin));
+        let of: Vec<String> = all.iter().take(4).map(|x| x.1.full()).collect();
+        assert_eq!(of, ["warehouse-proj.web.clickouts", "big.d07.Clickouts_9", "big.d00.Clickouts_0", "big.d00.Clickouts_1"], "{all:?}");
+        assert_eq!((all.len(), all.iter().map(|x| &x.1).collect::<HashSet<_>>().len()), (24, 24));
+        let (noise, _, _) = rank_catalog_tables(&cat, "noise", "active-proj", &[]);
+        assert_eq!(noise[0], (1000 + 90 + 40 + 5, TableRef::new("active-proj", "logs", "noise_20260100")), "{noise:?}");
     }
 
     #[test]

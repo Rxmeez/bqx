@@ -31,11 +31,26 @@ pub fn columns(table: &str, parts: &[Frame], all: bool) -> Vec<Column> {
         let mut rows = 0;
         for f in parts {
             for r in (0..f.len).filter(|&r| !f.cols[c].is_null(r)) {
-                let s = f.text(c, r);
+                let owned;
+                let s: &str = match f.cols[c].str(r) {
+                    Some(s) => s,
+                    None => {
+                        owned = f.text(c, r);
+                        &owned
+                    }
+                };
                 rows += 1;
-                if values.len() <= MANY && !values.iter().any(|x| **x == *s) {
+                if !values.iter().any(|x| x == s) {
+                    if values.len() >= MANY {
+                        // Too many distinct values: no need to scan remaining rows of this column.
+                        values.push(String::new());
+                        break;
+                    }
                     values.push(s.to_string());
                 }
+            }
+            if values.len() > MANY {
+                break;
             }
         }
         if (1..=MANY).contains(&values.len()) && rows >= values.len() * 3 && values.iter().all(|s| s.len() <= 30 && !s.contains(['\'', '\n'])) {
@@ -45,6 +60,12 @@ pub fn columns(table: &str, parts: &[Frame], all: bool) -> Vec<Column> {
     }
     out
 }
+/// Non-repeated `STRING` fields of a table, for `tabledata.list?selectedFields=...`
+/// so value sampling skips large JSON/RECORD/ARRAY/BYTES columns.
+pub fn string_fields(info: &crate::bq::types::TableInfo) -> Vec<crate::bq::types::Field> {
+    info.fields.iter().filter(|f| f.ty == Ty::String && !f.repeated).cloned().collect()
+}
+
 const MANY: usize = 20;
 
 fn quoted(v: &[String]) -> String {

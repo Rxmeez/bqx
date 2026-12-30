@@ -210,7 +210,7 @@ pub fn run_check(
     let loc = location.or(suite.location.clone()).or_else(|| cfg.location.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    rt.block_on(async move { check(&Client::for_command()?, cfg, &suite, &proj, loc, max_usd, dry_run_only, yes, allow_write, as_json).await })
+    rt.block_on(async move { check(&Client::new()?, cfg, &suite, &proj, loc, max_usd, dry_run_only, yes, allow_write, as_json).await })
 }
 
 /// A table, its assertions as SQL with the names of its columns, and what that reads.
@@ -242,18 +242,24 @@ async fn check(
     };
 
     // Plan all SQL queries & dry-run them first to enforce cost guard.
-    let table_plans = futures::stream::iter(&suite.tables)
-        .map(async |tc| {
-            let tr = parse_table_ref(&tc.table_ref, Some(proj))?;
-            let sql_opt = build_table_sql(&tr.full(), tc);
-            let dry = match &sql_opt {
-                Some((sql, _)) => bq.dry_run(proj, sql, &base_opts).await?,
-                None => Default::default(),
-            };
-            anyhow::Ok(((tc, tr, sql_opt, dry.bytes), dry.unknown))
-        })
-        .buffered(AT_ONCE)
-        .try_collect::<Vec<_>>();
+    // Use `buffer_unordered` with indices so a single slow dry-run doesn't head-of-line block slots.
+    let table_plans = async {
+        let mut out: Vec<(usize, _)> = futures::stream::iter(suite.tables.iter().enumerate())
+            .map(async |(idx, tc)| {
+                let tr = parse_table_ref(&tc.table_ref, Some(proj))?;
+                let sql_opt = build_table_sql(&tr.full(), tc);
+                let dry = match &sql_opt {
+                    Some((sql, _)) => bq.dry_run(proj, sql, &base_opts).await?,
+                    None => Default::default(),
+                };
+                anyhow::Ok((idx, ((tc, tr, sql_opt, dry.bytes), dry.unknown)))
+            })
+            .buffer_unordered(AT_ONCE)
+            .try_collect()
+            .await?;
+        out.sort_by_key(|x| x.0);
+        anyhow::Ok(out.into_iter().map(|x| x.1).collect::<Vec<_>>())
+    };
     let guard = |sc: &SqlCheck, statement: &str| {
         let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sc.sql, statement) else { return Ok(false) };
         if cfg.read_only_guard && !allow_write {
@@ -265,14 +271,19 @@ async fn check(
         }
         Ok(true)
     };
-    let sql_plans = futures::stream::iter(&suite.sql_checks)
-        .map(async |sc| {
-            guard(sc, "")?;
-            let dry = bq.dry_run(proj, &sc.sql, &base_opts).await?;
-            anyhow::Ok(((sc, dry.bytes, guard(sc, &dry.statement)?), dry.unknown))
-        })
-        .buffered(AT_ONCE)
-        .try_collect::<Vec<_>>();
+    let sql_plans = async {
+        let mut out: Vec<(usize, _)> = futures::stream::iter(suite.sql_checks.iter().enumerate())
+            .map(async |(idx, sc)| {
+                guard(sc, "")?;
+                let dry = bq.dry_run(proj, &sc.sql, &base_opts).await?;
+                anyhow::Ok((idx, ((sc, dry.bytes, guard(sc, &dry.statement)?), dry.unknown)))
+            })
+            .buffer_unordered(AT_ONCE)
+            .try_collect()
+            .await?;
+        out.sort_by_key(|x| x.0);
+        anyhow::Ok(out.into_iter().map(|x| x.1).collect::<Vec<_>>())
+    };
     let (table_plans, sql_plans) = futures::join!(table_plans, sql_plans);
     let (table_plans, sql_plans) = (table_plans?, sql_plans?);
     let unknown = table_plans.iter().any(|x| x.1) || sql_plans.iter().any(|x| x.1);
@@ -313,13 +324,7 @@ async fn check(
 
     // A check that writes may be what the next one reads: then one at a time.
     let at_once = if sql_plans.iter().any(|x| x.2) { 1 } else { AT_ONCE };
-    let run = async |sql: &str| {
-        let started = bq.start(proj, sql, &base_opts, 10).await?;
-        match started.first {
-            Some(p) => Ok(p.frame),
-            None => bq.wait(&started.job, 10).await.map(|p| p.frame),
-        }
-    };
+    let run = async |sql: &str| bq.start_wait(proj, sql, &base_opts, 10).await.map(|(_, p)| p.frame);
 
     // Execute table checks (metadata $0 checks + batched SQL scan if needed).
     let of_table = async |(tc, tr, sql_opt, bytes): TablePlan<'_>| {
@@ -480,8 +485,15 @@ async fn check(
         }])
     };
 
-    let all = table_plans.into_iter().map(|x| of_table(x).boxed_local()).chain(sql_plans.into_iter().map(|x| of_sql(x).boxed_local()));
-    let results: Vec<AssertionResult> = futures::stream::iter(all).buffered(at_once).try_concat().await?;
+    let all = table_plans
+        .into_iter()
+        .map(|x| of_table(x).boxed_local())
+        .chain(sql_plans.into_iter().map(|x| of_sql(x).boxed_local()))
+        .enumerate()
+        .map(|(idx, fut)| async move { fut.await.map(|v| (idx, v)) });
+    let mut indexed: Vec<(usize, Vec<AssertionResult>)> = futures::stream::iter(all).buffer_unordered(at_once).try_collect().await?;
+    indexed.sort_by_key(|x| x.0);
+    let results: Vec<AssertionResult> = indexed.into_iter().flat_map(|x| x.1).collect();
 
     let failed = results.iter().filter(|r| !r.ok).count();
     let passed = results.len() - failed;

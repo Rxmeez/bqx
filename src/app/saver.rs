@@ -121,42 +121,52 @@ impl App {
         self.spawn(|tx| async move {
             let plain = crate::bq::client::RunOpts { params: vec![], ..o.clone() };
             let cols: Vec<(TableRef, String)> = stars.iter().filter(|s| !sizes.contains_key(&s.t)).flat_map(|s| s.cols.iter().map(|c| (s.t.clone(), c.clone()))).collect();
-            let mut found = futures::stream::iter(cols)
-                .map(|(t, c)| {
-                    let sql = format!("select `{c}` from `{}`", t.full());
-                    let (bq, project, plain) = (&bq, &project, &plain);
-                    async move { bq.dry_run(project, &sql, plain).await.ok().map(|d| (t, c, d.bytes)) }
-                })
-                .buffered(6);
-            let mut new = Sizes::new();
-            while let Some(x) = found.next().await {
-                if let Some((t, c, n)) = x {
-                    new.entry(t).or_default().push((c, n));
-                }
-            }
-            drop(found);
-            sizes.extend(new.clone());
-            let mut ideas = ideas;
-            ideas.extend(stars.iter().filter_map(|s| except(s, sizes.get(&s.t)?)));
-            let mut list: Vec<Saving> = futures::stream::iter(ideas)
-                .map(|mut s| {
-                    let (bq, project, o, sql) = (&bq, &project, &o, &sql);
-                    async move {
-                        if let Way::Edit(r, new) = &s.what {
-                            let sql = format!("{}{new}{}", &sql[..r.start], &sql[r.end..]);
-                            s.bytes = bq.dry_run(project, &sql, o).await.ok()?.bytes;
-                            // Nothing at all to read means that nothing matches.
-                            if s.bytes == 0 {
-                                return None;
+            let run_ideas = |batch: Vec<Saving>| {
+                let (bq, project, o, sql) = (&bq, &project, &o, &sql);
+                async move {
+                    let mut indexed: Vec<(usize, Saving)> = futures::stream::iter(batch.into_iter().enumerate())
+                        .map(|(idx, mut s)| async move {
+                            if let Way::Edit(r, new) = &s.what {
+                                let sql = format!("{}{new}{}", &sql[..r.start], &sql[r.end..]);
+                                s.bytes = bq.dry_run(project, &sql, o).await.ok()?.bytes;
+                                // Nothing at all to read means that nothing matches.
+                                if s.bytes == 0 {
+                                    return None;
+                                }
                             }
-                        }
-                        Some(s)
+                            Some((idx, s))
+                        })
+                        .buffer_unordered(6)
+                        .filter_map(|x| async { x })
+                        .collect()
+                        .await;
+                    indexed.sort_by_key(|x| x.0);
+                    indexed.into_iter().map(|x| x.1).collect::<Vec<_>>()
+                }
+            };
+            // Overlap column-size dry runs with partition/shard ideas instead of two sequential waves.
+            let col_fut = async {
+                let mut new = Sizes::new();
+                let mut found = futures::stream::iter(cols)
+                    .map(|(t, c)| {
+                        let sql = format!("select `{c}` from `{}`", t.full());
+                        let (bq, project, plain) = (&bq, &project, &plain);
+                        async move { bq.dry_run(project, &sql, plain).await.ok().map(|d| (t, c, d.bytes)) }
+                    })
+                    .buffer_unordered(6);
+                while let Some(x) = found.next().await {
+                    if let Some((t, c, n)) = x {
+                        new.entry(t).or_default().push((c, n));
                     }
-                })
-                .buffered(6)
-                .filter_map(|x| async { x })
-                .collect()
-                .await;
+                }
+                new
+            };
+            let (new, mut list) = futures::join!(col_fut, run_ideas(ideas));
+            sizes.extend(new.clone());
+            let star_ideas: Vec<Saving> = stars.iter().filter_map(|s| except(s, sizes.get(&s.t)?)).collect();
+            if !star_ideas.is_empty() {
+                list.extend(run_ideas(star_ideas).await);
+            }
             list.retain(|s| matches!(s.what, Way::Preview(_)) || worth(d.bytes, s.bytes));
             _ = tx.send(Msg::Savings { of, list, sizes: new });
         });

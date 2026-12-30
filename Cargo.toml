@@ -1,6 +1,6 @@
 [package]
 name = "bqx"
-version = "0.36.0"
+version = "0.37.0"
 edition = "2024"
 description = "Fast, cost-guarded BigQuery TUI and agent-first CLI"
 license = "MIT"
@@ -15,14 +15,15 @@ default-run = "bqx"
 anyhow = "1"
 arboard = { version = "3", default-features = false }
 arrow-array = "60"
-arrow-ipc = "60"
+arrow-buffer = "60"
+arrow-ipc = { version = "60", features = ["lz4"] }
 arrow-schema = "60"
 base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 csv = "1"
 dirs = "6"
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 http = "1"
 http-body-util = "0.1"
@@ -54,10 +55,56 @@ opt-level = 3
 lto = "thin"
 strip = "symbols"
 
-# Size-optimise heavy third-party dependencies (Arrow/Parquet/SQLite/TLS) while
-# keeping `bqx`'s own hot loops at full opt-level = 3.
+# Size-optimise cold third-party dependencies while keeping `bqx` and its hot
+# data/compression/search/allocator crates at full opt-level = 3.
 [profile.release.package."*"]
 opt-level = "s"
+[profile.release.package.parquet]
+opt-level = 3
+[profile.release.package.snap]
+opt-level = 3
+[profile.release.package.arrow-array]
+opt-level = 3
+[profile.release.package.arrow-buffer]
+opt-level = 3
+[profile.release.package.arrow-data]
+opt-level = 3
+[profile.release.package.arrow-ipc]
+opt-level = 3
+[profile.release.package.arrow-select]
+opt-level = 3
+[profile.release.package.arrow-bit-utils]
+opt-level = 3
+[profile.release.package.lz4_flex]
+opt-level = 3
+[profile.release.package.csv]
+opt-level = 3
+[profile.release.package.csv-core]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.nucleo-matcher]
+opt-level = 3
+[profile.release.package.ratatui]
+opt-level = 3
+[profile.release.package.ratatui-core]
+opt-level = 3
+[profile.release.package.rusqlite]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+[profile.release.package.mimalloc]
+opt-level = 3
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
 
 # Maximum-compression LTO profile used exclusively by release.yml for shipped
 # GitHub Release & Homebrew binaries without slowing down CI or local builds.
