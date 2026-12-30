@@ -3,6 +3,7 @@
 pub mod action;
 pub mod ai_chat;
 pub mod ai_dash;
+pub mod ai_usage;
 pub mod cell_view;
 pub mod chart;
 pub mod compare;
@@ -94,6 +95,7 @@ pub enum Msg {
     /// Two results compared, and whether loading the rest of one failed.
     Compared { tab: u64, id: u64, res: Result<Box<crate::grid::sheet::Sheet>, String>, failed: bool },
     /// `note` says what a draft assumes about the data.
+    AiUsage { list: Vec<(crate::ai::Provider, Option<crate::ai::Usage>)>, all: bool },
     AiDone { id: u64, res: Result<String>, sql: bool, bad: bool, note: (String, bool) },
     /// Completed turn in a query tab's multi-turn AI bottom pane.
     AiChatDone { id: u64, res: Result<Box<ai_chat::AiChatResult>> },
@@ -1449,7 +1451,9 @@ impl App {
                 } else if matches!(self.overlay, Some(Overlay::Setup(_))) {
                     self.on_setup_providers_ready();
                 }
+                self.fetch_usage(matches!(self.overlay, Some(Overlay::AiSetup(_))));
             }
+            Msg::AiUsage { list, all } => self.on_usage(list, all),
             Msg::AiTestDone { id, provider, model, res } => self.on_ai_test_done(id, provider, model, res),
             Msg::AiDashBlueprint { id, res } => self.on_ai_dash_blueprint(id, res),
             Msg::AiDashStep { id, idx, step, bytes, err } => self.on_ai_dash_step(id, idx, step, bytes, err),
@@ -1571,8 +1575,12 @@ impl App {
                         }
                     }
                     Ok(_) => {}
-                    Err(e) => self.toast(Tone::Bad, format!("{} error: {e}", self.ai.client.provider().badge())),
+                    Err(e) => {
+                        self.toast(Tone::Bad, format!("{} error: {e}", self.ai.client.provider().badge()));
+                        self.ai_failed(&e.to_string());
+                    }
                 }
+                self.fetch_usage(false);
             }
             Msg::AiChatDone { id, res } => self.finish_ai_chat_turn(id, res),
             Msg::ExportProgress(id, a, b) => {

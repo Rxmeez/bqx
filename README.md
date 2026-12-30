@@ -91,7 +91,7 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 - **On-Demand Schema Sidebar (Off by Default)**: click `Schema (N)` in the Editor header to toggle collapsible table cards showing `↔` shared join keys, `●` in-query columns, `◷` partition keys, and `◈` cluster keys.
 - **Partition Warning + `OR`-Safe 1-Click `+ Filter` (`Alt+P`)**: detects unfiltered partitioned tables and injects a type-aware 7-day partition filter (parenthesizing top-level `OR` predicates safely).
 - **GoogleSQL Pipe Syntax (`|>`) & Live `@param` Bar**: autocompletes BigQuery pipe operators after `|>`, supports `ARRAY<T>` and typed `NULL` parameters, and renders clickable `@param` pills directly under the editor header.
-- **CTE Step-Through (`Ctrl+Shift+Enter` / `Space q C` / `↳ CTE` pill) & Sticky CTE Header**: place your cursor inside any `WITH` CTE to preview `SELECT * FROM <cte> LIMIT 1000` through the normal cost guard; scrolling deep inside a CTE pins a clickable `↳ WITH <cte> AS (` context bar.
+- **CTE Step-Through (`Ctrl+]` / `Space q C` / `↳ CTE` pill) & Sticky CTE Header**: place your cursor inside any `WITH` CTE to preview `SELECT * FROM <cte> LIMIT 1000` through the normal cost guard; scrolling deep inside a CTE pins a clickable `↳ WITH <cte> AS (` context bar.
 - **Actionable Error Diagnostics & 1-Click `Fix with AI` (`F`)**: failed queries highlight typo matches (`Did you mean: revenue?`) with clickable **` F Fix with AI `** and **` y Copy error `** pills.
 - **Color-Coded Vim or Standard Editing + Quit Safety**: distinct colors & cursor shapes across **Normal** (blue, block), **Insert** (green, bar), and **Visual** (amber, block); dirty `●` indicators on modified `.sql` files; quit confirmation if unsaved files, active exports, or running BigQuery queries exist; `Ctrl+X Ctrl+E` hands off to `$EDITOR` without dropping background query messages.
 
@@ -141,6 +141,7 @@ Press `Space a p` (or click the AI badge in the bottom-right status bar) to conf
 
 - **Providers & Subprocess Safety**: **No AI (Off)**, **Ollama (Local)** (zero-config local default), **Claude Code (`claude` CLI)**, **OpenAI Codex (`codex` CLI)**, **Google Antigravity (`agy` CLI)**, **Anthropic API**, and **OpenAI-Compatible API** (OpenAI including reasoning models `o1`/`o3`/`o4`/`gpt-5`, LM Studio, llama.cpp, vLLM). CLI providers run via async `tokio::process::Command` with `kill_on_drop(true)` and 120s idle timeout.
 - **Truthful Auth & Live Verification**: real 3-state auth probes (`✓ Ready` / `! login` / `✗ Setup`), in-terminal OAuth sign-in (`s`), live end-to-end test (`t`), model picker, and reasoning effort (`Low` / `Medium` / `High` / `Max`).
+- **What is left of your plan**: the bottom bar and `Space a p` show how much of the 5-hour, weekly or monthly limit of Claude Code, Codex and Antigravity is left and when it resets. When a limit is reached, bqx offers to go on with the signed-in provider that has most left (`Enter` switches and continues your request), else with Ollama. The numbers come from the CLIs' own usage commands: free, and without touching your credentials.
 - **Privacy-First**: non-local providers always require explicit session confirmation and receive only schemas, prompts, `.bqx/context.md`, and low-cardinality sampled column values — **never query result rows**.
 - **Multi-Turn Bottom AI Chat (`Ctrl+L` / `RESULTS | ✦ AI | PLAN`)**: switch the full-width bottom pane to `✦ AI` for persistent, per-tab multi-turn BigQuery conversations stored in SQLite — elevated `YOU` strips & turn dividers, rich Markdown (headings, paragraphs, nested lists, inline code, Q&A fenced code blocks), drag-to-select transcript copy, `$0` schema accumulation with active `@params`, live dry-run cost deltas (`312 MB → 18.0 MB (-94%)`), collapsible per-turn `▸ ◈ Thought` traces & inline `▸ Diff d`, safe `Auto ✓` apply (never overwrites SQL on failed dry-run or cursor drift), `Apply`/`Revert`/`Verify v`, confirmed `+ New` reset, and fullscreen zoom (`Alt+Z`).
 - **Smart Prompt Box & `[[ query1 ]]` Chips**: auto-expanding multi-line prompts (`Shift+Enter` for newlines) in the AI Chat bottom pane (`Ctrl+L`) and AI Dashboard Builder automatically collapse large pasted SQL/text blocks into compact **`[[ query1 ]]`** / **`[[ paste1 ]]`** pills. Hover any pill to preview the formatted, syntax-highlighted SQL; click to copy; `Backspace` removes atomically.
@@ -220,7 +221,7 @@ Run `bqx <subcommand> --help` for full flags on any command.
 | **Global** | `Alt+Z` / `z` | Toggle fullscreen on Editor or Results (`Esc` exits) |
 | **Global** | `Alt+M` | Toggle `Mouse: App` ↔ `Mouse: Select` (native terminal copy) |
 | **Editor** | `Ctrl+Enter` | Run statement under cursor |
-| **Editor** | `Ctrl+Shift+Enter` | Run CTE under cursor (`LIMIT 1000`, cost-guarded) |
+| **Editor** | `Ctrl+]` | Run CTE under cursor (`LIMIT 1000`, cost-guarded) |
 | **Editor** | `Ctrl+L` | Ask AI (with `[[ query1 ]]` paste chips & hover preview) |
 | **Editor** | `Alt+P` | Insert 7-day partition filter |
 | **Editor** | `Ctrl+X Ctrl+E` | Edit query in `$EDITOR` |

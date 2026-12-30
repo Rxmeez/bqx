@@ -1482,7 +1482,9 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
         } else {
             (prov.icon(), t.dim, prov.badge(), t.dim)
         };
-        let aw = (width(icon) + width(badge) + 3) as u16;
+        let left = app.cfg.ai.enabled.then_some(prov).and_then(|p| usage_left(app, p, &t));
+        let (left, lc) = left.map_or((String::new(), t.dim), |(l, c)| (format!("{l} left "), c));
+        let aw = (width(icon) + width(badge) + width(&left) + 3) as u16;
         if right >= x + aw + 4 {
             let ax = right - aw;
             let abg = if is_hov(ax, aw) { t.sel } else { t.panel };
@@ -1491,7 +1493,7 @@ fn status_bar(b: &mut Buffer, r: Rect, app: &mut App) {
                 ax,
                 r.y,
                 right,
-                &[(" ", Style::new().bg(abg)), (icon, t.s(ic).bg(abg)), (" ", Style::new().bg(abg)), (badge, t.s(bc).bg(abg)), (" ", Style::new().bg(abg))],
+                &[(" ", Style::new().bg(abg)), (icon, t.s(ic).bg(abg)), (" ", Style::new().bg(abg)), (badge, t.s(bc).bg(abg)), (" ", Style::new().bg(abg)), (left.as_str(), t.s(lc).bg(abg))],
             );
             app.pointer.hits.push((Rect { x: ax, y: r.y, width: aw, height: 1 }, Hit::AiBadge));
             right = ax;
@@ -1863,6 +1865,20 @@ pub fn wrap(s: &str, w: usize) -> Vec<String> {
         out.push(cur.trim_end().to_string());
     }
     out
+}
+
+/// What is left of the limit of a provider that ends first, and how bad that is.
+pub fn usage_left(app: &App, p: crate::ai::Provider, t: &Theme) -> Option<(String, Color)> {
+    let l = app.ai.limits.of(p)?.tightest()?;
+    Some((l.percent(), left_color(l.left(), t)))
+}
+
+pub fn left_color(left: f64, t: &Theme) -> Color {
+    match left {
+        l if l > 0.25 => t.dim,
+        l if l > crate::app::ai_usage::LOW => t.warn,
+        _ => t.bad,
+    }
 }
 
 #[cfg(test)]

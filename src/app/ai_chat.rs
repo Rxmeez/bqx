@@ -694,8 +694,12 @@ impl App {
                     }
                 }
             }
-            Err(e) => self.toast(Tone::Bad, format!("{prov_badge} error: {e}")),
+            Err(e) => {
+                self.toast(Tone::Bad, format!("{prov_badge} error: {e}"));
+                self.ai_failed(&e.to_string());
+            }
         }
+        self.fetch_usage(false);
     }
 
     /// Applies turn `idx`'s generated SQL into the active query editor.

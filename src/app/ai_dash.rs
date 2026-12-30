@@ -477,18 +477,11 @@ impl App {
         let active_prov = self.ai.client.provider();
         let chosen_model = st.chosen_model(&self.ai.detected, &self.ai.models, active_prov);
         let _ = self.enter("ai.enabled", "true");
-        let _ = self.enter("ai.provider", p.id());
-        let _ = self.enter("ai.ask_model", &chosen_model);
         let _ = self.enter("ai.effort", eff.id());
         if p.supports_ghost() {
             let _ = self.enter("ai.ghost", if st.ghost { "true" } else { "false" });
         }
-        self.ai.client = ai::Ai::configured(&self.cfg.ai.url, &self.cfg.ai.provider, &self.cfg.ai.api_key_env, &self.cfg.ai.effort);
-        self.ai.confirmed_remote = None;
-        self.ai.ask_ready = false;
-        self.ai.ready = false;
-        self.fetch_models();
-        self.fetch_providers();
+        self.use_provider(p, &chosen_model);
         // Automatically verify the selected provider + model end-to-end so the user knows immediately if it works.
         let id = self.id();
         let client = self.ai.client.clone();
@@ -498,6 +491,20 @@ impl App {
             _ = tx.send(Msg::AiTestDone { id, provider: p, model: model_c, res });
         });
         self.toast(Tone::Info, format!("Checking {} ({chosen_model} · {} effort)…", p.badge(), eff.label()));
+    }
+
+    /// Makes `p` the one that answers, and finds out whether it can.
+    pub(super) fn use_provider(&mut self, p: Provider, model: &str) {
+        let _ = self.enter("ai.provider", p.id());
+        let _ = self.enter("ai.ask_model", model);
+        self.ai.client = ai::Ai::configured(&self.cfg.ai.url, &self.cfg.ai.provider, &self.cfg.ai.api_key_env, &self.cfg.ai.effort);
+        self.ai.confirmed_remote = None;
+        self.ai.ask_ready = false;
+        self.ai.ready = false;
+        // Antigravity counts its models separately.
+        self.ai.limits.stale();
+        self.fetch_models();
+        self.fetch_providers();
     }
 
     // ---- Phase 2: AI Mini-Dashboard Builder ----------------------------
@@ -1047,8 +1054,10 @@ impl App {
                 st.phase = if st.blueprint.is_some() { AiDashPhase::Blueprint } else { AiDashPhase::Prompt };
                 st.step_msg.clear();
                 st.error = Some(e.to_string());
+                self.ai_failed(&e.to_string());
             }
         }
+        self.fetch_usage(false);
     }
 
     pub(super) fn on_ai_dash_step(&mut self, id: u64, idx: usize, step: String, bytes: Option<u64>, err: Option<String>) {
@@ -1175,6 +1184,7 @@ impl App {
                     st.phase = AiDashPhase::Blueprint;
                     st.error = Some(e.to_string());
                 }
+                self.ai_failed(&e.to_string());
             }
         }
     }

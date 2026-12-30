@@ -425,9 +425,18 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
             (_, _) if is_active => ("● setup", t.warn),
             _ => ("·", t.faint),
         };
-        let rx = put_right(b, left.x + 12, left.right().saturating_sub(1), y, tag.0, t.s(tag.1));
+        let usage = prov.and_then(|p| usage_left(app, p, t));
+        // Next to a number there is no room for the word.
+        let word = if usage.is_some() { tag.0.trim_end_matches(" active") } else { tag.0 };
+        let mut rx = put_right(b, left.x + 12, left.right().saturating_sub(1), y, word, t.s(tag.1));
+        if let Some((l, c)) = usage {
+            rx = put_right(b, left.x + 12, rx.saturating_sub(1), y, &format!("{l} left"), t.s(c));
+        }
         put(b, left.x + 1, y, 2, icon, t.bold(brand_col));
-        put(b, left.x + 4, y, rx.saturating_sub(left.x + 5), name, if selected { t.bold(t.text) } else { t.s(t.text) });
+        let room = rx.saturating_sub(left.x + 5);
+        // `Antigravity (agy)` in full or without the brackets, never cut within them.
+        let name = if width(name) > room as usize { name.split(" (").next().unwrap_or(name) } else { name };
+        put(b, left.x + 4, y, room, name, if selected { t.bold(t.text) } else { t.s(t.text) });
     }
 
     // Right pane: High-res pixel logo + truthful auth/test controls + Model & Effort selectors.
@@ -451,11 +460,11 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
         super::logos::draw(b, logo_r, sel_prov, t.panel, t);
         let tx = rx0 + super::logos::LOGO_W + 3;
         let tw = rp.right().saturating_sub(tx + 2);
-        put(b, tx, rp.y + 2, tw, title_str, t.bold(t.text));
+        put(b, tx, rp.y + 1, tw, title_str, t.bold(t.text));
         for (i, l) in wrap(subtitle, tw as usize).iter().take(2).enumerate() {
-            put(b, tx, rp.y + 4 + i as u16, tw, l, t.s(t.dim));
+            put(b, tx, rp.y + 2 + i as u16, tw, l, t.s(t.dim));
         }
-        (tx, tw, rp.y + 6, rp.y + 8, rp.y + super::logos::LOGO_H + 2)
+        (tx, tw, rp.y + 5, rp.y + 7, rp.y + super::logos::LOGO_H + 2)
     };
     let mut caret = None;
     if let Some(p) = sel_prov {
@@ -505,6 +514,22 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
                     put(b, act_x, btn_y, rw_btn, rlbl, t.s(t.dim).bg(t.raised));
                     app.pointer.hits.push((Rect { x: act_x, y: btn_y, width: rw_btn, height: 1 }, Hit::AiSetupSignIn));
                 }
+            }
+        }
+
+        // What is left of the subscription: a bar for each limit, or a line on small terminals.
+        let limits = app.ai.limits.of(p).map_or(&[][..], |u| &u.limits);
+        if compact_logo {
+            let line = limits.iter().map(|l| format!("{} {} left", l.name, l.percent())).collect::<Vec<_>>().join(" · ");
+            put(b, rx0, btn_y + 1, rw, &line, t.s(t.dim));
+        } else {
+            for (i, l) in limits.iter().take(2).enumerate() {
+                let (ly, col) = (btn_y + 2 + i as u16, left_color(l.left(), t));
+                put(b, tx, ly, 8, &l.name, t.s(t.dim));
+                let full = (l.left() * 10.0).ceil() as usize;
+                let end = runs(b, tx + 8, ly, rp.right() - 2, &[(&"▰".repeat(full), t.s(if col == t.dim { t.good } else { col })), (&"▱".repeat(10 - full), t.s(t.faint)), (&format!(" {:>4} left", l.percent()), t.s(t.text))]);
+                let resets = l.resets().map_or(String::new(), |r| format!(" · resets {r}"));
+                put(b, end, ly, rp.right().saturating_sub(end + 2), &resets, t.s(t.dim));
             }
         }
 

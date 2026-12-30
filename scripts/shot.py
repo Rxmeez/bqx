@@ -25,7 +25,7 @@ COLS, ROWS = map(int, os.environ.get("SIZE", "160x45").split("x"))
 KEYS = {"enter": "\r", "esc": "\x1b", "tab": "\t", "btab": "\x1b[Z", "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C",
         "left": "\x1b[D", "home": "\x1b[H", "end": "\x1b[F", "pgup": "\x1b[5~", "pgdn": "\x1b[6~", "del": "\x1b[3~", "bs": "\x7f",
         "f1": "\x1bOP", "f2": "\x1bOQ", "f3": "\x1bOR", "f4": "\x1bOS", "f5": "\x1b[15~", "f6": "\x1b[17~", "f7": "\x1b[18~",
-        "f8": "\x1b[19~", "f9": "\x1b[20~", "c-space": "\x00", "lb": "{", "rb": "}"}
+        "f8": "\x1b[19~", "f9": "\x1b[20~", "c-space": "\x00", "cs-enter": "\x1b[13;6u", "lb": "{", "rb": "}"}
 FONTS = [os.path.expanduser("~/Library/Fonts/FiraCodeNerdFontMono-Regular.ttf"), "/System/Library/Fonts/Menlo.ttc",
          "/System/Library/Fonts/Apple Symbols.ttf", "/Library/Fonts/Arial Unicode.ttf", os.path.expanduser("~/Library/Fonts/Arial Unicode.ttf"),
          "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]

@@ -6560,7 +6560,7 @@ fn ai_chat_option_ad_user_strip_turn_divider_and_wrapped_markdown() {
         });
         q.ai_thread.turns.push(super::ai_chat::AiTurn {
             user: "what do you know about bqx".into(),
-            reply: "bqx is an interactive **BigQuery TUI** for safely exploring schemas, authoring queries, and running BigQuery SQL.\n- Automatically pulls real table schemas via free `$0` metadata APIs\n- Validates queries with a `$0` dry-run before running, plus quick CTE previews with `Ctrl+Shift+Enter`".into(),
+            reply: "bqx is an interactive **BigQuery TUI** for safely exploring schemas, authoring queries, and running BigQuery SQL.\n- Automatically pulls real table schemas via free `$0` metadata APIs\n- Validates queries with a `$0` dry-run before running, plus quick CTE previews with `Ctrl+]`".into(),
             sql: None,
             prev_sql: None,
             prev_bytes: None,
@@ -7004,4 +7004,101 @@ fn a_dashboard_runs_nothing_before_its_price_is_known() {
         price(&mut r, w, Ok(10));
     }
     assert!(running(&mut r).is_empty());
+}
+
+/// Antigravity is in use; Claude, Codex, a paid API and Ollama are ready too.
+fn signed_in_rig() -> Rig {
+    use crate::ai::{DetectedProvider, Provider, ProviderStatus};
+    let mut r = Rig::new(124, 34);
+    r.app.cfg.ai.enabled = true;
+    r.app.cfg.ai.provider = "antigravity".into();
+    r.app.ai.client = crate::ai::Ai::configured("", "antigravity", "", "medium");
+    let ready = [Provider::Antigravity, Provider::ClaudeCli, Provider::CodexCli, Provider::OpenAi, Provider::Ollama];
+    r.app.ai.detected = ready
+        .into_iter()
+        .map(|provider| DetectedProvider { provider, status: ProviderStatus::Ready, detail: String::new(), models: vec![] })
+        .collect();
+    r
+}
+
+fn left(name: &str, left: f64) -> crate::ai::Usage {
+    let resets = Some(chrono::Local::now().timestamp_millis() + 3 * 3_600_000);
+    crate::ai::Usage { limits: vec![crate::ai::Limit::new(name, left, resets)], free: false, credits: false }
+}
+
+#[test]
+fn a_used_up_provider_offers_the_one_with_most_left() {
+    use crate::ai::Provider::{Antigravity, ClaudeCli, CodexCli};
+    let mut r = signed_in_rig();
+    let codex = crate::ai::Usage { free: true, ..left("month", 0.94) };
+    r.app.update(Msg::AiUsage { list: vec![(Antigravity, Some(left("week", 0.0))), (ClaudeCli, Some(left("week", 0.83))), (CodexCli, Some(codex))], all: true });
+    let s = r.screen();
+    assert!(s.contains("Antigravity 0% left"), "{s}");
+    assert!(s.contains("Antigravity is used up until") && s.contains("Claude has 83% left"), "a paid plan comes before a free one:\n{s}");
+
+    // Asking opens the offer; Enter switches and leads on to what was asked for.
+    assert!(!r.app.need_ai(Action::Ask));
+    let s = r.screen();
+    assert!(s.contains("switch") && s.contains("never your query results"), "{s}");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.app.ai.client.provider(), ClaudeCli);
+    assert_eq!(r.app.cfg.ai.provider, ClaudeCli.id());
+    assert!(r.app.ai.want.is_some(), "the request goes on");
+    assert_eq!(r.app.ai.confirmed_remote, r.app.ai_remote_key(), "the offer said what is sent");
+}
+
+#[test]
+fn whoever_declines_a_switch_may_try_anyway() {
+    use crate::ai::Provider::{Antigravity, ClaudeCli};
+    let mut r = signed_in_rig();
+    r.app.update(Msg::AiUsage { list: vec![(Antigravity, Some(left("week", 0.0))), (ClaudeCli, Some(left("week", 0.5)))], all: true });
+    assert!(!r.app.need_ai(Action::Ask));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.app.overlay.is_none());
+    assert!(!r.app.need_ai(Action::Ask));
+    let s = r.screen();
+    assert!(!s.contains("Claude has 50% left."), "asked once only:\n{s}");
+    assert_eq!(r.app.ai.client.provider(), Antigravity);
+}
+
+#[test]
+fn a_refusal_counts_even_when_the_numbers_look_fine() {
+    use crate::ai::Provider::{Antigravity, ClaudeCli};
+    let mut r = signed_in_rig();
+    r.app.ai_failed("network is down");
+    r.app.update(Msg::AiUsage { list: vec![(Antigravity, Some(left("5 hours", 0.6))), (ClaudeCli, Some(left("week", 0.5)))], all: true });
+    assert!(r.app.overlay.is_none(), "another error is no reason to switch");
+    r.app.ai_failed("429: you have hit your usage limit");
+    r.app.update(Msg::AiUsage { list: vec![(Antigravity, Some(left("5 hours", 0.6)))], all: true });
+    let s = r.screen();
+    assert!(s.contains("Antigravity has reached a limit") && s.contains("Claude has 50% left"), "{s}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.app.update(Msg::AiUsage { list: vec![(Antigravity, Some(left("5 hours", 0.6)))], all: true });
+    assert!(r.app.overlay.is_none(), "one refusal, one offer");
+}
+
+#[test]
+fn nobody_is_sent_to_a_provider_that_costs_by_the_request() {
+    use crate::ai::Provider::{Antigravity, ClaudeCli, Ollama};
+    let mut r = signed_in_rig();
+    let list = || vec![(Antigravity, Some(left("week", 0.0))), (ClaudeCli, Some(left("week", 0.02)))];
+    r.app.update(Msg::AiUsage { list: list(), all: true });
+    assert_eq!(r.app.better_ai().map(|b| b.0), Some(Ollama));
+    r.app.ai.detected.retain(|d| d.provider != Ollama);
+    assert!(r.app.better_ai().is_none());
+    r.app.need_ai(Action::Ask);
+    let s = r.screen();
+    assert!(!s.contains("is used up until") || !s.contains(" switch "), "{s}");
+}
+
+#[test]
+fn ctrl_bracket_previews_the_cte_under_the_cursor() {
+    // Terminals without the kitty protocol send Ctrl+] as the byte 0x1d, read as Ctrl+5.
+    for c in [']', '5'] {
+        let mut r = Rig::new(124, 34);
+        r.typed("with a as (select 1 as id) select * from a");
+        r.app.q().unwrap().ed.cur = 14;
+        r.ctrl(c);
+        assert_eq!(r.app.q().unwrap().cte_override.as_ref().map(|(n, _)| n.as_str()), Some("a"), "Ctrl+{c}");
+    }
 }
