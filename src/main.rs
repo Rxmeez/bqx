@@ -28,8 +28,8 @@ use anyhow::Result;
 use app::{App, Msg};
 use ratatui::crossterm::{cursor, event, execute, terminal};
 use std::io::{IsTerminal, Read, Write, stdout};
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -646,35 +646,86 @@ fn watch(path: std::path::PathBuf, tx: mpsc::Sender<Msg>) {
     });
 }
 
+/// Keeps the thread that reads the terminal away from it while another program
+/// has it.
+#[derive(Default)]
+struct Gate {
+    /// Whether the gate is closed, and whether the reader waits before it.
+    state: Mutex<(bool, bool)>,
+    turn: Condvar,
+}
+
+impl Gate {
+    /// The reader waits here for as long as the gate is closed.
+    fn pass(&self) {
+        let mut s = self.state.lock().unwrap();
+        while s.0 {
+            s.1 = true;
+            self.turn.notify_all();
+            s = self.turn.wait(s).unwrap();
+        }
+        s.1 = false;
+    }
+
+    /// Returns when nobody reads the terminal any more.
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.0 = true;
+        // The reader sleeps until something happens, and a change of size is
+        // something. Without the signal it looks up after `LOOK_UP`.
+        #[cfg(unix)]
+        let _ = signal_hook::low_level::raise(signal_hook::consts::SIGWINCH);
+        drop(self.turn.wait_timeout_while(s, LOOK_UP + Duration::from_millis(10), |s| !s.1));
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().0 = false;
+        self.turn.notify_all();
+    }
+}
+
+const LOOK_UP: Duration = Duration::from_millis(200);
+
+/// Reads the terminal on a thread of its own.
+fn read_terminal(tx: mpsc::Sender<Msg>) -> Arc<Gate> {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    std::thread::spawn(move || {
+        loop {
+            g.pass();
+            if !event::poll(LOOK_UP).unwrap_or(false) || g.state.lock().unwrap().0 {
+                continue;
+            }
+            let Ok(e) = event::read() else { return };
+            if tx.send(app::keys::wrap(e)).is_err() {
+                return;
+            }
+        }
+    });
+    gate
+}
+
+/// Hands the terminal to another program and takes it back afterwards.
+fn lend<T>(app: &mut App, rx: &mpsc::Receiver<Msg>, gate: &Gate, f: impl FnOnce(&mut App) -> T) -> T {
+    gate.close();
+    let res = f(app);
+    gate.open();
+    // Discard stray terminal input from suspension, but preserve all completed background messages!
+    while let Ok(m) = rx.try_recv() {
+        if !matches!(m, Msg::Input(_)) {
+            app.update(m);
+        }
+    }
+    app.redraw = true;
+    res
+}
+
 fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>) -> Result<()> {
     draw(term, app)?;
     app.boot();
     watch(config::config_path(), tx.clone());
     let mut mouse = app.cfg.mouse;
-    let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let paused_r = paused.clone();
-    std::thread::spawn(move || {
-        loop {
-            if paused_r.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                continue;
-            }
-            if !event::poll(std::time::Duration::from_millis(200)).unwrap_or(false) {
-                continue;
-            }
-            if paused_r.load(std::sync::atomic::Ordering::Relaxed) {
-                continue;
-            }
-            match event::read() {
-                Ok(e) => {
-                    if tx.send(app::keys::wrap(e)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
+    let gate = read_terminal(tx);
     while !app.quit {
         // Block until something happens or a timer is due: idle costs nothing.
         let first = match app.next_deadline() {
@@ -688,47 +739,18 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
             app.update(m);
         }
         app.tick();
-        if std::mem::take(&mut app.edit_external) {
-            paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(210));
-            let err = open_external_editor(term, app);
-            paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            // Discard stray terminal input from suspension, but preserve all completed background messages!
-            while let Ok(m) = rx.try_recv() {
-                if !matches!(m, app::Msg::Input(_)) {
-                    app.update(m);
-                }
-            }
-            if let Err(e) = err {
-                app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}"));
-            }
-            app.redraw = true;
+        if std::mem::take(&mut app.edit_external)
+            && let Err(e) = lend(app, &rx, &gate, |app| open_external_editor(term, app))
+        {
+            app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}"));
         }
         if let Some((prov, cmd)) = app.ai_login_cmd.take() {
-            paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(210));
-            let ok = run_interactive_ai_login(term, app, prov, &cmd);
-            paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            while let Ok(m) = rx.try_recv() {
-                if !matches!(m, app::Msg::Input(_)) {
-                    app.update(m);
-                }
-            }
+            let ok = lend(app, &rx, &gate, |app| run_interactive_ai_login(term, app, prov, &cmd));
             app.after_ai_login(prov, ok);
-            app.redraw = true;
         }
         if std::mem::take(&mut app.gcloud_login_cmd) {
-            paused.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(210));
-            let ok = run_interactive_gcloud_login(term, app);
-            paused.store(false, std::sync::atomic::Ordering::SeqCst);
-            while let Ok(m) = rx.try_recv() {
-                if !matches!(m, app::Msg::Input(_)) {
-                    app.update(m);
-                }
-            }
+            let ok = lend(app, &rx, &gate, |app| run_interactive_gcloud_login(term, app));
             app.after_gcloud_login(ok);
-            app.redraw = true;
         }
         if mouse != app.cfg.mouse {
             mouse = app.cfg.mouse;
@@ -903,7 +925,35 @@ fn draw(term: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::args;
+    use super::{Gate, args};
+
+    #[test]
+    fn nobody_reads_the_terminal_while_another_program_has_it() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let (gate, reads) = (Gate::default(), AtomicU64::new(0));
+        let mut leaks = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while reads.load(SeqCst) < 1 << 40 {
+                    gate.pass();
+                    reads.fetch_add(1, SeqCst);
+                    std::thread::yield_now();
+                }
+            });
+            for _ in 0..50 {
+                gate.close();
+                let n = reads.load(SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                leaks += u64::from(reads.load(SeqCst) != n);
+                gate.open();
+                while reads.load(SeqCst) == n {
+                    std::thread::yield_now();
+                }
+            }
+            reads.store(1 << 40, SeqCst);
+        });
+        assert_eq!(leaks, 0, "still reading behind a closed gate");
+    }
 
     #[test]
     fn a_project_can_be_given_in_every_usual_way() {

@@ -41,6 +41,10 @@ toml_edit = "0.25.22"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 
+# Already in the tree through crossterm.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
 [dev-dependencies]
 tempfile = "3"
 
