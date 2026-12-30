@@ -589,8 +589,6 @@ pub struct Explorer {
     pub errors: HashMap<String, String>,
     /// Persistent matcher so explorer filtering avoids reallocating DP matrices per keystroke.
     pub fuzzy: crate::util::Fuzzy,
-    /// What the filter looks through, by `Catalog::changes` and project.
-    pub names: Option<(u64, String, crate::catalog::Names)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

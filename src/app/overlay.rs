@@ -695,7 +695,7 @@ pub enum Row {
 #[derive(Default)]
 pub struct Offer {
     pub items: Vec<PickItem>,
-    pub tables: Names,
+    pub tables: std::sync::Arc<Names>,
     /// How many of the items are listed above the tables.
     pub above: usize,
     /// Positions in `App::history`, listed last.

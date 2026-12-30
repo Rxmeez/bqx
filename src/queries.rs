@@ -24,43 +24,51 @@ pub fn list(dir: &Path, known: Vec<SavedFile>) -> Vec<SavedFile> {
     if !dir.is_dir() {
         return out;
     }
-    let mut known = known.into_iter().map(|f| (f.path.clone(), f)).collect();
-    walk(dir, dir, &mut known, &mut out);
+    let mut files = vec![];
+    walk(dir, &mut files);
+    let known: HashMap<PathBuf, SavedFile> = known.into_iter().map(|f| (f.path.clone(), f)).collect();
+    // Asking for the age of 2,000 files one by one takes 20 ms.
+    let look = |part: &[PathBuf]| part.iter().map(|p| read(dir, p, &known)).collect::<Vec<_>>();
+    let size = if files.len() < 200 { files.len() } else { files.len().div_ceil(16) };
+    out.extend(crate::grid::par_map(files.chunks(size.max(1)).collect(), look).into_iter().flatten());
     out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.rel.cmp(&b.rel)));
     out
 }
 
-fn walk(root: &Path, cur: &Path, known: &mut HashMap<PathBuf, SavedFile>, out: &mut Vec<SavedFile>) {
+fn walk(cur: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(cur) else { return };
     for entry in rd.flatten() {
         let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
+        if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         // Only a link has to be followed to know what it is.
         let dir = entry.file_type().map_or(true, |t| if t.is_symlink() { path.is_dir() } else { t.is_dir() });
         if dir {
-            walk(root, &path, known, out);
+            walk(&path, out);
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sql")) {
-            let meta = std::fs::metadata(&path).ok();
-            let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            let modified = meta
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_millis() as i64);
-            if let Some(f) = known.remove(&path).filter(|f| (f.modified, f.size) == (modified, size)) {
-                out.push(f);
-                continue;
-            }
-            let preview = std::fs::read_to_string(&path)
-                .ok()
-                .map(|s| crate::util::one_line(crate::sql::skip_comments(&s), 100))
-                .unwrap_or_default();
-            out.push(SavedFile { rel, path, preview, modified, size });
+            out.push(path);
         }
+    }
+}
+
+fn read(root: &Path, path: &Path, known: &HashMap<PathBuf, SavedFile>) -> SavedFile {
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
+    let modified = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64);
+    if let Some(f) = known.get(path).filter(|f| (f.modified, f.size) == (modified, size)) {
+        return f.clone();
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    SavedFile {
+        rel: path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/"),
+        path: path.into(),
+        preview: crate::util::one_line(crate::sql::skip_comments(&text), 100),
+        modified,
+        size,
     }
 }
 

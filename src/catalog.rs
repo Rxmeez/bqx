@@ -4,7 +4,7 @@ use crate::bq::types::*;
 use crate::grid::par_map;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub struct Catalog {
@@ -18,9 +18,13 @@ pub struct Catalog {
     pub infos: HashMap<TableRef, Arc<TableInfo>>,
     /// How often each table appears in the query history.
     pub usage: HashMap<TableRef, u32>,
-    /// Counts changes of `tables` and `usage`, for whoever keeps `names`.
+    /// Counts changes of `tables` and `usage`, which make `kept` old.
     pub changes: u64,
+    pub kept: Mutex<Option<Kept>>,
 }
+
+/// Names, and the `changes`, project and order they were listed with.
+type Kept = (u64, String, bool, Arc<Names>);
 
 impl Catalog {
     pub fn fields(&self, r: &TableRef) -> Option<&[Field]> {
@@ -69,11 +73,20 @@ impl Catalog {
         }
     }
 
-    /// The names in the order of `each`.
-    pub fn names(&self, own: &str, used_first: bool) -> Names {
+    /// The names in the order of `each`. They are kept for the next letter of a
+    /// search, or the next search.
+    pub fn names(&self, own: &str, used_first: bool) -> Arc<Names> {
+        let mut kept = self.kept.lock().expect("listing names does not panic");
+        if let Some((n, p, first, names)) = &*kept
+            && (*n, p.as_str(), *first) == (self.changes, own, used_first)
+        {
+            return names.clone();
+        }
         let len: usize = self.tables.values().map(Vec::len).sum();
         let mut n = Names { own: own.into(), at: Vec::with_capacity(len), text: String::with_capacity(len * 48) };
         self.each(own, used_first, |t| n.push(&t));
+        let n = Arc::new(n);
+        *kept = Some((self.changes, own.into(), used_first, n.clone()));
         n
     }
 
@@ -112,12 +125,20 @@ impl Catalog {
     }
 
     pub fn note_usage(&mut self, sql: &str, project: &str, runs: u32) {
+        self.note_tables(tables_in(sql, project), runs);
+    }
+
+    pub fn note_tables(&mut self, tables: Vec<TableRef>, runs: u32) {
         self.changes += 1;
-        let toks = crate::sql::lex(sql);
-        for t in crate::sql::scope::Ctx::new(sql, &toks, (0, sql.len()), project).tables() {
+        for t in tables {
             *self.usage.entry(t).or_default() += runs;
         }
     }
+}
+
+/// The tables a query reads or writes.
+pub fn tables_in(sql: &str, project: &str) -> Vec<TableRef> {
+    crate::sql::scope::Ctx::new(sql, &crate::sql::lex(sql), (0, sql.len()), project).tables()
 }
 
 /// How often tables are used, by project and dataset.

@@ -1,5 +1,5 @@
 //! GoogleSQL vocabulary.
-use std::collections::HashSet;
+use crate::grid::FxHashMap;
 use std::sync::LazyLock;
 
 /// Reserved words: must be quoted to be used as identifiers.
@@ -218,39 +218,47 @@ pub const FUNCTIONS: &[(&str, &str, &str)] = &[
     ("VECTOR_SEARCH", "TABLE t, 'col', TABLE q, top_k => n", "Nearest neighbours"),
 ];
 
-type Set = LazyLock<HashSet<String>>;
-fn set(s: &str) -> HashSet<String> {
-    s.split_whitespace().map(Into::into).collect()
-}
-static R: Set = LazyLock::new(|| set(RESERVED));
-static S: Set = LazyLock::new(|| set(SOFT));
-static T: Set = LazyLock::new(|| set(TYPES));
-static F: Set = LazyLock::new(|| FUNCTIONS.iter().map(|f| f.0.to_string()).collect());
+const RESERVED_WORD: u8 = 1;
+const KEYWORD: u8 = 2;
+const TYPE: u8 = 4;
+const FUNCTION: u8 = 8;
+
+/// What each known word is.
+static WORDS: LazyLock<FxHashMap<&str, u8>> = LazyLock::new(|| {
+    let mut m = FxHashMap::default();
+    let mut add = |w: &'static str, is: u8| *m.entry(w).or_default() |= is;
+    for w in RESERVED.split_whitespace() {
+        let generic = ["ARRAY", "RANGE", "STRUCT", "INTERVAL"].contains(&w);
+        add(w, if generic { RESERVED_WORD } else { RESERVED_WORD | KEYWORD });
+    }
+    SOFT.split_whitespace().for_each(|w| add(w, KEYWORD));
+    TYPES.split_whitespace().for_each(|w| add(w, TYPE));
+    FUNCTIONS.iter().for_each(|f| add(f.0, FUNCTION));
+    m
+});
 
 /// Upper-cases on the stack: these lookups run for every word on every keystroke.
-fn has(set: &HashSet<String>, w: &str) -> bool {
+fn class(w: &str) -> u8 {
     let mut buf = [0u8; 48];
-    let Some(b) = buf.get_mut(..w.len()) else { return false };
+    let Some(b) = buf.get_mut(..w.len()) else { return 0 };
     b.copy_from_slice(w.as_bytes());
     b.make_ascii_uppercase();
-    std::str::from_utf8(b).is_ok_and(|u| set.contains(u))
+    std::str::from_utf8(b).ok().and_then(|u| WORDS.get(u)).copied().unwrap_or(0)
 }
 
+/// Keyword, type and function, in one lookup.
+pub fn kinds(w: &str) -> (bool, bool, bool) {
+    let c = class(w);
+    (c & KEYWORD > 0, c & TYPE > 0, c & FUNCTION > 0)
+}
 pub fn is_reserved(w: &str) -> bool {
-    has(&R, w)
+    class(w) & RESERVED_WORD > 0
 }
 pub fn is_keyword(w: &str) -> bool {
-    let is_generic_type = w.eq_ignore_ascii_case("ARRAY")
-        || w.eq_ignore_ascii_case("RANGE")
-        || w.eq_ignore_ascii_case("STRUCT")
-        || w.eq_ignore_ascii_case("INTERVAL");
-    (has(&R, w) && !is_generic_type) || has(&S, w)
-}
-pub fn is_type(w: &str) -> bool {
-    has(&T, w)
+    class(w) & KEYWORD > 0
 }
 pub fn is_function(w: &str) -> bool {
-    has(&F, w)
+    class(w) & FUNCTION > 0
 }
 
 pub fn signature(name: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {

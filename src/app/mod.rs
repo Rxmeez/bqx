@@ -425,8 +425,9 @@ impl App {
         }
         self.fetch_projects();
         self.open_project(&self.project.clone(), true);
-        self.fetch_providers();
+        // Asks other programs whether they are signed in, for nothing without AI.
         if self.cfg.ai.enabled {
+            self.fetch_providers();
             self.fetch_models();
         }
         self.after_input();
@@ -864,8 +865,12 @@ impl App {
         self.cat.changes += 1;
         let mut seen = HashSet::new();
         self.hist_lines.clear();
-        for h in self.history.iter().take(HISTORY_HEAD).filter(|h| h.error.is_none()) {
-            self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32);
+        let good: Vec<&HistoryItem> = self.history.iter().take(HISTORY_HEAD).filter(|h| h.error.is_none()).collect();
+        // The first frame waits for this.
+        let read = |part: &[&HistoryItem]| part.iter().map(|h| catalog::tables_in(&h.sql, &h.project)).collect::<Vec<_>>();
+        let tables = crate::grid::par_map(good.chunks(100).collect(), read);
+        for (h, tables) in good.into_iter().zip(tables.into_iter().flatten()) {
+            self.cat.note_tables(tables, h.runs.max(1) as u32);
             for l in lines_of(&h.sql) {
                 if self.hist_lines.len() < MAX_LINES && seen.insert(l.to_lowercase()) {
                     self.hist_lines.push(l.to_string());
@@ -882,7 +887,7 @@ impl App {
         let next = &self.history[i.checked_sub(1)?];
         let near = next.at - self.history[i].at < 30 * 60_000 && next.error.is_none() && next.project == self.history[i].project;
         // Only a step in the same work, not whatever happened to come next.
-        let tables = |s: &str| sql::scope::Ctx::new(s, &sql::lex(s), (0, s.len()), &self.project).tables();
+        let tables = |s: &str| catalog::tables_in(s, &self.project);
         let mine = tables(sql);
         (near && next.sql != sql && tables(&next.sql).iter().any(|t| mine.contains(t))).then(|| next.sql.clone())
     }
@@ -1034,7 +1039,8 @@ impl App {
             Some(overlay::Overlay::Setup(_)) => self.ai.detected.is_empty(),
             _ => false,
         };
-        let busy = pricing || self.ai.work.is_some() || self.exporting.is_some() || !self.explorer.loading.is_empty() || self.tabs.iter().any(tab_busy);
+        let listing = !self.explorer.loading.is_empty() && (self.layout.show_explorer || self.focus == Focus::Explorer);
+        let busy = pricing || listing || self.ai.work.is_some() || self.exporting.is_some() || self.tabs.iter().any(tab_busy);
         // Spinners need steady frames; an idle app wakes only for timers.
         let wave = self.cfg.animations && matches!(&self.tabs[self.active].kind, TabKind::Query(q) if matches!(q.state, RunState::Running { .. }));
         let anim = busy.then(|| Instant::now() + Duration::from_millis(if wave { 50 } else { 80 }));
@@ -1731,6 +1737,21 @@ impl App {
         self.repick(chosen);
     }
 
+    /// Keeps a query under a name.
+    pub(super) fn save_named(&mut self, project: &str, sql: &str, name: &str) -> Result<()> {
+        self.whole_history();
+        let h = self.store.save_named(project, sql, name)?;
+        match self.history.iter_mut().find(|x| x.id == h.id) {
+            Some(old) => *old = h,
+            None => {
+                self.cat.note_usage(&h.sql, &h.project, 1);
+                self.learn_lines(&[&h.sql], true);
+                self.history.insert(0, h);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the lines of these queries to those that predictions come from.
     fn learn_lines(&mut self, sqls: &[&str], newest: bool) {
         let mut new: Vec<String> = vec![];
@@ -1802,6 +1823,9 @@ impl App {
                     ..Default::default()
                 });
             }
+        }
+        if items.is_empty() && spend.is_empty() {
+            return;
         }
         self.whole_history();
         let chosen = self.chosen_past();
@@ -1911,8 +1935,6 @@ impl App {
         let mut out = vec![];
         let e = &self.explorer;
         if e.filter.is_empty() {
-            self.explorer.names = None;
-            let e = &self.explorer;
             let mut top = self.favourites();
             top.truncate(6);
             if !top.is_empty() {
@@ -1965,13 +1987,10 @@ impl App {
                     out.extend(ts.into_iter().flat_map(|t| catalog::fold_shards(t)).map(|t| Node::Table(TableRef::new(p, d, &t.id), t.into_owned(), false)));
                 }
             }
-            // The same for every letter typed.
-            let kept = self.explorer.names.take().filter(|(n, p, _)| (*n, p) == (self.cat.changes, &self.project));
-            let names = kept.map_or_else(|| self.cat.names(&self.project, false), |k| k.2);
+            let names = self.cat.names(&self.project, false);
             let found = self.explorer.fuzzy.rank(&self.explorer.filter, names.len(), |i| names.short(i));
             let found = found.into_iter().map(|i| names.get(i)).filter(|r| !nested.contains(&(&r.project, &r.dataset)));
             out.extend(found.take(500).filter_map(|r| Some(Node::Table(r.clone(), self.cat.listed(&r)?.into_owned(), true))));
-            self.explorer.names = Some((self.cat.changes, self.project.clone(), names));
         }
         let e = &mut self.explorer;
         e.nodes = out;

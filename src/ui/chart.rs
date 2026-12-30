@@ -405,19 +405,35 @@ fn over_time(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &mut Chart, n
         let thick = usize::from(n == 1 || len <= w);
         // The most important series comes first, so it is drawn last.
         for i in (0..n).rev() {
+            let mut draw = |a, z, who| {
+                line(a, z, |x, y| {
+                    for y in [y as usize, (y as usize + thick).min(dots - 1)] {
+                        let e = &mut ink[y / 4 * w + x as usize / 2];
+                        *e = (e.0 | DOTS[x as usize % 2][y % 4], who);
+                    }
+                });
+            };
             let mut last: Option<(i64, i64)> = None;
+            // Of many points one above the other, only the span is drawn.
+            let mut span = (0, 0);
             for p in 0..len {
                 let Some(v) = value(s, i, p) else { continue };
                 let to = (dot(p).min(w * 2 - 1) as i64, level(v) as i64);
                 // A period that is not over looks like a fall, so it is faint.
                 let part = p > 0 && (c.partial.1 && p + 1 == len || c.partial.0 && p == 1);
-                line(last.unwrap_or(to), to, |x, y| {
-                    for y in [y as usize, (y as usize + thick).min(dots - 1)] {
-                        let e = &mut ink[y / 4 * w + x as usize / 2];
-                        *e = (e.0 | DOTS[x as usize % 2][y % 4], if part { usize::MAX } else { i });
+                if let Some((x, _)) = last {
+                    if x == to.0 && !part {
+                        span = (span.0.min(to.1), span.1.max(to.1));
+                        last = Some(to);
+                        continue;
                     }
-                });
-                last = Some(to);
+                    draw((x, span.0), (x, span.1), i);
+                }
+                draw(last.unwrap_or(to), to, if part { usize::MAX } else { i });
+                (span, last) = ((to.1, to.1), Some(to));
+            }
+            if let Some((x, _)) = last.filter(|_| span.0 < span.1) {
+                draw((x, span.0), (x, span.1), i);
             }
         }
         let floor = level(lo.max(0.0).min(hi)) / 4;

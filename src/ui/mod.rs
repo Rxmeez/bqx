@@ -1837,6 +1837,11 @@ pub fn wrap(s: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
     let mut out = vec![];
     for para in s.split('\n') {
+        // No letter is wider than it has bytes.
+        if para.len() <= w {
+            out.push(para.trim_end().to_string());
+            continue;
+        }
         let mut cur = String::new();
         let mut cw = 0;
         for word in para.split_inclusive(' ') {

@@ -182,16 +182,13 @@ fn classify(w: &str, after_dot: bool, call: bool) -> Kind {
         // Namespaced functions such as NET.HOST or ML.PREDICT.
         return if call { Kind::Function } else { Kind::Ident };
     }
-    if call && dict::is_function(w) {
-        return Kind::Function;
+    match dict::kinds(w) {
+        (.., true) if call => Kind::Function,
+        (true, ..) => Kind::Keyword,
+        (_, true, _) => Kind::Type,
+        _ if call => Kind::Function,
+        _ => Kind::Ident,
     }
-    if dict::is_keyword(w) {
-        return Kind::Keyword;
-    }
-    if dict::is_type(w) {
-        return Kind::Type;
-    }
-    if call { Kind::Function } else { Kind::Ident }
 }
 
 fn line_end(b: &[u8], i: usize) -> usize {

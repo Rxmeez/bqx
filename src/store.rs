@@ -452,14 +452,13 @@ impl Store {
     }
 
     /// Saves a query under a name (starred), creating the entry if it never ran.
-    pub fn save_named(&self, project: &str, sql: &str, name: &str) -> Result<()> {
-        self.db
-            .prepare_cached(
-                "INSERT INTO history(fp,project,sql,at,runs,starred,name,from_bqx) VALUES(?1,?2,?3,?4,0,1,?5,1)
-                 ON CONFLICT(fp,project) DO UPDATE SET name=excluded.name, starred=1, from_bqx=1",
-            )?
-            .execute(params![fingerprint(sql), project, sql.trim(), crate::util::now_ms(), name])?;
-        Ok(())
+    /// Names a query, and gives back what is known about it.
+    pub fn save_named(&self, project: &str, sql: &str, name: &str) -> Result<HistoryItem> {
+        let mut st = self.db.prepare_cached(&format!(
+            "INSERT INTO history(fp,project,sql,at,runs,starred,name,from_bqx) VALUES(?1,?2,?3,?4,0,1,?5,1)
+             ON CONFLICT(fp,project) DO UPDATE SET name=excluded.name, starred=1, from_bqx=1 RETURNING {COLUMNS}"
+        ))?;
+        Ok(st.query_row(params![fingerprint(sql), project, sql.trim(), crate::util::now_ms(), name], read_item)?)
     }
 
     pub fn add_spend(&self, job: &str, at: i64, bytes: i64) -> Result<()> {

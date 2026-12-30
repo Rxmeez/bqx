@@ -853,9 +853,8 @@ impl App {
                 let Some(q) = self.q() else { return };
                 q.named = true;
                 let (p, s) = (q.project.clone(), q.ed.text().to_string());
-                let r = self.store.save_named(&p, &s, text.trim());
+                let r = self.save_named(&p, &s, text.trim());
                 self.tab().title = text.trim().into();
-                self.reload_history();
                 self.queue_save();
                 match r {
                     Ok(()) => self.toast(Tone::Good, "Saved. Find it with Ctrl+R"),
