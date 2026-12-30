@@ -83,6 +83,8 @@ pub enum Msg {
     /// What a draft has got to, with the error it is about.
     AiStep { id: u64, step: String, why: Option<String> },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
+    /// The rows of a local file.
+    Opened { tab: u64, res: Result<Box<crate::grid::sheet::Sheet>> },
     /// Ideas for a cheaper query that dry runs confirmed.
     Savings { of: (u64, usize), list: Vec<saver::Saving>, sizes: HashMap<TableRef, Vec<(String, u64)>> },
     /// Columns or price of a comparison made by BigQuery.
@@ -620,16 +622,59 @@ impl App {
         self.reload_jobs();
     }
 
+    /// Opens a local file in a tab. One that takes a moment is read on another
+    /// thread; keys pressed until then are kept for its rows.
     pub fn open_file(&mut self, path: &std::path::Path) -> Result<()> {
-        let f = crate::export::read_file(path)?;
+        const AT_ONCE: u64 = 1 << 20;
+        let size = crate::export::readable(path)?;
         let name = path.file_name().map_or("file".into(), |n| n.to_string_lossy().into_owned());
         let id = self.id();
-        let total = f.len as u64;
-        let mut g = Grid::new(Sheet::new("data", Kind::Data, Arc::new(f)), None, total, id);
+        let read = |path: &std::path::Path| crate::export::read_file(path).map(|f| Box::new(Sheet::new("data", Kind::Data, Arc::new(f))));
+        let mut g = if size <= AT_ONCE {
+            let s = *read(path)?;
+            let rows = s.frame.len as u64;
+            Grid::new(s, None, rows, id)
+        } else {
+            let mut g = Grid::new(Sheet::new("data", Kind::Data, Arc::new(Frame::new(vec![]))), None, 0, id);
+            g.counting = Some(Aside { id, depth: 1, version: None, what: format!("reading {}", util::bytes(size)), step: Some((Arc::new(|_| {}), vec![])) });
+            let (tx, path) = (self.tx.clone(), path.to_path_buf());
+            self.rt.spawn_blocking(move || {
+                _ = tx.send(Msg::Opened { tab: id, res: read(&path) });
+                // The file and its parts took more memory than the rows do. Give
+                // it back now: an idle app never gets around to it.
+                unsafe { mimalloc::sys::mi_collect(true) };
+            });
+            g
+        };
         g.source_file = Some(path.to_path_buf());
         self.tabs.push(Tab { id, title: name, kind: TabKind::File(Box::new(g)) });
         self.switch(self.tabs.len() - 1);
         Ok(())
+    }
+
+    fn opened(&mut self, tab: u64, res: Result<Box<Sheet>>) {
+        let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
+        let Some(g) = self.tabs[at].grid().filter(|g| g.reading()) else { return };
+        match res {
+            Ok(s) => {
+                let keys = g.counting.take().and_then(|a| a.step).map_or(vec![], |s| s.1);
+                let (rows, path) = (s.frame.len as u64, g.source_file.take());
+                *g = Grid::new(*s, None, rows, tab);
+                g.source_file = path;
+                if at == self.active && self.focus == Focus::Results {
+                    keys.into_iter().for_each(|k| self.grid_key(k));
+                }
+            }
+            Err(e) => {
+                if at == self.active {
+                    self.close_tab();
+                } else {
+                    self.tabs.remove(at);
+                    self.active -= usize::from(at < self.active);
+                }
+                self.toast(Tone::Bad, format!("{e:#}"));
+            }
+        }
     }
 
     /// Computes the ambient terminal tab / taskbar progress ring (`OSC 9;4`)
@@ -1431,6 +1476,7 @@ impl App {
             Msg::SliceJob { tab, key, job } => self.slice_job(tab, key, job),
             Msg::Sliced { tab, key, res } => self.sliced(tab, key, res),
             Msg::Derived { tab, id, sheet } => self.derived(tab, id, sheet),
+            Msg::Opened { tab, res } => self.opened(tab, res),
             Msg::Savings { of, list, sizes } => self.saved(of, list, sizes),
             Msg::Versus { key, res } => self.versus_answer(key, res),
             Msg::Compared { tab, id, res, failed } => self.compared(tab, id, res, failed),
@@ -2083,7 +2129,8 @@ fn tab_busy(t: &Tab) -> bool {
         TabKind::Table(t) => t.grid.as_ref().map_or(t.page == TablePage::Preview && t.error.is_none(), Grid::busy),
         TabKind::Jobs(j) => j.loading,
         TabKind::Dashboard(d) => d.any_running() || d.total_dry().2,
-        TabKind::File(_) | TabKind::Catalog(_) => false,
+        TabKind::File(g) => g.busy(),
+        TabKind::Catalog(_) => false,
     }
 }
 

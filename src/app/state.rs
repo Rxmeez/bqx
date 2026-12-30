@@ -377,6 +377,10 @@ impl Grid {
     pub fn busy(&self) -> bool {
         self.loading || self.slicing.is_some() || self.counting.is_some()
     }
+    /// A local file whose rows are not here yet.
+    pub fn reading(&self) -> bool {
+        self.source_file.is_some() && self.counting.is_some() && self.fields.is_empty()
+    }
     /// Every row of the data in question is here.
     pub fn whole(&self) -> bool {
         self.complete() && !self.truncated

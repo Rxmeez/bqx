@@ -452,6 +452,10 @@ impl App {
     /// itself. False when nothing is left to undo.
     pub(super) fn grid_back(&mut self) -> bool {
         let Some(g) = self.grid() else { return false };
+        if g.reading() {
+            self.close_tab();
+            return true;
+        }
         let steps = g.top().steps();
         // The filter of a drill-down that is not in yet: go back to the count.
         let drilling = g.trail.last().is_some_and(|t| t.2 == g.sheets.len() && steps <= t.1);

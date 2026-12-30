@@ -1017,6 +1017,9 @@ impl App {
         let title = self.tab().title.clone();
         let dir = self.cfg.export_dir.trim_end_matches('/').to_string();
         let Some(g) = self.grid() else { return self.toast(Tone::Info, "Run a query first, then export") };
+        if g.reading() {
+            return self.toast(Tone::Info, "The file is still being read");
+        }
         let total = g.total;
         // Filters, sorts or hidden columns mean the user wants what they see.
         let root = g.sheets.len() == 1;

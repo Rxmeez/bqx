@@ -4409,6 +4409,55 @@ fn ui_polish_context_badges_formula_bar_overflow_dry_err_jump_and_splitter_hover
     );
 }
 
+/// Hands the app its messages until one of them makes `done` true.
+fn wait_for(r: &mut Rig, done: impl Fn(&mut App) -> bool) {
+    while !done(&mut r.app) {
+        let m = r._rx.recv_timeout(Duration::from_secs(20)).expect("an answer in time");
+        r.app.update(m);
+    }
+}
+
+#[test]
+fn a_large_file_is_read_behind_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.csv");
+    let mut data = String::from("id,city\n");
+    (0..120_000).for_each(|i| data += &format!("{i},{}\n", ["Oslo", "Rome"][i % 2]));
+    std::fs::write(&path, &data).unwrap();
+    let mut r = Rig::new(120, 30);
+    r.app.open_file(&path).unwrap();
+    let s = r.screen();
+    assert!(s.contains("reading 1.") && s.contains("big.csv") && !s.contains("No rows"), "{s}");
+    // The keys are for the rows to come; exporting nothing is refused.
+    r.typed("jjj");
+    r.app.act(Action::Export);
+    assert!(r.app.overlay.is_none() && r.app.toast.as_ref().unwrap().text.contains("still being read"));
+    wait_for(&mut r, |a| !a.grid().unwrap().reading());
+    let s = r.screen();
+    assert!(s.contains("120,000 rows") && s.contains("Rome") && s.contains("4/120,000"), "{s}");
+    assert_eq!(r.app.grid().unwrap().source_file.as_deref(), Some(path.as_path()));
+
+    // Going back while it is being read closes the tab, and the late answer finds nobody.
+    let tabs = r.app.tabs.len();
+    r.app.open_file(&path).unwrap();
+    r.typed("q");
+    assert_eq!(r.app.tabs.len(), tabs);
+    let m = r._rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    r.app.update(m);
+    assert_eq!(r.app.tabs.len(), tabs);
+
+    // A mistake deep in the file closes the tab and says where it is.
+    let mut bad = data.into_bytes();
+    bad.extend(b"1,\xff\n");
+    std::fs::write(&path, &bad).unwrap();
+    r.app.open_file(&path).unwrap();
+    wait_for(&mut r, |a| a.tabs.len() == tabs);
+    assert!(r.app.toast.as_ref().unwrap().text.contains("120002"), "{}", r.app.toast.as_ref().unwrap().text);
+    // Files that cannot be opened at all are refused at once.
+    assert!(r.app.open_file(&dir.path().join("none.csv")).is_err());
+    assert!(r.app.open_file(&dir.path().join("x.doc")).is_err());
+}
+
 #[test]
 fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     // 1. Row-number gutter renders 2-digit rows (10, 11, 12) without clipping to `1`.

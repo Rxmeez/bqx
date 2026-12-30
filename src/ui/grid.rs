@@ -800,6 +800,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
     let arriving = app.fx.left(|w| *w == What::Rows(tab));
     let [flipped, copied, copied_rows] = [What::Changes, What::Cell, What::CopiedRows].map(|k| app.fx.left(|w| *w == k));
     let Some(g) = app.grid() else { return };
+    let reading = g.reading();
     let s = g.top();
     let show_spark = s.heatmap && r.height >= 4;
     if s.heatmap {
@@ -1071,7 +1072,7 @@ fn table(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             put(b, r.x, y, 1, "▎", t.s(if focused { t.accent } else { t.border }).bg(row_bg));
         }
     }
-    if s.rows.is_empty() {
+    if s.rows.is_empty() && !reading {
         let m = if s.diff.is_some() && s.filters.is_empty() { "No differences" } else if s.filters.is_empty() { "No rows" } else { "No rows match. Press u to remove the last filter" };
         put(b, r.x + gutter, r.y + header_h + 1, r.width.saturating_sub(gutter), m, t.s(t.dim));
     }
