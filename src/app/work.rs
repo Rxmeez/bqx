@@ -453,10 +453,7 @@ impl App {
         self.spawn(|tx| async move {
             let mut rest_from = from;
             if try_storage {
-                let table = match &src {
-                    Source::Table(t) => Some(t.clone()),
-                    Source::Job(j) => bq.job(j).await.ok().and_then(|j| j.dest),
-                };
+                let table = bq.stored(&src).await.ok().flatten();
                 if let Some(table) = table {
                     let expected = crate::grid::frame::Frame::new((*fields).clone());
                     let mut delivered = 0u64;
@@ -599,10 +596,7 @@ impl App {
                     let mut done_fast = false;
                     let mut w: Option<Writer> = None;
                     if use_storage {
-                        let table = match &src {
-                            Source::Table(t) => Some(t.clone()),
-                            Source::Job(j) => bq.job(j).await.ok().and_then(|j| j.dest),
-                        };
+                        let table = bq.stored(&src).await.ok().flatten();
                         if let Some(table) = table {
                             let fast = if format == Format::Parquet {
                                 // Direct Arrow RecordBatch -> Parquet writer on a dedicated blocking thread

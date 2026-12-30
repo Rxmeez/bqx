@@ -201,11 +201,8 @@ impl App {
         let (bq, o) = (self.bq.clone(), self.opts(vec![]));
         self.spawn(|tx| async move {
             let res = async {
-                let table = match &remote.base {
-                    Source::Table(t) => t.clone(),
-                    // The answer of a finished query is a table for 24 hours.
-                    Source::Job(j) => bq.job(j).await?.dest.ok_or_else(|| anyhow::anyhow!("The stored result has expired. Run the query again"))?,
-                };
+                // The answer of a finished query is a table for 24 hours.
+                let table = bq.stored(&remote.base).await?.ok_or_else(|| anyhow::anyhow!("The stored result has expired. Run the query again"))?;
                 let sql = write(&format!("`{}`", table.full()), false);
                 let d = bq.dry_run(&project, &sql, &o).await?;
                 let big = d.bytes > remote::MAX_ANSWER;

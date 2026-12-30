@@ -5,7 +5,8 @@ use crate::grid::frame::Frame;
 use anyhow::{Context, Result, anyhow};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
@@ -74,6 +75,8 @@ pub struct Client {
     upload_base: String,
     storage_base: String,
     resumable_threshold: u64,
+    /// Where jobs put their answers, by job id.
+    stored: Arc<Mutex<HashMap<String, TableRef>>>,
 }
 
 /// Anything whose rows can be paged for free.
@@ -211,6 +214,7 @@ impl Client {
             upload_base: UPLOAD_BASE.into(),
             storage_base: super::storage::ENDPOINT.into(),
             resumable_threshold: RESUMABLE_THRESHOLD,
+            stored: Default::default(),
         })
     }
 
@@ -228,6 +232,7 @@ impl Client {
             upload_base: format!("{base}/upload/bigquery/v2"),
             storage_base: base.into(),
             resumable_threshold,
+            stored: Default::default(),
         }
     }
 
@@ -509,7 +514,25 @@ impl Client {
     }
     pub async fn job(&self, j: &JobId) -> Result<Job> {
         let q = [("location", j.location.clone())];
-        Ok(Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?))
+        let job = Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?);
+        if let Some(t) = &job.dest {
+            self.stored.lock().unwrap().insert(j.id.clone(), t.clone());
+        }
+        Ok(job)
+    }
+
+    /// The table that holds these rows. A job never moves its answer, so
+    /// BigQuery is only asked about jobs that were not looked at before.
+    pub async fn stored(&self, src: &Source) -> Result<Option<TableRef>> {
+        let j = match src {
+            Source::Table(t) => return Ok(Some(t.clone())),
+            Source::Job(j) => j,
+        };
+        let known = self.stored.lock().unwrap().get(&j.id).cloned();
+        Ok(match known {
+            None => self.job(j).await?.dest,
+            known => known,
+        })
     }
 
     pub async fn cancel(&self, j: &JobId) -> Result<()> {
@@ -1204,6 +1227,18 @@ pub mod tests {
                 Err(e) => assert_eq!((kind, e.to_string().as_str()), ("VIEW", "view cannot be previewed for free. Press s to query it instead")),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn asks_only_once_where_a_job_put_its_answer() {
+        let (base, seen) = spawn_mock(|_, _, _, _| (200, vec![], r#"{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_a","tableId":"r"}}}}"#.into())).await;
+        let bq = Client::with_mock(&base, vec![], RESUMABLE_THRESHOLD);
+        let j = JobId { project: "p".into(), id: "j1".into(), location: "EU".into() };
+        bq.job(&j).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(bq.clone().stored(&Source::Job(j.clone())).await.unwrap(), Some(TableRef::new("p", "_a", "r")));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
