@@ -5593,3 +5593,104 @@ fn t1_unified_results_bar_and_interactive_profile_panel() {
     let s5 = r.screen();
     assert!(!s5.contains("TOP VALUES") && !s5.contains("DISTRIBUTION"), "pressing i must close profile panel:\n{s5}");
 }
+
+#[test]
+fn schema_sidebar_defaults_off_toggle_collapsible_and_join_keys() {
+    let mut r = Rig::new(140, 36).in_colour();
+    let dump_dir = std::env::var("BQX_DUMP_SCHEMA_SHOTS").ok().map(std::path::PathBuf::from);
+    let dump_buf = |r: &mut Rig, name: &str| {
+        let Some(dir) = &dump_dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = r.screen();
+        let buf = r.term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let rgb = |col: ratatui::style::Color| match col {
+                    ratatui::style::Color::Rgb(r, g, b) => format!("{r},{g},{b}"),
+                    _ => "0,0,0".into(),
+                };
+                let bold = u8::from(c.modifier.contains(ratatui::style::Modifier::BOLD));
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", c.symbol().replace('\t', " "), rgb(c.fg), rgb(c.bg), bold));
+            }
+        }
+        let _ = std::fs::write(dir.join(format!("{name}.cells")), out);
+    };
+
+    let t1 = TableRef { project: "p".into(), dataset: "analytics".into(), table: "fct_customer_daily".into() };
+    let t2 = TableRef { project: "p".into(), dataset: "analytics".into(), table: "orders".into() };
+    r.app.cat.infos.insert(
+        t1.clone(),
+        Arc::new(TableInfo {
+            bytes: 420_000,
+            rows: 4_200,
+            partition: Some(("order_date".into(), "DAY".into())),
+            clustering: vec!["customer_id".into()],
+            fields: vec![
+                Field::new("order_date", Ty::Date),
+                Field::new("customer_id", Ty::String),
+                Field::new("count_orders", Ty::Int),
+                Field::new("order_total", Ty::Numeric),
+                Field::new("amount_paid", Ty::Numeric),
+                Field::new("customer_city", Ty::String),
+                Field::new("_built_at", Ty::Timestamp),
+            ],
+            ..Default::default()
+        }),
+    );
+    r.app.cat.infos.insert(
+        t2.clone(),
+        Arc::new(TableInfo {
+            bytes: 1_360_000,
+            rows: 18_000,
+            partition: Some(("order_date".into(), "DAY".into())),
+            clustering: vec![],
+            fields: vec![
+                Field::new("order_date", Ty::Date),
+                Field::new("order_id", Ty::String),
+                Field::new("customer_id", Ty::String),
+                Field::new("store_id", Ty::String),
+                Field::new("channel", Ty::String),
+                Field::new("order_status", Ty::String),
+                Field::new("subtotal", Ty::Numeric),
+                Field::new("tax_paid", Ty::Numeric),
+                Field::new("order_total", Ty::Numeric),
+                Field::new("payment_method", Ty::String),
+                Field::new("is_paid", Ty::Bool),
+                Field::new("_built_at", Ty::Timestamp),
+            ],
+            ..Default::default()
+        }),
+    );
+    r.app.q().unwrap().ed.set("SELECT order_date, *\nFROM analytics.fct_customer_daily d\nLEFT JOIN analytics.orders o USING (customer_id)\nWHERE order_date BETWEEN '2026-12-01' AND '2026-12-31'");
+    r.app.layout.split = 62;
+    r.app.layout.split_set = true;
+
+    // 1. Default OFF: full-width editor, `Schema (2)` toggle pill visible, NO sidebar rendered!
+    let s0 = r.screen();
+    assert!(!s0.contains("SCHEMA (2)") && !s0.contains("click to insert"), "Schema sidebar must default to OFF:\n{s0}");
+    assert!(s0.contains("Schema (2)"), "expected clickable Schema (2) toggle in Editor header:\n{s0}");
+
+    // 2. Click `Schema (2)` pill -> slides open redesigned Schema sidebar with aligned header,
+    //    collapsible `▾` strips, `●` used, `↔` shared join keys, `◷` partition, `◈` cluster, compact types!
+    r.click(MouseButton::Left, &Hit::Do(Action::Columns));
+    let s1 = r.screen();
+    assert!(s1.contains("SCHEMA (2)") && s1.contains("click to insert"), "{s1}");
+    assert!(s1.contains("▾ fct_customer_daily") && s1.contains("▾ orders"), "{s1}");
+    assert!(s1.contains("● order_date ◷") && s1.contains("↔ order_total"), "expected ● used + ◷ partition + ↔ shared join key:\n{s1}");
+    dump_buf(&mut r, "01_schema_sidebar_expanded");
+
+    // 3. Click `▾ fct_customer_daily` header -> collapses to 1-row `▸ fct_customer_daily  7 cols · ...`,
+    //    giving all remaining height to `orders`!
+    r.click(MouseButton::Left, &Hit::SchemaTable(t1.full()));
+    let s2 = r.screen();
+    assert!(s2.contains("▸ fct_customer_daily") && s2.contains("7 cols"), "{s2}");
+    assert!(s2.contains("payment_method") && s2.contains("is_paid"), "collapsing table 1 should reveal more columns of orders:\n{s2}");
+    dump_buf(&mut r, "02_schema_sidebar_collapsed_first");
+
+    // 4. Click `Schema (2)` pill again -> toggles Schema sidebar cleanly back OFF!
+    r.click(MouseButton::Left, &Hit::Do(Action::Columns));
+    let s3 = r.screen();
+    assert!(!s3.contains("SCHEMA (2)"), "clicking Schema toggle must close sidebar:\n{s3}");
+}

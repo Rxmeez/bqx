@@ -142,6 +142,8 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         map
     };
+    let scope_n = app.scope_tables().len();
+    let schema_on = app.layout.show_columns;
     let ai_enabled_sel = app.cfg.ai.enabled;
     let no_overlay = app.overlay.is_none();
     let q = app.q()?;
@@ -173,18 +175,21 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             }
         }
         if r.width >= 94 {
-            let pills: &[(&str, Hit)] = &[
-                (" ⋯ ", Hit::PaneMenu(Focus::Editor)),
-                (" ⊞ Pin ", Hit::Do(Action::PinToDashboard)),
-                (" Save ", Hit::Do(Action::Save)),
-                (" Format ", Hit::Do(Action::Format)),
+            let schema_lbl = if scope_n > 0 { format!(" Schema ({scope_n}) ") } else { " Schema ".into() };
+            let pills: &[(&str, Hit, bool)] = &[
+                (" ⋯ ", Hit::PaneMenu(Focus::Editor), false),
+                (" ⊞ Pin ", Hit::Do(Action::PinToDashboard), false),
+                (&schema_lbl, Hit::Do(Action::Columns), schema_on),
+                (" Save ", Hit::Do(Action::Save), false),
+                (" Format ", Hit::Do(Action::Format), false),
             ];
-            for (lbl, hit) in pills {
+            for (lbl, hit, active) in pills {
                 let pw = width(lbl) as u16;
                 if rx < x + pw + 10 {
                     break;
                 }
-                let px = put_right(b, x, rx, r.y, lbl, t.s(t.dim).bg(t.raised));
+                let pst = if *active { t.bold(t.accent2).bg(t.raised) } else { t.s(t.dim).bg(t.raised) };
+                let px = put_right(b, x, rx, r.y, lbl, pst);
                 header_hits.push((Rect { x: px, y: r.y, width: pw, height: 1 }, hit.clone()));
                 rx = px.saturating_sub(1);
             }

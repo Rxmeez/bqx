@@ -24,6 +24,8 @@ pub struct Layout {
     /// Whether the last frame had a profile.
     pub profiling: bool,
     pub show_columns: bool,
+    /// Full table names (`project.dataset.table`) currently collapsed in the Schema sidebar.
+    pub collapsed_tables: HashSet<String>,
     /// Share of the height given to the editor, in percent.
     pub split: u16,
     /// The user dragged the divider, so automatic sizing stays out of the way.
@@ -41,7 +43,8 @@ impl Default for Layout {
             show_explorer: false,
             show_profile: None,
             profiling: false,
-            show_columns: true,
+            show_columns: false,
+            collapsed_tables: HashSet::new(),
             split: 45,
             split_set: false,
             explorer_w: None,
@@ -723,6 +726,8 @@ pub enum Hit {
     AskSelection,
     /// Clickable histogram bucket or top-value bar in the Results Profile panel `(src_col, bin_idx)`.
     ProfileBin(usize, usize),
+    /// Clickable table section header in the Editor Schema sidebar (`project.dataset.table`) to collapse/expand.
+    SchemaTable(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

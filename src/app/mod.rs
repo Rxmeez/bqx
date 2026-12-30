@@ -340,7 +340,7 @@ impl App {
             cfg,
         };
         app.layout.show_explorer = app.store.get("explorer_pinned").is_some_and(|v| v == "1");
-        app.layout.show_columns = app.store.get("columns").is_none_or(|v| v == "1");
+        app.layout.show_columns = app.store.get("columns").as_deref() == Some("1");
         let (saved, active) = if !ws_tabs.is_empty() {
             (ws_tabs, ws_active)
         } else {

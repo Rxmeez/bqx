@@ -772,9 +772,9 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     }
     let mut caret = None;
     if top.height > 0 {
-        // Wide screens have room for the columns next to the query.
-        let side = if top.width >= 120 && top.height >= 6 && app.layout.show_columns { app.scope_tables() } else { vec![] };
-        if !side.is_empty() {
+        // On-demand Schema sidebar (off by default; toggle via `Schema` pill or Action::Columns).
+        if top.width >= 100 && top.height >= 6 && app.layout.show_columns {
+            let side = app.scope_tables();
             let w = 38;
             top.width -= w;
             columns(b, Rect { x: top.right(), width: w, ..top }, app, &side);
@@ -809,13 +809,62 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
     caret
 }
 
-/// The tables of the current statement with their columns; a click inserts one.
+/// Compact type label for the Schema sidebar so names & markers stay uncluttered.
+fn short_type(ty: &str) -> String {
+    match ty.to_ascii_lowercase().as_str() {
+        "string" => "str".into(),
+        "int64" => "int".into(),
+        "float64" => "flt".into(),
+        "numeric" | "bignumeric" => "num".into(),
+        "timestamp" => "ts".into(),
+        "datetime" => "dt".into(),
+        "geography" => "geo".into(),
+        "struct" | "record" => "rec".into(),
+        s if s.starts_with("array<") => "arr".into(),
+        other => other.to_string(),
+    }
+}
+
+/// On-demand Schema sidebar: aligned header, collapsible tinted table strips,
+/// shared join-key (`↔`), in-query (`●`), partition (`◷`) & cluster (`◈`) markers,
+/// and 1-click column insertion.
 fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::TableRef]) {
     let t = app.theme;
     fill(b, r, t.panel);
     for y in r.y..r.bottom() {
         put(b, r.x, y, 1, "│", t.s(t.border));
     }
+    if r.width < 14 || r.height < 3 {
+        return;
+    }
+    let (x, right) = (r.x + 2, r.right() - 1);
+    let mut hits = vec![];
+
+    // Row 0: Aligned panel header (`SCHEMA (N)       click to insert  ×`)
+    let mut hx = put(b, x, r.y, right.saturating_sub(x), "SCHEMA", t.bold(t.text));
+    if !tables.is_empty() {
+        hx = put(b, hx, r.y, right.saturating_sub(hx), &format!(" ({})", tables.len()), t.s(t.accent2));
+    }
+    let close_x = right.saturating_sub(3);
+    if close_x > hx + 1 {
+        put(b, close_x, r.y, 3, " × ", t.s(t.dim));
+        hits.push((Rect { x: close_x, y: r.y, width: 3, height: 1 }, Hit::Do(crate::app::Action::Columns)));
+        if !tables.is_empty() && close_x > hx + 17 {
+            put_right(b, hx + 2, close_x.saturating_sub(1), r.y, "click to insert", t.s(t.faint));
+        }
+    }
+
+    if tables.is_empty() {
+        if r.height >= 4 {
+            let msg = "Reference a table in FROM or JOIN to inspect its columns here.";
+            for (i, l) in wrap(msg, r.width.saturating_sub(4) as usize).into_iter().take(3).enumerate() {
+                put(b, x, r.y + 2 + i as u16, r.width.saturating_sub(3), &l, t.s(t.faint));
+            }
+        }
+        app.pointer.hits.extend(hits);
+        return;
+    }
+
     let tab_id = app.tabs[app.active].id;
     let ver = app.q().map_or(0, |q| q.ed.version);
     if app.layout.cols_used.0 != tab_id || app.layout.cols_used.1 != ver {
@@ -825,50 +874,150 @@ fn columns(b: &mut Buffer, r: Rect, app: &mut App, tables: &[crate::bq::types::T
         app.layout.cols_used = (tab_id, ver, used);
     }
     let used = &app.layout.cols_used.2;
-    let mut hits = vec![];
-    let (x, right) = (r.x + 2, r.right() - 1);
-    // Short tables hand the rows they do not need to longer ones.
-    let need = |tr: &crate::bq::types::TableRef| app.cat.infos.get(&app.cat.concrete(tr)).map_or(1, |i| i.fields.len() as u16 + 1);
-    let mut order: Vec<usize> = (0..tables.len()).collect();
-    order.sort_by_key(|&i| need(&tables[i]));
-    let mut left = r.height;
-    let mut heights = vec![0; tables.len()];
-    for (k, &i) in order.iter().enumerate() {
-        heights[i] = need(&tables[i]).min(left / (order.len() - k) as u16);
-        left -= heights[i];
+
+    // Detect columns shared across 2+ tables in the query (`↔` join-key hint!).
+    let mut col_tables: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if tables.len() >= 2 {
+        for tr in tables {
+            let Some(info) = app.cat.infos.get(&app.cat.concrete(tr)) else { continue };
+            let mut uniq = std::collections::HashSet::new();
+            for f in &info.fields {
+                if uniq.insert(f.name.to_ascii_lowercase()) {
+                    *col_tables.entry(f.name.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+            }
+        }
     }
-    let mut next = r.y;
+
+    // Reserve 1 blank breathing row below the SCHEMA header.
+    let body_top = r.y + 2;
+    let avail_h = r.bottom().saturating_sub(body_top);
+    if avail_h == 0 {
+        app.pointer.hits.extend(hits);
+        return;
+    }
+
+    // Allocate vertical height fairly across tables: collapsed tables take 1 row (+ gap),
+    // expanded tables share remaining rows with short tables donating spare height.
+    let collapsed: Vec<bool> = tables.iter().map(|tr| app.layout.collapsed_tables.contains(&tr.full())).collect();
+    let gaps = tables.len().saturating_sub(1) as u16;
+    let mut heights = vec![1u16; tables.len()];
+    let mut left_h = avail_h.saturating_sub(gaps);
+    for (i, &is_col) in collapsed.iter().enumerate() {
+        if is_col {
+            heights[i] = 1;
+            left_h = left_h.saturating_sub(1);
+        }
+    }
+    let mut exp_order: Vec<usize> = (0..tables.len()).filter(|&i| !collapsed[i]).collect();
+    let need = |tr: &crate::bq::types::TableRef| app.cat.infos.get(&app.cat.concrete(tr)).map_or(2, |i| i.fields.len() as u16 + 1);
+    exp_order.sort_by_key(|&i| need(&tables[i]));
+    for (k, &i) in exp_order.iter().enumerate() {
+        let share = left_h / (exp_order.len() - k) as u16;
+        let h = need(&tables[i]).min(share.max(1));
+        heights[i] = h;
+        left_h = left_h.saturating_sub(h);
+    }
+
+    let mut y = body_top;
     for (n, tr) in tables.iter().enumerate() {
-        let mut y = next;
-        let end = y + heights[n];
-        next = end;
-        let Some(i) = app.cat.infos.get(&app.cat.concrete(tr)) else { continue };
-        let size = if i.previewable() { util::bytes(i.bytes) } else { "view".into() };
-        let nx = put_right(b, x, right, y, &size, t.s(t.dim));
-        put(b, x, y, nx.saturating_sub(x + 1), &util::fit(&tr.table, nx.saturating_sub(x + 1) as usize), t.bold(t.accent));
+        if y >= r.bottom() {
+            break;
+        }
+        if n > 0 {
+            y += 1; // 1-row breathing gap between tables
+            if y >= r.bottom() {
+                break;
+            }
+        }
+        let end = (y + heights[n]).min(r.bottom());
+        let is_col = collapsed[n];
+        let info = app.cat.infos.get(&app.cat.concrete(tr));
+
+        // Tinted collapsible table header strip (`▾ fct_customer_daily   411 KB`)
+        let hdr_r = Rect { x: r.x + 1, y, width: r.width.saturating_sub(1), height: 1 };
+        fill(b, hdr_r, t.raised);
+        let arrow = if is_col { "▸ " } else { "▾ " };
+        let meta = match info {
+            Some(i) if is_col => format!("{} cols · {}", i.fields.len(), if i.previewable() { util::bytes(i.bytes) } else { "view".into() }),
+            Some(i) => if i.previewable() { util::bytes(i.bytes) } else { "view".into() },
+            None => "loading…".into(),
+        };
+        let mx = put_right(b, x + 6, right, y, &meta, t.s(t.dim).bg(t.raised));
+        let tx = put(b, x, y, 2, arrow, t.s(t.accent2).bg(t.raised));
+        put(b, tx, y, mx.saturating_sub(tx + 1), &util::fit(&tr.table, mx.saturating_sub(tx + 1) as usize), t.bold(t.accent).bg(t.raised));
+        hits.push((hdr_r, Hit::SchemaTable(tr.full())));
         y += 1;
-        // Columns in use first, then the rest in table order.
-        let (a, z): (Vec<_>, Vec<_>) = i.fields.iter().partition(|f| used.contains(&f.name.to_lowercase()));
-        let total = i.fields.len();
-        for (k, f) in a.iter().chain(&z).enumerate() {
+
+        if is_col {
+            continue;
+        }
+        let Some(i) = info else { continue };
+
+        // Sort columns: in-query (`●`) first, then shared join keys (`↔`), then table order.
+        let mut ordered: Vec<&crate::bq::types::Field> = Vec::with_capacity(i.fields.len());
+        let mut in_q = Vec::new();
+        let mut shared = Vec::new();
+        let mut rest = Vec::new();
+        for f in &i.fields {
+            let fl = f.name.to_ascii_lowercase();
+            if used.contains(&fl) {
+                in_q.push(f);
+            } else if col_tables.get(&fl).copied().unwrap_or(0) >= 2 {
+                shared.push(f);
+            } else {
+                rest.push(f);
+            }
+        }
+        ordered.extend(in_q);
+        ordered.extend(shared);
+        ordered.extend(rest);
+
+        let total = ordered.len();
+        for (k, f) in ordered.iter().enumerate() {
             if y >= end {
                 break;
             }
             if y + 1 == end && k + 1 < total {
-                put(b, x, y, 20, &format!("+{} more", total - k), t.s(t.faint));
+                put(b, x + 2, y, right.saturating_sub(x + 2), &format!("+{} more", total - k), t.s(t.faint));
                 break;
             }
-            let key = i.partition.as_ref().is_some_and(|p| p.0 == f.name);
-            let ty = f.type_label().to_lowercase();
-            let nx = put_right(b, x, right, y, &util::fit(&ty, 14), t.s(t.ty));
-            let st = if k < a.len() { t.bold(t.text) } else { t.s(t.dim) };
-            let e = put(b, x, y, nx.saturating_sub(x + 3), &util::fit(&f.name, nx.saturating_sub(x + 3) as usize), st);
-            if key {
+            let fl = f.name.to_ascii_lowercase();
+            let is_used = used.contains(&fl);
+            let is_join = col_tables.get(&fl).copied().unwrap_or(0) >= 2;
+            let is_part = i.partition.as_ref().is_some_and(|p| p.0 == f.name);
+            let is_clust = i.clustering.iter().any(|c| c == &f.name);
+
+            let (mark, mst) = if is_used {
+                ("●", t.s(t.accent2))
+            } else if is_join {
+                ("↔", t.s(t.good))
+            } else {
+                (" ", t.s(t.faint))
+            };
+            put(b, x, y, 1, mark, mst);
+
+            let ty = short_type(&f.type_label());
+            let nx = put_right(b, x + 6, right, y, &util::fit(&ty, 10), t.s(t.ty));
+            let name_st = if is_used {
+                t.bold(t.text)
+            } else if is_join || is_part || is_clust {
+                t.s(t.text)
+            } else {
+                t.s(t.dim)
+            };
+            let badge_room = u16::from(is_part || is_clust) * 2;
+            let max_nw = nx.saturating_sub(x + 2 + badge_room + 1);
+            let e = put(b, x + 2, y, max_nw, &util::fit(&f.name, max_nw as usize), name_st);
+            if is_part {
                 put(b, e + 1, y, 1, "◷", t.s(t.warn));
+            } else if is_clust {
+                put(b, e + 1, y, 1, "◈", t.s(t.accent2));
             }
-            hits.push((Rect { x: x - 1, y, width: r.width - 2, height: 1 }, Hit::Insert(tr.clone(), f.name.clone())));
+            hits.push((Rect { x: r.x + 1, y, width: r.width.saturating_sub(1), height: 1 }, Hit::Insert(tr.clone(), f.name.clone())));
             y += 1;
         }
+        y = end;
     }
     app.pointer.hits.extend(hits);
 }
