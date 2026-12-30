@@ -189,6 +189,9 @@ impl Auth {
             }
         };
         let adc: Adc = serde_json::from_str(&text).with_context(|| format!("Unreadable credentials: {}", path.display()))?;
+        // The connection to BigQuery opens meanwhile, to be ready when the token is.
+        let hello = self.http.head("https://bigquery.googleapis.com/").send();
+        tokio::spawn(async move { _ = hello.await });
         if adc.kind != "authorized_user" {
             return gcloud_token().await;
         }
