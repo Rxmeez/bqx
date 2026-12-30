@@ -469,15 +469,17 @@ impl Frame {
 
     /// A new frame with the chosen rows and columns, for exports.
     pub fn take(&self, cols: &[usize], rows: &[u32]) -> Frame {
-        let mut f = Frame::new(cols.iter().map(|&c| self.fields[c].clone()).collect());
-        f.reserve(rows.len());
-        for (d, &c) in f.cols.iter_mut().zip(cols) {
-            for &r in rows {
-                d.push_from(&self.cols[c], r as usize);
-            }
-        }
-        f.len = rows.len();
-        f
+        let one = |c: usize| {
+            let mut f = Frame::new(vec![self.fields[c].clone()]);
+            f.reserve(rows.len());
+            let mut d = f.cols.remove(0);
+            rows.iter().for_each(|&r| d.push_from(&self.cols[c], r as usize));
+            d
+        };
+        let fields = cols.iter().map(|&c| self.fields[c].clone()).collect();
+        let many = super::threads(rows.len().saturating_mul(cols.len())) > 1;
+        let cols = if many { super::par_map(cols.to_vec(), one) } else { cols.iter().map(|&c| one(c)).collect() };
+        Frame { fields, cols, len: rows.len() }
     }
 }
 

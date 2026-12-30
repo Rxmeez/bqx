@@ -4503,6 +4503,52 @@ fn many_rows_are_profiled_behind_the_screen() {
 }
 
 #[test]
+fn an_export_of_many_rows_equals_one_row_after_the_other() {
+    use crate::export::{Format, Writer, read_file};
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("at", Ty::Timestamp), Field::new("no,te", Ty::String), Field::new("x", Ty::Float)]);
+    for i in 0..70_000i64 {
+        f.cols[0].push_int(i);
+        f.cols[1].push_int(i * 1_234_567_891);
+        if i % 7 == 0 { f.cols[2].push_null() } else { f.cols[2].push_str(["plain", "with, comma", "two\nlines", "\"said\"", "", "tab\there"][i as usize % 6]) }
+        f.cols[3].push_float(i as f64 / 3.0);
+    }
+    f.len = 70_000;
+    let mut r = Rig::new(120, 30);
+    r.typed("select 1");
+    r.dry(10, vec![]);
+    r.app.run(true);
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::First { tab, run, job: JobId::default(), res: Ok(FirstPage { frame: f.clone(), total: 70_000, affected: None }) });
+    for (format, ext) in [(Format::Csv, "csv"), (Format::Jsonl, "jsonl"), (Format::Parquet, "parquet")] {
+        let (whole, single) = (dir.path().join(format!("whole.{ext}")), dir.path().join(format!("single.{ext}")));
+        r.app.export(format, false, whole.clone());
+        wait_for(&mut r, |a| a.exporting.is_none());
+        assert!(r.app.toast.as_ref().unwrap().text.contains("70,000"), "{}", r.app.toast.as_ref().unwrap().text);
+        if format == Format::Parquet {
+            let g = read_file(&whole).unwrap();
+            assert_eq!(g.len, f.len);
+            assert!((0..f.len).step_by(997).all(|r| (0..4).all(|c| g.text(c, r) == f.text(c, r) && g.cols[c].is_null(r) == f.cols[c].is_null(r))));
+            continue;
+        }
+        let mut w = Writer::create(&single, format, &f.fields).unwrap();
+        (0..f.len as u32).for_each(|r| w.write(&f.take(&[0, 1, 2, 3], &[r])).unwrap());
+        w.finish().unwrap();
+        assert!(std::fs::read(&whole).unwrap() == std::fs::read(&single).unwrap(), "{ext} differs");
+    }
+    // The clipboard has the same rows.
+    let csv = std::fs::read_to_string(dir.path().join("single.csv")).unwrap();
+    assert!(crate::export::to_text(&f, "csv") == csv);
+    let json = std::fs::read_to_string(dir.path().join("single.jsonl")).unwrap();
+    assert!(crate::export::to_text(&f, "json") == format!("[\n  {}\n]", json.trim_end().replace("}\n{", "},\n  {")));
+    let tsv = crate::export::to_text(&f, "tsv");
+    assert_eq!(tsv.lines().count(), 70_001);
+    assert_eq!(tsv.lines().nth(3).unwrap(), "2\t1970-01-01 00:41:09.135782\ttwo lines\t0.6666666666666666");
+    let md = crate::export::to_text(&f, "markdown");
+    assert!(md.starts_with("| id | at | no,te | x |\n| --- | --- | --- | --- |\n| 0 | 1970-01-01 00:00:00 |  | 0 |\n"), "{}", &md[..200]);
+}
+
+#[test]
 fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     // 1. Row-number gutter renders 2-digit rows (10, 11, 12) without clipping to `1`.
     let mut r = Rig::new(120, 32);

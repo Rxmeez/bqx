@@ -7,6 +7,7 @@ use arrow_schema::{DataType, Field as AField, Schema, TimeUnit};
 use parquet::arrow::ArrowWriter;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,9 +30,9 @@ impl Format {
 }
 
 enum Sink {
-    Csv(Box<csv::Writer<File>>),
+    /// CSV, or JSON lines when the flag is set.
+    Text(BufWriter<File>, bool),
     Parquet(Box<ArrowWriter<File>>, Arc<Schema>),
-    Jsonl(BufWriter<File>),
 }
 
 /// Appends frames one page at a time, so memory stays flat for huge results.
@@ -39,7 +40,6 @@ pub struct Writer {
     sink: Sink,
     fields: Vec<Field>,
     json_keys: Vec<String>,
-    scratch: String,
 }
 
 impl Writer {
@@ -51,13 +51,15 @@ impl Writer {
         let mut json_keys = Vec::new();
         let sink = match format {
             Format::Csv => {
-                let mut w = csv::Writer::from_writer(file);
+                let mut w = csv::Writer::from_writer(vec![]);
                 w.write_record(fields.iter().map(|f| f.name.as_str()))?;
-                Sink::Csv(Box::new(w))
+                let mut out = BufWriter::with_capacity(64 * 1024, file);
+                out.write_all(&w.into_inner()?)?;
+                Sink::Text(out, false)
             }
             Format::Jsonl => {
                 json_keys = precompute_json_keys(fields);
-                Sink::Jsonl(BufWriter::with_capacity(64 * 1024, file))
+                Sink::Text(BufWriter::with_capacity(64 * 1024, file), true)
             }
             Format::Parquet => {
                 let schema = Arc::new(Schema::new(fields.iter().map(|f| AField::new(&f.name, arrow_type(f), true)).collect::<Vec<_>>()));
@@ -65,7 +67,7 @@ impl Writer {
                 Sink::Parquet(Box::new(ArrowWriter::try_new(file, schema.clone(), Some(props))?), schema)
             }
         };
-        Ok(Self { sink, fields: fields.to_vec(), json_keys, scratch: String::with_capacity(1024) })
+        Ok(Self { sink, fields: fields.to_vec(), json_keys })
     }
 
     /// Creates a Parquet writer directly from an Arrow schema (for zero-copy Storage API exports).
@@ -76,7 +78,7 @@ impl Writer {
         let file = File::create(path).with_context(|| format!("Cannot write {}", path.display()))?;
         let props = parquet::file::properties::WriterProperties::builder().set_compression(parquet::basic::Compression::SNAPPY).build();
         let w = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
-        Ok(Self { sink: Sink::Parquet(Box::new(w), schema), fields: vec![], json_keys: vec![], scratch: String::new() })
+        Ok(Self { sink: Sink::Parquet(Box::new(w), schema), fields: vec![], json_keys: vec![] })
     }
 
     /// Writes an Arrow `RecordBatch` straight to Parquet without converting through `Frame`.
@@ -92,22 +94,14 @@ impl Writer {
 
     pub fn write(&mut self, f: &Frame) -> Result<()> {
         match &mut self.sink {
-            Sink::Csv(w) => {
-                for r in 0..f.len {
-                    for c in &f.cols {
-                        self.scratch.clear();
-                        c.write(r, &mut self.scratch);
-                        w.write_field(&self.scratch)?;
+            Sink::Text(w, json) => {
+                let (json, keys) = (*json, &self.json_keys);
+                // Threads write the text of some rows each; a round of them at
+                // a time keeps the memory flat.
+                for round in blocks(f).chunks(crate::grid::cores() * 2) {
+                    for text in crate::grid::par_map(round.to_vec(), |r| if json { json_lines(f, r, keys) } else { csv_lines(f, r) }) {
+                        w.write_all(&text?)?;
                     }
-                    w.write_record(None::<&[u8]>)?;
-                }
-            }
-            Sink::Jsonl(w) => {
-                for r in 0..f.len {
-                    self.scratch.clear();
-                    write_json_row_keys(f, r, &self.json_keys, &mut self.scratch);
-                    self.scratch.push('\n');
-                    w.write_all(self.scratch.as_bytes())?;
                 }
             }
             Sink::Parquet(w, schema) => {
@@ -120,12 +114,40 @@ impl Writer {
 
     pub fn finish(self) -> Result<()> {
         match self.sink {
-            Sink::Csv(mut w) => w.flush()?,
-            Sink::Jsonl(mut w) => w.flush()?,
+            Sink::Text(mut w, _) => w.flush()?,
             Sink::Parquet(w, _) => _ = w.close()?,
         }
         Ok(())
     }
+}
+
+/// The rows of a frame in pieces that are worth a thread each.
+fn blocks(f: &Frame) -> Vec<Range<usize>> {
+    let (len, rows) = (f.len, (131_072 / f.cols.len().max(1)).clamp(16, 16_384));
+    (0..len).step_by(rows).map(|a| a..(a + rows).min(len)).collect()
+}
+
+fn csv_lines(f: &Frame, rows: Range<usize>) -> Result<Vec<u8>> {
+    let mut w = csv::Writer::from_writer(Vec::with_capacity(rows.len() * f.cols.len() * 8));
+    let mut cell = String::new();
+    for r in rows {
+        for c in &f.cols {
+            cell.clear();
+            c.write(r, &mut cell);
+            w.write_field(&cell)?;
+        }
+        w.write_record(None::<&[u8]>)?;
+    }
+    Ok(w.into_inner()?)
+}
+
+fn json_lines(f: &Frame, rows: Range<usize>, keys: &[String]) -> Result<Vec<u8>> {
+    let mut out = String::with_capacity(rows.len() * f.cols.len() * 16);
+    for r in rows {
+        write_json_row_keys(f, r, keys, &mut out);
+        out.push('\n');
+    }
+    Ok(out.into_bytes())
 }
 
 /// Appends `s` as a JSON-quoted string into `out` without intermediate allocations.
@@ -251,15 +273,9 @@ fn write_json_row_keys(f: &Frame, r: usize, keys: &[String], out: &mut String) {
 }
 
 /// Formats one row as a JSON object directly into `out` with zero per-cell heap allocations.
+/// Integers beyond 2^53 stay exact: they are written as JSON integers.
 pub fn write_json_row(f: &Frame, r: usize, out: &mut String) {
     write_json_row_keys(f, r, &[], out);
-}
-
-/// Integers beyond 2^53 stay exact: they are written as JSON integers.
-pub fn json_row(f: &Frame, r: usize) -> String {
-    let mut out = String::with_capacity(f.cols.len() * 24);
-    write_json_row(f, r, &mut out);
-    out
 }
 
 fn arrow_type(f: &Field) -> DataType {
@@ -389,6 +405,7 @@ fn decimal9(s: &str) -> Option<i128> {
     Some(if neg { -v } else { v })
 }
 
+#[cfg(test)]
 pub fn write_file(path: &Path, format: Format, f: &Frame) -> Result<()> {
     let mut w = Writer::create(path, format, &f.fields)?;
     w.write(f)?;
@@ -893,19 +910,48 @@ fn arrow_cell_json(a: &dyn aa::Array, r: usize) -> String {
 
 /// Selection as text for the clipboard.
 pub fn to_text(f: &Frame, style: &str) -> String {
-    let cell = |c: usize, r: usize| if f.cols[c].is_null(r) { String::new() } else { f.text(c, r) };
     let names: Vec<_> = f.fields.iter().map(|x| x.name.clone()).collect();
     let nc = names.len();
-    match style {
-        "json" => format!("[\n  {}\n]", (0..f.len).map(|r| json_row(f, r)).collect::<Vec<_>>().join(",\n  ")),
-        "csv" => {
-            let mut w = csv::WriterBuilder::new().from_writer(vec![]);
-            let _ = w.write_record(&names);
-            for r in 0..f.len {
-                let row: Vec<String> = (0..nc).map(|c| cell(c, r)).collect();
-                let _ = w.write_record(&row);
+    // Every row on its own line, written by several threads when there are many.
+    let lines = |row: &(dyn Fn(usize, &mut String) + Sync)| {
+        let text = crate::grid::par_map(blocks(f), |rows| {
+            let mut out = String::with_capacity(rows.len() * nc * 8);
+            rows.for_each(|r| row(r, &mut out));
+            out
+        });
+        text.concat()
+    };
+    // Cells with a text for each character the format cannot hold.
+    let cells = |r: usize, between: &str, swap: &[(char, &str)], out: &mut String| {
+        for (i, c) in f.cols.iter().enumerate() {
+            if i > 0 {
+                out.push_str(between);
             }
-            String::from_utf8(w.into_inner().unwrap_or_default()).unwrap_or_default()
+            match c.str(r) {
+                Some(s) if s.contains(|ch| swap.iter().any(|x| x.0 == ch)) => s.chars().for_each(|ch| match swap.iter().find(|x| x.0 == ch) {
+                    Some(x) => out.push_str(x.1),
+                    None => out.push(ch),
+                }),
+                Some(s) => out.push_str(s),
+                None => c.write(r, out),
+            }
+        }
+    };
+    match style {
+        "json" => {
+            let keys = precompute_json_keys(&f.fields);
+            let rows = lines(&|r, out| {
+                out.push_str(if r > 0 { ",\n  " } else { "" });
+                write_json_row_keys(f, r, &keys, out);
+            });
+            format!("[\n  {rows}\n]")
+        }
+        "csv" => {
+            let mut w = csv::Writer::from_writer(vec![]);
+            let _ = w.write_record(&names);
+            let mut out = w.into_inner().unwrap_or_default();
+            crate::grid::par_map(blocks(f), |rows| csv_lines(f, rows)).into_iter().flatten().for_each(|t| out.extend(t));
+            String::from_utf8(out).unwrap_or_default()
         }
         "unnest" => {
             let bq_lit = |c: usize, r: usize| -> String {
@@ -956,12 +1002,12 @@ pub fn to_text(f: &Frame, style: &str) -> String {
             format!("WITH slice AS (\n  SELECT * FROM UNNEST([\n{}\n  ])\n)\nSELECT * FROM slice\n", structs.join(",\n"))
         }
         "markdown" => {
-            let esc = |s: String| s.replace('|', "\\|").replace('\n', " ");
-            let mut s = format!("| {} |\n|{}\n", names.join(" | "), " --- |".repeat(nc));
-            for r in 0..f.len {
-                s += &format!("| {} |\n", (0..nc).map(|c| esc(cell(c, r))).collect::<Vec<_>>().join(" | "));
-            }
-            s
+            let head = format!("| {} |\n|{}\n", names.join(" | "), " --- |".repeat(nc));
+            head + &lines(&|r, out| {
+                out.push_str("| ");
+                cells(r, " | ", &[('|', "\\|"), ('\n', " ")], out);
+                out.push_str(" |\n");
+            })
         }
         // Ready to paste after WHERE x IN.
         "in" => {
@@ -1003,12 +1049,12 @@ pub fn to_text(f: &Frame, style: &str) -> String {
             out
         }
         _ => {
-            let clean = |s: String| s.replace(['\t', '\n'], " ");
-            let mut s = names.join("\t") + "\n";
-            for r in 0..f.len {
-                s += &((0..nc).map(|c| clean(cell(c, r))).collect::<Vec<_>>().join("\t") + "\n");
-            }
-            s
+            names.join("\t")
+                + "\n"
+                + &lines(&|r, out| {
+                    cells(r, "\t", &[('\t', " "), ('\n', " ")], out);
+                    out.push('\n');
+                })
         }
     }
 }
@@ -1138,7 +1184,9 @@ mod tests {
     #[test]
     fn json_and_text() {
         let f = frame();
-        assert!(json_row(&f, 0).contains("9007199254740993"));
+        let mut row = String::new();
+        write_json_row(&f, 0, &mut row);
+        assert!(row.contains("9007199254740993") && row.contains("\"c3\":\"2023-11-14 22:13:20.123456\""), "{row}");
         let mut s = Frame::new(vec![Field::new("n", Ty::String)]);
         ["a", "o'k", "a"].iter().for_each(|v| s.cols[0].push_str(v));
         s.len = 3;
