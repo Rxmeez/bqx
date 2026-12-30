@@ -125,6 +125,8 @@ pub enum Msg {
     DashFilterOptions { tab: u64, idx: usize, res: Result<Vec<String>> },
     /// Cached table schemas loaded asynchronously after the first frame draws.
     CachedSchemas(Vec<TableInfo>),
+    /// The whole history, when the first frame was drawn with a part of it.
+    History(Result<Vec<HistoryItem>>),
     /// Whether the background of the terminal is light. `None`: it does not say.
     Background(Option<bool>),
     /// Auto-detected AI providers on this machine.
@@ -156,6 +158,9 @@ pub const FIRST_PAGE: u64 = 500;
 /// BigQuery caps each REST response at 10 MB, so requesting 20k rows fetches
 /// 4x fewer round trips on narrow tables while wide tables self-throttle cleanly.
 pub const PAGE: u64 = 20_000;
+
+/// Entries of the history that the first frame waits for.
+const HISTORY_HEAD: usize = 2000;
 
 struct ScopeCache {
     tab_id: u64,
@@ -208,6 +213,8 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub toast: Option<Toast>,
     pub history: Vec<HistoryItem>,
+    /// Older entries than those in `history` are still being read.
+    history_partial: bool,
     /// Distinct trimmed lines from past queries, newest first.
     hist_lines: Vec<String>,
     pub exporting: Option<(u64, u64)>,
@@ -322,6 +329,7 @@ impl App {
             overlay: None,
             toast: None,
             history: vec![],
+            history_partial: false,
             hist_lines: vec![],
             exporting: None,
             export_id: 0,
@@ -367,7 +375,9 @@ impl App {
         }
         app.active = active.min(app.tabs.len() - 1);
         app.sync_project();
-        app.reload_history();
+        app.history = app.store.history_head(HISTORY_HEAD).unwrap_or_default();
+        app.history_partial = app.history.len() >= HISTORY_HEAD;
+        app.learn_history();
         app.explorer.open.insert(app.project.clone());
         app.rebuild_nodes();
         Ok(app)
@@ -383,6 +393,15 @@ impl App {
                     let _ = tx.send(Msg::CachedSchemas(infos));
                 }
             });
+        }
+        if self.history_partial {
+            match self.store.path().map(std::path::Path::to_path_buf) {
+                Some(path) => {
+                    let tx = self.tx.clone();
+                    self.rt.spawn_blocking(move || _ = tx.send(Msg::History(Store::history_readonly(&path))));
+                }
+                None => self.reload_history(),
+            }
         }
         self.fetch_projects();
         self.open_project(&self.project.clone(), true);
@@ -726,7 +745,13 @@ impl App {
     // ---- history -------------------------------------------------------
 
     pub fn reload_history(&mut self) {
-        let old = std::mem::replace(&mut self.history, self.store.history().unwrap_or_default());
+        self.set_history(self.store.history().unwrap_or_default());
+        self.learn_history();
+    }
+
+    fn set_history(&mut self, new: Vec<HistoryItem>) {
+        self.history_partial = false;
+        let old = std::mem::replace(&mut self.history, new);
         // An open picker refers to history by position.
         if let Some(Overlay::Picker(p)) = &self.overlay
             && matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything)
@@ -748,10 +773,14 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Tables and lines used lately, for suggestions. `HISTORY_HEAD` entries are enough.
+    fn learn_history(&mut self) {
         self.cat.usage.clear();
         let mut seen = HashSet::new();
         self.hist_lines.clear();
-        for h in self.history.iter().take(2000).filter(|h| h.error.is_none()) {
+        for h in self.history.iter().take(HISTORY_HEAD).filter(|h| h.error.is_none()) {
             self.cat.note_usage(&h.sql, &h.project, h.runs.max(1) as u32);
             for l in h.sql.lines().map(str::trim).filter(|l| l.len() > 8 && l.len() < 300) {
                 if self.hist_lines.len() < 20_000 && seen.insert(l.to_lowercase()) {
@@ -1465,6 +1494,15 @@ impl App {
             Msg::DashResult { tab, idx, run_id, took, res } => self.got_dash_result(tab, idx, run_id, took, res),
             Msg::StudioPreview { run_id, res } => self.got_studio_preview(run_id, res),
             Msg::DashFilterOptions { tab, idx, res } => self.got_dash_filter_options(tab, idx, res),
+            // Anything that changed the history meanwhile has read all of it.
+            Msg::History(res) => {
+                if self.history_partial {
+                    match res {
+                        Ok(v) => self.set_history(v),
+                        Err(_) => self.reload_history(),
+                    }
+                }
+            }
             Msg::CachedSchemas(infos) => {
                 for i in infos {
                     self.cat.infos.entry(i.r.clone()).or_insert_with(|| Arc::new(i));
@@ -1556,7 +1594,9 @@ impl App {
     fn record_run(&mut self, mut h: HistoryItem) {
         h.sql = h.sql.trim().to_string();
         let id = self.store.record(&h, false).unwrap_or(0);
-        if matches!(&self.overlay, Some(Overlay::Picker(p)) if matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything)) {
+        let picking = matches!(&self.overlay, Some(Overlay::Picker(p)) if matches!(p.kind, overlay::PickKind::History | overlay::PickKind::Anything));
+        // What is still being read may not have this run in it.
+        if picking || self.history_partial {
             self.reload_history();
             return;
         }

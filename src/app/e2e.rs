@@ -5903,3 +5903,46 @@ fn the_background_of_a_terminal_is_remembered_and_leaves_a_chosen_theme_alone() 
     app.update(Msg::Background(Some(false)));
     assert!(app.theme.is_light(), "the user chose this one");
 }
+
+#[test]
+fn a_long_history_is_completed_after_the_first_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = "select 'the oldest of all'";
+    let mut items: Vec<_> = (0..HISTORY_HEAD as i64 + 500)
+        .map(|i| HistoryItem { sql: format!("select {i} from shop.orders"), project: "p".into(), at: i + 10, ..Default::default() })
+        .collect();
+    items.push(HistoryItem { sql: old.into(), project: "p".into(), at: 1, ..Default::default() });
+    items.push(HistoryItem { sql: "select 'a favourite'".into(), project: "p".into(), at: 2, ..Default::default() });
+    let mut store = Store::open(dir.path()).unwrap();
+    store.import(&items).unwrap();
+    store.star(store.history().unwrap().iter().find(|h| h.sql.contains("favourite")).unwrap().id, true).unwrap();
+    let all = store.history().unwrap();
+
+    let start = || {
+        let mut r = Rig::new(120, 40);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg = Config { project: Some("p".into()), vim: false, ..Default::default() };
+        r.app = App::new(cfg, Store::open(dir.path()).unwrap(), r._rt.handle().clone(), tx).unwrap();
+        r._rx = rx;
+        r
+    };
+    let mut r = start();
+    assert_eq!(r.app.history.len(), HISTORY_HEAD + 1, "the newest, and what is starred however old it is");
+    assert_eq!(r.app.history[0].sql, all[0].sql);
+    let usage = r.app.cat.usage.clone();
+    // The picker is open before the rest is there, and keeps its place.
+    r.ctrl('r');
+    r.typed("oldest");
+    assert!(!r.screen().contains("the oldest of all"));
+    r.app.update(Msg::History(Store::history_readonly(&dir.path().join("bqx.db"))));
+    assert!(r.screen().contains("the oldest of all"));
+    assert_eq!(r.app.history.iter().map(|h| h.id).collect::<Vec<_>>(), all.iter().map(|h| h.id).collect::<Vec<_>>());
+    assert_eq!(r.app.cat.usage, usage, "suggestions need only the newest");
+
+    // A run that ends before the rest is there is not lost to an older answer.
+    let mut r = start();
+    let late = Store::history_readonly(&dir.path().join("bqx.db"));
+    r.app.record_run(HistoryItem { sql: "select 'just now'".into(), project: "p".into(), at: 1 << 40, ..Default::default() });
+    r.app.update(Msg::History(late));
+    assert_eq!((r.app.history.len(), r.app.history[0].sql.as_str()), (all.len() + 1, "select 'just now'"));
+}

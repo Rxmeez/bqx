@@ -85,16 +85,18 @@ impl Store {
         self.path.as_deref()
     }
 
+    fn readonly(path: &std::path::Path) -> Result<Connection> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        Ok(db)
+    }
+
     /// Reads cached entries for `prefix` on a separate read-only connection
     /// (used by background startup preloading so the UI thread never blocks).
     pub fn cache_prefix_readonly<T: serde::de::DeserializeOwned>(path: &std::path::Path, prefix: &str) -> Vec<T> {
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let Ok(db) = Connection::open_with_flags(path, flags) else { return vec![] };
-        let _ = db.busy_timeout(std::time::Duration::from_millis(500));
-        let Ok(mut st) = db.prepare("SELECT v FROM cache WHERE k >= ?1 AND k < ?2") else { return vec![] };
-        let hi = format!("{prefix}\u{10FFFF}");
-        let Ok(rows) = st.query_map([prefix, &hi], |r| r.get::<_, String>(0)) else { return vec![] };
-        rows.flatten().filter_map(|s| serde_json::from_str(&s).ok()).collect()
+        let Ok(db) = Self::readonly(path) else { return vec![] };
+        Self { db, path: None }.cache_prefix(prefix)
     }
 
     #[cfg(test)]
@@ -329,11 +331,32 @@ impl Store {
     }
 
     pub fn history(&self) -> Result<Vec<HistoryItem>> {
-        let mut st = self.db.prepare_cached(
-            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name,from_bqx FROM history
-             WHERE starred=1 OR at >= ifnull((SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET 99999), 0) ORDER BY at DESC",
-        )?;
-        let rows = st.query_map([], |r| {
+        Self::read_history(
+            &self.db,
+            "starred=1 OR at >= ifnull((SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET ?1), 0)",
+            99_999,
+        )
+    }
+
+    /// The newest `n` entries and all starred ones, without looking at the rest.
+    pub fn history_head(&self, n: usize) -> Result<Vec<HistoryItem>> {
+        Self::read_history(
+            &self.db,
+            "id IN (SELECT id FROM history WHERE starred=1 UNION SELECT id FROM (SELECT id FROM history ORDER BY at DESC LIMIT ?1))",
+            n as i64,
+        )
+    }
+
+    /// `history` on a connection of its own, for a background thread.
+    pub fn history_readonly(path: &std::path::Path) -> Result<Vec<HistoryItem>> {
+        Self { db: Self::readonly(path)?, path: None }.history()
+    }
+
+    fn read_history(db: &Connection, which: &str, n: i64) -> Result<Vec<HistoryItem>> {
+        let mut st = db.prepare_cached(&format!(
+            "SELECT id,sql,project,at,ms,bytes,rows,error,runs,starred,name,from_bqx FROM history WHERE {which} ORDER BY at DESC"
+        ))?;
+        let rows = st.query_map([n], |r| {
             Ok(HistoryItem {
                 id: r.get(0)?,
                 sql: r.get(1)?,
