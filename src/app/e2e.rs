@@ -60,6 +60,24 @@ impl Rig {
     }
 }
 
+/// What crossterm makes of bytes: it knows no OSC answers, so they are typed text.
+fn typed_events(bytes: &str) -> Vec<Event> {
+    let mut alt = KeyModifiers::NONE;
+    let mut out = vec![];
+    for c in bytes.chars() {
+        let (code, m) = match c {
+            '\x1b' => {
+                alt = KeyModifiers::ALT;
+                continue;
+            }
+            '\x07' => (KeyCode::Char('g'), KeyModifiers::CONTROL),
+            c => (KeyCode::Char(c), if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE }),
+        };
+        out.push(Event::Key(KeyEvent::new(code, m | std::mem::replace(&mut alt, KeyModifiers::NONE))));
+    }
+    out
+}
+
 fn rows(from: i64, n: i64) -> Frame {
     let mut f = Frame::new(vec![Field::new("id", Ty::Int), Field::new("city", Ty::String)]);
     for i in from..from + n {
@@ -5826,4 +5844,62 @@ fn schema_sidebar_defaults_off_toggle_collapsible_and_join_keys() {
     r.click(MouseButton::Left, &Hit::Do(Action::Columns));
     let s3 = r.screen();
     assert!(!s3.contains("SCHEMA (2)"), "clicking Schema toggle must close sidebar:\n{s3}");
+}
+
+#[test]
+fn a_late_answer_about_the_background_sets_the_theme_and_is_never_typed() {
+    for (bytes, light) in [
+        ("\x1b]11;rgb:fafa/fafa/fafa\x1b\\", true),
+        ("\x1b]11;rgb:FAFA/FAFA/FAFA\x07", true),
+        ("\x1b]11;rgba:1010/1212/1818/ffff\x1b\\", false),
+    ] {
+        let mut r = Rig::new(100, 30);
+        assert!(!r.app.background_known());
+        let mut answer = theme::Answer::default();
+        // Someone types while the answer is on its way.
+        for e in typed_events(&format!("sel{bytes}ect")) {
+            let mut keys = vec![];
+            let light = answer.take(e, &mut keys);
+            keys.into_iter().for_each(|e| r.app.update(Msg::Input(e)));
+            if light.is_some() {
+                r.app.update(Msg::Background(light));
+            }
+        }
+        assert_eq!(r.text(), "select", "{bytes:?}");
+        assert_eq!(r.app.theme.is_light(), light, "{bytes:?}");
+        assert!(r.app.background_known(), "the next start does not wait");
+    }
+}
+
+#[test]
+fn keys_that_look_like_an_answer_are_not_lost() {
+    for typed in ["\x1b]", "\x1b]1", "\x1b]11;x", "\x1b]]11", "\x1b]\x07", "\x1b]11;rgb:\x07", "\x1b]11;11111111111111111111111111111111111111111111111"] {
+        let (mut answer, mut keys) = (theme::Answer::default(), vec![]);
+        let events = typed_events(typed);
+        for e in events.clone() {
+            assert_eq!(answer.take(e, &mut keys), None);
+        }
+        keys.append(&mut answer.release());
+        assert_eq!(keys, events, "{typed:?}");
+    }
+}
+
+#[test]
+fn the_background_of_a_terminal_is_remembered_and_leaves_a_chosen_theme_alone() {
+    let start = |theme: &str, last: Option<&str>| {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let store = Store::memory().unwrap();
+        last.inspect(|l| store.set(&background_key(), l));
+        let cfg = Config { theme: theme.into(), ..Default::default() };
+        App::new(cfg, store, rt.handle().clone(), std::sync::mpsc::channel().0).unwrap()
+    };
+    let mut app = start("auto", Some("light"));
+    assert!(app.background_known() && app.theme.is_light());
+    app.update(Msg::Background(Some(false)));
+    assert!(!app.theme.is_light(), "the terminal changed since the last start");
+    app.update(Msg::Background(None));
+    assert!(!app.theme.is_light() && app.background_known());
+    let mut app = start("daylight", None);
+    app.update(Msg::Background(Some(false)));
+    assert!(app.theme.is_light(), "the user chose this one");
 }

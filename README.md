@@ -58,7 +58,7 @@ bqx doctor --live   # verify ADC auth, BigQuery reachability & Storage Read API 
 bqx                 # launch the interactive TUI
 ```
 
-> **Auto light/dark themes:** `theme = "auto"` detects terminal background via `COLORFGBG` or a 40 ms OSC 11 probe (`daylight` on light terminals, `midnight` on dark terminals), with WCAG-tuned `daylight` contrast and 256-color fallback.
+> **Auto light/dark themes:** `theme = "auto"` detects terminal background via `COLORFGBG` or by asking the terminal (OSC 11), and remembers the answer so that starting never waits for it (`daylight` on light terminals, `midnight` on dark terminals), with WCAG-tuned `daylight` contrast and 256-color fallback.
 >
 > **First-run walkthrough:** First launch includes an interactive 5-step walkthrough on a public dataset (`bigquery-public-data.thelook_ecommerce.orders`) that automatically turns itself off once finished or skipped (`tutorial = false` in `~/.config/bqx/config.toml`).
 >

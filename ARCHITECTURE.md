@@ -1,6 +1,6 @@
 # Architecture of `bqx`
 
-`bqx` is a single-binary BigQuery terminal client (interactive TUI + agent-first CLI) built in Rust (only a single Unix `poll()` FFI call for startup OSC 11 theme detection; zero `unsafe` in application logic). Its core design principle is **a strictly non-blocking UI loop backed by deterministic state transitions, cost-safe BigQuery execution, and reusable pure engines shared between the TUI and CLI**.
+`bqx` is a single-binary BigQuery terminal client (interactive TUI + agent-first CLI) built in Rust (zero `unsafe`). Its core design principle is **a strictly non-blocking UI loop backed by deterministic state transitions, cost-safe BigQuery execution, and reusable pure engines shared between the TUI and CLI**.
 
 ## High-Level Module Map
 

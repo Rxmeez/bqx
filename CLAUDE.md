@@ -89,6 +89,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Never press run on an expensive query in a test script, not even to see the confirmation; `e2e.rs` covers that dialog.
 - Take a result off the screen with `QueryTab::retire`, never `grid = None`, so that it can be compared later.
 - Counts, groups and describe of 100,000 rows or more run aside (`derive_big`); the answer is dropped if the sheet changed.
+- The answer to "how bright is your background" (OSC 11, theme `auto`) can take as long as a round trip and reaches crossterm as typed text. `theme::Answer` takes it out of the keys; never read the terminal anywhere but in `read_terminal`, and lend it to other programs through `lend`.
 - Settings live in the config file only, never in the store. A new one goes in `Config` and `SETTINGS`, and in `App::apply` if something is built from it. Write through `config::edit`, which keeps the user's comments.
 - Sorting 100,000 rows or more goes through `App::arrange`: the old view stays, and keys pressed meanwhile are held and replayed. Undo restores the rows kept in `View`, it does not sort again.
 - An animation must say that something changed, last 200 ms at most, only recolour what is already readable, and end at the next key. Start it with `App::show`, which respects the setting and terminals without true colour. When none runs, no timer may.

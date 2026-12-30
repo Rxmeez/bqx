@@ -578,13 +578,11 @@ fn main() -> Result<()> {
         app.maybe_start_setup();
     }
     let mut term = ratatui::init();
-    if app.cfg.theme == "auto"
-        && let Some(light) = ui::theme::probe_terminal_theme()
-    {
-        app.theme = ui::theme::Theme::named(if light { "daylight" } else { "midnight" });
-    }
+    let asked = app.cfg.theme == "auto" && ui::theme::ask_background();
+    let gate = read_terminal(tx.clone(), asked);
     enter(app.cfg.mouse)?;
-    let res = run(&mut term, &mut app, rx, tx);
+    let early = if asked { first_colours(&mut app, &rx) } else { vec![] };
+    let res = run(&mut term, &mut app, early, rx, tx, &gate);
     leave();
     ratatui::restore();
     app.save_tabs();
@@ -686,23 +684,69 @@ impl Gate {
 
 const LOOK_UP: Duration = Duration::from_millis(200);
 
-/// Reads the terminal on a thread of its own.
-fn read_terminal(tx: mpsc::Sender<Msg>) -> Arc<Gate> {
+/// Reads the terminal on a thread of its own. With `asked`, the terminal still
+/// owes an answer about its background, which must not be taken for keys.
+fn read_terminal(tx: mpsc::Sender<Msg>, asked: bool) -> Arc<Gate> {
     let gate = Arc::new(Gate::default());
     let g = gate.clone();
     std::thread::spawn(move || {
+        let mut answer = asked.then(ui::theme::Answer::default);
+        // Whatever takes longer than this is not going to come.
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let mut keys = vec![];
         loop {
             g.pass();
-            if !event::poll(LOOK_UP).unwrap_or(false) || g.state.lock().unwrap().0 {
-                continue;
+            let holds = answer.as_ref().is_some_and(|a| a.holds());
+            // The parts of an answer arrive together.
+            if event::poll(if holds { Duration::from_millis(50) } else { LOOK_UP }).unwrap_or(false) {
+                if g.state.lock().unwrap().0 {
+                    continue;
+                }
+                let Ok(e) = event::read() else { return };
+                match &mut answer {
+                    Some(a) => {
+                        if let Some(light) = a.take(e, &mut keys) {
+                            answer = None;
+                            _ = tx.send(Msg::Background(Some(light)));
+                        }
+                    }
+                    None => keys.push(e),
+                }
+            } else if let Some(a) = &mut answer {
+                keys = a.release();
+                if Instant::now() > give_up {
+                    answer = None;
+                }
             }
-            let Ok(e) = event::read() else { return };
-            if tx.send(app::keys::wrap(e)).is_err() {
-                return;
+            for e in keys.drain(..) {
+                if tx.send(app::keys::wrap(e)).is_err() {
+                    return;
+                }
             }
         }
     });
     gate
+}
+
+/// The first start in a terminal waits a moment for its answer, so that the
+/// colours are right at once. Every later one draws straight away in what the
+/// terminal had last time, and changes when the answer differs.
+/// Returns what else arrived meanwhile.
+fn first_colours(app: &mut App, rx: &mpsc::Receiver<Msg>) -> Vec<Msg> {
+    let mut early = vec![];
+    if app.background_known() {
+        return early;
+    }
+    let until = Instant::now() + Duration::from_millis(40);
+    let answer = loop {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(m @ Msg::Background(_)) => break m,
+            Ok(m) => early.push(m),
+            Err(_) => break Msg::Background(None),
+        }
+    };
+    app.update(answer);
+    early
 }
 
 /// Hands the terminal to another program and takes it back afterwards.
@@ -720,12 +764,12 @@ fn lend<T>(app: &mut App, rx: &mpsc::Receiver<Msg>, gate: &Gate, f: impl FnOnce(
     res
 }
 
-fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>) -> Result<()> {
+fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, early: Vec<Msg>, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, gate: &Gate) -> Result<()> {
     draw(term, app)?;
     app.boot();
-    watch(config::config_path(), tx.clone());
+    watch(config::config_path(), tx);
     let mut mouse = app.cfg.mouse;
-    let gate = read_terminal(tx);
+    early.into_iter().for_each(|m| app.update(m));
     while !app.quit {
         // Block until something happens or a timer is due: idle costs nothing.
         let first = match app.next_deadline() {
@@ -740,16 +784,16 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, rx: mpsc::Receiver<Ms
         }
         app.tick();
         if std::mem::take(&mut app.edit_external)
-            && let Err(e) = lend(app, &rx, &gate, |app| open_external_editor(term, app))
+            && let Err(e) = lend(app, &rx, gate, |app| open_external_editor(term, app))
         {
             app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}"));
         }
         if let Some((prov, cmd)) = app.ai_login_cmd.take() {
-            let ok = lend(app, &rx, &gate, |app| run_interactive_ai_login(term, app, prov, &cmd));
+            let ok = lend(app, &rx, gate, |app| run_interactive_ai_login(term, app, prov, &cmd));
             app.after_ai_login(prov, ok);
         }
         if std::mem::take(&mut app.gcloud_login_cmd) {
-            let ok = lend(app, &rx, &gate, |app| run_interactive_gcloud_login(term, app));
+            let ok = lend(app, &rx, gate, |app| run_interactive_gcloud_login(term, app));
             app.after_gcloud_login(ok);
         }
         if mouse != app.cfg.mouse {

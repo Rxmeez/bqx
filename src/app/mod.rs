@@ -39,7 +39,7 @@ use crate::grid::sheet::{Kind, Sheet};
 use crate::sql;
 use crate::store::{HistoryItem, SavedTab, Store};
 use crate::ui::fx::{Fx, What};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{self, Theme};
 use crate::util;
 pub use action::Action;
 use anyhow::Result;
@@ -125,6 +125,8 @@ pub enum Msg {
     DashFilterOptions { tab: u64, idx: usize, res: Result<Vec<String>> },
     /// Cached table schemas loaded asynchronously after the first frame draws.
     CachedSchemas(Vec<TableInfo>),
+    /// Whether the background of the terminal is light. `None`: it does not say.
+    Background(Option<bool>),
     /// Auto-detected AI providers on this machine.
     Providers(Vec<crate::ai::DetectedProvider>),
     /// Live end-to-end AI provider health check result (elapsed ms on success).
@@ -266,6 +268,9 @@ impl App {
         } else {
             store.get("project").or(cfg.project.clone()).or_else(crate::bq::auth::gcloud_project).unwrap_or_default()
         };
+        if let Some(b) = store.get(&background_key()).filter(|b| b != "none") {
+            theme::set_background(b == "light");
+        }
         let theme = Theme::named(&cfg.theme);
         let ai = Ai::configured(&cfg.ai.url, &cfg.ai.provider, &cfg.ai.api_key_env, &cfg.ai.effort);
         let mut cat = Catalog { projects: store.cache_get("projects").unwrap_or_default(), extra: cfg.extra_projects.clone(), ..Default::default() };
@@ -386,6 +391,11 @@ impl App {
             self.fetch_models();
         }
         self.after_input();
+    }
+
+    /// Whether this terminal was asked for its background before.
+    pub fn background_known(&self) -> bool {
+        self.store.get(&background_key()).is_some()
     }
 
     fn id(&mut self) -> u64 {
@@ -1267,6 +1277,18 @@ impl App {
                     q.ghost = Some((text, false));
                 }
             }
+            Msg::Background(light) => {
+                let (k, v) = (background_key(), light.map_or("none", |l| if l { "light" } else { "dark" }));
+                if self.store.get(&k).as_deref() != Some(v) {
+                    self.store.set(&k, v);
+                }
+                if let Some(l) = light {
+                    theme::set_background(l);
+                    if self.cfg.theme == "auto" {
+                        self.theme = Theme::named("auto");
+                    }
+                }
+            }
             Msg::ConfigChanged => self.reload_config(),
             Msg::Providers(list) => {
                 self.ai.detected = list;
@@ -2075,6 +2097,12 @@ impl App {
             .collect();
         self.overlay = Some(overlay::Overlay::Params { items, sel });
     }
+}
+
+/// Where the background of this terminal is remembered: several may be in use.
+fn background_key() -> String {
+    let var = |n: &str| std::env::var(n).unwrap_or_default();
+    format!("background/{}/{}", var("TERM_PROGRAM"), var("TERM"))
 }
 
 fn tab_busy(t: &Tab) -> bool {
