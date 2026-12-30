@@ -87,7 +87,36 @@ pub(crate) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// How many threads a job over `n` rows deserves.
 pub(crate) fn threads(n: usize) -> usize {
-    if n < 50_000 { 1 } else { std::thread::available_parallelism().map_or(1, |p| p.get().min(8)) }
+    if n < 50_000 { 1 } else { cores() }
+}
+
+pub(crate) fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |p| p.get().min(8))
+}
+
+/// Maps items on several threads, keeping their order. A thread takes the next
+/// item when it is done with one, so uneven items share the work well.
+pub(crate) fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let n = items.len().min(cores());
+    if n < 2 {
+        return items.into_iter().map(f).collect();
+    }
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let work = || {
+        let mut done = vec![];
+        loop {
+            // The lock is gone before the work starts.
+            let next = queue.lock().expect("taking an item does not panic").next();
+            let Some((i, x)) = next else { return done };
+            done.push((i, f(x)));
+        }
+    };
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..n).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().flat_map(|j| j.join().expect("the work does not panic")).collect()
+    });
+    out.sort_unstable_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
 }
 
 /// Work on more rows than this happens on another thread.
@@ -158,6 +187,13 @@ mod sort_tests {
         super::par_sort(&mut v, &cmp);
         w.sort_by(cmp);
         assert_eq!(v, w);
+    }
+
+    #[test]
+    fn threads_map_in_order() {
+        let v: Vec<usize> = (0..1000).collect();
+        assert_eq!(super::par_map(v.clone(), |x| x * 3), v.iter().map(|x| x * 3).collect::<Vec<_>>());
+        assert!(super::par_map(Vec::<u8>::new(), |x| x).is_empty());
     }
 
     #[test]

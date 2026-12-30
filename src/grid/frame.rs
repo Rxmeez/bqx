@@ -280,6 +280,38 @@ impl Col {
         self.nulls.push(false);
     }
 
+    /// Room for this many more rows, with `bytes` of text in them.
+    pub fn reserve_exact(&mut self, rows: usize, bytes: usize) {
+        match &mut self.data {
+            Data::Int(v) | Data::Ts(v) => v.reserve_exact(rows),
+            Data::Float(v) => v.reserve_exact(rows),
+            Data::Bool(v) => v.reserve_exact(rows),
+            Data::Text(t) => {
+                t.buf.reserve_exact(bytes);
+                match &mut t.ends {
+                    Ends::U32(v) => v.reserve_exact(rows),
+                    Ends::U64(v) => v.reserve_exact(rows),
+                }
+            }
+        }
+    }
+
+    /// One column from parts that follow each other, without spare room.
+    fn concat(parts: Vec<Col>) -> Col {
+        let (mut rows, mut bytes) = (0, 0);
+        for c in parts.iter().skip(1) {
+            rows += c.nulls.len;
+            if let Data::Text(t) = &c.data {
+                bytes += t.buf.len();
+            }
+        }
+        let mut parts = parts.into_iter();
+        let mut all = parts.next().expect("a column has at least one part");
+        all.reserve_exact(rows, bytes);
+        parts.for_each(|c| all.append(c));
+        all
+    }
+
     fn append(&mut self, o: Col) {
         match (&mut self.data, o.data) {
             (Data::Int(a), Data::Int(b)) | (Data::Ts(a), Data::Ts(b)) => a.extend(b),
@@ -395,6 +427,21 @@ impl Frame {
             a.append(b);
         }
         self.len += o.len;
+    }
+
+    /// One frame from parts that follow each other and share their fields.
+    pub fn concat(parts: Vec<Frame>) -> Frame {
+        let len = parts.iter().map(|f| f.len).sum();
+        let mut fields = vec![];
+        let mut cols: Vec<Vec<Col>> = vec![];
+        for f in parts {
+            if cols.is_empty() {
+                (fields, cols) = (f.fields, f.cols.into_iter().map(|c| vec![c]).collect());
+            } else {
+                cols.iter_mut().zip(f.cols).for_each(|(v, c)| v.push(c));
+            }
+        }
+        Frame { fields, cols: super::par_map(cols, Col::concat), len }
     }
 
     pub fn text(&self, col: usize, row: usize) -> String {
