@@ -63,6 +63,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Late answers: every reply carries a tab id plus `dry_key`, `run_id`, `gen_id` or
   `version`. Check it before applying, or a stale answer overwrites a new one.
 - Pickers point into `App` lists by index. Rebuild an open picker when its list changes.
+- A picker holds `Row`s, not items: 200,000 tables are searched with every key and thirty lines are drawn. Text for a line is made in `App::pick_item` only, and lists of tables come from `Catalog::each`, which does not sort them all.
 - Operations on half-loaded results are wrong. Go through `App::slice`, never straight to `ops`.
 - Generated SQL needs a live check: reserved words and types only fail in BigQuery.
 - `__TABLES__` is free but is a query job; `INFORMATION_SCHEMA` bills at least 10 MB.
@@ -90,6 +91,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Take a result off the screen with `QueryTab::retire`, never `grid = None`, so that it can be compared later.
 - Counts, groups and describe of 100,000 rows or more run aside (`derive_big`), and so does the profile of a column (`profile_aside`); the answer is dropped if the sheet changed.
 - Nothing may hold up the first frame: it is drawn with the newest `HISTORY_HEAD` queries (`history_partial`) and the last known background of the terminal. The rest of the history, cached schemas and the cache clean-up follow in `App::boot`. `at` lies behind the JSON in `cache`, so any search by age reads the whole table.
+- Whatever changes `App::history` calls `whole_history` first, then changes that entry in the store and in memory. Reading 50,000 queries again for one of them took 45 ms.
 - The answer to "how bright is your background" (OSC 11, theme `auto`) can take as long as a round trip and reaches crossterm as typed text. `theme::Answer` takes it out of the keys; never read the terminal anywhere but in `read_terminal`, and lend it to other programs through `lend`.
 - Settings live in the config file only, never in the store. A new one goes in `Config` and `SETTINGS`, and in `App::apply` if something is built from it. Write through `config::edit`, which keeps the user's comments.
 - Local files over 1 MB are read on another thread. Until `Msg::Opened` the tab holds a grid without columns (`Grid::reading`); keys are held for its rows.
@@ -105,6 +107,7 @@ and leave the code simpler than you found it. Keep this file true.
 - `main` is what `bqx update` installs on other machines: push only what builds and passes its tests, with `Cargo.lock`.
 - **Bump the minor version (`0.X.0` → `0.(X+1).0`) in `Cargo.toml` and `Cargo.lock` (and create a `v0.X.0` release tag) ONLY for user-facing code/feature/fix changes** — do **not** bump the version or create a release tag for CI-only or docs-only changes.
 - Every BigQuery job (`dry_run`, `start`, `materialize`, `load_file`) carries `labels: { client: "bqx", app: "bqx", app_version: "<version>" }` for job discovery and FinOps attribution.
+- CLI commands with several requests overlap them (`check::AT_ONCE`). Nothing runs before all dry runs have answered, results keep the order of the file, and as soon as one statement writes they run one at a time.
 - `build.rs` puts the commit in `--version`. Commit first, then build and install, or it says "with local changes".
 - `jobs.query` always sends a `requestId` and `materialize` attaches a client `jobId`, so retries cannot execute writes twice.
 - Storage Read API streams inspect HTTP/2 `grpc-status` trailers via `http_body_util::BodyExt::frame()`, run on `stream_http`, and `load_rows` replaces cleanly from row 0 on the first Storage batch so parallel stripes never duplicate or drop rows. The answer of a query (a hidden dataset, `_..`) is read in one stream, or its `order by` is lost.

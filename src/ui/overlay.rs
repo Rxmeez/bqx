@@ -899,7 +899,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::History => (area.width.saturating_sub(8).min(170), area.height.saturating_sub(4)),
         PickKind::Tables | PickKind::Versus | PickKind::VerifyRefactor => (100, 24),
         PickKind::Themes => (34, 11),
-        PickKind::Workspaces => (78, (p.items.len() as u16 + 7).clamp(10, 18)),
+        PickKind::Workspaces => (78, (p.total() as u16 + 7).clamp(10, 18)),
         PickKind::Anything => (100, area.height * 7 / 10),
         _ => (76, 22),
     };
@@ -907,7 +907,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     app.pointer.hits.push((r, Hit::Card));
     let scope = if hist && app.hist_all { " · all projects" } else { "" };
     let hdr_end = put(b, r.x + 2, r.y + 1, r.width - 4, &format!("{name}{scope}"), t.bold(t.text));
-    let cnt_x = put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} / {}", p.view.len(), p.items.len()), t.s(t.faint));
+    let cnt_x = put_right(b, r.x + 2, r.right() - 2, r.y + 1, &format!("{} / {}", p.view.len(), p.total()), t.s(t.faint));
     if hist {
         let blbl = if app.hist_bqx_only { " ✦ bqx only (Ctrl+B) " } else { " all sources (Ctrl+B) " };
         let bw = width(blbl) as u16;
@@ -943,8 +943,10 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     let n = list.height as usize;
     p.page = n.max(1);
     p.top = p.top.clamp((p.sel + 1).saturating_sub(p.page), p.sel);
+    let mut before = p.top.checked_sub(1).and_then(|i| p.view.get(i)).map(|&r| app.pick_item(p, r));
     for (row, &i) in p.view.iter().skip(p.top).take(n).enumerate() {
-        let it = &p.items[i];
+        let above = before.replace(app.pick_item(p, i));
+        let Some(it) = &before else { continue };
         let y = list.y + row as u16;
         let line = Rect { y, height: 1, ..list };
         let on = p.top + row == p.sel;
@@ -965,7 +967,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         let rx = put_right(b, line.x + 4, line.right() - 2, y, &it.right, t.s(if matches!(it.kind, PickKind::Commands | PickKind::Keys | PickKind::Next) { t.accent } else { t.dim }));
         let room = rx.saturating_sub(line.x + 6);
         if it.kind == PickKind::History {
-            let above = (p.top + row).checked_sub(1).map(|i| &p.items[p.view[i]]).filter(|a| a.kind == PickKind::History);
+            let above = above.as_ref().filter(|a| a.kind == PickKind::History);
             let same = above.filter(|a| crate::sql::shape(&a.label) == crate::sql::shape(&it.label));
             // The same query with other values shows just those values.
             if let Some(v) = same.and_then(|a| crate::sql::variation(&a.label, &it.label)) {
@@ -988,7 +990,9 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         put(b, list.x + 4, list.y, list.width - 4, "Nothing matches", t.s(t.dim));
     }
     scrollbar(b, list, t, p.top, p.view.len());
-    if hist && let Some(h) = p.current().and_then(|i| app.history.get(i.id)) {
+    if let Some(Row::Past(i)) = p.current().filter(|_| hist)
+        && let Some(h) = app.history.get(i)
+    {
         let x = preview.x + 1;
         let w = preview.width.saturating_sub(1);
         if wide {

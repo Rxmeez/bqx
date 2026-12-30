@@ -7,6 +7,7 @@
 //! - `bqx context [init]`: inspect or scaffold `.bqx/context.md` semantic memory
 use crate::bq::client::{Client, RunOpts, Source, WriteDisposition};
 use crate::bq::types::{DryRun, Job, JobId, TableInfo, TableRef};
+use crate::check::AT_ONCE;
 use crate::cli::{OutFormat, parse_table_ref, resolve_project, write_stream_rows};
 use crate::config::{self, Config};
 use crate::grid::join::{self, Role};
@@ -129,14 +130,14 @@ pub async fn audit_query(
     max_usd: f64,
 ) -> Vec<AuditFinding> {
     let store = Store::open(&config::data_dir()).ok();
-    let mut infos = HashMap::new();
+    let (mut infos, mut asked) = (HashMap::new(), vec![]);
     for tr in dry.tables.iter().take(6) {
-        if let Some(info) = store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
-            infos.insert(tr.full(), info);
-        } else if let Ok(info) = bq.table(tr).await {
-            infos.insert(tr.full(), info);
+        match store.as_ref().and_then(|s| s.cache_get::<TableInfo>(&format!("ti/{}", tr.full()))) {
+            Some(info) => _ = infos.insert(tr.full(), info),
+            None => asked.push(async { Some((tr.full(), bq.table(tr).await.ok()?)) }),
         }
     }
+    infos.extend(futures::future::join_all(asked).await.into_iter().flatten());
     audit_findings(sql, dry, &infos, usd_per_tib, max_usd)
 }
 
@@ -1022,6 +1023,92 @@ pub fn run_lineage(cfg: &Config, table: &str, project: Option<String>, days: u64
 // ---- `bqx dashboard snapshot` (Headless Execution + Alert Checks) ------
 
 #[allow(clippy::too_many_arguments)]
+struct Snapshot {
+    /// One for each widget, `None` where there is nothing to show.
+    frames: Vec<Option<crate::grid::frame::Frame>>,
+    alerts: Vec<Value>,
+    bytes: u64,
+    errors: Vec<Value>,
+}
+
+async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDef, proj: &str, limit: f64, hard: bool, yes: bool) -> Result<Snapshot> {
+    use futures::{StreamExt, TryStreamExt};
+    let today = chrono::Utc::now().date_naive();
+    let options = |w: &crate::dashboard::WidgetDef, max_bytes| RunOpts {
+        params: crate::dashboard::bind_params(&w.sql, &def.date_range, &def.filters, today),
+        location: cfg.location.clone(),
+        max_bytes,
+        slice: false,
+        no_cache: false,
+    };
+    let mut writes = false;
+    for w in &def.widgets {
+        if let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&w.sql, "") {
+            if cfg.read_only_guard {
+                bail!("Widget '{}' blocked by read_only_guard ({}). Dashboards only execute read-only SELECT queries.", w.title, ops.join(", "));
+            }
+            writes = true;
+        }
+    }
+
+    // 1. Dry-run all widgets first for cost guard.
+    let plans: Vec<(u64, bool)> = futures::stream::iter(&def.widgets)
+        .map(async |w| {
+            if w.sql.trim().is_empty() {
+                return Ok((0, false));
+            }
+            let dry = bq.dry_run(proj, &w.sql, &options(w, None)).await?;
+            anyhow::Ok((dry.bytes, dry.unknown))
+        })
+        .buffered(AT_ONCE)
+        .try_collect()
+        .await?;
+    let bytes: u64 = plans.iter().map(|p| p.0).sum();
+    let est_usd = util::cost(bytes, cfg.usd_per_tib);
+    if (hard || !yes) && (plans.iter().any(|p| p.1) || est_usd > limit) {
+        bail!(
+            "Dashboard snapshot scans {} (~{}), above limit ({}). Pass --max-usd or --yes",
+            util::bytes(bytes),
+            util::usd(est_usd),
+            util::usd(limit)
+        );
+    }
+
+    // 2. Run widgets and evaluate optional alert thresholds. One that writes
+    // may be what the next one reads: then one at a time.
+    let at_once = if writes { 1 } else { AT_ONCE };
+    let max_bytes = (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64);
+    let mut ran = futures::stream::iter(&def.widgets)
+        .map(async |w| {
+            if w.sql.trim().is_empty() {
+                return (w, Ok(None));
+            }
+            let res = async {
+                let s = bq.start(proj, &w.sql, &options(w, max_bytes), 2_000).await?;
+                match s.first {
+                    Some(p) => anyhow::Ok(p.frame),
+                    None => Ok(bq.wait(&s.job, 2_000).await?.frame),
+                }
+            };
+            (w, res.await.map(Some))
+        })
+        .buffered(at_once);
+    let mut out = Snapshot { frames: Vec::with_capacity(def.widgets.len()), alerts: vec![], bytes, errors: vec![] };
+    while let Some((w, res)) = ran.next().await {
+        match &res {
+            Ok(Some(frame)) => {
+                if let Some(msg) = crate::dashboard::evaluate_alert(w, frame) {
+                    out.alerts.push(json!({"id": w.id, "title": w.title, "reason": msg}));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => out.errors.push(json!({"id": w.id, "title": w.title, "error": e.to_string()})),
+        }
+        out.frames.push(res.ok().flatten());
+    }
+    Ok(out)
+}
+
 pub fn run_dashboard_snapshot(
     cfg: &Config,
     path: &Path,
@@ -1040,78 +1127,8 @@ pub fn run_dashboard_snapshot(
         .context("No Google Cloud project set in dashboard TOML, --project, or config")?;
     let limit = max_usd.unwrap_or(cfg.confirm_above_usd);
 
-    let def_run = def.clone();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    let (frames, alerts, total_bytes, errors) = rt.block_on(async move {
-        let def = def_run;
-        let bq = Client::new()?;
-        let today = chrono::Utc::now().date_naive();
-        let loc = cfg.location.clone();
-        // 1. Dry-run all widgets first for cost guard.
-        let mut est_bytes = 0u64;
-        let mut unknown = false;
-        for w in &def.widgets {
-            if w.sql.trim().is_empty() {
-                continue;
-            }
-            let params = crate::dashboard::bind_params(&w.sql, &def.date_range, &def.filters, today);
-            let opts = RunOpts { params, location: loc.clone(), max_bytes: None, slice: false, no_cache: false };
-            let dry = bq.dry_run(&proj, &w.sql, &opts).await?;
-            est_bytes += dry.bytes;
-            unknown |= dry.unknown;
-        }
-        let est_usd = util::cost(est_bytes, cfg.usd_per_tib);
-        let hard_block = max_usd.is_some() && (unknown || est_usd > limit);
-        let soft_block = !yes && (unknown || est_usd > limit);
-        if hard_block || soft_block {
-            bail!(
-                "Dashboard snapshot scans {} (~{}), above limit ({}). Pass --max-usd or --yes",
-                util::bytes(est_bytes),
-                util::usd(est_usd),
-                util::usd(limit)
-            );
-        }
-
-        // 2. Run widgets and evaluate optional alert thresholds.
-        let mut frames = Vec::with_capacity(def.widgets.len());
-        let mut alerts = vec![];
-        let mut errors = vec![];
-        for w in &def.widgets {
-            if w.sql.trim().is_empty() {
-                frames.push(None);
-                continue;
-            }
-            let params = crate::dashboard::bind_params(&w.sql, &def.date_range, &def.filters, today);
-            let opts = RunOpts {
-                params,
-                location: loc.clone(),
-                max_bytes: (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64),
-                slice: false,
-                no_cache: false,
-            };
-            let run_res = async {
-                let s = bq.start(&proj, &w.sql, &opts, 2_000).await?;
-                match s.first {
-                    Some(p) => anyhow::Ok(p.frame),
-                    None => Ok(bq.wait(&s.job, 2_000).await?.frame),
-                }
-            }
-            .await;
-            match run_res {
-                Ok(frame) => {
-                    if let Some(msg) = crate::dashboard::evaluate_alert(w, &frame) {
-                        alerts.push(json!({"id": w.id, "title": w.title, "reason": msg}));
-                    }
-                    frames.push(Some(frame));
-                }
-                Err(e) => {
-                    errors.push(json!({"id": w.id, "title": w.title, "error": e.to_string()}));
-                    frames.push(None);
-                }
-            }
-        }
-        anyhow::Ok((frames, alerts, est_bytes, errors))
-    })?;
+    let Snapshot { frames, alerts, bytes: total_bytes, errors } = rt.block_on(async { snapshot(&Client::new()?, cfg, &def, &proj, limit, max_usd.is_some(), yes).await })?;
 
     let refs: Vec<Option<&crate::grid::frame::Frame>> = frames.iter().map(|f| f.as_ref()).collect();
     let md = crate::dashboard::snapshot_markdown(&def, &refs);
@@ -1286,9 +1303,188 @@ complete -F _bqx_completions bqx
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bq::types::{Field, Ty};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Stands for BigQuery, `delay` away. It answers any number of requests at
+    /// once and notes when each came and was answered, and the most at a time.
+    #[derive(Default)]
+    pub(crate) struct Slow {
+        pub log: Mutex<Vec<String>>,
+        now: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Slow {
+        /// `answer` gets the request line and the body.
+        pub(crate) async fn start(delay: Duration, answer: impl Fn(&str, &str) -> Value + Send + Sync + 'static) -> (Client, Arc<Self>) {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bq = Client::with_mock(&format!("http://{}", listener.local_addr().unwrap()), vec![], u64::MAX);
+            let (me, answer) = (Arc::new(Self::default()), Arc::new(answer));
+            let slow = me.clone();
+            tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    let (slow, answer) = (slow.clone(), answer.clone());
+                    tokio::spawn(async move {
+                        let mut sock = BufReader::new(sock);
+                        let (mut first, mut len) = (String::new(), 0);
+                        sock.read_line(&mut first).await.unwrap();
+                        loop {
+                            let mut l = String::new();
+                            sock.read_line(&mut l).await.unwrap();
+                            if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                                len = n.trim().parse().unwrap();
+                            }
+                            if l.trim().is_empty() {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        sock.read_exact(&mut body).await.unwrap();
+                        let body = String::from_utf8(body).unwrap();
+                        let what = |s: &str| format!("{s} {} {body}", first.split(" HTTP").next().unwrap().replace("/bigquery/v2/projects/", ""));
+                        slow.log.lock().unwrap().push(what("ask"));
+                        slow.most.fetch_max(slow.now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        slow.now.fetch_sub(1, Ordering::SeqCst);
+                        slow.log.lock().unwrap().push(what("got"));
+                        let (code, v) = match answer(&first, &body) {
+                            Value::String(e) => (400, json!({"error": {"message": e}})),
+                            v => (200, v),
+                        };
+                        let v = v.to_string();
+                        sock.write_all(format!("HTTP/1.1 {code} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{v}", v.len()).as_bytes()).await.unwrap();
+                    });
+                }
+            });
+            (bq, me)
+        }
+        pub(crate) fn most(&self) -> usize {
+            self.most.load(Ordering::SeqCst)
+        }
+        /// Positions of log entries with all of these words.
+        pub(crate) fn at(&self, words: &[&str]) -> Vec<usize> {
+            self.log.lock().unwrap().iter().enumerate().filter(|(_, l)| words.iter().all(|w| l.contains(w))).map(|(i, _)| i).collect()
+        }
+    }
+
+    /// The answer to a dry run or a query of one number, `n`.
+    pub(crate) fn one_number(line: &str, bytes: u64, n: i64) -> Value {
+        if line.contains("/jobs") {
+            return json!({"statistics": {"query": {"totalBytesProcessed": bytes.to_string(), "statementType": "SELECT"}}});
+        }
+        json!({
+            "jobComplete": true, "totalRows": "1", "jobReference": {"projectId": "p", "jobId": "j"},
+            "schema": {"fields": [{"name": "n", "type": "INTEGER"}]}, "rows": [{"f": [{"v": n.to_string()}]}],
+        })
+    }
+
+    fn board(sqls: &[&str]) -> crate::dashboard::DashboardDef {
+        let widgets = sqls.iter().enumerate().map(|(i, s)| crate::dashboard::WidgetDef { id: format!("w{i}"), title: format!("Widget {i}"), sql: (*s).into(), ..Default::default() }).collect();
+        crate::dashboard::DashboardDef { widgets, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn snapshots_overlap_but_nothing_runs_before_all_dry_runs_answered() {
+        let (bq, slow) = Slow::start(Duration::from_millis(20), |l, b| {
+            let n = b.split("select ").nth(1).and_then(|s| s[..1].parse().ok()).unwrap_or(0);
+            if n == 3 && l.contains("/queries") { json!("no such column") } else { one_number(l, 100, n) }
+        })
+        .await;
+        let cfg = Config { read_only_guard: true, ..Default::default() };
+        let b = board(&["select 1", "", "select 2", "select 3", "select 4", "select 5"]);
+        let s = snapshot(&bq, &cfg, &b, "p", 1.0, false, false).await.unwrap();
+        let shown: Vec<_> = s.frames.iter().map(|f| f.as_ref().map(|f| f.cols[0].num(0).unwrap())).collect();
+        assert_eq!(shown, [Some(1.0), None, Some(2.0), None, Some(4.0), Some(5.0)], "in the order of the widgets");
+        assert_eq!((s.bytes, s.errors.len(), s.errors[0]["id"].as_str()), (500, 1, Some("w3")));
+        assert!(slow.at(&["got", "/jobs"]).iter().max() < slow.at(&["ask", "/queries"]).iter().min(), "the cost guard comes first");
+        assert_eq!(slow.most(), 5);
+
+        // Too expensive, or of unknown cost: nothing runs.
+        assert!(snapshot(&bq, &cfg, &b, "p", 0.0, true, true).await.is_err());
+        assert_eq!(slow.at(&["ask", "/queries"]).len(), 5);
+        // A widget that writes is not even dry-run while the guard is on, and without it nothing overlaps.
+        let b = board(&["select 1", "delete from d.t where true", "select 2"]);
+        let e = snapshot(&bq, &cfg, &b, "p", 1.0, false, true).await.err().unwrap().to_string();
+        assert!(e.contains("Widget 1") && e.contains("DELETE") && slow.at(&["delete"]).is_empty(), "{e}");
+        let from = slow.log.lock().unwrap().len();
+        snapshot(&bq, &Config { read_only_guard: false, ..Default::default() }, &b, "p", 1.0, false, true).await.unwrap();
+        let ran: Vec<String> = slow.log.lock().unwrap()[from..].iter().filter(|l| l.contains("/queries")).map(|l| l[..3].into()).collect();
+        assert_eq!(ran, ["ask", "got", "ask", "got", "ask", "got"]);
+    }
+
+    #[tokio::test]
+    async fn lineage_asks_for_its_parts_at_once() {
+        let (bq, slow) = Slow::start(Duration::from_millis(20), |l, _| {
+            let path = l.split([' ', '?']).nth(1).unwrap();
+            if path.ends_with("/jobs") {
+                json!({"jobs": [{"jobReference": {"projectId": "p", "jobId": "a"}, "configuration": {"jobType": "QUERY", "query": {"query": "select 1 from d.t"}}, "statistics": {"query": {"referencedTables": [{"projectId": "p", "datasetId": "d", "tableId": "t"}]}}}]})
+            } else if path.ends_with("/tables") {
+                json!({"tables": [{"tableReference": {"projectId": "p", "datasetId": "d", "tableId": "v"}, "type": "VIEW"}, {"tableReference": {"projectId": "p", "datasetId": "d", "tableId": "t"}, "type": "TABLE"}]})
+            } else if path.ends_with("/v") {
+                json!({"type": "VIEW", "view": {"query": "select * from `p.d.t`"}})
+            } else if path.ends_with("/t") {
+                json!({"type": "TABLE"})
+            } else {
+                json!("Not found: Table")
+            }
+        })
+        .await;
+        let l = bq.table_lineage("p", &TableRef::new("p", "d", "t"), 7).await.unwrap();
+        assert_eq!((l.kind.as_str(), l.downstream_views[0].table.as_str(), l.frequent_queries[0].runs), ("TABLE", "p.d.v", 1));
+        assert_eq!(slow.most(), 3);
+        let e = bq.table_lineage("p", &TableRef::new("p", "d", "gone"), 7).await.unwrap_err().to_string();
+        assert!(e.contains("Not found"), "{e}");
+    }
+
+    /// `cargo test --release perf_round_trips -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn perf_round_trips() {
+        let (bq, slow) = Slow::start(Duration::from_millis(80), |l, _| {
+            let path = l.split([' ', '?']).nth(1).unwrap();
+            let table = |t: &str, kind: &str| json!({"tableReference": {"projectId": "p", "datasetId": "d", "tableId": t}, "type": kind});
+            if l.starts_with("POST") {
+                one_number(l, 100, 1)
+            } else if path.ends_with("/jobs") {
+                json!({"jobs": [], "nextPageToken": "more"})
+            } else if path.ends_with("/tables") {
+                json!({"tables": (0..12).map(|i| table(&format!("v{i}"), "VIEW")).collect::<Vec<_>>()})
+            } else {
+                json!({"type": "TABLE", "numRows": "5", "lastModifiedTime": util::now_ms().to_string()})
+            }
+        })
+        .await;
+        let cfg = Config::default();
+        let dry = DryRun { tables: (0..6).map(|i| TableRef::new("p", "nowhere", &format!("t{i}"))).collect(), ..Default::default() };
+        let b = board(&["select 1"; 8]);
+        let t = TableRef::new("p", "d", "t");
+        let suite = |tables, sqls| crate::check::tests::suite(tables, sqls);
+        let (small, large) = (suite(1, 1), suite(6, 6));
+        macro_rules! time {
+            ($what:expr, $run:expr) => {{
+                let mut ms = vec![];
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    let _ = $run.await;
+                    ms.push(t.elapsed().as_millis());
+                }
+                ms.sort_unstable();
+                eprintln!("{:<44} {:>5} ms   {:>3} requests", $what, ms[2], slow.at(&["ask"]).len() / 5);
+                slow.log.lock().unwrap().clear();
+            }};
+        }
+        time!("dashboard snapshot, 8 widgets", snapshot(&bq, &cfg, &b, "p", 1.0, false, true));
+        time!("check, 1 table and 1 query", crate::check::tests::run(&bq, &cfg, &small));
+        time!("check, 6 tables and 6 queries", crate::check::tests::run(&bq, &cfg, &large));
+        time!("lineage, 12 views", bq.table_lineage("p", &t, 7));
+        time!("dry-run --audit, 6 tables not cached", audit_query("select 1", &dry, &bq, 6.25, 1.0));
+    }
 
     #[test]
     fn audits_unfiltered_partition_and_select_star() {

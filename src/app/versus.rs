@@ -193,7 +193,7 @@ impl App {
             && p.kind == PickKind::Versus
         {
             p.kind = PickKind::VerifyRefactor;
-            for item in &mut p.items {
+            for item in &mut p.offer.items {
                 item.kind = PickKind::VerifyRefactor;
             }
         }
