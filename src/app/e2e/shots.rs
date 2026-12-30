@@ -375,6 +375,39 @@ fn ai() {
     r.app.layout.split_set = true;
     r.app.toast = None;
     save(&mut r, "ai-data");
+
+    // While it works: a word from the user, and a query above the budget.
+    let mut r = ran(136, 32);
+    r.app.open_ai_pane();
+    r.app.cfg.ai.read_results = true;
+    let tab = r.app.tab().id;
+    let mut w = AiWork::new(1, tab, true, "looking", 0, r._rt.spawn(async {}).abort_handle());
+    w.since -= Duration::from_millis(21_050);
+    let meter = r.app.ai.client.metered();
+    meter.charge(crate::ai::cost::Spent { read: 9_400, written: 610, usd: 0.017, unpriced: false });
+    w.meter = Some(meter);
+    w.acts = vec![
+        step("Orders per customer in December · query", "18,402 rows", Some(650 << 20)),
+        step("Look for test accounts · rows of december where email ~@example", "37 rows", None),
+        AiAct { state: Outcome::Going, ..step("Same customers in November · query", "", None) },
+    ];
+    w.notes = Some(Default::default());
+    w.said = vec!["Ignore accounts from example.com".into()];
+    w.ask = Some(crate::app::ai_data::Ask { text: "This query scans 650 MB (~$0.004), over the budget of 1.0 GB per question (650 MB used)".into(), budget: true, since: std::time::Instant::now(), reply: tokio::sync::oneshot::channel().0 });
+    r.app.ai.work = Some(w);
+    r.app.q().unwrap().ai_thread.pending_user = Some("How many customers came back after their first order?".into());
+    r.app.layout.split = 25;
+    r.app.layout.split_set = true;
+    r.app.toast = None;
+    save(&mut r, "ai-budget");
+
+    // The choice in the first setup.
+    let mut r = stage(124, 34);
+    r.app.open_setup_wizard(true);
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    r.typed("d");
+    r.app.toast = None;
+    save(&mut r, "ai-setup");
 }
 
 fn around() {

@@ -162,6 +162,10 @@ Everything else is in the [changelog](CHANGELOG.md).
 
 ![The chat finds orders that are in the table twice, step by step](docs/screenshots/ai-data.png)
 
+| It asks before it spends more | You choose in the first setup |
+|---|---|
+| ![A question to the user when a query is over the budget](docs/screenshots/ai-budget.png) | ![Reading results and the budget in the setup](docs/screenshots/ai-setup.png) |
+
 Off by default. Turn it on with `Data off` above the chat, `Space a r`, in the settings or in the first setup. The AI then sends queries, reads rows and corrects itself before it answers.
 
 - **Looking is free.** It filters, sorts, counts and describes a result inside of bqx instead of asking BigQuery again.

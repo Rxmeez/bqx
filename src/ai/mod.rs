@@ -101,7 +101,7 @@ impl Ai {
         *self.meter.lock().unwrap()
     }
 
-    fn charge(&self, s: Spent) {
+    pub fn charge(&self, s: Spent) {
         self.meter.lock().unwrap().add(s);
     }
 
