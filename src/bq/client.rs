@@ -753,7 +753,9 @@ impl Client {
     /// Computes upstream tables (for views), downstream views in the same dataset,
     /// and frequent recent queries reading `tr` (using free `jobs_since` metadata).
     pub async fn table_lineage(&self, billing: &str, tr: &TableRef, days: u64) -> Result<TableLineage> {
-        let info = self.table(tr).await?;
+        // Three answers that do not need each other. Only the table must be there.
+        let (info, downstream_views, frequent_queries) =
+            tokio::try_join!(self.table(tr), async { Ok(self.views_of(tr).await) }, async { Ok(self.queries_of(billing, tr, days).await) })?;
         let mut upstream_tables = vec![];
         if let Some(vsql) = &info.view_sql {
             let toks = crate::sql::lex(vsql);
@@ -766,7 +768,17 @@ impl Client {
             }
         }
 
-        // Downstream views in the same dataset referencing this table (fetched concurrently).
+        Ok(TableLineage {
+            table: tr.full(),
+            kind: info.kind,
+            upstream_tables,
+            downstream_views,
+            frequent_queries,
+        })
+    }
+
+    /// Downstream views in the same dataset referencing this table (fetched concurrently).
+    async fn views_of(&self, tr: &TableRef) -> Vec<LineageView> {
         let mut downstream_views = vec![];
         if let Ok(items) = self.tables(&tr.project, &tr.dataset).await {
             use futures::stream::{self, StreamExt};
@@ -801,8 +813,11 @@ impl Client {
             }
             downstream_views.sort_by(|a, b| a.table.cmp(&b.table));
         }
+        downstream_views
+    }
 
-        // Frequent queries reading this table from free recent `jobs_since` history.
+    /// Frequent queries reading this table from free recent `jobs_since` history.
+    async fn queries_of(&self, billing: &str, tr: &TableRef, days: u64) -> Vec<LineageQuery> {
         let since = crate::util::now_ms().saturating_sub((days.max(1) as i64) * 86_400_000);
         let mut by_shape: std::collections::HashMap<u64, LineageQuery> = std::collections::HashMap::new();
         let mut page = None;
@@ -837,14 +852,7 @@ impl Client {
         let mut frequent_queries: Vec<LineageQuery> = by_shape.into_values().collect();
         frequent_queries.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| b.bytes_billed.cmp(&a.bytes_billed)));
         frequent_queries.truncate(15);
-
-        Ok(TableLineage {
-            table: tr.full(),
-            kind: info.kind,
-            upstream_tables,
-            downstream_views,
-            frequent_queries,
-        })
+        frequent_queries
     }
 
     /// Streams rows of `table` via the BigQuery Storage Read API (Arrow IPC over gRPC).

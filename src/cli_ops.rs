@@ -1418,6 +1418,30 @@ pub(crate) mod tests {
         assert_eq!(ran, ["ask", "got", "ask", "got", "ask", "got"]);
     }
 
+    #[tokio::test]
+    async fn lineage_asks_for_its_parts_at_once() {
+        let (bq, slow) = Slow::start(Duration::from_millis(20), |l, _| {
+            let path = l.split([' ', '?']).nth(1).unwrap();
+            if path.ends_with("/jobs") {
+                json!({"jobs": [{"jobReference": {"projectId": "p", "jobId": "a"}, "configuration": {"jobType": "QUERY", "query": {"query": "select 1 from d.t"}}, "statistics": {"query": {"referencedTables": [{"projectId": "p", "datasetId": "d", "tableId": "t"}]}}}]})
+            } else if path.ends_with("/tables") {
+                json!({"tables": [{"tableReference": {"projectId": "p", "datasetId": "d", "tableId": "v"}, "type": "VIEW"}, {"tableReference": {"projectId": "p", "datasetId": "d", "tableId": "t"}, "type": "TABLE"}]})
+            } else if path.ends_with("/v") {
+                json!({"type": "VIEW", "view": {"query": "select * from `p.d.t`"}})
+            } else if path.ends_with("/t") {
+                json!({"type": "TABLE"})
+            } else {
+                json!("Not found: Table")
+            }
+        })
+        .await;
+        let l = bq.table_lineage("p", &TableRef::new("p", "d", "t"), 7).await.unwrap();
+        assert_eq!((l.kind.as_str(), l.downstream_views[0].table.as_str(), l.frequent_queries[0].runs), ("TABLE", "p.d.v", 1));
+        assert_eq!(slow.most(), 3);
+        let e = bq.table_lineage("p", &TableRef::new("p", "d", "gone"), 7).await.unwrap_err().to_string();
+        assert!(e.contains("Not found"), "{e}");
+    }
+
 
     #[test]
     fn audits_unfiltered_partition_and_select_star() {
