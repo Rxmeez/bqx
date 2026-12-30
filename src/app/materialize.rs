@@ -2,7 +2,7 @@
 use super::overlay::{Input, Overlay};
 use super::state::*;
 use super::{App, Msg, Tone};
-use crate::bq::client::{Source, WriteDisposition};
+use crate::bq::client::WriteDisposition;
 use crate::bq::types::*;
 use crate::grid::remote::Remote;
 use crate::util;
@@ -130,13 +130,8 @@ impl App {
                     for &(c, desc) in &sorts {
                         rem.order.push(crate::grid::remote::order(&fields[c], desc));
                     }
-                    let table = match &rem.base {
-                        Source::Table(t) => format!("`{}`", t.full()),
-                        Source::Job(j) => {
-                            let d = bq.job(j).await?.dest.ok_or_else(|| anyhow::anyhow!("The stored result is no longer available"))?;
-                            format!("`{}`", d.full())
-                        }
-                    };
+                    let table = bq.stored(&rem.base).await?.ok_or_else(|| anyhow::anyhow!("The stored result is no longer available"))?;
+                    let table = format!("`{}`", table.full());
                     let col_refs: Vec<&Field> = visible_cols.as_ref().map_or_else(Vec::new, |v| v.iter().map(|&i| &fields[i]).collect());
                     rem.rows(&table, visible_cols.as_ref().map(|_| col_refs.as_slice()), false)
                 } else {

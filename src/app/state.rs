@@ -82,6 +82,8 @@ impl AiSession {
 #[derive(Default)]
 pub struct Timers {
     pub dry_at: Option<Instant>,
+    /// When the statement under the cursor last became another one.
+    pub changed: Option<Instant>,
     pub ghost_at: Option<Instant>,
     pub peek_at: Option<Instant>,
     pub save_at: Option<Instant>,

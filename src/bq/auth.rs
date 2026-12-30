@@ -6,7 +6,9 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
 
 #[derive(Deserialize)]
@@ -27,7 +29,10 @@ struct Token {
 
 pub struct Auth {
     http: reqwest::Client,
-    cached: RwLock<Option<(String, Instant)>>,
+    /// The token and when it ends, by the clock on the wall: others stand
+    /// still while a laptop sleeps.
+    cached: RwLock<Option<(String, SystemTime)>>,
+    renewing: AtomicBool,
     quota_project: Option<String>,
     #[cfg(test)]
     test_tokens: Option<std::sync::Mutex<std::collections::VecDeque<String>>>,
@@ -101,6 +106,7 @@ impl Auth {
         Self {
             http,
             cached: RwLock::new(None),
+            renewing: AtomicBool::new(false),
             quota_project: read_quota_project(),
             #[cfg(test)]
             test_tokens: None,
@@ -116,6 +122,7 @@ impl Auth {
         Self {
             http,
             cached: RwLock::new(None),
+            renewing: AtomicBool::new(false),
             quota_project: None,
             test_tokens: Some(std::sync::Mutex::new(tokens.into_iter().map(String::from).collect())),
         }
@@ -123,33 +130,44 @@ impl Auth {
 
     /// Returns a valid token. Concurrent callers share a read lock on the
     /// cached fast path; a write lock serializes refreshes so a startup burst
-    /// triggers at most one OAuth exchange.
-    pub async fn token(&self) -> Result<String> {
-        {
-            let c = self.cached.read().await;
-            if let Some((t, exp)) = &*c
-                && Instant::now() < *exp
-            {
-                return Ok(t.clone());
+    /// triggers at most one OAuth exchange. A token about to end is renewed
+    /// while it is still in use, so that nobody waits for the next one.
+    pub async fn token(self: &Arc<Self>) -> Result<String> {
+        const SOON: Duration = Duration::from_secs(300);
+        let valid = |c: &Option<(String, SystemTime)>| c.as_ref().and_then(|(t, end)| Some((t.clone(), end.duration_since(SystemTime::now()).ok()?)));
+        let now = valid(&*self.cached.read().await);
+        if let Some((t, left)) = now {
+            if left < SOON && !self.renewing.swap(true, Ordering::Relaxed) {
+                let me = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(new) = me.fetch().await {
+                        *me.cached.write().await = Some(new);
+                    }
+                    me.renewing.store(false, Ordering::Relaxed);
+                });
             }
+            return Ok(t);
         }
         let mut c = self.cached.write().await;
-        if let Some((t, exp)) = &*c
-            && Instant::now() < *exp
-        {
-            return Ok(t.clone());
+        if let Some((t, _)) = valid(&c) {
+            return Ok(t);
         }
-        let t = self.fetch().await?;
-        let ttl = Duration::from_secs(t.expires_in.saturating_sub(120).max(30));
-        *c = Some((t.access_token.clone(), Instant::now() + ttl));
-        Ok(t.access_token)
+        Ok(c.insert(self.fetch().await?).0.clone())
     }
 
-    pub async fn invalidate(&self) {
-        *self.cached.write().await = None;
+    /// Drops a token that BigQuery refused, unless another request already has
+    /// a new one.
+    pub async fn invalidate(&self, refused: &str) {
+        self.cached.write().await.take_if(|(t, _)| t == refused);
     }
 
-    async fn fetch(&self) -> Result<Token> {
+    /// A new token and when to stop using it.
+    async fn fetch(&self) -> Result<(String, SystemTime)> {
+        let t = self.exchange().await?;
+        Ok((t.access_token, SystemTime::now() + Duration::from_secs(t.expires_in.saturating_sub(120).max(30))))
+    }
+
+    async fn exchange(&self) -> Result<Token> {
         #[cfg(test)]
         if let Some(q) = &self.test_tokens {
             let tok = q
@@ -171,6 +189,9 @@ impl Auth {
             }
         };
         let adc: Adc = serde_json::from_str(&text).with_context(|| format!("Unreadable credentials: {}", path.display()))?;
+        // The connection to BigQuery opens meanwhile, to be ready when the token is.
+        let hello = self.http.head("https://bigquery.googleapis.com/").send();
+        tokio::spawn(async move { _ = hello.await });
         if adc.kind != "authorized_user" {
             return gcloud_token().await;
         }
@@ -214,4 +235,24 @@ async fn gcloud_token() -> Result<Token> {
         bail!("gcloud: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(Token { access_token: String::from_utf8(out.stdout)?.trim().into(), expires_in: 1800 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn renews_a_token_before_it_ends() {
+        let auth = Arc::new(Auth::mock(reqwest::Client::new(), vec!["new", "third"]));
+        let ends = |s: u64| SystemTime::now() + Duration::from_secs(s);
+        *auth.cached.write().await = Some(("old".into(), ends(200)));
+        assert_eq!(auth.token().await.unwrap(), "old", "nobody waits for the new one");
+        while auth.token().await.unwrap() == "old" {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(auth.token().await.unwrap(), "new");
+        // A laptop slept past the end.
+        *auth.cached.write().await = Some(("old".into(), SystemTime::now() - Duration::from_secs(1)));
+        assert_eq!(auth.token().await.unwrap(), "third");
+    }
 }

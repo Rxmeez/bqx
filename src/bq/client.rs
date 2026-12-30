@@ -5,7 +5,8 @@ use crate::grid::frame::Frame;
 use anyhow::{Context, Result, anyhow};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const BASE: &str = "https://bigquery.googleapis.com/bigquery/v2";
@@ -67,13 +68,15 @@ pub struct TableLineage {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
-    /// Streaming HTTP client with no total request timeout (only connect + per-chunk read idle timeout)
-    /// so large Storage Read API streams and resumable uploads never abort at 90s.
+    /// For Storage Read API streams and uploads, which may take any time.
     stream_http: reqwest::Client,
     auth: Arc<Auth>,
     base: String,
     upload_base: String,
+    storage_base: String,
     resumable_threshold: u64,
+    /// Where jobs put their answers, by job id.
+    stored: Arc<Mutex<HashMap<String, TableRef>>>,
 }
 
 /// Anything whose rows can be paged for free.
@@ -176,29 +179,42 @@ fn params_json(ps: &[Param]) -> Value {
         .collect()
 }
 
+/// The clients for API calls and for streams and uploads. The windows are fixed
+/// because hyper's adaptive ones start at 64 KB on every connection, and large
+/// answers then wait several round trips for them to open. A connection that is
+/// silent under a request has to answer a ping: after a laptop slept or changed
+/// its network, requests would otherwise keep going into the dead connection
+/// until each has timed out. `second` is shorter in tests.
+fn http_clients(second: Duration, tweak: fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Result<(reqwest::Client, reqwest::Client)> {
+    let common = |pong| {
+        tweak(reqwest::Client::builder())
+            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
+            .pool_idle_timeout(second * 120)
+            .http2_initial_stream_window_size(8 << 20)
+            .http2_initial_connection_window_size(16 << 20)
+            .http2_keep_alive_interval(second * 10)
+            .http2_keep_alive_timeout(second * pong)
+    };
+    let calls = common(10).connect_timeout(second * 10).timeout(second * 90).build()?;
+    // These may take any time. A read timeout would limit uploads too, because
+    // reqwest counts it from their start. On a slow line a ping waits behind
+    // the megabytes on their way.
+    let streams = common(60).connect_timeout(second * 15).build()?;
+    Ok((calls, streams))
+}
+
 impl Client {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(90))
-            .pool_idle_timeout(Duration::from_secs(120))
-            .http2_adaptive_window(true)
-            .build()?;
-        let stream_http = reqwest::Client::builder()
-            .user_agent(concat!("bqx/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
-            .pool_idle_timeout(Duration::from_secs(120))
-            .http2_adaptive_window(true)
-            .build()?;
+        let (http, stream_http) = http_clients(Duration::from_secs(1), |b| b)?;
         Ok(Self {
             auth: Arc::new(Auth::new(http.clone())),
             http,
             stream_http,
             base: BASE.into(),
             upload_base: UPLOAD_BASE.into(),
+            storage_base: super::storage::ENDPOINT.into(),
             resumable_threshold: RESUMABLE_THRESHOLD,
+            stored: Default::default(),
         })
     }
 
@@ -214,7 +230,9 @@ impl Client {
             http,
             base: format!("{base}/bigquery/v2"),
             upload_base: format!("{base}/upload/bigquery/v2"),
+            storage_base: base.into(),
             resumable_threshold,
+            stored: Default::default(),
         }
     }
 
@@ -222,7 +240,7 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             let token = self.auth.token().await?;
-            let mut rq = self.http.request(method.clone(), format!("{}/{path}", self.base)).bearer_auth(token).query(query);
+            let mut rq = self.http.request(method.clone(), format!("{}/{path}", self.base)).bearer_auth(&token).query(query);
             if let Some(qp) = self.auth.quota_project() {
                 rq = rq.header("X-Goog-User-Project", qp);
             }
@@ -260,7 +278,7 @@ impl Client {
             let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
             let reason = v["error"]["errors"][0]["reason"].as_str().unwrap_or("");
             if status == StatusCode::UNAUTHORIZED && attempt == 1 {
-                self.auth.invalidate().await;
+                self.auth.invalidate(&token).await;
                 continue;
             }
             let retry = status.is_server_error()
@@ -441,48 +459,80 @@ impl Client {
         }
     }
 
-    /// Fetches rows `[start, start+want)`. A response may hold fewer rows than
-    /// asked for (10 MB cap), so this keeps going until the range is complete.
+    async fn page_json(&self, src: &Source, start: u64, want: u64) -> Result<bytes::Bytes> {
+        let mut q = vec![
+            ("startIndex", start.to_string()),
+            ("maxResults", want.to_string()),
+            ("formatOptions.useInt64Timestamp", "true".into()),
+        ];
+        let path = match src {
+            Source::Job(j) => {
+                q.push(("location", j.location.clone()));
+                q.push(("fields", "rows,totalRows,jobComplete".into()));
+                format!("projects/{}/queries/{}", seg(&j.project), seg(&j.id))
+            }
+            Source::Table(t) => format!("projects/{}/datasets/{}/tables/{}/data", seg(&t.project), seg(&t.dataset), seg(&t.table)),
+        };
+        self.call(Method::GET, &path, &q, None).await
+    }
+
+    /// Asks once for rows `[start, start+want)`. BigQuery ends a response at
+    /// 10 MB, so it may hold fewer. The second value is the number of all rows.
+    pub async fn page(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
+        decode(self.page_json(src, start, want).await?, fields.clone()).await
+    }
+
+    /// Fetches rows `[start, start+want)`, with as many requests as that takes.
     pub async fn rows(&self, src: &Source, fields: &Arc<Vec<Field>>, start: u64, want: u64) -> Result<(Frame, u64)> {
-        let mut out: Option<Frame> = None;
-        let mut total = 0;
-        loop {
-            let have = out.as_ref().map_or(0, |f| f.len as u64);
-            let mut q = vec![
-                ("startIndex", (start + have).to_string()),
-                ("maxResults", (want - have).to_string()),
-                ("formatOptions.useInt64Timestamp", "true".into()),
-            ];
-            let path = match src {
-                Source::Job(j) => {
-                    q.push(("location", j.location.clone()));
-                    q.push(("fields", "rows,totalRows,jobComplete".into()));
-                    format!("projects/{}/queries/{}", seg(&j.project), seg(&j.id))
-                }
-                Source::Table(t) => format!("projects/{}/datasets/{}/tables/{}/data", seg(&t.project), seg(&t.dataset), seg(&t.table)),
-            };
-            let b = self.call(Method::GET, &path, &q, None).await?;
-            let fields = fields.clone();
-            let (frame, t) = tokio::task::spawn_blocking(move || -> Result<_> {
-                decode_rows_page(&b, &fields).context("Unexpected row format")
-            })
-            .await??;
+        let (mut out, mut total) = self.page(src, fields, start, want).await?;
+        let mut got = out.len as u64;
+        while got > 0 && (out.len as u64) < want && start + (out.len as u64) < total {
+            let have = out.len as u64;
+            let (f, t) = self.page(src, fields, start + have, want - have).await?;
+            got = f.len as u64;
             total = total.max(t);
-            let got = frame.len as u64;
-            match &mut out {
-                Some(o) => o.append(frame),
-                None => out = Some(frame),
-            }
-            let have = have + got;
-            if got == 0 || have >= want || start + have >= total {
-                return Ok((out.unwrap(), total));
-            }
+            out.append(f);
         }
+        Ok((out, total))
+    }
+
+    /// The first rows of a table. When its columns are not known yet, they are
+    /// asked for at the same time.
+    pub async fn preview(&self, r: &TableRef, known: Option<Arc<TableInfo>>, want: u64) -> Result<(Frame, u64)> {
+        let rows = |i: &TableInfo| {
+            anyhow::ensure!(i.previewable(), "{} cannot be previewed for free. Press s to query it instead", i.kind.to_lowercase().replace('_', " "));
+            Ok(Arc::new(i.fields.clone()))
+        };
+        let src = Source::Table(r.clone());
+        if let Some(i) = known {
+            return self.page(&src, &rows(&i)?, 0, want).await;
+        }
+        let (info, page) = tokio::join!(self.table(r), self.page_json(&src, 0, want));
+        let fields = rows(&info?)?;
+        decode(page?, fields).await
     }
 
     pub async fn job(&self, j: &JobId) -> Result<Job> {
         let q = [("location", j.location.clone())];
-        Ok(Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?))
+        let job = Job::from_api(&self.json(Method::GET, &format!("projects/{}/jobs/{}", seg(&j.project), seg(&j.id)), &q, None).await?);
+        if let Some(t) = &job.dest {
+            self.stored.lock().unwrap().insert(j.id.clone(), t.clone());
+        }
+        Ok(job)
+    }
+
+    /// The table that holds these rows. A job never moves its answer, so
+    /// BigQuery is only asked about jobs that were not looked at before.
+    pub async fn stored(&self, src: &Source) -> Result<Option<TableRef>> {
+        let j = match src {
+            Source::Table(t) => return Ok(Some(t.clone())),
+            Source::Job(j) => j,
+        };
+        let known = self.stored.lock().unwrap().get(&j.id).cloned();
+        Ok(match known {
+            None => self.job(j).await?.dest,
+            known => known,
+        })
     }
 
     pub async fn cancel(&self, j: &JobId) -> Result<()> {
@@ -657,9 +707,9 @@ impl Client {
                 let token = self.auth.token().await?;
                 attempt += 1;
                 let resp = self
-                    .http
+                    .stream_http
                     .post(&url)
-                    .bearer_auth(token)
+                    .bearer_auth(&token)
                     .header(reqwest::header::CONTENT_TYPE, format!("multipart/related; boundary={boundary}"))
                     .body(body.clone())
                     .send()
@@ -671,7 +721,7 @@ impl Client {
                     break serde_json::from_slice(&raw)?;
                 }
                 if status == StatusCode::UNAUTHORIZED && attempt == 1 {
-                    self.auth.invalidate().await;
+                    self.auth.invalidate(&token).await;
                     continue;
                 }
                 let err_v: Value = serde_json::from_slice(&raw).unwrap_or_default();
@@ -703,7 +753,7 @@ impl Client {
             let resp = self
                 .http
                 .post(&init_url)
-                .bearer_auth(token)
+                .bearer_auth(&token)
                 .header("X-Upload-Content-Type", "application/octet-stream")
                 .header("X-Upload-Content-Length", file_len.to_string())
                 .json(meta)
@@ -721,7 +771,7 @@ impl Client {
                 break loc;
             }
             if status == StatusCode::UNAUTHORIZED && attempt == 1 {
-                self.auth.invalidate().await;
+                self.auth.invalidate(&token).await;
                 continue;
             }
             let raw = resp.bytes().await?;
@@ -856,7 +906,7 @@ impl Client {
         limit: Option<u64>,
         on_batch: impl FnMut(Frame) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table(&self.stream_http, &self.auth, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table(&self.stream_http, &self.auth, &self.storage_base, billing, table, selected_fields, limit, on_batch).await
     }
 
     /// Streams raw Arrow `RecordBatch`es of `table` via the BigQuery Storage Read API
@@ -869,8 +919,12 @@ impl Client {
         limit: Option<u64>,
         on_batch: impl FnMut(Arc<arrow_schema::Schema>, arrow_array::RecordBatch) -> Result<()>,
     ) -> Result<u64> {
-        super::storage::read_table_batches(&self.stream_http, &self.auth, billing, table, selected_fields, limit, on_batch).await
+        super::storage::read_table_batches(&self.stream_http, &self.auth, &self.storage_base, billing, table, selected_fields, limit, on_batch).await
     }
+}
+
+async fn decode(b: bytes::Bytes, fields: Arc<Vec<Field>>) -> Result<(Frame, u64)> {
+    tokio::task::spawn_blocking(move || decode_rows_page(&b, &fields).context("Unexpected row format")).await?
 }
 
 async fn parse_first(b: bytes::Bytes, project: &str) -> Result<Started> {
@@ -937,13 +991,13 @@ pub fn build_multipart(boundary: &str, meta: &Value, payload: &[u8]) -> Vec<u8> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     /// Minimal HTTP/1.1 mock server capturing `(method_path, headers, body)` per request.
-    async fn spawn_mock(
+    pub async fn spawn_mock(
         handler: impl Fn(usize, &str, &str, &str) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::Mutex<Vec<(String, String, String)>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1025,6 +1079,36 @@ mod tests {
         assert!(labels["app_version"].as_str().unwrap().chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'));
     }
 
+    /// A server that never answers stands for a connection that died.
+    #[tokio::test]
+    async fn opens_wide_windows_and_replaces_a_dead_connection() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut bq = Client::with_mock(&format!("http://{}", l.local_addr().unwrap()), vec!["tok"], RESUMABLE_THRESHOLD);
+        bq.http = http_clients(Duration::from_millis(20), reqwest::ClientBuilder::http2_prior_knowledge).unwrap().0;
+        let asking = tokio::spawn(async move { bq.projects().await.is_ok() });
+
+        let (mut dead, _) = l.accept().await.unwrap();
+        // The preface, then frames of: length (3 bytes), kind, flags, stream (4), content.
+        let mut preface = [0u8; 24];
+        dead.read_exact(&mut preface).await.unwrap();
+        let (mut stream, mut connection) = (0, 65_535);
+        while stream == 0 || connection == 65_535 {
+            let mut head = [0u8; 9];
+            dead.read_exact(&mut head).await.unwrap();
+            let mut body = vec![0u8; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+            dead.read_exact(&mut body).await.unwrap();
+            let n = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+            match head[3] {
+                4 => stream = body.chunks(6).find(|c| c[..2] == [0, 4]).map_or(65_535, |c| n(&c[2..])),
+                8 if head[5..] == [0; 4] => connection += n(&body),
+                _ => {}
+            }
+        }
+        assert!(stream >= 8 << 20 && connection >= 16 << 20, "stream {stream}, connection {connection}");
+        tokio::time::timeout(Duration::from_secs(5), l.accept()).await.expect("asks again on a new connection").unwrap();
+        asking.abort();
+    }
+
     #[tokio::test]
     async fn mock_http_start_sends_labels_and_retries_401_and_503() {
         let (base, seen) = spawn_mock(|n, _req, _hdr, _body| match n {
@@ -1094,6 +1178,77 @@ mod tests {
         assert!(reqs.iter().any(|(r, _, b)| r.contains("uploadType=multipart") && b.contains("app_version")));
         assert!(reqs.iter().any(|(r, h, b)| r.contains("uploadType=resumable") && h.contains("x-upload-content-length") && b.contains("app_version")));
         assert!(reqs.iter().any(|(r, _, b)| r.starts_with("PUT /resumable/session-1") && b == "a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n"));
+    }
+
+    /// 75 "seconds" for a file: more than the minute a silent stream gets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_uploads_are_not_cut_off() {
+        let (base, _) = spawn_mock(|_, req, _, _| {
+            std::thread::sleep(Duration::from_millis(1500));
+            (200, vec![], format!(r#"{{"jobReference":{{"projectId":"p","jobId":"{}"}},"status":{{"state":"DONE"}}}}"#, &req[..3]))
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.csv");
+        std::fs::write(&file, "a\n1\n").unwrap();
+        let mut bq = Client::with_mock(&base, vec!["tok"], RESUMABLE_THRESHOLD);
+        bq.stream_http = http_clients(Duration::from_millis(20), |b| b).unwrap().1;
+        assert_eq!(bq.load_file("p", &TableRef::new("p", "d", "t"), &file, WriteDisposition::Append, None, None).await.unwrap().id.id, "POS");
+        let put = bq.stream_http.put(&base).body(reqwest::Body::from(tokio::fs::File::open(&file).await.unwrap())).send().await;
+        assert!(put.unwrap().text().await.unwrap().contains("PUT"));
+    }
+
+    /// Both questions are on their way before either is answered.
+    #[tokio::test]
+    async fn previews_a_new_table_in_one_round_trip() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bq = Client::with_mock(&format!("http://{}", l.local_addr().unwrap()), vec![], RESUMABLE_THRESHOLD);
+        for kind in ["TABLE", "VIEW"] {
+            let b = bq.clone();
+            let ask = tokio::spawn(async move { b.preview(&TableRef::new("p", "d", "t"), None, 200).await });
+            let mut open = vec![];
+            for _ in 0..2 {
+                let (mut c, _) = tokio::time::timeout(Duration::from_secs(5), l.accept()).await.expect("asks at once").unwrap();
+                let mut b = [0u8; 4096];
+                let n = c.read(&mut b).await.unwrap();
+                open.push((c, String::from_utf8_lossy(&b[..n]).contains("/data?")));
+            }
+            for (mut c, rows) in open {
+                let body = match (rows, kind) {
+                    (true, "VIEW") => r#"{"error":{"message":"Cannot list a table of type VIEW."}}"#.into(),
+                    (true, _) => r#"{"totalRows":"7","rows":[{"f":[{"v":"42"}]}]}"#.into(),
+                    _ => format!(r#"{{"type":"{kind}","schema":{{"fields":[{{"name":"x","type":"INT64"}}]}}}}"#),
+                };
+                let code = if body.contains("error") { 400 } else { 200 };
+                c.write_all(format!("HTTP/1.1 {code} OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            match ask.await.unwrap() {
+                Ok((f, total)) => assert_eq!((kind, f.text(0, 0).as_str(), total), ("TABLE", "42", 7)),
+                Err(e) => assert_eq!((kind, e.to_string().as_str()), ("VIEW", "view cannot be previewed for free. Press s to query it instead")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_only_once_where_a_job_put_its_answer() {
+        let (base, seen) = spawn_mock(|_, _, _, _| (200, vec![], r#"{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_a","tableId":"r"}}}}"#.into())).await;
+        let bq = Client::with_mock(&base, vec![], RESUMABLE_THRESHOLD);
+        let j = JobId { project: "p".into(), id: "j1".into(), location: "EU".into() };
+        bq.job(&j).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(bq.clone().stored(&Source::Job(j.clone())).await.unwrap(), Some(TableRef::new("p", "_a", "r")));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// After a night every widget of a dashboard is refused at the same time.
+    #[tokio::test]
+    async fn one_new_token_is_enough_for_all_refused_requests() {
+        let (base, seen) = spawn_mock(|_, _, head, _| if head.contains("Bearer old") { (401, vec![], "{}".into()) } else { (200, vec![], "{}".into()) }).await;
+        let bq = Client::with_mock(&base, vec!["old", "new", "third", "fourth"], RESUMABLE_THRESHOLD);
+        let all = futures::future::join_all((0..8).map(|_| bq.projects())).await;
+        assert!(all.iter().all(Result::is_ok));
+        assert!(seen.lock().unwrap().iter().all(|(_, head, _)| head.contains("Bearer old") || head.contains("Bearer new")));
     }
 
     #[tokio::test]

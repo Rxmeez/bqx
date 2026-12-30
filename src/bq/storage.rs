@@ -17,16 +17,25 @@ use http_body_util::BodyExt;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
-const ENDPOINT: &str = "https://bigquerystorage.googleapis.com";
+pub const ENDPOINT: &str = "https://bigquerystorage.googleapis.com";
 const CREATE_SESSION: &str = "/google.cloud.bigquery.storage.v1.BigQueryRead/CreateReadSession";
 const READ_ROWS: &str = "/google.cloud.bigquery.storage.v1.BigQueryRead/ReadRows";
 
+/// Gives up on a stream that sends nothing for a minute.
+async fn alive<T>(f: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(Duration::from_secs(60), f).await.map_err(|_| anyhow!("Storage Read API: nothing arrived for a minute"))
+}
+
 /// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API,
 /// streaming raw Arrow `RecordBatch`es concurrently across up to 4 gRPC streams.
+/// The answer of a query comes in one, because several lose its `order by`.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_table_batches(
     http: &reqwest::Client,
-    auth: &Auth,
+    auth: &Arc<Auth>,
+    endpoint: &str,
     billing_project: &str,
     table: &TableRef,
     selected_fields: &[String],
@@ -37,19 +46,20 @@ pub async fn read_table_batches(
     let (token, resp) = loop {
         attempt += 1;
         let token = auth.token().await?;
-        let max_streams = if limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
+        // BigQuery keeps answers in hidden datasets, whose names start with `_`.
+        let max_streams = if table.dataset.starts_with('_') || limit.is_some_and(|l| l <= 50_000) { 1 } else { 4 };
         let req_bytes = encode_create_session(billing_project, table, selected_fields, max_streams);
-        let resp = http
-            .post(format!("{ENDPOINT}{CREATE_SESSION}"))
+        let rq = http
+            .post(format!("{endpoint}{CREATE_SESSION}"))
             .bearer_auth(&token)
             .header("content-type", "application/grpc")
             .header("te", "trailers")
-            .body(grpc_frame(&req_bytes))
-            .send()
-            .await
+            .body(grpc_frame(&req_bytes));
+        let resp = alive(rq.send())
+            .await?
             .context("Storage Read API: CreateReadSession failed")?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 1 {
-            auth.invalidate().await;
+            auth.invalidate(&token).await;
             continue;
         }
         break (token, resp);
@@ -58,7 +68,7 @@ pub async fn read_table_batches(
     let http_resp: http::Response<reqwest::Body> = resp.into();
     let mut create_body = http_resp.into_body();
     let mut body = BytesMut::new();
-    while let Some(frame) = create_body.frame().await {
+    while let Some(frame) = alive(create_body.frame()).await? {
         let frame = frame.context("Storage Read API: CreateReadSession stream error")?;
         if let Some(data) = frame.data_ref() {
             body.extend_from_slice(data);
@@ -77,7 +87,7 @@ pub async fn read_table_batches(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Arc<Schema>, aa::RecordBatch)>>(8);
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(AtomicU64::new(0));
-    let http = http.clone();
+    let (http, endpoint) = (http.clone(), endpoint.to_string());
     let auth_token = token;
     let streams = session.streams;
     let concurrency = streams.len().min(4);
@@ -85,8 +95,9 @@ pub async fn read_table_batches(
     let stop_prod = stop.clone();
     let prod = tokio::spawn(async move {
         let mut tasks = futures::stream::iter(streams.into_iter().map(|stream_name| {
-            let (http, token, schema_bytes, tx, stop, seen) = (
+            let (http, endpoint, token, schema_bytes, tx, stop, seen) = (
                 http.clone(),
+                endpoint.clone(),
                 auth_token.clone(),
                 arrow_schema.clone(),
                 tx.clone(),
@@ -97,7 +108,7 @@ pub async fn read_table_batches(
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let res = read_one_stream(&http, &token, &stream_name, &schema_bytes, &tx, &stop, &seen, limit).await;
+                let res = read_one_stream(&http, &endpoint, &token, &stream_name, &schema_bytes, &tx, &stop, &seen, limit).await;
                 if let Err(e) = res {
                     stop.store(true, Ordering::Relaxed);
                     let _ = tx.send(Err(e)).await;
@@ -144,6 +155,7 @@ pub async fn read_table_batches(
 #[allow(clippy::too_many_arguments)]
 async fn read_one_stream(
     http: &reqwest::Client,
+    endpoint: &str,
     token: &str,
     stream_name: &str,
     schema_bytes: &[u8],
@@ -153,14 +165,14 @@ async fn read_one_stream(
     limit: Option<u64>,
 ) -> Result<()> {
     let req = encode_read_rows(stream_name, 0);
-    let resp = http
-        .post(format!("{ENDPOINT}{READ_ROWS}"))
+    let rq = http
+        .post(format!("{endpoint}{READ_ROWS}"))
         .bearer_auth(token)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
-        .body(grpc_frame(&req))
-        .send()
-        .await
+        .body(grpc_frame(&req));
+    let resp = alive(rq.send())
+        .await?
         .context("Storage Read API: ReadRows failed")?;
     check_grpc_http(&resp)?;
 
@@ -177,7 +189,7 @@ async fn read_one_stream(
     let mut buf = BytesMut::with_capacity(256 * 1024);
     let http_resp: http::Response<reqwest::Body> = resp.into();
     let mut body = http_resp.into_body();
-    while let Some(frame) = body.frame().await {
+    while let Some(frame) = alive(body.frame()).await? {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -229,16 +241,18 @@ async fn read_one_stream(
 
 /// Reads all rows (or up to `limit`) from a BigQuery table using the Storage Read API.
 /// Streams Arrow IPC record batches straight into `on_batch` as columnar `Frame`s.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_table(
     http: &reqwest::Client,
-    auth: &Auth,
+    auth: &Arc<Auth>,
+    endpoint: &str,
     billing_project: &str,
     table: &TableRef,
     selected_fields: &[String],
     limit: Option<u64>,
     mut on_batch: impl FnMut(Frame) -> Result<()>,
 ) -> Result<u64> {
-    read_table_batches(http, auth, billing_project, table, selected_fields, limit, |schema, batch| {
+    read_table_batches(http, auth, endpoint, billing_project, table, selected_fields, limit, |schema, batch| {
         let mut frame = crate::export::frame_from_arrow_schema(&schema);
         crate::export::append_arrow_batch(&mut frame, &batch);
         on_batch(frame)
@@ -496,11 +510,93 @@ fn decode_read_rows_resp(buf: &[u8]) -> Result<ReadRowsMsg> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use arrow_array as aa;
     use arrow_schema::{DataType, Field as AField, Schema};
     use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A Storage Read API whose table counts from 0 in batches of `rows`. Each
+    /// answer takes `delay`, and later parts of the table come sooner.
+    pub async fn mock(batches: usize, rows: usize, delay: Duration) -> String {
+        let schema = Arc::new(Schema::new(vec![AField::new("id", DataType::Int64, true), AField::new("note", DataType::Utf8, true)]));
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+        w.flush().unwrap();
+        let mut parts = vec![w.get_ref().clone()];
+        let mut at = parts[0].len();
+        for b in 0..batches {
+            let ids = (b * rows..(b + 1) * rows).map(|i| i as i64);
+            let notes = ids.clone().map(|i| format!("a note about {i}"));
+            let cols: Vec<aa::ArrayRef> = vec![Arc::new(aa::Int64Array::from_iter_values(ids)), Arc::new(aa::StringArray::from_iter_values(notes))];
+            w.write(&aa::RecordBatch::try_new(schema.clone(), cols).unwrap()).unwrap();
+            w.flush().unwrap();
+            parts.push(w.get_ref()[at..].to_vec());
+            at = w.get_ref().len();
+        }
+        let answer = move |asked: &[u8]| {
+            let mut out = vec![];
+            let nested = |field: u32, bytes: &[u8]| {
+                let (mut inner, mut msg) = (vec![], vec![]);
+                pb_bytes(&mut inner, 1, bytes);
+                pb_bytes(&mut msg, field, &inner);
+                msg
+            };
+            // A stream is called `s<number>/<count>`; a session ends with how many are wanted.
+            let name = String::from_utf8_lossy(asked).split_once('s').and_then(|(_, n)| n.split_once('/').and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))));
+            let Some((i, n)) = name.filter(|_| asked.len() < 20) else {
+                let n = *asked.last().unwrap();
+                let mut session = nested(5, &parts[0]);
+                (0..n).for_each(|i| session.extend(nested(10, format!("s{i}/{n}").as_bytes())));
+                return (0, grpc_frame(&session));
+            };
+            let each = batches.div_ceil(n);
+            parts[1..].iter().skip(i * each).take(each).for_each(|b| out.extend(grpc_frame(&nested(4, b))));
+            (n - 1 - i, out)
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut b = vec![];
+                    while c.read_buf(&mut b).await.is_ok_and(|n| n > 0) {
+                        let Some(p) = b.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) else { continue };
+                        let head = String::from_utf8_lossy(&b[..p]).to_lowercase();
+                        let n: usize = head.split("content-length: ").nth(1).and_then(|s| s.lines().next()?.parse().ok()).unwrap();
+                        if b.len() < p + n { continue }
+                        let (late, body) = answer(&b[p + 5..p + n]);
+                        b.clear();
+                        tokio::time::sleep(delay + Duration::from_millis(late as u64 * 20)).await;
+                        _ = c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes()).await;
+                        _ = c.write_all(&body).await;
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn the_answer_of_a_query_keeps_its_order() {
+        let base = mock(40, 10, Duration::ZERO).await;
+        let http = reqwest::Client::new();
+        let auth = Arc::new(Auth::mock(http.clone(), vec![]));
+        for (dataset, ordered) in [("_anon", true), ("shop", false)] {
+            let mut ids = vec![];
+            let table = TableRef::new("p", dataset, "t");
+            let n = read_table(&http, &auth, &base, "p", &table, &[], None, |f| {
+                ids.extend((0..f.len).map(|r| f.cols[0].num(r).unwrap() as i64));
+                Ok(())
+            });
+            assert_eq!(n.await.unwrap(), 400);
+            assert_eq!(ids.is_sorted(), ordered, "{dataset}");
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(0..400), "every row once");
+        }
+    }
 
     #[test]
     fn grpc_and_protobuf_wire_round_trips() {
