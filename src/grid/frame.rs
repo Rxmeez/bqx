@@ -346,6 +346,18 @@ impl Col {
         }
     }
 
+    /// False when no value of this type can contain `lower`, which is lowercase.
+    pub fn may_contain(&self, lower: &str) -> bool {
+        let letters = match &self.data {
+            Data::Int(_) => "-0123456789",
+            Data::Float(_) => "-.0123456789infa",
+            Data::Bool(_) => "truefals",
+            Data::Ts(_) => "+-: .0123456789",
+            Data::Text(_) => return true,
+        };
+        lower.chars().all(|c| letters.contains(c))
+    }
+
     /// Numeric view used by aggregates. Text parses, so NUMERIC works too.
     #[inline]
     pub fn num(&self, i: usize) -> Option<f64> {

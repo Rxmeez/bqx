@@ -845,24 +845,34 @@ impl Sheet {
         }
         let needle = self.search.to_lowercase();
         let vis = self.visible();
-        let mut buf = String::new();
-        for step in usize::from(!include_current)..=n {
-            let i = if back { (self.row + n - step % n) % n } else { (self.row + step) % n };
-            let r = self.rows[i] as usize;
-            // Prefer the current column, then look across the row.
-            for k in 0..vis.len() {
-                let ci = (self.col + k) % vis.len();
-                let c = &self.frame.cols[self.cols[vis[ci]].src];
-                buf.clear();
-                c.write(r, &mut buf);
-                if contains_ci(&buf, &needle) {
-                    self.row = i;
-                    self.col = ci;
-                    return true;
-                }
-            }
+        // Prefer the current column, then look across the row.
+        let cols: Vec<_> = (0..vis.len())
+            .map(|k| (self.col + k) % vis.len())
+            .map(|ci| (ci, &self.frame.cols[self.cols[vis[ci]].src]))
+            .filter(|(_, c)| c.may_contain(&needle))
+            .collect();
+        let row_at = |step: usize| if back { (self.row + n - step % n) % n } else { (self.row + step) % n };
+        let scan = |steps: std::ops::Range<usize>| {
+            let mut buf = String::new();
+            steps.into_iter().find_map(|step| {
+                let r = self.rows[row_at(step)] as usize;
+                let hit = cols.iter().find(|(_, c)| match c.str(r) {
+                    Some(s) => contains_ci(s, &needle),
+                    None => {
+                        buf.clear();
+                        c.write(r, &mut buf);
+                        contains_ci(&buf, &needle)
+                    }
+                });
+                hit.map(|h| (step, h.0))
+            })
+        };
+        let block = (32_768 / cols.len().max(1)).max(1);
+        let found = super::par_first(usize::from(!include_current)..n + 1, block, scan);
+        if let Some((step, ci)) = found {
+            (self.row, self.col) = (row_at(step), ci);
         }
-        false
+        found.is_some()
     }
 
     pub fn toggle_select(&mut self) {
@@ -1073,6 +1083,36 @@ pub mod tests {
         assert_eq!(s.row, 1);
         assert!(s.find(false, false));
         assert_eq!(s.row, 1);
+    }
+
+    #[test]
+    fn a_search_on_threads_stops_where_a_plain_one_does() {
+        let tys = [Ty::Int, Ty::String, Ty::Float, Ty::Timestamp, Ty::Bool];
+        let mut f = Frame::new(tys.iter().enumerate().map(|(i, t)| Field::new(&format!("c{i}"), *t)).collect());
+        for i in 0..60_000i64 {
+            f.cols[0].push_int(i * 7919 % 60_000);
+            if i % 5 == 0 { f.cols[1].push_null() } else { f.cols[1].push_str(["Oslo", "Rome", "Nice"][i as usize % 3]) }
+            f.cols[2].push_float(if i == 41_000 { f64::NAN } else { i as f64 / 8.0 });
+            f.cols[3].push_int(i * 86_400_000_000 + i % 2 * 1000);
+            f.cols[4].push_str(if i == 59_000 { "true" } else { "false" });
+            f.len += 1;
+        }
+        let mut s = Sheet::new("t", Kind::Data, Arc::new(f));
+        s.sort(true, false);
+        for text in ["41999", "OSLO", "nan", "true", "2134-05", "4999.875", "-", "e", "rome x", "59999", ".001"] {
+            for (back, include, row, col) in [(false, true, 0, 0), (false, false, 30_000, 2), (true, false, 100, 1), (true, true, 59_999, 4)] {
+                let vis = s.visible_src();
+                let n = s.rows.len();
+                let want = (usize::from(!include)..=n).find_map(|step| {
+                    let i = if back { (row + n - step % n) % n } else { (row + step) % n };
+                    let c = (0..5).map(|k| (col + k) % 5).find(|c| contains_ci(&s.frame.text(vis[*c], s.rows[i] as usize), &text.to_lowercase()))?;
+                    Some((i, c))
+                });
+                (s.row, s.col, s.search) = (row, col, text.into());
+                assert_eq!(s.find(back, include), want.is_some(), "{text}");
+                assert_eq!((s.row, s.col), want.unwrap_or((row, col)), "{text} back {back} from {row}");
+            }
+        }
     }
 
     #[test]

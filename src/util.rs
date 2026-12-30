@@ -236,7 +236,8 @@ pub fn contains_ci(hay: &str, lower: &str) -> bool {
     }
     if hay.is_ascii() && lower.is_ascii() {
         let (h, n) = (hay.as_bytes(), lower.as_bytes());
-        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+        let Some(last) = h.len().checked_sub(n.len()) else { return false };
+        return memchr::memchr2_iter(n[0].to_ascii_lowercase(), n[0].to_ascii_uppercase(), &h[..=last]).any(|i| h[i..i + n.len()].eq_ignore_ascii_case(n));
     }
     hay.to_lowercase().contains(lower)
 }
@@ -282,6 +283,13 @@ mod tests {
         assert_eq!(one_line("select\n   1 ", 50), "select 1");
         assert_eq!(cost(0, 6.25), 0.0);
         assert_eq!(cost(1, 6.25), cost(10 << 20, 6.25));
+    }
+
+    #[test]
+    fn finds_text_in_any_case() {
+        for (hay, text, want) in [("Hello World", "o w", true), ("Hello", "hello", true), ("Hell", "hello", false), ("aab", "ab", true), ("", "a", false), ("a", "", true), ("x_Y", "_y", true), ("[", "{", false), ("GRÜN", "grün", true), ("naïve", "V", false), ("abc", "BC", true)] {
+            assert_eq!(contains_ci(hay, text), want, "{text:?} in {hay:?}");
+        }
     }
 
     #[test]
