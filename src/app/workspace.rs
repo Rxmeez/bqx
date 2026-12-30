@@ -147,6 +147,21 @@ impl App {
         self.stop_ai();
         self.timers.ghost_at = None;
         self.timers.dry_at = None;
+        // Cancel any running BigQuery queries on outgoing workspace tabs so they don't keep billing.
+        let running_jobs: Vec<crate::bq::types::JobId> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TabKind::Query(q) => match &q.state {
+                    RunState::Running { job: Some(j), .. } => Some(j.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for j in running_jobs {
+            self.send_cancel(j);
+        }
 
         let (ws_proj, saved, active) = self.store.load_workspace(&target).unwrap_or_default();
         self.tabs.clear();

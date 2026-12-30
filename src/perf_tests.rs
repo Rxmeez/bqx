@@ -288,3 +288,53 @@ fn perf_regression_sql_fuzz_and_incremental_lexer_parity() {
         assert!(fuzz_ms < 800.0, "fuzz + parity suite regressed: {fuzz_ms:.1} ms");
     }
 }
+
+#[test]
+fn perf_regression_wide_table_describe_120_cols() {
+    let n_cols = 120usize;
+    let n_rows = 25_000usize;
+    let fields: Vec<Field> = (0..n_cols)
+        .map(|i| Field::new(&format!("col_{i}"), if i % 2 == 0 { Ty::Int } else { Ty::Float }))
+        .collect();
+    let mut f = Frame::new(fields);
+    for r in 0..n_rows {
+        for (c, col) in f.cols.iter_mut().enumerate() {
+            if c % 2 == 0 {
+                col.push_int((r * 7 + c) as i64);
+            } else {
+                col.push_float((r as f64) * 0.25 + (c as f64));
+            }
+        }
+        f.len += 1;
+    }
+    let sheet = Sheet::new("wide", SheetKind::Data, Arc::new(f));
+    let t0 = Instant::now();
+    let desc = crate::grid::ops::describe(&sheet);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(desc.frame.len, n_cols);
+    eprintln!("[PERF] wide_describe (120 cols × 25k rows): {ms:.2} ms");
+    if !cfg!(debug_assertions) {
+        assert!(ms < 1200.0, "120-col wide describe regressed: {ms:.1} ms");
+    }
+}
+
+#[test]
+fn perf_regression_grid_250k_rows_sort_and_undo_cap() {
+    let f = Arc::new(make_100k_frame(250_000));
+    let mut sheet = Sheet::new("big", SheetKind::Data, f);
+
+    let t_sort = Instant::now();
+    sheet.col = 4;
+    sheet.sort(false, false);
+    let sort_ms = t_sort.elapsed().as_secs_f64() * 1000.0;
+
+    // Verify bounded undo stack (capped at 32 so 250k-1M row views cannot leak RAM).
+    for _ in 0..45 {
+        sheet.mark(false);
+    }
+    assert!(sheet.steps() <= 32, "undo stack exceeded cap: {}", sheet.steps());
+    eprintln!("[PERF] grid_250k_sort: {sort_ms:.2} ms (undo cap = {})", sheet.steps());
+    if !cfg!(debug_assertions) {
+        assert!(sort_ms < 800.0, "250k sort regressed: {sort_ms:.1} ms");
+    }
+}

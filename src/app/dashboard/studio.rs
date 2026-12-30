@@ -385,13 +385,12 @@ impl App {
             if let Some(d) = self.active_dash()
                 && idx < d.def.widgets.len()
             {
-                let slug = d.path.file_stem().map_or_else(|| "dash".into(), |x| x.to_string_lossy().into_owned());
                 d.def.widgets[idx] = wdef.clone();
                 if let Some(f) = &frame {
                     d.widgets[idx].frame = Some(f.clone());
                     d.widgets[idx].updated_at = now;
                     d.widgets[idx].stale = false;
-                    cache_key = Some(format!("dash/{slug}/{}", wdef.id));
+                    cache_key = Some(super::dash_cache_key(&d.path, &d.def, &wdef.id));
                 }
                 d.rebuild_widget(idx);
             }
@@ -424,8 +423,8 @@ impl App {
                 return self.toast(Tone::Bad, format!("Could not save dashboard: {e}"));
             }
             if let Some(f) = &frame {
-                let slug = target_path.file_stem().map_or_else(|| "dash".into(), |x| x.to_string_lossy().into_owned());
-                self.store.cache_put(&format!("dash/{slug}/{}", wdef.id), &FrameSnap::from_frame(f, now));
+                let k = super::dash_cache_key(&target_path, &def, &wdef.id);
+                self.store.cache_put(&k, &FrameSnap::from_frame(f, now));
             }
         }
         if let Some(i) = self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Dashboard(d) if d.path == target_path)) {
