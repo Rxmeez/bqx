@@ -8,7 +8,7 @@ repository = "https://github.com/Rxmeez/bqx"
 readme = "README.md"
 keywords = ["bigquery", "sql", "tui", "cli", "data"]
 categories = ["command-line-utilities", "database"]
-exclude = ["docs/screenshots/*", "scripts/*"]
+exclude = ["docs/screenshots/*", "docs/video/*", "scripts/*"]
 default-run = "bqx"
 
 [dependencies]

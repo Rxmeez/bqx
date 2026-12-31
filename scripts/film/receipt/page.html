@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, height=1080" />
+<title>bqx: the receipt</title>
+<script src="assets/gsap.min.js"></script>
+<style>
+@font-face { font-family: "FiraCode Nerd Font Mono"; src: url(assets/fonts/FiraCodeNerdFontMono-Regular.ttf); font-weight: 400; }
+@font-face { font-family: "FiraCode Nerd Font Mono"; src: url(assets/fonts/FiraCodeNerdFontMono-Bold.ttf); font-weight: 700; }
+:root { --ink: #14151a; --paper: #fffdf4; --cost: #ff5c35; --mint: #b9f2d0; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 1920px; height: 1080px; overflow: hidden; background: var(--cost); }
+#root { position: relative; width: 1920px; height: 1080px; overflow: hidden; color: var(--ink); font-family: "IBM Plex Mono", monospace; }
+#root > div, .full { position: absolute; inset: 0; }
+.ground { position: absolute; inset: 0; }
+.type { font-family: "League Gothic", sans-serif; text-transform: uppercase; line-height: 0.88; letter-spacing: -0.005em; }
+/* the paper */
+.paper { position: absolute; background: var(--paper); color: var(--ink); }
+.row { display: flex; align-items: baseline; white-space: nowrap; }
+.row i { flex: 1; margin: 0 12px; border-bottom: 4px dotted currentColor; opacity: 0.35; }
+.row b { font-weight: 700; }
+.cut { height: 0; border-top: 4px dashed var(--ink); opacity: 0.45; }
+/* hook */
+#hook { background: var(--cost); }
+.shout { position: absolute; left: 84px; font-size: 400px; color: var(--ink); white-space: nowrap; }
+.note { position: absolute; left: 100px; font-size: 46px; font-weight: 600; line-height: 1.35; white-space: nowrap; }
+.giant { left: 1130px; width: 700px; top: 90px; height: 1500px; padding: 60px 56px; font-size: 40px; line-height: 1.6; }
+.giant .head { font-size: 116px; margin-bottom: 26px; }
+.giant .cut { margin: 26px 0; }
+.giant .total { font-family: "League Gothic", sans-serif; font-size: 190px; line-height: 1; display: flex; justify-content: space-between; align-items: baseline; }
+.giant .total span { font-size: 110px; }
+.giant small { font-size: 28px; opacity: 0.75; }
+/* the product */
+#slip { position: absolute; left: 40px; top: 0; width: 460px; height: 972px; overflow: hidden; }
+#roll { left: 14px; width: 432px; top: 972px; }
+.item { height: 760px; padding: 24px 26px 0; }
+.item .no { font-weight: 700; font-size: 34px; margin-bottom: 14px; }
+.item .title { font-family: "League Gothic", sans-serif; font-size: 134px; line-height: 0.88; white-space: nowrap; }
+.item .cut { margin: 26px 0 22px; }
+.item .lines { font-size: 28px; font-weight: 500; line-height: 1.42; white-space: nowrap; letter-spacing: -0.02em; }
+.item .price { margin-top: 26px; font-size: 32px; font-weight: 700; }
+#slot { position: absolute; left: 26px; top: 962px; width: 488px; height: 46px; border-radius: 12px; background: var(--ink); }
+#slot::after { content: ""; position: absolute; left: 20px; right: 20px; top: 8px; height: 7px; border-radius: 4px; background: #3a3d49; }
+#win { position: absolute; left: 540px; top: 44px; width: 1348px; height: 844px; padding: 14px 2px; border-radius: 18px; background: #0a0c12; overflow: hidden; }
+#win canvas { display: block; width: 1344px; height: 816px; }
+.say { position: absolute; left: 544px; top: 918px; height: 92px; display: flex; align-items: center; gap: 26px; font-size: 40px; font-weight: 600; letter-spacing: -0.02em; white-space: nowrap; opacity: 0; }
+kbd { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 44px; background: var(--ink); color: var(--paper); padding: 12px 26px; border-radius: 14px; }
+/* reveal */
+#reveal .name { position: absolute; left: 86px; top: 30px; font-family: "FiraCode Nerd Font Mono"; font-weight: 700; font-size: 210px; letter-spacing: -0.04em; line-height: 1; white-space: nowrap; }
+#reveal .what { position: absolute; left: 850px; top: 48px; font-size: 112px; line-height: 0.95; white-space: nowrap; }
+.mark i { display: inline-block; width: 0.42em; height: 0.3em; transform: skewX(-24deg); margin-right: 0.1em; vertical-align: 0.17em; background: var(--ink); }
+.mark i:nth-child(2) { opacity: 0.55; margin-right: 0.34em; }
+/* who */
+.who { position: absolute; inset: 0; }
+.who .for { position: absolute; left: 90px; top: 70px; font-family: "League Gothic", sans-serif; font-size: 150px; line-height: 1; }
+.who .big { position: absolute; left: 80px; top: 250px; font-family: "League Gothic", sans-serif; font-size: 560px; line-height: 0.85; white-space: nowrap; }
+.who .big.two { top: 210px; font-size: 400px; }
+.who .sub { position: absolute; left: 96px; bottom: 80px; font-size: 64px; font-weight: 600; letter-spacing: -0.02em; }
+/* end */
+#end { background: var(--cost); }
+#end .giant { font-size: 31px; top: 70px; }
+#end .giant .head { font-size: 104px; }
+#end .giant .total { margin-top: 6px; }
+#end .name { position: absolute; left: 90px; top: 110px; font-family: "FiraCode Nerd Font Mono"; font-weight: 700; font-size: 250px; line-height: 1; letter-spacing: -0.04em; white-space: nowrap; }
+#end .what { position: absolute; left: 96px; top: 430px; font-size: 158px; }
+#end .url { position: absolute; left: 96px; top: 790px; font-size: 54px; font-weight: 700; background: var(--ink); color: var(--paper); padding: 20px 34px; border-radius: 16px; white-space: nowrap; letter-spacing: -0.02em; }
+#end .free { position: absolute; left: 100px; top: 930px; font-size: 38px; font-weight: 600; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="{{END}}" data-width="1920" data-height="1080">
+
+<div id="product" class="clip" data-start="8" data-duration="80" data-track-index="1">
+  <div class="ground" id="ground-first" style="background:#b9f2d0"></div>
+  {{GROUNDS}}
+  <div id="reveal" class="full">
+    <div class="name mark"><i></i><i></i>bqx</div>
+    <div class="what type">BigQuery in your terminal,<br>with the price before you run</div>
+  </div>
+  <div id="win"><canvas id="screen" width="1344" height="816"></canvas></div>
+  <div id="slip"><div class="paper" id="roll">{{ITEMS}}</div></div>
+  <div id="slot"></div>
+  {{SAYS}}
+</div>
+
+<div id="hook" class="clip" data-start="0" data-duration="8.4" data-track-index="2">
+  <div class="shout type" id="s1" style="top:70px">One</div>
+  <div class="shout type" id="s2" style="top:420px">SELECT *</div>
+  <div class="note" id="s3" style="top:850px">Fifty terabytes. A few seconds.<br>You see the price on the bill.</div>
+  <div class="shout type" id="s4" style="top:90px;font-size:216px">The web UI<br>shows bytes.</div>
+  <div class="shout type" id="s5" style="top:560px;font-size:216px">The bill<br>shows dollars.</div>
+  <div class="paper giant" id="bill">
+    <div class="head type">Your cloud bill</div>
+    <div>SELECT *</div><div>FROM events</div>
+    <div class="cut"></div>
+    <div class="row"><span>scanned</span><i></i><b>50 TiB</b></div>
+    <div class="row"><span>per TiB</span><i></i><b>$6.25</b></div>
+    <div class="cut"></div>
+    <div class="total"><span>Total</span><b id="sum" style="font-weight:400">$312.50</b></div>
+    <small>BigQuery on-demand price</small>
+  </div>
+</div>
+
+<div id="people" class="clip" data-start="88" data-duration="8.4" data-track-index="3">{{WHO}}</div>
+
+<div id="end" class="clip" data-start="96" data-duration="8" data-track-index="4">
+  <div class="name mark"><i></i><i></i>bqx</div>
+  <div class="what type">Know the price.<br>Then press run.</div>
+  <div class="url">github.com/Rxmeez/bqx</div>
+  <div class="free">Free and open source. macOS and Linux.</div>
+  <div class="paper giant" id="last">
+    <div class="head type">Everything<br>you just saw</div>
+    {{BILL}}
+    <div class="cut"></div>
+    <div class="total"><span>Total</span><b style="font-weight:400">{{TOTAL}}</b></div>
+    <small>Made-up data, real app.</small>
+  </div>
+</div>
+{{AUDIO}}
+</div>
+{{RECS}}<script src="assets/term.js"></script>
+<script src="assets/film.js"></script>
+<script>
+const tl = gsap.timeline({ paused: true });
+const from = (sel, a, b, at) => tl.fromTo(sel, a, { ...b, immediateRender: true }, at);
+const show = (sel, at, y = 0) => tl.fromTo(sel, { opacity: 0, y }, { opacity: 1, y: 0, duration: y ? 0.22 : 0.001, ease: "power3.out" }, at);
+const hide = (sel, at) => tl.to(sel, { opacity: 0, duration: 0.001 }, at);
+
+// Hook: the words are typed by the beat, the bill comes out of the edge of the frame.
+from("#s2", { x: -1300 }, { x: 0, duration: 0.35, ease: "power4.out" }, 0.5);
+from("#bill", { y: 1000 }, { y: 560, duration: 0.9, ease: "steps(9)" }, 1.0);
+tl.to("#bill", { y: 260, duration: 0.6, ease: "steps(6)" }, 2.0);
+tl.to("#bill", { y: 0, duration: 0.5, ease: "steps(5)" }, 2.8);
+tl.fromTo("#sum", { scale: 1.7, transformOrigin: "100% 60%", opacity: 0 }, { scale: 1, opacity: 1, duration: 0.18, ease: "power3.in" }, 3.32);
+tl.fromTo("#bill", { rotation: 0 }, { rotation: 1.6, duration: 0.12, ease: "power2.out" }, 3.5);
+show("#s3", 1.7, 26);
+hide("#s1", 5.0); hide("#s2", 5.0); hide("#s3", 5.0);
+from("#s4", { x: -1300 }, { x: 0, duration: 0.3, ease: "power4.out" }, 5.0);
+from("#s5", { x: -1300 }, { x: 0, duration: 0.3, ease: "power4.out" }, 6.0);
+// The orange floor lifts off, with everything on it.
+tl.fromTo("#hook", { clipPath: "inset(0% 0% 0% 0%)" }, { clipPath: "inset(0% 0% 100% 0%)", duration: 0.4, ease: "power4.in" }, 7.65);
+
+// Reveal: the window lands, then steps aside for the receipt.
+from("#win", { x: -206, y: 1000, scale: 1.0 }, { x: -206, y: 236, duration: 0.45, ease: "power4.out" }, 8.05);
+from("#reveal .name", { y: -330 }, { y: 0, duration: 0.35, ease: "power4.out" }, 8.0);
+from("#reveal .what", { x: 1200 }, { x: 0, duration: 0.4, ease: "power4.out" }, 9.0);
+tl.to("#reveal", { y: -420, duration: 0.45, ease: "power3.in" }, 13.4);
+tl.to("#win", { x: 0, y: 0, duration: 0.55, ease: "power3.inOut" }, 13.5);
+from("#slot", { x: -560 }, { x: 0, duration: 0.4, ease: "power3.out" }, 13.6);
+
+// Chapters: the ground changes, the printer feeds the next item, the window plays.
+const HIGH = 760;
+SCENES.forEach((s, i) => {
+  const g = "#ground-" + s.rec;
+  from(g, { clipPath: "inset(0% 100% 0% 0%)" }, { clipPath: "inset(0% 0% 0% 0%)", duration: 0.4, ease: "power3.inOut" }, s.start - 0.2);
+  tl.fromTo("#roll", { y: -HIGH * i }, { y: -HIGH * (i + 1), duration: 1.0, ease: "steps(15)", immediateRender: i === 0 }, s.start);
+  s.say.forEach(([at, key], j) => {
+    const id = `#say-${s.rec}-${j}`, t = s.start + at;
+    show(id, t, 18);
+    if (key) tl.fromTo(id + " kbd", { scale: 0.86, backgroundColor: "#ff5c35" }, { scale: 1, backgroundColor: "#14151a", duration: 0.5, ease: "power2.out" }, t);
+    hide(id, j + 1 < s.say.length ? s.start + s.say[j + 1][0] : s.end);
+  });
+});
+
+// Who it is for.
+[0, 1, 2, 3].forEach((i) => {
+  const t = 88 + 2 * i, w = `#who-${i}`;
+  from(w, { clipPath: i % 2 ? "inset(100% 0% 0% 0%)" : "inset(0% 0% 100% 0%)" }, { clipPath: "inset(0% 0% 0% 0%)", duration: 0.3, ease: "power4.inOut" }, t - 0.12);
+  from(w + " .big", { x: i % 2 ? 500 : -500 }, { x: 0, duration: 0.4, ease: "power4.out" }, t);
+  from(w + " .sub", { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.25, ease: "power3.out" }, t + 0.35);
+});
+
+// The end: the same bill, another total.
+from("#last", { y: 1010 }, { y: 0, duration: 1.4, ease: "steps(20)" }, 96.2);
+from("#end .name", { y: -400 }, { y: 0, duration: 0.35, ease: "power4.out" }, 96.0);
+from("#end .what", { x: -1200 }, { x: 0, duration: 0.4, ease: "power4.out" }, 97.0);
+from("#end .url", { scale: 0.6, opacity: 0 }, { scale: 1, opacity: 1, duration: 0.3, ease: "back.out(1.6)" }, 98.5);
+from("#end .free", { opacity: 0 }, { opacity: 1, duration: 0.25 }, 99.0);
+
+// The screen: which scene, which moment, which camera, all from the time.
+const ctx = document.getElementById("screen").getContext("2d"), players = {};
+const ease = (k) => (k < 0.5 ? 4 * k ** 3 : 1 - (-2 * k + 2) ** 3 / 2);
+function camera(s, t) {
+  let [, x, y, z] = s.cam[0];
+  for (const [at, nx, ny, nz, d] of s.cam.slice(1)) {
+    if (t < at) break;
+    const k = ease(Math.min(1, (t - at) / d));
+    x += (nx - x) * k; y += (ny - y) * k; z += (nz - z) * k;
+  }
+  return { x, y, z };
+}
+let last = "";
+function paint(T) {
+  let s = SCENES.find((s) => T >= s.start && T < s.end) || SCENES[T < 14 ? 0 : SCENES.length - 1], t = T - s.start, rt, cam, rings = [];
+  if (T < SCENES[0].start) {
+    s = window.OPENING; rt = Math.min(4.3, Math.max(0.3, 0.3 + (T - 8.6) * 0.85)); cam = { x: 56, y: 17, z: 1 };
+  } else {
+    t = Math.min(t, s.end - s.start);
+    rt = recTime(s, t); cam = camera(s, t); cam.pad = s.pad || 0;
+    rings = s.ring.filter((r) => t >= r[0] && t < r[1]).map(([a, , x, y, w, h]) => ({ x, y, w, h, k: Math.min(1, (t - a) / 0.25) }));
+  }
+  const p = (players[s.rec] ??= new Term.Player(FILM[s.rec]));
+  p.seek(rt);
+  Term.draw(ctx, p, cam, rings);
+}
+window.OPENING = { rec: "board" };
+const clock = { t: 0 };
+tl.to(clock, { t: {{END}}, duration: {{END}}, ease: "none", onUpdate: () => paint(clock.t) }, 0);
+window.__timelines = window.__timelines || {};
+window.__timelines["main"] = tl;
+paint(0);
+document.fonts.ready.then(() => Promise.all(["400", "700"].map((w) => document.fonts.load(`${w} 20px "FiraCode Nerd Font Mono"`)))).then(() => paint(clock.t));
+</script>
+</body>
+</html>
