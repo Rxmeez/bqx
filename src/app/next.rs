@@ -157,6 +157,7 @@ impl App {
                 }
                 self.ai_fix()
             }
+            Dry::Ok(_) if self.step_changed() => now("step", format!("Go on from this with {}", self.ai.client.provider().badge()), Do::Act(Action::AiStepBack)),
             Dry::Ok(_) => {
                 if let Some(s) = self.found() {
                     // Another suggestion now would only be replaced in a moment.

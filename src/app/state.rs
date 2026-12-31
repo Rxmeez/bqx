@@ -266,7 +266,7 @@ pub struct AiWork {
     pub meter: Option<crate::ai::Ai>,
     /// What it did with data, and where to leave words for it meanwhile.
     pub acts: Vec<AiAct>,
-    pub notes: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    pub notes: Option<Arc<std::sync::Mutex<Vec<super::ai_data::Note>>>>,
     /// Everything the user has added since it began.
     pub said: Vec<String>,
     pub ask: Option<super::ai_data::Ask>,
@@ -292,6 +292,17 @@ pub struct AiAct {
     pub out: String,
     pub bytes: Option<u64>,
     pub state: Outcome,
+}
+
+/// Where the query of a tab came from, so that it can go back there.
+#[derive(Clone, Debug)]
+pub struct StepOf {
+    /// The tab of the chat.
+    pub chat: u64,
+    /// What the step was for.
+    pub why: String,
+    /// The query as the AI knows it: its own, or the last one it was given.
+    pub sql: String,
 }
 
 impl AiWork {
@@ -506,6 +517,8 @@ pub struct QueryTab {
     pub plan_top: usize,
     /// The tab the chat was opened from, when that was a file or a table.
     pub about: Option<u64>,
+    /// The step of the AI this tab was opened from.
+    pub step: Option<StepOf>,
     /// Per-tab multi-turn conversational AI thread (persisted in SQLite).
     pub ai_thread: super::ai_chat::AiThread,
     pub popup: Option<Popup>,

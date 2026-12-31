@@ -49,6 +49,36 @@ pub struct Ask {
     pub reply: oneshot::Sender<Allow>,
 }
 
+/// A query of the AI in the user's version.
+pub struct Edit {
+    pub why: String,
+    pub sql: String,
+    /// Its result and how many rows that has, when the user has run it.
+    pub rows: Option<(Arc<Frame>, u64)>,
+}
+
+impl Edit {
+    /// For the model.
+    pub fn text(&self) -> String {
+        format!("I changed your query \"{}\" to the one below. Mine replaces yours: go on from it, and correct what you concluded from yours.\n```sql\n{}\n```", self.why, self.sql)
+    }
+}
+
+/// What the user adds while the AI works.
+pub enum Note {
+    Said(String),
+    Edit(Edit),
+}
+
+impl Note {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Said(s) => s.clone(),
+            Self::Edit(e) => e.text(),
+        }
+    }
+}
+
 pub type Lookup = Box<dyn Fn(String) -> BoxFuture<'static, Option<String>> + Send + Sync>;
 
 struct Held {
@@ -67,7 +97,7 @@ pub struct Bench {
     pub confirm_above: f64,
     /// Bytes that may be billed before the user is asked.
     pub budget: u64,
-    pub notes: Arc<Mutex<Vec<String>>>,
+    pub notes: Arc<Mutex<Vec<Note>>>,
     /// What the user has asked for.
     pub asked: String,
     /// Finds schemas of the tables in a text, for free.
@@ -78,6 +108,7 @@ pub struct Bench {
     lifted: bool,
     held: BTreeMap<String, Held>,
     count: usize,
+    edits: usize,
 }
 
 impl Bench {
@@ -100,7 +131,33 @@ impl Bench {
             lifted: false,
             held: BTreeMap::new(),
             count: 0,
+            edits: 0,
         }
+    }
+
+    /// Takes over a query the user has changed, with its rows if there are any:
+    /// they are paid for already. Returns what the model gets to read.
+    pub fn take(&mut self, e: Edit) -> String {
+        let mut text = e.text();
+        let out = match e.rows {
+            Some((frame, total)) => {
+                self.edits += 1;
+                let name = format!("edit{}", self.edits);
+                let all: Vec<usize> = (0..frame.fields.len()).collect();
+                let rows: Vec<u32> = (0..frame.len.min(20) as u32).collect();
+                text += &format!("\nI have run it, so you need not. The result is \"{name}\": {}\n{}", size(&frame, total), self.table(&frame, &all, &rows));
+                self.held.insert(name, Held { frame, total });
+                plural(total, "row")
+            }
+            None => {
+                text += "\nI have not run it.";
+                "not run yet".into()
+            }
+        };
+        let act = AiAct { what: format!("{} · your query", e.why), sql: Some(e.sql), out, bytes: None, state: Outcome::Good };
+        _ = self.tx.send(Msg::AiAct { id: self.id, at: self.count, act });
+        self.count += 1;
+        text
     }
 
     /// Hands over the result on the user's screen, and says what it is.
@@ -346,13 +403,26 @@ impl Desk for Bench {
     }
 
     fn notes(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.notes.lock().unwrap())
+        let new = std::mem::take(&mut *self.notes.lock().unwrap());
+        new.into_iter()
+            .map(|n| {
+                self.asked += &format!("\n{}", n.text());
+                match n {
+                    Note::Said(s) => s,
+                    Note::Edit(e) => self.take(e),
+                }
+            })
+            .collect()
     }
 }
 
 /// What a step does, for the user.
 fn headline(a: &Act) -> String {
-    let name = |of: &str| if of == SCREEN { "your result".to_string() } else { of.to_string() };
+    let name = |of: &str| match of {
+        SCREEN => "your result".to_string(),
+        _ if of.strip_prefix("edit").is_some_and(|n| n.parse::<u32>().is_ok()) => "your query".into(),
+        _ => of.to_string(),
+    };
     let part = |w: &Map<String, Value>| {
         let all: Vec<_> = w.iter().map(|(k, v)| format!("{k} {}", v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
         if all.is_empty() { String::new() } else { format!(" where {}", all.join(", ")) }
@@ -521,6 +591,10 @@ mod tests {
         ("Revenue for each country, using the accounts of the crm, the highest first.", &["Norway", "150"]),
     ];
 
+    /// The user leaves out an order while the AI works on the first question,
+    /// and what the first row is then. Nothing but their query says so.
+    const EDITED: (&str, &[&str]) = ("select id, customer, amount from `shop.orders` where id != 2", &["Rome", "120"]);
+
     fn real(sql: &str) -> String {
         TABLES.iter().fold(sql.to_string(), |s, (t, rows)| s.replace(t, rows).replace(&t.replace('`', ""), rows))
     }
@@ -540,7 +614,7 @@ mod tests {
             false
         }
         fn notes(&mut self) -> Vec<String> {
-            vec![]
+            self.0.notes()
         }
     }
 
@@ -554,7 +628,8 @@ mod tests {
         let bq = Client::new().unwrap();
         for m in models.split(',') {
             let (provider, model) = m.split_once('/').expect("provider/model");
-            let runs = TRAPS.iter().enumerate().flat_map(|(i, t)| [(i, t, true), (i, t, false)]).map(|(i, (ask, want), look)| {
+            let edited = [(0, (TRAPS[0].0, EDITED.1), "edited")];
+            let runs = TRAPS.iter().enumerate().flat_map(|(i, t)| [(i, *t, "looks"), (i, *t, "blind")]).chain(edited).map(|(i, (ask, want), how)| {
                 let (bq, project) = (bq.clone(), project.clone());
                 async move {
                     let ai = crate::ai::Ai::configured("http://localhost:11434", provider, "", "medium");
@@ -565,13 +640,16 @@ mod tests {
                         Box::pin(async move { bq.dry_run(&project, &real(&s), &RunOpts::default()).await.map(|d| d.bytes) })
                     };
                     let since = std::time::Instant::now();
-                    let res = if look {
+                    let res = if how != "blind" {
                         let mut b = Swap(Bench::new(1, tx, (bq.clone(), project.clone(), RunOpts::default()), &Config::default(), ai.is_local()));
+                        if how == "edited" {
+                            b.0.notes.lock().unwrap().push(Note::Edit(Edit { why: "Orders".into(), sql: EDITED.0.into(), rows: None }));
+                        }
                         crate::ai::agent::agent_turn(&ai, model, &[], &prompt, ask, &[], &mut b, check, |_, _| {}, |_| {}, |_| {}).await
                     } else {
                         crate::ai::chat_turn(&ai, model, &[], &prompt, ask, &[], check, |_| Box::pin(async { None }), |_, _| {}, |_| {}, |_| {}).await
                     };
-                    let mut out = format!("{m} {} question {}: ", if look { "looks" } else { "blind" }, i + 1);
+                    let mut out = format!("{m} {how} question {}: ", i + 1);
                     let mut good = false;
                     match res {
                         Ok(r) => {
@@ -592,14 +670,14 @@ mod tests {
                     let mut acts = BTreeMap::new();
                     rx.try_iter().for_each(|m| if let Msg::AiAct { at, act, .. } = m { acts.insert(at, act); });
                     acts.values().for_each(|a| println!("    - {} → {}", a.what, a.out));
-                    (look, good)
+                    (how, good)
                 }
             });
             // A model on this machine answers one question at a time.
             let at_once = if provider == "ollama" { 1 } else { 6 };
-            let all: Vec<(bool, bool)> = futures::StreamExt::collect(futures::StreamExt::buffer_unordered(futures::stream::iter(runs), at_once)).await;
+            let all: Vec<(&str, bool)> = futures::StreamExt::collect(futures::StreamExt::buffer_unordered(futures::stream::iter(runs), at_once)).await;
             let right = |l| all.iter().filter(|x| **x == (l, true)).count();
-            println!("== {m}: {} of {} right with a look at the data, {} without\n", right(true), TRAPS.len(), right(false));
+            println!("== {m}: {} of {} right with a look at the data, {} without; {} of 1 with a query the user changed\n", right("looks"), TRAPS.len(), right("blind"), right("edited"));
         }
     }
 }

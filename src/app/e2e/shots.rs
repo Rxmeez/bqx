@@ -401,6 +401,38 @@ fn ai() {
     r.app.toast = None;
     save(&mut r, "ai-budget");
 
+    // A query of the AI that the user has changed, and how it goes on.
+    const FIRST: &str = "SELECT customer_id, MIN(order_date) AS first_order, COUNT(*) AS orders\nFROM `acme-analytics.shop.orders`\nWHERE order_date >= '2026-11-01'\nGROUP BY customer_id";
+    let mut r = ran(124, 34);
+    let chat = r.app.tab().id;
+    r.app.new_query(&FIRST.replace("GROUP BY", "  AND status = 'paid'\n  AND NOT refunded\nGROUP BY"), Some("AI step 1".into()));
+    r.app.q().unwrap().step = Some(StepOf { chat, why: "First order of each customer".into(), sql: FIRST.into() });
+    r.app.after_input();
+    let key = r.app.q().unwrap().dry_key;
+    let tab = r.app.tab().id;
+    r.app.update(Msg::Dry { tab, key, offset: 0, res: Ok(DryRun { bytes: 700 << 20, precise: true, statement: "SELECT".into(), ..Default::default() }) });
+    r.app.tick();
+    r.app.toast = None;
+    save(&mut r, "ai-step");
+
+    let mut r = ran(124, 34);
+    r.app.open_ai_pane();
+    r.app.cfg.ai.read_results = true;
+    r.app.q().unwrap().ai_thread.turns.push(AiTurn {
+        took_ms: 8_700,
+        spent: crate::ai::cost::Spent { read: 11_300, written: 420, usd: 0.014, unpriced: false },
+        steps: vec![
+            AiAct { bytes: None, ..step("First order of each customer · your query", "9,184 rows", Some(0)) },
+            step("Customers with a second order · count your query by orders", "6 values", None),
+        ],
+        show_steps: true,
+        ..turn("Go on from my version of \"First order of each customer\"", "**31% came back**: 2,847 of 9,184 customers ordered again. Without refunds and unpaid orders that is less than the 38% I gave you before.")
+    });
+    r.app.layout.split = 25;
+    r.app.layout.split_set = true;
+    r.app.toast = None;
+    save(&mut r, "ai-goes-on");
+
     // The choice in the first setup.
     let mut r = stage(124, 34);
     r.app.open_setup_wizard(true);
