@@ -2,6 +2,14 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.45.0 — Keys That Do What They Say
+- **Mac: `Option+→` no longer formats your query.** Ghostty and other terminals send it as `Alt+F`, which bqx took for Format. `Option+→` and `Option+←` now move by a word and accept one word of a suggestion. On a Mac, `F8` formats, and so does `Option+F` in terminals that type `ƒ` for it.
+- **Mac: `Option+Z`, `Option+T`, `Option+P`** work without a setting in your terminal, instead of typing `Ω`, `†` and `π` into the query. `Option+M` does too, outside of text. Greek text stays text.
+- **One cursor in the AI chat**: `↑` goes from the empty prompt to the answers and their queries, `Enter` opens the query under it with its result, and `↓` comes back to the prompt. `J` and `K` are gone. Long answers scroll by on the way instead of being jumped over.
+- **Queries can be opened by keyboard while the AI works**, also for the first question. `Enter` on one is never taken for a yes to its cost.
+- **Only keys that work are shown**: the footer said `Esc browse` while the AI was working, but Esc stopped it. It now says so. Buttons such as `Apply a` show their letter only while pressing it does something, and the footer leaves out what does not apply to this answer.
+- **`F1` and `Ctrl+K` know the chat**: they listed the keys of the results there. Sorting is back at the top of `Ctrl+K` in the results.
+
 ## v0.44.0 — See What the AI Saw
 - **A step of the AI opens with its result**: `o` or a click on a query in the chat shows the query and, below it, the rows the AI got. Nothing runs again and nothing is paid. Sort, filter, chart or export them like any other result.
 - **Opened while the query still runs**, the tab gets the result as soon as the AI has it.

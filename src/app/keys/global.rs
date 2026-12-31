@@ -13,7 +13,37 @@ use ratatui::crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers as M};
 use std::time::Instant;
 
 impl App {
+    /// What Option means on a Mac. Most terminals type a character for it, and
+    /// send Option+→ the way a shell wants it, which is Alt+f.
+    fn option_key(&mut self, k: KeyEvent) -> KeyEvent {
+        if !self.mac {
+            return k;
+        }
+        let K::Char(c) = k.code else { return k };
+        if k.modifiers.contains(M::ALT) {
+            return match c {
+                'f' => KeyEvent::new(K::Right, k.modifiers),
+                'b' => KeyEvent::new(K::Left, k.modifiers),
+                _ => k,
+            };
+        }
+        // Someone who writes Greek means the letters.
+        self.greek |= matches!(c, 'α'..='ω' | 'Α'..='Ω') && !matches!(c, 'π' | 'Ω');
+        let text = self.overlay.is_some() || self.typing();
+        let to = match c {
+            _ if self.overlay.is_some() || self.greek => return k,
+            'Ω' => 'z',
+            'ƒ' => return KeyEvent::from(K::F(8)),
+            '†' => 't',
+            'π' => 'p',
+            'µ' if !text => 'm',
+            _ => return k,
+        };
+        KeyEvent::new(K::Char(to), M::ALT)
+    }
+
     pub(crate) fn key(&mut self, k: KeyEvent) {
+        let k = self.option_key(k);
         if let Some(r) = self.macros.recording.as_mut().filter(|_| !self.macros.playing) {
             r.1.push(k);
         }
@@ -307,6 +337,7 @@ impl App {
             TabKind::Jobs(_) => "Jobs",
             TabKind::Dashboard(_) if matches!(&self.tabs[self.active].kind, TabKind::Dashboard(d) if d.zoomed.is_none()) => "Dashboard",
             TabKind::Table(t) if t.page != TablePage::Preview => "Table",
+            TabKind::Query(q) if q.bottom == BottomView::Ai => "AI chat",
             TabKind::Query(q) if q.grid.is_none() || q.bottom != BottomView::Results => "",
             k if k.grid().is_some_and(|g| g.sheets.last().is_some_and(|s| s.chart.is_some())) => "Chart",
             _ => "Grid",
@@ -337,10 +368,11 @@ impl App {
             }
         }
 
+        const FIRST: [&str; 3] = ["f", "s", "S"];
         // 2. Top actions for the current pane (mixing key pane actions like Filter/Sort).
         if !edits && pane == "Grid" {
-            for want in ["Filter column…", "Sort ascending"] {
-                if let Some((id, c)) = PANE_KEYS.iter().enumerate().find(|(_, c)| c.0 == "Grid" && c.2 == want) {
+            for want in FIRST {
+                if let Some((id, c)) = PANE_KEYS.iter().enumerate().find(|(_, c)| c.0 == "Grid" && c.1 == want) {
                     out.push(PickItem { label: c.2.into(), also: c.3, detail: "Grid".into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys });
                 }
             }
@@ -356,7 +388,7 @@ impl App {
 
         // 3. Remaining keys of the active pane, then every other global command.
         for (id, c) in PANE_KEYS.iter().enumerate().filter(|(_, c)| c.0 == pane || (edits && c.0 == "Editor")) {
-            if !edits && pane == "Grid" && matches!(c.2, "Filter column…" | "Sort ascending") {
+            if !edits && pane == "Grid" && FIRST.contains(&c.1) {
                 continue;
             }
             out.push(PickItem { label: c.2.into(), also: c.3, detail: c.0.into(), right: c.1.into(), icon: "›", id, kind: PickKind::Keys });

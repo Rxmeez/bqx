@@ -690,6 +690,9 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         None => return (0, 0),
     };
     let act_sel = app.q().and_then(|q| q.ai_thread.act).filter(|_| browsing);
+    let on_live = app.q().is_some_and(|q| q.ai_thread.live);
+    // Letters on buttons only where pressing them does something.
+    let keys_of = sel_idx.filter(|_| browsing && !on_live);
     let work_snap = app.ai.work.as_ref().filter(|w| w.tab == tab_id && w.sql).map(|w| {
         (
             w.steps.clone(),
@@ -711,7 +714,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
             rows.push(ChatRow::Divider);
             rows.push(ChatRow::Blank);
         }
-        let selected = browsing && sel_idx == Some(idx);
+        let selected = keys_of == Some(idx);
         for (li, line) in wrap(&turn.user, user_w).into_iter().enumerate() {
             rows.push(ChatRow::User { text: line, first: li == 0, selected });
         }
@@ -789,8 +792,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
             rows.push(ChatRow::TurnActions { idx });
         }
         if turn.show_steps {
-            let live = work_snap.is_some();
-            rows.extend(turn.steps.iter().enumerate().map(|(i, a)| ChatRow::Act { turn: Some(idx), i, act: a.clone(), selected: !live && sel_idx == Some(idx) && act_sel == Some(i) }));
+            rows.extend(turn.steps.iter().enumerate().map(|(i, a)| ChatRow::Act { turn: Some(idx), i, act: a.clone(), selected: selected && act_sel == Some(i) }));
         }
         if let Some(note) = &turn.note
             && !note.trim().is_empty()
@@ -915,7 +917,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         let info = work.map_or(String::new(), |w| meta(&app.ai_model_label(), w.since.elapsed().as_millis() as u64, &w.spent()));
         rows.push(ChatRow::AssistantHeader { prov: app.ai.client.provider().badge().to_string(), meta: info, selected: false });
         let acts = work.map_or(&[][..], |w| &w.acts);
-        rows.extend(acts.iter().enumerate().map(|(i, a)| ChatRow::Act { turn: None, i, act: a.clone(), selected: act_sel == Some(i) }));
+        rows.extend(acts.iter().enumerate().map(|(i, a)| ChatRow::Act { turn: None, i, act: a.clone(), selected: on_live && act_sel == Some(i) }));
         // The steps with data say more than the timeline.
         let max_steps = if acts.is_empty() { 3usize } else { 1 };
         let skip_steps = steps.len().saturating_sub(max_steps);
@@ -986,6 +988,17 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         let _ = (thought_ms, think_since);
     }
 
+    // The cursor of the next key needs to know where everything is.
+    let mut turn = None;
+    let stops_at = rows.iter().enumerate().filter_map(|(y, r)| match r {
+        ChatRow::User { first: true, .. } => {
+            turn = Some(turn.map_or(0, |n: usize| n + 1));
+            turn.filter(|n| *n < turns.len()).map(|n| ((Some(n), None), y))
+        }
+        ChatRow::Act { turn, i, act, .. } if act.sql.is_some() => Some(((*turn, Some(*i)), y)),
+        _ => None,
+    });
+    let stops_at = stops_at.collect();
     let total_rows = rows.len();
     let vis = r.height as usize;
     let max_scroll = total_rows.saturating_sub(vis);
@@ -1050,7 +1063,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                     out += &if n == 0 { " · free".into() } else { format!(" · {}", util::bytes(n)) };
                 }
                 if hot && act.sql.is_some() {
-                    out += if *selected { "  o open" } else { "  open" };
+                    out += if *selected { "  Enter open" } else { "  open" };
                 }
                 let room = w.saturating_sub(8) as usize;
                 // A failure needs the room more than what it was about.
@@ -1090,7 +1103,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                 let mut kx = x + 4;
                 for (l, c) in [(" Save m ", 'm'), (" Edit e ", 'e'), (" Skip x ", 'x')] {
                     // The keys act on the first one.
-                    let l = if *first { l } else { &l[..6] };
+                    let l = if *first && browsing { l } else { &l[..6] };
                     let kw = width(l) as u16;
                     if kx + kw > right {
                         break;
@@ -1112,7 +1125,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                 if let Some(turn) = turns.get(*idx) {
                     let is_latest = *idx + 1 == turns.len();
                     let shimmer = if is_latest { app.fx.left(|w| *w == crate::ui::fx::What::Shimmer(tab_id)) } else { 0.0 };
-                    draw_turn_action_row(b, x + 2, y, right, t, turn, *idx, is_latest, shimmer, &mut hits);
+                    draw_turn_action_row(b, x + 2, y, right, t, turn, *idx, is_latest, keys_of == Some(*idx), shimmer, &mut hits);
                 }
             }
             ChatRow::Note { text } => {
@@ -1205,6 +1218,8 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
     let visible_n = total_rows.saturating_sub(top).min(vis);
     if let Some(q) = app.q() {
         q.ai_thread.turns = turns;
+        q.ai_thread.shown = top..top + visible_n;
+        q.ai_thread.stops_at = stops_at;
         if q.ai_thread.transcript_lines.len() < total_rows {
             q.ai_thread.transcript_lines.resize(total_rows, String::new());
         } else {
@@ -1258,13 +1273,16 @@ fn draw_turn_action_row(
     turn: &AiTurn,
     idx: usize,
     is_latest: bool,
+    keys: bool,
     shimmer: f32,
     hits: &mut Vec<(Rect, Hit)>,
 ) {
+    let named = |name: &str, key: char| if keys { format!(" {name} {key} ") } else { format!(" {name} ") };
+
     // 1. Collapsible Thinking pill
     if let Some((ms, _, _)) = &turn.thought {
         let arrow = if turn.show_thought { "▾" } else { "▸" };
-        let lbl = format!(" {arrow} ◈ Thought {:.1}s ", *ms as f64 / 1000.0);
+        let lbl = named(&format!("{arrow} ◈ Thought {:.1}s", *ms as f64 / 1000.0), 't');
         let lw = width(&lbl) as u16;
         if cx + lw <= right {
             put(b, cx, y, lw, &lbl, t.s(t.accent2).bg(t.panel));
@@ -1275,7 +1293,7 @@ fn draw_turn_action_row(
 
     if !turn.steps.is_empty() {
         let n = turn.steps.len();
-        let lbl = format!(" {} {n} step{} s ", if turn.show_steps { "▾" } else { "▸" }, if n == 1 { "" } else { "s" });
+        let lbl = named(&format!("{} {n} step{}", if turn.show_steps { "▾" } else { "▸" }, if n == 1 { "" } else { "s" }), 's');
         let lw = width(&lbl) as u16;
         if cx + lw <= right {
             put(b, cx, y, lw, &lbl, t.s(t.text).bg(t.panel));
@@ -1314,40 +1332,35 @@ fn draw_turn_action_row(
     }
 
     // 3. Collapsible Diff / SQL preview pill
-    let sql_lbl = match (turn.show_sql, turn.prev_sql.is_some()) {
-        (true, true) => " ▾ Diff d ",
-        (false, true) => " ▸ Diff d ",
-        (true, false) => " ▾ SQL d ",
-        (false, false) => " ▸ SQL d ",
-    };
-    let sw = width(sql_lbl) as u16;
+    let sql_lbl = named(&format!("{} {}", if turn.show_sql { "▾" } else { "▸" }, if turn.prev_sql.is_some() { "Diff" } else { "SQL" }), 'd');
+    let sw = width(&sql_lbl) as u16;
     if cx + sw <= right {
-        put(b, cx, y, sw, sql_lbl, t.s(t.text).bg(t.panel));
+        put(b, cx, y, sw, &sql_lbl, t.s(t.text).bg(t.panel));
         hits.push((Rect { x: cx, y, width: sw, height: 1 }, Hit::AiTurnSql(idx)));
         cx += sw + 1;
     }
 
     // 4. Applied ✓, prominent Apply (latest unapplied turn), or quiet Re-apply (older turns)
     let (ap_lbl, ap_st) = if turn.applied {
-        (" Applied ✓ ", t.s(t.good).bg(t.panel))
+        (" Applied ✓ ".to_string(), t.s(t.good).bg(t.panel))
     } else if is_latest {
-        (" Apply a ", t.bold(t.bg).bg(t.accent))
+        (named("Apply", 'a'), t.bold(t.bg).bg(t.accent))
     } else {
-        (" Re-apply ", t.s(t.dim).bg(t.panel))
+        (named("Re-apply", 'a'), t.s(t.dim).bg(t.panel))
     };
-    let aw = width(ap_lbl) as u16;
+    let aw = width(&ap_lbl) as u16;
     if cx + aw <= right {
-        put(b, cx, y, aw, ap_lbl, ap_st);
+        put(b, cx, y, aw, &ap_lbl, ap_st);
         hits.push((Rect { x: cx, y, width: aw, height: 1 }, Hit::AiTurnApply(idx)));
         cx += aw + 1;
     }
 
     // 5. Verify Refactor v (only when before & after SQL both exist and valid)
     if turn.prev_sql.is_some() && !turn.bad {
-        let vlbl = " Verify v ";
-        let vw = width(vlbl) as u16;
+        let vlbl = named("Verify", 'v');
+        let vw = width(&vlbl) as u16;
         if cx + vw <= right {
-            put(b, cx, y, vw, vlbl, t.s(t.accent2).bg(t.panel));
+            put(b, cx, y, vw, &vlbl, t.s(t.accent2).bg(t.panel));
             hits.push((Rect { x: cx, y, width: vw, height: 1 }, Hit::AiTurnVerify(idx)));
             cx += vw + 1;
         }
@@ -1355,10 +1368,10 @@ fn draw_turn_action_row(
 
     // 6. Revert u (when prior SQL exists)
     if turn.prev_sql.is_some() {
-        let rlbl = " Revert u ";
-        let rw = width(rlbl) as u16;
+        let rlbl = named("Revert", 'u');
+        let rw = width(&rlbl) as u16;
         if cx + rw <= right {
-            put(b, cx, y, rw, rlbl, t.s(t.dim).bg(t.panel));
+            put(b, cx, y, rw, &rlbl, t.s(t.dim).bg(t.panel));
             hits.push((Rect { x: cx, y, width: rw, height: 1 }, Hit::AiTurnRevert(idx)));
         }
     }

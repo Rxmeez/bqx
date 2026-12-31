@@ -20,6 +20,7 @@ impl Rig {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = App::new(Config { project: Some("p".into()), vim: false, knowledge_dir: "/dev/null/notes".into(), ..Default::default() }, Store::memory().unwrap(), rt.handle().clone(), tx).unwrap();
+        app.mac = false;
         app.project = "p".into();
         app.q().unwrap().project = "p".into();
         app.cat.projects = vec!["p".into()];
@@ -5794,14 +5795,14 @@ fn multi_turn_ai_bottom_pane_conversation_diff_thinking_and_zoom() {
     r.dry(18 << 20, vec![]);
 
     let s2 = r.screen();
-    assert!(s2.contains("AI (3)") && s2.contains("312 MB → 18.0 MB (-94%)") && s2.contains("Applied ✓") && s2.contains("Verify v") && s2.contains("Revert u"), "{s2}");
+    assert!(s2.contains("AI (3)") && s2.contains("312 MB → 18.0 MB (-94%)") && s2.contains("Applied ✓") && s2.contains(" Verify ") && s2.contains(" Revert "), "{s2}");
     dump_buf(&mut r, "02_ai_pane_multi_turn_thread");
 
     // 3. Click Turn 3's collapsible Thinking chip + Diff chip -> both expand inline cleanly!
     r.click(MouseButton::Left, &Hit::AiTurnThought(2));
     r.click(MouseButton::Left, &Hit::AiTurnSql(2));
     let s3 = r.screen();
-    assert!(s3.contains("▾ ◈ Thought 1.8s") && s3.contains("Switching WHERE clause") && s3.contains("▾ Diff d") && s3.contains("LEFT JOIN"), "{s3}");
+    assert!(s3.contains("▾ ◈ Thought 1.8s") && s3.contains("Switching WHERE clause") && s3.contains("▾ Diff ") && s3.contains("LEFT JOIN"), "{s3}");
     dump_buf(&mut r, "03_ai_pane_expanded_diff_and_thought");
 
     // Collapse them back and test live streaming turn at bottom of thread!
@@ -7631,6 +7632,154 @@ fn a_changed_query_replaces_the_one_that_waits_for_the_budget() {
     assert!(r.app.ai.work.is_none() && r.screen().contains("chat of this step is closed"));
 }
 
+fn footer(r: &mut Rig) -> String {
+    r.screen().trim_end().lines().last().unwrap().to_string()
+}
+
+#[test]
+fn queries_of_the_ai_can_be_reached_while_it_works() {
+    let (mut r, heard) = agent_rig(3 << 30, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.as_ref().is_some_and(|w| w.ask.is_some()));
+    r.app.ai.work.as_mut().unwrap().ask.as_mut().unwrap().since -= Duration::from_secs(1);
+    let f = footer(&mut r);
+    assert!(f.contains("y yes") && f.contains("↑ open its queries") && f.contains("Esc stop the AI") && !f.contains("browse"), "{f}");
+    // The first question has no answer above it, only the query under way.
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    let f = footer(&mut r);
+    assert!(f.contains("Enter open the query") && r.screen().contains("Enter open"), "{f}");
+    // Enter opens it, and is not taken for a yes to its cost.
+    let chat = r.app.active;
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.app.tab().title, "AI step 1");
+    assert!(r.app.ai.work.as_ref().unwrap().ask.is_some());
+    assert!(!heard.lock().unwrap().iter().any(|x| x.0.starts_with("POST") && x.0.contains("/queries")));
+    // Back in the chat the cursor stays at the query when the answer is there.
+    r.app.switch(chat);
+    r.app.focus = Focus::Results;
+    r.typed("y");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let t = &r.app.q().unwrap().ai_thread;
+    assert_eq!((t.on_turn(), t.act, t.turns[0].show_steps), (Some(0), Some(0), true));
+    let f = footer(&mut r);
+    assert!(f.contains("Enter open the query") && f.contains("Esc editor"), "{f}");
+}
+
+#[test]
+fn the_chat_names_only_keys_that_work() {
+    let (mut r, _heard) = agent_rig(20 << 20, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    // Letters are text now.
+    let s = r.screen();
+    assert!(s.contains("▸ 2 steps  ") && !s.contains("2 steps s") && !s.contains("SQL d") && footer(&mut r).contains("↑ answers"), "{s}");
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    let (s, f) = (r.screen(), footer(&mut r));
+    assert!(s.contains("▸ 2 steps s") && s.contains("▸ SQL d"), "{s}");
+    assert!(f.contains("s steps") && f.contains("d SQL") && !f.contains("thought") && !f.contains("revert") && !f.contains("a apply"), "{f}");
+    // One cursor for answers and queries; the step without a query is skipped.
+    r.typed("s");
+    r.screen();
+    r.typed("j");
+    assert_eq!(r.app.q().unwrap().ai_thread.act, Some(0));
+    r.typed("jj");
+    let t = &r.app.q().unwrap().ai_thread;
+    assert!(t.act == Some(0) && !t.typing, "j stops above the prompt");
+    r.key(KeyCode::Down, KeyModifiers::NONE);
+    r.typed("jo");
+    let t = &r.app.q().unwrap().ai_thread;
+    assert!(t.typing && t.input.text == "jo", "the arrow goes on into it");
+    r.app.q().unwrap().ai_thread.input = Default::default();
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(r.app.q().unwrap().ai_thread.act, None);
+    r.key(KeyCode::Down, KeyModifiers::NONE);
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(r.app.tab().title, "AI step 1");
+}
+
+#[test]
+fn a_long_answer_is_read_with_the_arrows() {
+    let mut r = Rig::new(100, 30);
+    let turn = |n: usize| crate::app::ai_chat::AiTurn { user: format!("question {n}"), reply: (0..40).map(|i| format!("line {n}.{i}.\n\n")).collect(), ..Default::default() };
+    let q = r.app.q().unwrap();
+    q.bottom = BottomView::Ai;
+    q.ai_thread.turns = vec![turn(1), turn(2)];
+    r.app.focus = Focus::Results;
+    r.screen();
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let s = r.screen();
+        seen.extend((1..3).flat_map(|n| (0..40).map(move |i| (n, i))).filter(|(n, i)| s.contains(&format!("line {n}.{i}."))));
+        r.key(KeyCode::Up, KeyModifiers::NONE);
+    }
+    assert_eq!(seen.len(), 80, "nothing is jumped over");
+    assert!(r.app.q().unwrap().ai_thread.sel == Some(0) && r.screen().contains("question 1"));
+    for _ in 0..200 {
+        r.screen();
+        r.key(KeyCode::Down, KeyModifiers::NONE);
+    }
+    let t = &r.app.q().unwrap().ai_thread;
+    assert!(t.typing && t.sel == Some(1) && t.scroll_up == 0);
+}
+
+#[test]
+fn option_keys_of_a_mac_work() {
+    let mut r = Rig::new(120, 30);
+    r.app.mac = true;
+    r.typed("select   1");
+    r.app.q().unwrap().ed.cur = 0;
+    // What Ghostty and others send for Option+→ and Option+←.
+    r.key(KeyCode::Char('f'), KeyModifiers::ALT);
+    let ed = &r.app.q().unwrap().ed;
+    assert!(ed.text() == "select   1" && ed.cur > 0, "it moves, it does not format");
+    r.key(KeyCode::Char('b'), KeyModifiers::ALT);
+    assert_eq!(r.app.q().unwrap().ed.cur, 0);
+    r.typed("Ω");
+    assert!(r.app.layout.zoom && r.app.q().unwrap().ed.text() == "select   1");
+    r.typed("Ωƒ");
+    assert!(!r.app.layout.zoom && r.app.q().unwrap().ed.text().trim_end() == "select 1", "{:?}", r.app.q().unwrap().ed.text());
+    let tabs = r.app.tabs.len();
+    r.ctrl('t');
+    r.typed("x");
+    r.app.close_tab();
+    r.typed("†");
+    assert_eq!(r.app.tabs.len(), tabs + 1);
+    // Text stays text: a unit, and Greek.
+    r.typed(" µ λΩπ");
+    assert!(r.app.q().unwrap().ed.text().ends_with(" µ λΩπ"));
+    // Elsewhere these are letters like any others.
+    let mut r = Rig::new(120, 30);
+    r.typed("Ωƒ†π");
+    assert_eq!(r.app.q().unwrap().ed.text(), "Ωƒ†π");
+}
+
+#[test]
+fn help_and_finder_know_the_pane() {
+    let mut r = Rig::with_rows(20);
+    r.ctrl('k');
+    let s = r.screen();
+    let at = |t: &str| s.find(t).unwrap_or_else(|| panic!("{t}: {s}"));
+    assert!(at("Filter column…") < at("Sort by this column, ascending") && at("Sort by this column, descending") < at("Draw a chart"));
+    r.app.overlay = None;
+    let q = r.app.q().unwrap();
+    q.bottom = BottomView::Ai;
+    q.ai_thread.turns.push(crate::app::ai_chat::AiTurn { user: "x".into(), reply: "y".into(), sql: Some("select 1".into()), ..Default::default() });
+    r.app.focus = Focus::Results;
+    r.app.act(Action::Help);
+    let s = r.screen();
+    assert!(s.contains("AI chat (current pane)") && !s.contains("Grid (current pane)"), "{s}");
+    r.app.overlay = None;
+    // From the prompt too, where the letter itself would be text.
+    r.ctrl('k');
+    r.typed("show the sql of this answer\n");
+    let t = &r.app.q().unwrap().ai_thread;
+    assert!(t.turns[0].show_sql && t.input.text.is_empty());
+}
+
 const LEARNED: &str = "Three cities.\n```sql\nselect city from shop.orders\n```\n```note\n{\"about\":\"shop.orders\",\"note\":\"`city` is where the order was packed.\"}\n{\"about\":\"packing rate\",\"note\":\"Packed orders by all orders.\"}\n```";
 
 /// A folder with a note on each of two tables and on a term.
@@ -7681,7 +7830,7 @@ fn what_the_ai_learned_is_kept_only_after_a_yes() {
     r.typed("orders by city\n");
     wait_for(&mut r, |a| a.ai.work.is_none());
     let s = r.screen();
-    assert!(s.contains("Remember about shop.orders?") && s.contains("is where the order was packed") && s.contains(" Save m ") && s.contains("p/tables/shop/orders.md"), "{s}");
+    assert!(s.contains("Remember about shop.orders?") && s.contains("is where the order was packed") && s.contains(" Save ") && !s.contains("Save m") && s.contains("p/tables/shop/orders.md"), "{s}");
     assert!(!s.contains("\"about\""), "the block itself is not part of the answer: {s}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing is written before a yes");
 
@@ -7690,6 +7839,7 @@ fn what_the_ai_learned_is_kept_only_after_a_yes() {
     assert_eq!(r.app.q().unwrap().ai_thread.input.text, "m");
     r.key(KeyCode::Backspace, KeyModifiers::NONE);
     r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(r.screen().contains(" Save m "));
     r.typed("m");
     wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Saved to")));
     assert!(at("p/tables/shop/orders.md").contains("- `city` is where the order was packed.") && at("index.md").contains("okf_version"));

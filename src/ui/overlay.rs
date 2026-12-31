@@ -1097,6 +1097,8 @@ fn help(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, top: &mut usize, f
     let cur_group = match (app.focus, &app.tabs[app.active].kind) {
         (Focus::Explorer, _) => "Explorer",
         (Focus::Editor, _) => "Query",
+        (_, TabKind::Query(q)) if q.bottom == crate::app::state::BottomView::Ai => "AI chat",
+        (_, TabKind::Table(t)) if t.page != crate::app::state::TablePage::Preview => "Table",
         (_, TabKind::Jobs(_)) => "Jobs",
         (_, TabKind::Dashboard(d)) if d.zoomed.is_none() => "Dashboard",
         (_, k) if k.grid().is_some_and(|g| g.sheets.last().is_some_and(|s| s.chart.is_some())) => "Chart",

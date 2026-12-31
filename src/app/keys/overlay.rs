@@ -686,6 +686,9 @@ impl App {
                 if self.focus != Focus::Explorer {
                     self.focus = Focus::Results;
                 }
+                if let Some(q) = self.q().filter(|_| pane == "AI chat") {
+                    q.ai_thread.typing = false;
+                }
                 self.pane_key(k);
             }
             PickKind::Projects => self.set_project(&i.label),
