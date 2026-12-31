@@ -113,6 +113,7 @@ and leave the code simpler than you found it. Keep this file true.
 - The AI looks at data through text (a `bqx` block with one JSON object for each step), not through the tool calls of a provider, so all of them work the same. No block means final answer. There is no limit of steps; after three rounds without anything new it asks. A final query that never ran is questioned once. Queries go through `Bench::run` only: dry run, `SELECT` only, budget (`too_much`), then `maximumBytesBilled`.
 - A tab opened from a step of the AI knows it (`QueryTab::step`, not kept over a restart). `give_step_back` sends the user's version as a `Note::Edit` while the AI works, else as a new turn; `Bench::take` lists it as a step and keeps its rows as `edit1`, a name of its own because the agent remembers what it saw under a name.
 - When results may not be sent, answers that were based on them may not either: `build_chat_messages` leaves them out of the history. Values with hidden characters are quoted (`ai_data::cell`), or the model guesses.
+- Notes belong to a project (`Note::project`): by `x-bqx-project`, the address of the table, or a first folder named after a known project; else they hold everywhere. `scope` orders the projects of a question, those of its tables before the one that pays. Any other first folder must not hide a note, because other tools group theirs in their own way.
 - Notes (`knowledge.rs`) are written only after a yes of the user: they may go to git and to the AI provider, even while results may not be sent. bqx chooses them (`Bundle::pick`), never the AI, and `ROOM` caps them, so more notes must not cost more. No lists of columns in them: the schema goes along anyway. Unknown keys of the frontmatter are kept. OKF is below 1.0 and may change; our own key is `x-bqx-columns`. Tests must set `knowledge_dir` (`Rig::new` does), or they use the real folder.
 - `total_cost_usd` of the Claude CLI adds up within one process; `talk.rs` takes the difference. It runs with `CLAUDE_CODE_SAFE_MODE=1` (`CLI_ENV`) and `--strict-mcp-config`, or every question carries the user's `CLAUDE.md`, skills and hooks: 8,965 tokens instead of 885.
 - Judge changes to `agent.rs` with `agent_check`. Traps must be in the rows; those that can be seen in the question or the schema are solved without looking. Local models up to 8B solve 0 of 3.
@@ -147,6 +148,7 @@ BQX_PROJECT=.. MODELS=claude/sonnet,ollama/x cargo test --release agent_check --
 BQX_PROJECT=.. cargo test --release live_rows -- --ignored --nocapture   # streams against pages, free
 cargo build --release
 scripts/startup.py target/release/bqx                  # time to first frame, set BQX_HOME
+PROJECT=.. BQX=target/release/bqx scripts/versus.py    # against Google's bq, free; build nothing meanwhile
 ```
 
 Look at UI changes, do not only test them. `scripts/shot.py` drives the real binary

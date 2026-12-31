@@ -23,6 +23,8 @@ const LARGEST: u64 = 200_000;
 const TERMS: usize = 4;
 /// The columns a note was written about, to see when one is gone.
 const COLUMNS: &str = "x-bqx-columns";
+/// The project whose term a note explains. A table says it with its address.
+const PROJECT: &str = "x-bqx-project";
 
 /// Something worth keeping, as the AI proposes it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -81,13 +83,15 @@ fn tidy(s: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Topic {
     Table(TableRef),
+    /// Holds in every project. Up to 0.42 all terms did.
     Term(String),
+    Metric { project: String, name: String },
 }
 
 impl Topic {
     /// `known` are the tables in question. A table that is not among them was
-    /// made up, and there is no topic.
-    pub fn read(about: &str, project: &str, known: &[TableRef]) -> Option<Self> {
+    /// made up, and there is no topic. A term belongs to the project `home`.
+    pub fn read(about: &str, project: &str, known: &[TableRef], home: &str) -> Option<Self> {
         let about = about.trim().trim_matches('`');
         let dotted = |t: &TableRef| [t.full(), format!("{}.{}", t.dataset, t.table)].iter().any(|n| n.eq_ignore_ascii_case(about));
         let mine = |t: &&TableRef| dotted(t) && t.project == project;
@@ -95,13 +99,13 @@ impl Topic {
             return Some(Self::Table(t.clone()));
         }
         let term = !about.is_empty() && !(about.contains('.') && !about.contains(char::is_whitespace));
-        term.then(|| Self::Term(about.into()))
+        term.then(|| Self::Metric { project: home.into(), name: about.into() })
     }
 
     pub fn name(&self) -> String {
         match self {
             Self::Table(t) => format!("{}.{}", t.dataset, t.table),
-            Self::Term(s) => s.clone(),
+            Self::Term(s) | Self::Metric { name: s, .. } => s.clone(),
         }
     }
 }
@@ -122,6 +126,8 @@ pub struct Note {
     superseded_by: String,
     stale_after: String,
     columns: Vec<String>,
+    /// The project it is about; none if it holds everywhere.
+    pub project: String,
 }
 
 fn text_of(y: &Yaml) -> String {
@@ -173,6 +179,7 @@ impl Note {
             superseded_by: get("superseded_by"),
             stale_after: get("stale_after"),
             columns: list_of(&y[COLUMNS]),
+            project: get(PROJECT),
             id,
         })
     }
@@ -183,7 +190,7 @@ impl Note {
     }
 
     pub fn is_table(&self) -> bool {
-        self.of().map_or_else(|| self.id.starts_with("tables/"), |t| !t.table.is_empty())
+        self.of().map_or_else(|| format!("/{}", self.id).contains("/tables/"), |t| !t.table.is_empty())
     }
 
     fn describes(&self, t: &TableRef) -> bool {
@@ -192,7 +199,7 @@ impl Note {
             // A file without an address says it with its place.
             None => {
                 let (mut mine, mut id) = (vec![safe(stem(&t.table)), safe(&t.dataset)].into_iter(), self.id.rsplit('/'));
-                self.id.contains("tables/") && mine.all(|m| id.next().is_some_and(|x| x.eq_ignore_ascii_case(&m)))
+                (self.project.is_empty() || self.project == t.project) && self.id.contains("tables/") && mine.all(|m| id.next().is_some_and(|x| x.eq_ignore_ascii_case(&m)))
             }
         }
     }
@@ -403,7 +410,9 @@ pub struct Bundle {
 }
 
 impl Bundle {
-    pub fn load(dir: &Path) -> Self {
+    /// `projects` are those the user has: a folder with such a name holds the
+    /// notes of that project.
+    pub fn load(dir: &Path, projects: &[String]) -> Self {
         let mut notes = vec![];
         let Ok(root) = dir.canonicalize() else { return Self { dir: dir.into(), notes } };
         let mut todo = vec![(dir.to_path_buf(), String::new(), 0)];
@@ -435,6 +444,15 @@ impl Bundle {
             }
         }
         notes.sort_by(|a, b| a.id.cmp(&b.id));
+        for n in &mut notes {
+            if let Some(t) = n.of().filter(|_| n.project.is_empty()) {
+                n.project = t.project;
+            }
+        }
+        let known: HashMap<String, String> = projects.iter().chain(notes.iter().map(|n| &n.project)).filter(|p| !p.is_empty()).map(|p| (safe(p), p.clone())).collect();
+        for n in notes.iter_mut().filter(|n| n.project.is_empty()) {
+            n.project = n.id.split_once('/').and_then(|(first, _)| known.get(first).cloned()).unwrap_or_default();
+        }
         Self { dir: dir.into(), notes }
     }
 
@@ -466,15 +484,18 @@ impl Bundle {
                 out.push(n);
             }
         }
-        if out.is_empty() { self.terms(about) } else { out }
+        if out.is_empty() { self.terms(about, &[]) } else { out }
     }
 
     pub fn of_table(&self, t: &TableRef) -> Option<&Note> {
         self.notes.iter().filter(|n| n.describes(t)).find_map(|n| self.valid(n))
     }
 
-    /// Notes on terms that are mentioned in a text, the best first.
-    fn terms(&self, asked: &str) -> Vec<&Note> {
+    /// Notes on terms that are mentioned in a text, the best first. Only those
+    /// of the projects in `scope` and those that hold everywhere; what an
+    /// earlier project says about a term replaces what a later one does.
+    fn terms(&self, asked: &str, scope: &[&str]) -> Vec<&Note> {
+        let near = |n: &Note| if n.project.is_empty() { Some(scope.len()) } else { scope.iter().position(|p| *p == n.project).or(scope.is_empty().then_some(0)) };
         let asked = words(asked);
         let score = |n: &Note| {
             let title = words(&n.title);
@@ -483,10 +504,15 @@ impl Bundle {
             if hit >= 0.5 || tags > 0.0 { hit + tags.min(3.0) / 4.0 } else { 0.0 }
         };
         let of_term = |n: &&Note| !n.is_table() && n.of().is_none_or(|t| !t.dataset.is_empty() && !n.kind.contains("Dataset"));
-        let mut all: Vec<_> = self.notes.iter().filter(of_term).map(|n| (score(n), n)).filter(|x| x.0 > 0.0).collect();
-        all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        let mut all: Vec<_> = self.notes.iter().filter(of_term).filter_map(|n| Some((score(n), near(n)?, n))).filter(|x| x.0 > 0.0).collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1, &a.2.id).cmp(&(b.1, &b.2.id))));
+        if !scope.is_empty() {
+            let mut best: HashMap<BTreeSet<String>, usize> = HashMap::new();
+            all.iter().for_each(|x| { best.entry(words(&x.2.title)).and_modify(|b| *b = x.1.min(*b)).or_insert(x.1); });
+            all.retain(|x| best[&words(&x.2.title)] == x.1);
+        }
         let mut out: Vec<&Note> = vec![];
-        for n in all.into_iter().filter_map(|x| self.valid(x.1)) {
+        for n in all.into_iter().filter_map(|x| self.valid(x.2)) {
             if out.len() < TERMS && !out.iter().any(|o| o.id == n.id) {
                 out.push(n);
             }
@@ -496,9 +522,10 @@ impl Bundle {
 
     /// Tables that the terms in a question are about: `revenue` may live in a
     /// table that no word of the question names.
-    pub fn hints(&self, asked: &str, project: &str) -> Vec<TableRef> {
+    fn hints(&self, asked: &str, project: &str, scope: &[&str]) -> Vec<TableRef> {
         let mut out: Vec<TableRef> = vec![];
-        for n in self.terms(asked) {
+        for n in self.terms(asked, scope) {
+            let project = if n.project.is_empty() { project } else { &n.project };
             let linked = n.links().into_iter().filter_map(|l| self.by_id(&l)?.of());
             let named = quoted(&n.body).filter(|q| q.contains('.') && !q.contains(char::is_whitespace)).filter_map(|q| crate::sql::scope::parse_path(q, project));
             for t in linked.chain(named).filter(|t| !t.table.is_empty()) {
@@ -513,7 +540,8 @@ impl Bundle {
 
     /// Puts these tables first, before those that only look alike.
     pub fn hint(&self, asked: &str, project: &str, tables: &mut Vec<TableRef>, ranked: &mut Vec<(u32, TableRef)>) {
-        for t in self.hints(asked, project) {
+        let near: Vec<TableRef> = tables.iter().chain(ranked.iter().map(|x| &x.1)).cloned().collect();
+        for t in self.hints(asked, project, &scope(&near, tables.len(), project)) {
             if !tables.contains(&t) {
                 tables.push(t);
             }
@@ -523,11 +551,11 @@ impl Bundle {
 
     /// The notes for a question about these tables, of which the first `sure`
     /// are certain and the others a guess.
-    pub fn pick(&self, tables: &[TableRef], sure: usize, asked: &str, infos: &HashMap<TableRef, Arc<TableInfo>>, room: usize) -> Picked {
+    pub fn pick(&self, tables: &[TableRef], sure: usize, asked: &str, project: &str, infos: &HashMap<TableRef, Arc<TableInfo>>, room: usize) -> Picked {
         let (first, rest) = tables.split_at(sure.min(tables.len()));
         let of = |ts: &'_ [TableRef]| ts.iter().filter_map(|t| Some((self.of_table(t)?, infos.get(t).cloned()))).collect::<Vec<_>>();
         let mut list = of(first);
-        list.extend(self.terms(asked).into_iter().map(|n| (n, None)));
+        list.extend(self.terms(asked, &scope(tables, first.len(), project)).into_iter().map(|n| (n, None)));
         list.extend(of(rest));
         // What is said about a whole dataset holds for its tables.
         let whole = |n: &&Note| n.current() && n.of().is_some_and(|o| o.table.is_empty() && first.iter().any(|t| (&t.project, &t.dataset) == (&o.project, &o.dataset)));
@@ -560,13 +588,20 @@ impl Bundle {
 
     /// Whether a fact is new, and in which file it would go.
     pub fn place(&self, topic: &Topic, f: &Fact) -> Option<String> {
-        let id = self.home(topic);
+        let id = self.home(topic, f);
+        let everywhere = self.term(&topic.name(), "").filter(|_| !matches!(topic, Topic::Table(_)));
         let same = |n: &Note| n.body.lines().any(|l| tidy(l).eq_ignore_ascii_case(&f.note));
-        (!self.by_id(&id).is_some_and(same)).then(|| format!("{id}.md"))
+        (!self.by_id(&id).into_iter().chain(everywhere).any(same)).then(|| format!("{id}.md"))
+    }
+
+    /// The note on a term in a project, or in none.
+    fn term(&self, name: &str, project: &str) -> Option<&Note> {
+        let w = words(name);
+        self.notes.iter().find(|n| n.project == project && !n.is_table() && n.current() && (n.title.eq_ignore_ascii_case(name) || !w.is_empty() && words(&n.title) == w))
     }
 
     /// The id of the note on a topic, whether it exists or not.
-    fn home(&self, topic: &Topic) -> String {
+    fn home(&self, topic: &Topic, f: &Fact) -> String {
         match topic {
             Topic::Table(t) => {
                 if let Some(n) = self.of_table(t) {
@@ -574,17 +609,33 @@ impl Bundle {
                 }
                 let (p, d, n) = (safe(&t.project), safe(&t.dataset), safe(stem(&t.table)));
                 let free = |id: &String| !self.dir.join(format!("{id}.md")).exists();
-                // The same name in two projects, or names that differ by case.
-                let mut all = [format!("tables/{d}/{n}"), format!("tables/{p}/{d}/{n}")].into_iter().chain((2..100).map(|i| format!("tables/{p}/{d}/{n}-{i}")));
-                all.find(free).unwrap_or_else(|| format!("tables/{p}/{d}/{n}-x"))
+                // Names may differ by case only.
+                let mut all = std::iter::once(format!("{p}/tables/{d}/{n}")).chain((2..100).map(|i| format!("{p}/tables/{d}/{n}-{i}")));
+                all.find(free).unwrap_or_else(|| format!("{p}/tables/{d}/{n}-x"))
             }
-            Topic::Term(s) => {
-                let w = words(s);
-                let same = |n: &&Note| !n.is_table() && n.current() && (n.title.eq_ignore_ascii_case(s) || !w.is_empty() && words(&n.title) == w);
-                self.notes.iter().find(same).map_or_else(|| format!("metrics/{}", slug(s)), |n| n.id.clone())
+            Topic::Term(s) => self.term(s, "").map_or_else(|| format!("metrics/{}", slug(s)), |n| n.id.clone()),
+            Topic::Metric { project, name } => {
+                // A correction goes to where the mistake is.
+                let wrong = |n: &&Note| !f.instead.is_empty() && n.body.lines().any(|l| tidy(l).eq_ignore_ascii_case(&f.instead));
+                let own = self.term(name, project);
+                let n = own.filter(wrong).or_else(|| self.term(name, "").filter(wrong)).or(own);
+                n.map_or_else(|| format!("{}/metrics/{}", safe(project), slug(name)), |n| n.id.clone())
             }
         }
     }
+}
+
+/// The projects a question is about: those of its tables, the one in use, and
+/// those of tables that may be meant.
+fn scope<'a>(tables: &'a [TableRef], sure: usize, project: &'a str) -> Vec<&'a str> {
+    let (first, rest) = tables.split_at(sure);
+    let mut out: Vec<&str> = vec![];
+    for p in first.iter().map(|t| t.project.as_str()).chain([project]).chain(rest.iter().map(|t| t.project.as_str())) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 impl Note {
@@ -595,7 +646,7 @@ impl Note {
             return Default::default();
         }
         let doubt = self.doubts(info);
-        let name = info.map_or_else(|| self.title.clone(), |i| format!("`{}.{}`", i.r.dataset, i.r.table));
+        let name = info.map_or_else(|| if self.project.is_empty() { self.title.clone() } else { format!("{} (project {})", self.title, self.project) }, |i| format!("`{}.{}`", i.r.dataset, i.r.table));
         let warn = doubt.as_ref().map_or(String::new(), |d| format!(" (this note {d}: do not rely on it)"));
         (format!("## {name}{warn}\n{text}\n"), doubt.map(|d| format!("The note on {} {d}", self.title)))
     }
@@ -607,10 +658,11 @@ static SAVING: Mutex<()> = Mutex::new(());
 /// Adds a fact to the folder and returns the file. `info` is the table it is about.
 pub fn save(dir: &Path, topic: &Topic, fact: &Fact, info: Option<&TableInfo>) -> Result<PathBuf> {
     let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-    let b = Bundle::load(dir);
+    let own = if let Topic::Metric { project, .. } = topic { vec![project.clone()] } else { vec![] };
+    let b = Bundle::load(dir, &own);
     let note = tidy(&fact.note);
     anyhow::ensure!(!note.is_empty(), "The note is empty");
-    let id = b.home(topic);
+    let id = b.home(topic, fact);
     let path = b.by_id(&id).map_or_else(|| dir.join(format!("{id}.md")), |n| n.path.clone());
     // Written through a link, the link has to stay one.
     let path = path.canonicalize().unwrap_or(path);
@@ -632,6 +684,7 @@ pub fn save(dir: &Path, topic: &Topic, fact: &Fact, info: Option<&TableInfo>) ->
                     (what, format!("resource: {}\n", serde_json::json!(crate::app::web::table(&t.project, &t))))
                 }
                 Topic::Term(_) => ("Metric", String::new()),
+                Topic::Metric { project, .. } => ("Metric", format!("{PROJECT}: {}\n", serde_json::json!(project))),
             };
             (format!("type: {kind}\ntitle: {}\n{resource}generated: {made}\n", serde_json::json!(topic.name())), format!("\n- {note}\n"))
         }
@@ -736,9 +789,11 @@ fn list(dir: &Path, b: &Bundle, id: &str, topic: &Topic, note: &str) -> Result<(
     };
     let to = id.strip_prefix(&at).unwrap_or(id).trim_start_matches('/');
     let line = format!("* [{}]({to}.md) - {}", topic.name(), util::one_line(note, 100));
-    let head = match topic {
-        Topic::Table(_) => "# Tables",
-        Topic::Term(_) => "# Metrics",
+    let head = match (topic, id.split_once('/')) {
+        // The list at the top has a part for each project.
+        (Topic::Table(TableRef { project, .. }) | Topic::Metric { project, .. }, Some((first, _))) if at.is_empty() && first == safe(project) => format!("# {project}"),
+        (Topic::Table(_), _) => "# Tables".into(),
+        _ => "# Metrics".into(),
     };
     let mut lines: Vec<String> = old.trim_end().lines().map(str::to_string).collect();
     match lines.iter().position(|l| l.trim_end() == head) {
@@ -753,7 +808,7 @@ fn list(dir: &Path, b: &Bundle, id: &str, topic: &Topic, note: &str) -> Result<(
             }
             lines.insert(end, line);
         }
-        None => lines.extend([String::new(), head.into(), String::new(), line]),
+        None => lines.extend([String::new(), head, String::new(), line]),
     }
     write(&dir.join(&at).join("index.md"), &(lines.join("\n") + "\n"))
 }
@@ -803,11 +858,11 @@ mod tests {
     #[test]
     fn a_topic_is_a_known_table_or_a_term() {
         let known = [TableRef::new("other", "shop", "orders"), TableRef::new("p", "shop", "orders"), TableRef::new("p", "crm", "accounts")];
-        let t = |s: &str| Topic::read(s, "p", &known);
+        let t = |s: &str| Topic::read(s, "p", &known, "data");
         assert_eq!(t("shop.orders"), Some(Topic::Table(known[1].clone())), "the project in use comes first");
         assert_eq!(t("other.shop.orders"), Some(Topic::Table(known[0].clone())));
         assert_eq!(t("`Accounts`"), Some(Topic::Table(known[2].clone())));
-        assert_eq!(t("active user"), Some(Topic::Term("active user".into())));
+        assert_eq!(t("active user"), Some(Topic::Metric { project: "data".into(), name: "active user".into() }));
         assert_eq!(t("shop.invented"), None);
         assert_eq!(t(" "), None);
     }
@@ -818,18 +873,18 @@ mod tests {
         let dir = d.path().join("knowledge");
         let orders = table("p", "shop", "orders", &["id", "day", "status"]);
         let topic = Topic::Table(orders.0.clone());
-        assert!(Bundle::load(&dir).notes.is_empty());
+        assert!(Bundle::load(&dir, &[]).notes.is_empty());
         let p = save(&dir, &topic, &fact("", "`day` is text in DD/MM/YYYY."), Some(&orders.1)).unwrap();
-        assert!(p.ends_with("tables/shop/orders.md"));
+        assert!(p.ends_with("p/tables/shop/orders.md"));
         save(&dir, &topic, &fact("", "Leave out `status` = 'test'."), Some(&orders.1)).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.ends_with("---\n\n- `day` is text in DD/MM/YYYY.\n- Leave out `status` = 'test'.\n"), "{text}");
         assert!(text.contains("type: BigQuery Table\n") && text.contains("x-bqx-columns: [\"day\", \"status\"]\n") && text.matches("generated:").count() == 1, "{text}");
 
         // The same again is not new; a correction takes the place of the old one.
-        let b = Bundle::load(&dir);
+        let b = Bundle::load(&dir, &[]);
         assert_eq!(b.place(&topic, &fact("", "`DAY` is text in DD/MM/YYYY.")), None);
-        assert_eq!(b.place(&topic, &fact("", "x")).as_deref(), Some("tables/shop/orders.md"));
+        assert_eq!(b.place(&topic, &fact("", "x")).as_deref(), Some("p/tables/shop/orders.md"));
         save(&dir, &topic, &Fact { note: "`day` is a real date since 2027.".into(), instead: "`day` is text in DD/MM/YYYY.".into(), ..Default::default() }, Some(&orders.1)).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("- `day` is a real date since 2027.\n- Leave out") && !text.contains("DD/MM"), "{text}");
@@ -837,19 +892,69 @@ mod tests {
         // The same table of another project has a note of its own.
         let other = Topic::Table(TableRef::new("p2", "shop", "orders"));
         let p2 = save(&dir, &other, &fact("", "Copied each night."), None).unwrap();
-        assert!(p2.ends_with("tables/p2/shop/orders.md"));
-        let term = save(&dir, &Topic::Term("Active users!".into()), &fact("", "Bought in the last 30 days, see `shop.orders`."), None).unwrap();
-        assert!(term.ends_with("metrics/active-users.md"));
+        assert!(p2.ends_with("p2/tables/shop/orders.md"));
+        let term = save(&dir, &Topic::Metric { project: "p".into(), name: "Active users!".into() }, &fact("", "Bought in the last 30 days, see `shop.orders`."), None).unwrap();
+        assert!(term.ends_with("p/metrics/active-users.md"));
         let index = std::fs::read_to_string(dir.join("index.md")).unwrap();
         assert!(index.starts_with("---\nokf_version: \"0.3\"\n"), "{index}");
-        assert!(index.ends_with("# Tables\n\n* [shop.orders](tables/shop/orders.md) - `day` is text in DD/MM/YYYY.\n* [shop.orders](tables/p2/shop/orders.md) - Copied each night.\n\n# Metrics\n\n* [Active users!](metrics/active-users.md) - Bought in the last 30 days, see `shop.orders`.\n"), "{index}");
+        assert!(index.ends_with("# p\n\n* [shop.orders](p/tables/shop/orders.md) - `day` is text in DD/MM/YYYY.\n* [Active users!](p/metrics/active-users.md) - Bought in the last 30 days, see `shop.orders`.\n\n# p2\n\n* [shop.orders](p2/tables/shop/orders.md) - Copied each night.\n"), "{index}");
 
-        let b = Bundle::load(&dir);
+        let b = Bundle::load(&dir, &[]);
         assert_eq!(b.notes.len(), 3);
-        assert_eq!(b.of_table(&orders.0).unwrap().id, "tables/shop/orders");
+        assert_eq!(b.of_table(&orders.0).unwrap().id, "p/tables/shop/orders");
         // The term leads to its table, although the question does not name it.
-        assert_eq!(b.hints("how many active users last week?", "p"), std::slice::from_ref(&orders.0));
-        assert!(b.hints("orders by city", "p").is_empty());
+        assert_eq!(b.hints("how many active users last week?", "p", &["p"]), std::slice::from_ref(&orders.0));
+        assert!(b.hints("orders by city", "p", &["p"]).is_empty());
+        // Its table is the one of its own project, wherever the question is asked.
+        assert_eq!(b.hints("active users", "p2", &["p2", "p"]), std::slice::from_ref(&orders.0));
+        assert!(b.hints("active users", "p2", &["p2"]).is_empty());
+    }
+
+    #[test]
+    fn a_term_can_mean_something_else_in_each_project() {
+        let d = tempfile::tempdir().unwrap();
+        let of = |p: &str| Topic::Metric { project: p.into(), name: "Net revenue".into() };
+        save(d.path(), &Topic::Term("Net revenue".into()), &fact("", "In euros."), None).unwrap();
+        save(d.path(), &Topic::Term("Fiscal year".into()), &fact("", "Starts in April."), None).unwrap();
+        for p in ["shop-eu", "shop-us"] {
+            assert!(save(d.path(), &of(p), &fact("", &format!("As {p} defines it.")), None).unwrap().ends_with(format!("{p}/metrics/net-revenue.md")));
+        }
+        // Written by hand: the folder says which project it is.
+        put(d.path(), "lab-1/metrics/net-revenue.md", "---\ntype: Metric\ntitle: Net revenue\n---\nOnly a test.\n");
+        put(d.path(), "sales/metrics/margin.md", "---\ntype: Metric\ntitle: Margin\n---\nAfter costs.\n");
+        let b = Bundle::load(d.path(), &["lab-1".into()]);
+        let (eu, us) = (table("shop-eu", "shop", "orders", &["a"]), table("shop-us", "shop", "orders", &["a"]));
+        let text = |tables: &[TableRef], sure: usize, project: &str| b.pick(tables, sure, "net revenue and margin of the fiscal year", project, &infos(&[&eu, &us]), ROOM).text;
+        let t = text(&[], 0, "shop-eu");
+        assert!(t.contains("As shop-eu") && t.contains("Starts in April") && !t.contains("As shop-us") && !t.contains("In euros") && !t.contains("Only a test"), "{t}");
+        assert!(t.contains("After costs"), "a folder that is no project holds for all: {t}");
+        // The tables say more than the project that pays.
+        assert!(text(std::slice::from_ref(&us.0), 1, "shop-eu").contains("As shop-us"));
+        assert!(text(&[], 0, "lab-1").contains("Only a test"));
+        assert!(text(&[], 0, "other").contains("In euros"));
+
+        // A correction goes to where the mistake is, and what holds everywhere is known.
+        let wrong = Fact { note: "In dollars.".into(), instead: "In euros.".into(), ..Default::default() };
+        assert_eq!(b.place(&of("shop-us"), &wrong).as_deref(), Some("metrics/net-revenue.md"));
+        assert_eq!(b.place(&of("shop-us"), &fact("", "In dollars.")).as_deref(), Some("shop-us/metrics/net-revenue.md"));
+        assert_eq!(b.place(&of("shop-us"), &fact("", "In euros.")), None);
+    }
+
+    #[test]
+    fn notes_of_the_first_version_stay_where_they_are() {
+        let d = tempfile::tempdir().unwrap();
+        let orders = table("p", "shop", "orders", &["day"]);
+        put(d.path(), "tables/shop/orders.md", "---\ntype: BigQuery Table\ntitle: shop.orders\nresource: \"https://console.cloud.google.com/bigquery?p=p&d=shop&t=orders\"\n---\n\n- Old.\n");
+        assert!(save(d.path(), &Topic::Table(orders.0), &fact("", "New."), None).unwrap().ends_with("tables/shop/orders.md"));
+        let other = Topic::Table(TableRef::new("p2", "shop", "orders"));
+        assert!(save(d.path(), &other, &fact("", "Mine."), None).unwrap().ends_with("p2/tables/shop/orders.md"));
+        // Without an address the folder decides.
+        put(d.path(), "p3/tables/shop/orders.md", "---\ntype: BigQuery Table\n---\nBy hand.\n");
+        let b = Bundle::load(d.path(), &["p3".into()]);
+        assert_eq!(b.of_table(&TableRef::new("p3", "shop", "orders")).unwrap().id, "p3/tables/shop/orders");
+        assert!(b.of_table(&TableRef::new("p4", "shop", "orders")).is_none());
+        // What someone stored in the last version can still be read.
+        assert_eq!(serde_json::from_str::<Topic>("{\"Term\":\"Churn\"}").unwrap(), Topic::Term("Churn".into()));
     }
 
     #[test]
@@ -862,18 +967,18 @@ mod tests {
         }
         put(d.path(), "metrics/revenue.md", "---\ntype: Metric\ntitle: Net revenue\ntags: [sales]\n---\nWithout refunds.\n");
         put(d.path(), "metrics/margin.md", "---\ntype: Metric\ntitle: Gross margin\n---\nAfter costs.\n");
-        let b = Bundle::load(d.path());
+        let b = Bundle::load(d.path(), &[]);
         assert_eq!(b.notes.len(), 302);
         let have = infos(&all.iter().collect::<Vec<_>>());
         let two = [all[7].0.clone(), all[8].0.clone()];
-        let p = b.pick(&two, 1, "revenue by month", &have, ROOM);
+        let p = b.pick(&two, 1, "revenue by month", "p", &have, ROOM);
         assert_eq!(p.names, ["t7", "Net revenue", "t8"], "certain tables, then terms, then guesses");
         assert!(p.text.starts_with("## `shop.t7`\n- note of t7."), "{}", p.text);
         // However many there are, the room is the same.
         let many: Vec<_> = all.iter().map(|x| x.0.clone()).collect();
-        let p = b.pick(&many, 300, "revenue", &have, ROOM);
+        let p = b.pick(&many, 300, "revenue", "p", &have, ROOM);
         assert!(p.text.len() <= ROOM + 100 && p.names.len() >= 10, "{} in {}", p.names.len(), p.text.len());
-        assert!(b.pick(&[], 0, "customers by city", &have, ROOM).text.is_empty());
+        assert!(b.pick(&[], 0, "customers by city", "p", &have, ROOM).text.is_empty());
         assert!(block(&Picked::default()).is_empty());
     }
 
@@ -887,10 +992,10 @@ mod tests {
         put(d.path(), ".git/x.md", "---\ntype: Hidden\n---\n");
         put(d.path(), "old.md", "---\ntype: Metric\ntitle: Visits\nstatus: deprecated\nsuperseded_by: metrics/visits.md\n---\nOld.\n");
         put(d.path(), "metrics/visits.md", "---\ntype: Metric\ntitle: Sessions\nstale_after: 2020-01-01\n---\nNew.\n");
-        let b = Bundle::load(d.path());
+        let b = Bundle::load(d.path(), &[]);
         assert_eq!(b.notes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["metrics/visits", "old", "tables/events_"]);
         let day = table("p", "web", "events_20260101", &["a"]);
-        let p = b.pick(std::slice::from_ref(&day.0), 1, "visits", &infos(&[&day]), ROOM);
+        let p = b.pick(std::slice::from_ref(&day.0), 1, "visits", "p", &infos(&[&day]), ROOM);
         assert!(p.text.starts_with("## `web.events_20260101`\nFolded over two lines.\nOne row per event. See users.\n# Schema"), "{}", p.text);
         assert!(p.text.contains("New.") && !p.text.contains("Old.") && !p.text.contains("manual"), "{}", p.text);
         assert_eq!(p.doubts, ["The note on Sessions is due for a check"]);
@@ -912,8 +1017,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let old = table("p", "shop", "orders", &["day"]);
         save(d.path(), &Topic::Table(old.0.clone()), &fact("", "`day` is text."), Some(&old.1)).unwrap();
-        let b = Bundle::load(d.path());
-        let pick = |t: &(TableRef, TableInfo)| b.pick(std::slice::from_ref(&t.0), 1, "", &infos(&[t]), ROOM);
+        let b = Bundle::load(d.path(), &[]);
+        let pick = |t: &(TableRef, TableInfo)| b.pick(std::slice::from_ref(&t.0), 1, "", "p", &infos(&[t]), ROOM);
         assert!(pick(&old).doubts.is_empty());
         let new = table("p", "shop", "orders", &["created"]);
         assert_eq!(pick(&new).doubts, ["The note on shop.orders mentions `day`, which the table no longer has"]);
@@ -931,7 +1036,7 @@ mod tests {
             put(out.path(), "secret.md", "---\ntype: Metric\n---\nsecret\n");
             std::os::unix::fs::symlink(out.path().join("secret.md"), d.path().join("a.md")).unwrap();
             std::os::unix::fs::symlink(out.path(), d.path().join("b")).unwrap();
-            assert!(Bundle::load(d.path()).notes.is_empty());
+            assert!(Bundle::load(d.path(), &[]).notes.is_empty());
         }
         for (r, want) in [
             ("https://console.cloud.google.com/bigquery?project=x&p=p&d=d&t=e_*&page=table", Some(("p", "d", "e_*"))),

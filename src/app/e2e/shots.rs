@@ -440,6 +440,7 @@ fn ai() {
     r.app.open_ai_pane();
     r.app.cfg.ai.read_results = true;
     let fact = |note: &str| Fact { note: note.into(), ..Default::default() };
+    let term = |n: &str| Topic::Metric { project: PROJECT.into(), name: n.into() };
     let orders = Topic::Table(TableRef::new("acme-analytics", "shop", "orders"));
     r.app.q().unwrap().ai_thread.turns.push(AiTurn {
         took_ms: 14_200,
@@ -447,8 +448,8 @@ fn ai() {
         used: vec!["Revenue".into()],
         steps: vec![step("Orders by status · query", "5 values", Some(180 << 20)), step("Rows with status T", "37 rows", None)],
         learned: vec![
-            Learned { topic: Topic::Term("Net revenue".into()), fact: fact("Net revenue leaves out refunded orders."), file: "metrics/net-revenue.md".into(), keep: Keep::Saved },
-            Learned { topic: orders, fact: fact("`status` = 'T' marks test orders. Leave them out."), file: "tables/shop/orders.md".into(), keep: Keep::Open },
+            Learned { topic: term("Net revenue"), fact: fact("Net revenue leaves out refunded orders."), file: "acme-analytics/metrics/net-revenue.md".into(), keep: Keep::Saved },
+            Learned { topic: orders, fact: fact("`status` = 'T' marks test orders. Leave them out."), file: "acme-analytics/tables/shop/orders.md".into(), keep: Keep::Open },
         ],
         ..turn("Why is revenue higher here than in the finance report?", "The query counts **37 test orders** with status `T`, worth $4,180. Without them both numbers agree.")
     });
@@ -464,13 +465,13 @@ fn ai() {
         (table("orders"), "`status` = 'T' marks test orders. Leave them out."),
         (table("customers"), "Guests share `customer_id` 0."),
         (table("refunds"), "Arrive a day after the order. Join on `order_id`."),
-        (Topic::Term("Net revenue".into()), "Sum of `amount` in `shop.orders` without refunded orders."),
-        (Topic::Term("Active customer".into()), "At least one paid order in the last 90 days."),
+        (term("Net revenue"), "Sum of `amount` in `shop.orders` without refunded orders."),
+        (term("Active customer"), "At least one paid order in the last 90 days."),
     ] {
         crate::knowledge::save(dir.path(), &t, &fact(n), None).unwrap();
     }
     let mut r = ran(124, 34);
-    r.app.list_notes(std::sync::Arc::new(crate::knowledge::Bundle::load(dir.path())));
+    r.app.list_notes(std::sync::Arc::new(crate::knowledge::Bundle::load(dir.path(), &[])));
     save(&mut r, "ai-notes-list");
 
     // What holds for every provider.

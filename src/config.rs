@@ -249,6 +249,11 @@ pub fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
 }
 
 impl Config {
+    /// The projects it names.
+    pub fn projects(&self) -> Vec<String> {
+        self.project.iter().chain(&self.extra_projects).cloned().collect()
+    }
+
     pub fn load() -> anyhow::Result<Self> {
         let path = config_path();
         match std::fs::read_to_string(&path) {
