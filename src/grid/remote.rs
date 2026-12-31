@@ -54,7 +54,11 @@ fn text(f: &Field) -> String {
         // The grid leaves out the zone, writes a T and six digits, as the API does.
         Ty::Timestamp if !f.repeated => format!("replace(cast({p} as string), '+00', '')"),
         Ty::Datetime | Ty::Time if !f.repeated => format!(r"regexp_replace(replace(cast({p} as string), ' ', 'T'), r'(\.\d\d\d)$', r'\1000')"),
-        Ty::Interval | Ty::Range if !f.repeated => format!("cast({p} as string)"),
+        // Of days, datetimes or timestamps: only the last have a zone, and each is written like the value alone.
+        Ty::Range if !f.repeated => format!(
+            r"if(cast({p} as string) like '%+00%', replace(cast({p} as string), '+00', ''), regexp_replace(regexp_replace(cast({p} as string), r'(\d) (\d)', r'\1T\2'), r'(\.\d\d\d)([,)])', r'\1000\2'))"
+        ),
+        Ty::Interval if !f.repeated => format!("cast({p} as string)"),
         Ty::Bytes if !f.repeated => format!("to_base64({p})"),
         Ty::Geography if !f.repeated => format!("st_astext({p})"),
         _ if scalar(f) => format!("cast({p} as string)"),
@@ -271,7 +275,8 @@ mod tests {
         // As the grid shows them, or a value seen there would not be found.
         assert_eq!(c(Ty::Bytes, "=aGk="), "to_base64(`x`) = 'aGk='");
         assert_eq!(c(Ty::Geography, "=POINT(1 2)"), "st_astext(`x`) = 'POINT(1 2)'");
-        assert_eq!(c(Ty::Range, "~^.2020"), "regexp_contains(cast(`x` as string), '^.2020')");
+        let range = c(Ty::Range, "~^.2020");
+        assert!(range.starts_with("regexp_contains(if(cast(`x` as string) like '%+00%', ") && range.ends_with(", '^.2020')"), "{range}");
         assert_eq!(c(Ty::Time, "=10:00:00.500000"), "`x` = time '10:00:00.500000'");
         assert_eq!(c(Ty::Datetime, "31T10"), r"contains_substr(regexp_replace(replace(cast(`x` as string), ' ', 'T'), r'(\.\d\d\d)$', r'\1000'), '31T10')");
         assert_eq!(c(Ty::Timestamp, "~:00$"), "regexp_contains(replace(cast(`x` as string), '+00', ''), ':00$')");
@@ -311,8 +316,8 @@ mod tests {
         assert_eq!(f.len, 40);
         let mut jobs = vec![];
         for (col, field) in f.fields.iter().enumerate() {
-            // Known to differ: the digits of times in ranges and of numbers in lists.
-            if matches!(field.name.as_str(), "rdt" | "rts" | "floats") {
+            // Lists of fractions are written with other digits, and nobody filters by them.
+            if field.name == "floats" {
                 continue;
             }
             let seen: Vec<String> = [0, 9, 12, 21].iter().filter(|&&r| !f.cols[col].is_null(r)).map(|&r| f.text(col, r)).filter(|v| v.len() < 80 && !v.contains('\n')).collect();

@@ -142,6 +142,7 @@ pub async fn audit_query(
 
 // ---- `bqx diff` (Server-Side SQL/Table Regression Diffing) -------------
 
+#[derive(Default)]
 pub struct DiffOpts {
     pub a: String,
     pub b: String,
@@ -199,176 +200,177 @@ pub fn apply_by_keys(cols: &mut [join::Shared], by: &[String]) -> Result<()> {
 }
 
 pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
-    let project = resolve_project(d.project, cfg)?;
-    let (name_a, sql_a) = resolve_diff_operand(&d.a, Some(&project))?;
-    let (name_b, sql_b) = resolve_diff_operand(&d.b, Some(&project))?;
-
+    let project = resolve_project(d.project.clone(), cfg)?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-    rt.block_on(async move {
-        let bq = Client::new()?;
-        let opts = RunOpts {
-            params: vec![],
-            location: d.location.or_else(|| cfg.location.clone()),
-            max_bytes: (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64),
-            slice: false,
-            no_cache: false,
-        };
-        // Step 1: Parallel free $0 dry-runs to read schemas of both sides.
-        let (dry_a, dry_b) = tokio::try_join!(
-            bq.dry_run(&project, &sql_a, &opts),
-            bq.dry_run(&project, &sql_b, &opts)
-        )?;
-        let (mut shared, notes) = join::columns(&dry_a.fields, &dry_b.fields);
-        anyhow::ensure!(!shared.is_empty(), "No shared named columns between A and B to compare");
-        apply_by_keys(&mut shared, &d.by)?;
+    rt.block_on(async { diff(&Client::new()?, cfg, &project, d).await })
+}
 
-        let base_diff_sql = join::sql((&name_a, &sql_a), (&name_b, &sql_b), &shared);
-        if d.sql_only {
-            println!("{base_diff_sql}");
-            return Ok(());
+async fn diff(bq: &Client, cfg: &Config, project: &str, d: DiffOpts) -> Result<()> {
+    let (name_a, sql_a) = resolve_diff_operand(&d.a, Some(project))?;
+    let (name_b, sql_b) = resolve_diff_operand(&d.b, Some(project))?;
+
+    let opts = RunOpts {
+        params: vec![],
+        location: d.location.or_else(|| cfg.location.clone()),
+        max_bytes: (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64),
+        slice: false,
+        no_cache: false,
+    };
+    // Step 1: Parallel free $0 dry-runs to read schemas of both sides.
+    let (dry_a, dry_b) = tokio::try_join!(
+        bq.dry_run(project, &sql_a, &opts),
+        bq.dry_run(project, &sql_b, &opts)
+    )?;
+    let (mut shared, notes) = join::columns(&dry_a.fields, &dry_b.fields);
+    anyhow::ensure!(!shared.is_empty(), "No shared named columns between A and B to compare");
+    apply_by_keys(&mut shared, &d.by)?;
+
+    let base_diff_sql = join::sql((&name_a, &sql_a), (&name_b, &sql_b), &shared);
+    if d.sql_only {
+        println!("{base_diff_sql}");
+        return Ok(());
+    }
+    // Always emit `totals` even when 0 rows differ (identical tables) by left-joining
+    // the 1-row summary CTE onto the differing rows, with zero extra BigQuery scans.
+    let diff_sql = base_diff_sql.replace(
+        "\nselect\n  *,\n  (\n    select as struct\n      countif(change = 'added') as added,\n      countif(change = 'removed') as removed,\n      countif(change = 'changed') as changed,\n      countif(change = 'same') as same\n    from marked\n  ) as totals\nfrom marked\nwhere change != 'same'",
+        "\n, __totals as (\n  select\n    1 as __k,\n    struct(\n      countif(change = 'added') as added,\n      countif(change = 'removed') as removed,\n      countif(change = 'changed') as changed,\n      countif(change = 'same') as same\n    ) as totals\n  from marked\n)\n, __diffs as (\n  select 1 as __k, * from marked where change != 'same'",
+    );
+    let diff_sql = if diff_sql != base_diff_sql {
+        format!("{diff_sql}\n)\nselect __diffs.* except(__k), __totals.totals\nfrom __totals left join __diffs using(__k)")
+    } else {
+        base_diff_sql
+    };
+
+    // Step 2: Dry-run generated comparison query & enforce cost guard.
+    let dry_cmp = bq.dry_run(project, &diff_sql, &opts).await?;
+    let cost = util::cost(dry_cmp.bytes, cfg.usd_per_tib);
+    cost_guard("Diff query", dry_cmp.bytes, dry_cmp.unknown, cfg, d.max_usd, d.yes)?;
+
+    // Step 3: Run diff query and collect totals + top diff rows.
+    let want = d.limit.clamp(1, 5_000);
+    let (_, first) = bq.start_wait(project, &diff_sql, &opts, want).await?;
+    let f = first.frame;
+    let (mut added, mut removed, mut changed, mut same) = (0u64, 0u64, 0u64, 0u64);
+    if f.len > 0
+        && let Some(ti) = f.fields.iter().position(|c| c.name == "totals")
+        && let Ok(v) = serde_json::from_str::<Value>(&f.text(ti, 0))
+    {
+        let get = |k: &str| v[k].as_u64().or_else(|| v[k].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
+        added = get("added");
+        removed = get("removed");
+        changed = get("changed");
+        same = get("same");
+    }
+    let change_col = f.fields.iter().position(|c| c.name == "change");
+    let real_rows: Vec<u32> = (0..f.len)
+        .filter(|&r| change_col.is_none_or(|ci| !f.cols[ci].is_null(r)))
+        .take(want as usize)
+        .map(|r| r as u32)
+        .collect();
+    let rows_equal = added == 0 && removed == 0 && changed == 0 && real_rows.is_empty();
+    // A column that only one side has, or that could not be compared, is a difference.
+    let equal = rows_equal && notes.is_empty();
+    let keys: Vec<String> = shared.iter().filter(|c| c.role == Role::Match).map(|c| c.b.name.clone()).collect();
+
+    // Build compact diff rows excluding internal `totals` struct column.
+    let keep_cols: Vec<usize> = (0..f.fields.len()).filter(|&i| f.fields[i].name != "totals").collect();
+    let slim = f.take(&keep_cols, &real_rows);
+
+    if d.json {
+        let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
+        let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
+        let cost_delta_pct = if dry_a.bytes > 0 {
+            Some(((dry_b.bytes as f64 - dry_a.bytes as f64) / dry_a.bytes as f64 * 1000.0).round() / 10.0)
+        } else {
+            None
+        };
+        #[derive(Serialize)]
+        struct DiffJsonOut<'a> {
+            ok: bool,
+            equal: bool,
+            a: &'a str,
+            b: &'a str,
+            a_bytes: u64,
+            b_bytes: u64,
+            a_estimated_usd: f64,
+            b_estimated_usd: f64,
+            cost_delta_pct: Option<f64>,
+            keys: &'a [String],
+            added: u64,
+            removed: u64,
+            changed: u64,
+            same: u64,
+            bytes: u64,
+            estimated_usd: f64,
+            notes: &'a [String],
+            diffs: crate::cli::FrameJsonRows<'a>,
         }
-        // Always emit `totals` even when 0 rows differ (identical tables) by left-joining
-        // the 1-row summary CTE onto the differing rows, with zero extra BigQuery scans.
-        let diff_sql = base_diff_sql.replace(
-            "\nselect\n  *,\n  (\n    select as struct\n      countif(change = 'added') as added,\n      countif(change = 'removed') as removed,\n      countif(change = 'changed') as changed,\n      countif(change = 'same') as same\n    from marked\n  ) as totals\nfrom marked\nwhere change != 'same'",
-            "\n, __totals as (\n  select\n    1 as __k,\n    struct(\n      countif(change = 'added') as added,\n      countif(change = 'removed') as removed,\n      countif(change = 'changed') as changed,\n      countif(change = 'same') as same\n    ) as totals\n  from marked\n)\n, __diffs as (\n  select 1 as __k, * from marked where change != 'same'",
+        let payload = DiffJsonOut {
+            ok: true,
+            equal,
+            a: &name_a,
+            b: &name_b,
+            a_bytes: dry_a.bytes,
+            b_bytes: dry_b.bytes,
+            a_estimated_usd: (a_usd * 1_000_000.0).round() / 1_000_000.0,
+            b_estimated_usd: (b_usd * 1_000_000.0).round() / 1_000_000.0,
+            cost_delta_pct,
+            keys: &keys,
+            added,
+            removed,
+            changed,
+            same,
+            bytes: dry_cmp.bytes,
+            estimated_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
+            notes: &notes,
+            diffs: crate::cli::FrameJsonRows::new(&slim, None),
+        };
+        let mut w = std::io::BufWriter::new(std::io::stdout().lock());
+        serde_json::to_writer_pretty(&mut w, &payload)?;
+        w.write_all(b"\n")?;
+        w.flush()?;
+    } else {
+        let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
+        let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
+        let pct_s = if dry_a.bytes > 0 {
+            format!(" ({:+.1}%)", (dry_b.bytes as f64 - dry_a.bytes as f64) / dry_a.bytes as f64 * 100.0)
+        } else {
+            String::new()
+        };
+        println!("Diff: {name_a}  →  {name_b}");
+        println!(
+            "Cost: {} ({})  →  {} ({}){pct_s}",
+            util::usd(a_usd),
+            util::bytes(dry_a.bytes),
+            util::usd(b_usd),
+            util::bytes(dry_b.bytes)
         );
-        let diff_sql = if diff_sql != base_diff_sql {
-            format!("{diff_sql}\n)\nselect __diffs.* except(__k), __totals.totals\nfrom __totals left join __diffs using(__k)")
+        println!("Keys: {}", if keys.is_empty() { "(totals only)".into() } else { keys.join(", ") });
+        println!(
+            "Summary: +{added} added  -{removed} removed  ~{changed} changed  ={same} same  ({} · ~{})",
+            util::bytes(dry_cmp.bytes),
+            util::usd(cost)
+        );
+        for n in &notes {
+            println!("Note: {n}");
+        }
+        if equal {
+            println!("\n✓ Identical — no differences found.");
+        } else if rows_equal {
+            println!("\nThe rows are the same in the columns that were compared, but not all were.");
         } else {
-            base_diff_sql
-        };
-
-        // Step 2: Dry-run generated comparison query & enforce cost guard.
-        let dry_cmp = bq.dry_run(&project, &diff_sql, &opts).await?;
-        let cost = util::cost(dry_cmp.bytes, cfg.usd_per_tib);
-        cost_guard("Diff query", dry_cmp.bytes, dry_cmp.unknown, cfg, d.max_usd, d.yes)?;
-
-        // Step 3: Run diff query and collect totals + top diff rows.
-        let want = d.limit.clamp(1, 5_000);
-        let (_, first) = bq.start_wait(&project, &diff_sql, &opts, want).await?;
-        let f = first.frame;
-        let (mut added, mut removed, mut changed, mut same) = (0u64, 0u64, 0u64, 0u64);
-        if f.len > 0
-            && let Some(ti) = f.fields.iter().position(|c| c.name == "totals")
-            && let Ok(v) = serde_json::from_str::<Value>(&f.text(ti, 0))
-        {
-            let get = |k: &str| v[k].as_u64().or_else(|| v[k].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
-            added = get("added");
-            removed = get("removed");
-            changed = get("changed");
-            same = get("same");
+            println!();
+            let mut out = std::io::stdout().lock();
+            let hdr: Vec<&str> = slim.fields.iter().map(|c| c.name.as_str()).collect();
+            writeln!(out, "{}", hdr.join("\t"))?;
+            write_stream_rows(&mut out, &slim, OutFormat::Tsv)?;
         }
-        let change_col = f.fields.iter().position(|c| c.name == "change");
-        let real_rows: Vec<u32> = (0..f.len)
-            .filter(|&r| change_col.is_none_or(|ci| !f.cols[ci].is_null(r)))
-            .take(want as usize)
-            .map(|r| r as u32)
-            .collect();
-        let rows_equal = added == 0 && removed == 0 && changed == 0 && real_rows.is_empty();
-        // A column that only one side has, or that could not be compared, is a difference.
-        let equal = rows_equal && notes.is_empty();
-        let keys: Vec<String> = shared.iter().filter(|c| c.role == Role::Match).map(|c| c.b.name.clone()).collect();
-
-        // Build compact diff rows excluding internal `totals` struct column.
-        let keep_cols: Vec<usize> = (0..f.fields.len()).filter(|&i| f.fields[i].name != "totals").collect();
-        let slim = f.take(&keep_cols, &real_rows);
-
-        if d.json {
-            let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
-            let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
-            let cost_delta_pct = if dry_a.bytes > 0 {
-                Some(((dry_b.bytes as f64 - dry_a.bytes as f64) / dry_a.bytes as f64 * 1000.0).round() / 10.0)
-            } else {
-                None
-            };
-            #[derive(Serialize)]
-            struct DiffJsonOut<'a> {
-                ok: bool,
-                equal: bool,
-                a: &'a str,
-                b: &'a str,
-                a_bytes: u64,
-                b_bytes: u64,
-                a_estimated_usd: f64,
-                b_estimated_usd: f64,
-                cost_delta_pct: Option<f64>,
-                keys: &'a [String],
-                added: u64,
-                removed: u64,
-                changed: u64,
-                same: u64,
-                bytes: u64,
-                estimated_usd: f64,
-                notes: &'a [String],
-                diffs: crate::cli::FrameJsonRows<'a>,
-            }
-            let payload = DiffJsonOut {
-                ok: true,
-                equal,
-                a: &name_a,
-                b: &name_b,
-                a_bytes: dry_a.bytes,
-                b_bytes: dry_b.bytes,
-                a_estimated_usd: (a_usd * 1_000_000.0).round() / 1_000_000.0,
-                b_estimated_usd: (b_usd * 1_000_000.0).round() / 1_000_000.0,
-                cost_delta_pct,
-                keys: &keys,
-                added,
-                removed,
-                changed,
-                same,
-                bytes: dry_cmp.bytes,
-                estimated_usd: (cost * 1_000_000.0).round() / 1_000_000.0,
-                notes: &notes,
-                diffs: crate::cli::FrameJsonRows::new(&slim, None),
-            };
-            let mut w = std::io::BufWriter::new(std::io::stdout().lock());
-            serde_json::to_writer_pretty(&mut w, &payload)?;
-            w.write_all(b"\n")?;
-            w.flush()?;
-        } else {
-            let a_usd = util::cost(dry_a.bytes, cfg.usd_per_tib);
-            let b_usd = util::cost(dry_b.bytes, cfg.usd_per_tib);
-            let pct_s = if dry_a.bytes > 0 {
-                format!(" ({:+.1}%)", (dry_b.bytes as f64 - dry_a.bytes as f64) / dry_a.bytes as f64 * 100.0)
-            } else {
-                String::new()
-            };
-            println!("Diff: {name_a}  →  {name_b}");
-            println!(
-                "Cost: {} ({})  →  {} ({}){pct_s}",
-                util::usd(a_usd),
-                util::bytes(dry_a.bytes),
-                util::usd(b_usd),
-                util::bytes(dry_b.bytes)
-            );
-            println!("Keys: {}", if keys.is_empty() { "(totals only)".into() } else { keys.join(", ") });
-            println!(
-                "Summary: +{added} added  -{removed} removed  ~{changed} changed  ={same} same  ({} · ~{})",
-                util::bytes(dry_cmp.bytes),
-                util::usd(cost)
-            );
-            for n in &notes {
-                println!("Note: {n}");
-            }
-            if equal {
-                println!("\n✓ Identical — no differences found.");
-            } else if rows_equal {
-                println!("\nThe rows are the same in the columns that were compared, but not all were.");
-            } else {
-                println!();
-                let mut out = std::io::stdout().lock();
-                let hdr: Vec<&str> = slim.fields.iter().map(|c| c.name.as_str()).collect();
-                writeln!(out, "{}", hdr.join("\t"))?;
-                write_stream_rows(&mut out, &slim, OutFormat::Tsv)?;
-            }
-        }
-        if d.fail_on_diff && !equal {
-            bail!("Differences found (+{added} -{removed} ~{changed}{})", if notes.is_empty() { "" } else { ", and in the columns" });
-        }
-        Ok(())
-    })
+    }
+    if d.fail_on_diff && !equal {
+        bail!("Differences found (+{added} -{removed} ~{changed}{})", if notes.is_empty() { "" } else { ", and in the columns" });
+    }
+    Ok(())
 }
 
 // ---- `bqx ls` (Live Projects / Datasets / Tables / Jobs) ---------------
@@ -1479,6 +1481,36 @@ pub(crate) mod tests {
         snapshot(&bq, &Config { read_only_guard: false, ..Default::default() }, &b, "p", None, true).await.unwrap();
         let ran: Vec<String> = slow.log.lock().unwrap()[from..].iter().filter(|l| l.contains("/queries")).map(|l| l[..3].into()).collect();
         assert_eq!(ran, ["ask", "got", "ask", "got", "ask", "got"]);
+    }
+
+    #[tokio::test]
+    async fn a_column_on_one_side_only_is_a_difference() {
+        // No row differs, whatever the columns are.
+        let (bq, _) = Slow::start(Duration::ZERO, |l, b| {
+            let int = |n: &str| json!({"name": n, "type": "INTEGER"});
+            if l.contains("/jobs") {
+                let fields = if b.contains("as extra") && !b.contains("marked") { vec![int("id"), int("extra")] } else { vec![int("id")] };
+                return json!({"statistics": {"query": {"totalBytesProcessed": "0", "statementType": "SELECT", "schema": {"fields": fields}}}});
+            }
+            let totals = json!({"name": "totals", "type": "RECORD", "fields": [int("added"), int("removed"), int("changed"), int("same")]});
+            json!({
+                "jobComplete": true, "totalRows": "1", "jobReference": {"projectId": "p", "jobId": "j"},
+                "schema": {"fields": [{"name": "change", "type": "STRING"}, int("id"), totals]},
+                "rows": [{"f": [{"v": null}, {"v": null}, {"v": {"f": [{"v": "0"}, {"v": "0"}, {"v": "0"}, {"v": "3"}]}}]}],
+            })
+        })
+        .await;
+        let cfg = Config::default();
+        let run = async |a: &str, b: &str, fail_on_diff| {
+            let d = DiffOpts { a: a.into(), b: b.into(), fail_on_diff, limit: 10, ..Default::default() };
+            diff(&bq, &cfg, "p", d).await.map_err(|e| e.to_string())
+        };
+        let (plain, more) = ("select 1 as id", "select 1 as id, 2 as extra");
+        assert_eq!(run(plain, plain, true).await, Ok(()));
+        for (a, b) in [(plain, more), (more, plain)] {
+            assert_eq!(run(a, b, true).await, Err("Differences found (+0 -0 ~0, and in the columns)".into()));
+            assert_eq!(run(a, b, false).await, Ok(()), "only a note, unless it was asked to fail");
+        }
     }
 
     #[tokio::test]
