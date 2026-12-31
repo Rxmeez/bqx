@@ -796,8 +796,12 @@ impl App {
                 if let Some(t) = self.q().and_then(|q| q.ai_thread.turns.get_mut(idx)) {
                     t.show_steps = !t.show_steps;
                 }
+                if let Some(q) = self.q() {
+                    q.ai_thread.act = None;
+                }
                 return;
             }
+            Hit::AiTurnFound(idx) => return self.show_found(idx),
             Hit::AiChatSend => {
                 self.focus = Focus::Results;
                 self.ai_chat_key(KeyEvent::from(K::Enter));
@@ -1280,6 +1284,7 @@ impl App {
                         ("Pin column", 'P', Key('P')),
                         ("Hide column", 'x', Key('x')),
                         ("View row vertically", 'v', Key('v')),
+                        ("Undo last filter or sort", 'u', Key('u')),
                         ("Copy cell", 'y', Key('y')),
                         ("Copy rows as… (Markdown/IN/CSV/JSON)", 'Y', Act(Action::CopyAs)),
                         ("Export CSV / Parquet / JSON…", 'e', Key('e')),

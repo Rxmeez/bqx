@@ -195,7 +195,7 @@ impl App {
         let note = if failed {
             Some((Tone::Warn, "Some rows could not be loaded, so rows may look added or removed that are not".to_string()))
         } else if partial {
-            Some((Tone::Warn, "Only the first rows of each result are compared, so rows may look added or removed that are not. Space d j compares every row in BigQuery".into()))
+            Some((Tone::Warn, "Only the first rows of each result are compared, so rows may look added or removed that are not. Space c q compares every row in BigQuery".into()))
         } else if !d.differs() {
             Some((Tone::Good, format!("No differences in {} rows", util::count(d.same as u64))))
         } else if matches!(d.by, diff::By::Position | diff::By::Whole) && s.frame.len > 1 {

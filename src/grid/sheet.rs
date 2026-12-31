@@ -668,6 +668,14 @@ impl Sheet {
         self.back.len()
     }
 
+    /// Takes back every step after the first `n`.
+    pub fn undo_to(&mut self, n: usize) {
+        if self.back.len() > n {
+            self.back.truncate(n + 1);
+            self.undo();
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(v) = self.back.pop() else { return false };
         (self.filters, self.sorts) = (v.filters, v.sorts);

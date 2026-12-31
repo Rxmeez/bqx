@@ -2,6 +2,15 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.46.0 — A Tidy Space Menu
+- **The `Space` menu is sorted by what you want to do.** Everything that compares is under `Space c`: the last result (`c c`), another result (`c r`), another query (`c q`), a refactor (`c v`) and two schemas (`c s`). Dashboards are under `Space D`: open (`D D`), pin (`D p`), copy (`D y`) and build with AI (`D a`). Workspaces are with the tabs (`Space t w`), the heatmap with the view (`Space u h`).
+- **`Space y` copies rows** in the format you pick next, so `Space y m` is still Markdown.
+- **An answer of the AI shows what it found**: a button such as `▤ 6 rows` below it opens the rows with `o` or a click. When the AI ran several queries it says `▤ 3 results` and lists them, so that you choose one with `j` / `k` and `Enter`; `o` again takes the last. The chat stays where it is.
+- **An old key tells you the new one**, for example "Compare the schemas of two tables is now Space c s".
+- **Shorter names**, so none is cut off in a window of 120 columns, and messages no longer cover the menu.
+- **`u` and `q` do different things in results.** `u` takes back one filter, sort or drill-down. `q` leaves a count, chart or other view at once, however many filters you set in it. Before, both went back one step at a time.
+- **Filters survive a trip to the editor**: `Esc` in the first view goes straight to the query and keeps filters and sorts. It used to remove them one by one. The footer shows `u undo` when there is something to take back.
+
 ## v0.45.0 — Keys That Do What They Say
 - **Mac: `Option+→` no longer formats your query.** Ghostty and other terminals send it as `Alt+F`, which bqx took for Format. `Option+→` and `Option+←` now move by a word and accept one word of a suggestion. On a Mac, `F8` formats, and so does `Option+F` in terminals that type `ƒ` for it.
 - **Mac: `Option+Z`, `Option+T`, `Option+P`** work without a setting in your terminal, instead of typing `Ω`, `†` and `π` into the query. `Option+M` does too, outside of text. Greek text stays text.

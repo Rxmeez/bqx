@@ -1,4 +1,4 @@
-//! Checkbox Facet Filter overlay (`I` / `Space d F`) & Copy-As menu (`Y` / `Space y a`).
+//! Checkbox Facet Filter overlay (`I` / `Space d F`) & Copy-As menu (`Y` / `Space y`).
 //! Computes instant distinct value counts for the active column, supports fuzzy
 //! search + multi-select checkboxes, and emits an undoable `Op::OneOf` filter.
 use super::overlay::Input;

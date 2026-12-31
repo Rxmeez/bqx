@@ -1278,6 +1278,23 @@ fn draw_turn_action_row(
     hits: &mut Vec<(Rect, Hit)>,
 ) {
     let named = |name: &str, key: char| if keys { format!(" {name} {key} ") } else { format!(" {name} ") };
+    // What the AI found: the rows of its query, or how many results to choose from.
+    let found: Vec<usize> = turn.found().collect();
+    let found = match found[..] {
+        [] => None,
+        [one] => Some(named(&format!("▤ {}", turn.steps[one].out), 'o')),
+        _ => Some(named(&format!("▤ {} results", found.len()), 'o')),
+    };
+    let show_found = |b: &mut Buffer, hits: &mut Vec<(Rect, Hit)>, cx: u16| {
+        let Some(l) = &found else { return cx };
+        let w = width(l) as u16;
+        if cx + w > right {
+            return cx;
+        }
+        put(b, cx, y, w, l, t.bold(t.good).bg(t.panel));
+        hits.push((Rect { x: cx, y, width: w, height: 1 }, Hit::AiTurnFound(idx)));
+        cx + w + 1
+    };
 
     // 1. Collapsible Thinking pill
     if let Some((ms, _, _)) = &turn.thought {
@@ -1303,6 +1320,7 @@ fn draw_turn_action_row(
     }
 
     if turn.sql.is_none() {
+        show_found(b, hits, cx);
         return;
     }
 
@@ -1354,6 +1372,7 @@ fn draw_turn_action_row(
         hits.push((Rect { x: cx, y, width: aw, height: 1 }, Hit::AiTurnApply(idx)));
         cx += aw + 1;
     }
+    cx = show_found(b, hits, cx);
 
     // 5. Verify Refactor v (only when before & after SQL both exist and valid)
     if turn.prev_sql.is_some() && !turn.bad {

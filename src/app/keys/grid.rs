@@ -100,9 +100,7 @@ impl App {
                     self.slice(Slice::Filter(vec![f]));
                 }
             }
-            K::Char('u') => {
-                self.grid_back();
-            }
+            K::Char('u') => self.grid_undo(),
             K::Char('R') => self.slice(Slice::Again),
             K::Char('x') => s.hide(),
             K::Char('X') => s.unhide(),
@@ -181,7 +179,11 @@ impl App {
             K::Char('Y') => self.act(Action::CopyAs),
             K::Char('I') => self.act(Action::FacetFilter),
             K::Enter => self.grid_enter(),
-            K::Char('q') | K::Backspace => _ = self.grid_back(),
+            K::Char('q') | K::Backspace => {
+                if !self.grid_back() && self.grid().is_some_and(|g| g.can_undo()) {
+                    self.toast(Tone::Info, "This is the first view. u takes back the last filter or sort");
+                }
+            }
             K::Esc => {
                 if !s.selected.is_empty() || s.visual.is_some() {
                     s.selected.clear();

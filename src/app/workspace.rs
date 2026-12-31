@@ -1,4 +1,4 @@
-//! Named Workspaces / Tab Groups (`Space W`).
+//! Named Workspaces / Tab Groups (`Space t w`).
 //! Persists separate tab strips (query tabs + open mini-dashboards), active tab,
 //! and billing project per workspace in SQLite (`workspaces` + `workspace_tabs`).
 use super::overlay::{PickItem, PickKind, PromptKind};
@@ -90,7 +90,7 @@ impl App {
         self.workspace_count = self.store.list_workspaces().map_or(1, |v| v.len().max(1));
     }
 
-    /// Opens the `Space W` Named Workspaces picker.
+    /// Opens the `Space t w` Named Workspaces picker.
     pub fn open_workspaces(&mut self) {
         self.save_tabs();
         let list = self.store.list_workspaces().unwrap_or_default();

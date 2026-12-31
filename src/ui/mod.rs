@@ -573,9 +573,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     top_bar(b, Rect { height: 1, ..area }, app);
     status_bar(b, Rect { y: area.bottom() - 1, height: 1, ..area }, app);
+    let mut free = area;
     if let Some(p) = app.prefix.clone() {
         if let Some(rest) = p.strip_prefix(' ') {
-            key_guide(b, Rect { height: area.height - 1, ..area }, app, rest);
+            // Messages stay clear of the menu.
+            free.height = 2 + key_guide(b, Rect { height: area.height - 1, ..area }, app, rest);
         } else if p == "^w" || p == "^x" {
             chord_guide(b, Rect { height: area.height - 1, ..area }, app, &p);
         }
@@ -606,7 +608,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 )
         });
     if !modal_full && !dup_editor_err && (app.tutorial.is_none() || app.overlay.is_some()) {
-        toast(b, area, app);
+        toast(b, free, app);
     }
     if app.tutorial.is_some() && app.overlay.is_none() {
         tutorial_card(b, area, app);
@@ -741,8 +743,8 @@ fn draw_paste_preview(b: &mut Buffer, chip: Rect, t: &Theme, att: &crate::app::o
     }
 }
 
-/// The keys that can follow Space, grouped like a menu.
-fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
+/// The keys that can follow Space, grouped like a menu. Returns its top row.
+fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) -> u16 {
     use crate::app::action::{LEADERS, SPECS};
     let t = app.theme;
     let mut v: Vec<(char, String, bool)> = vec![];
@@ -750,13 +752,15 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
         let rest = &s.leader[typed.len()..];
         let c = rest.chars().next().unwrap_or(' ');
         if rest.chars().count() == 1 {
-            v.push((c, s.name.into(), false));
+            // The heading says AI already.
+            v.push((c, if typed == "a" { s.name.trim_start_matches("AI: ") } else { s.name }.into(), false));
         } else if !v.iter().any(|x| x.0 == c) {
             let n = LEADERS.iter().find(|l| l.0 == c).map_or("", |l| l.1);
             v.push((c, format!("{n} …"), true));
         }
     }
-    v.sort_by_key(|x| (!x.2, x.0.to_ascii_lowercase()));
+    let group = |x: &(char, String, bool)| LEADERS.iter().position(|l| x.2 && l.0 == x.0).unwrap_or(LEADERS.len());
+    v.sort_by_key(|x| (group(x), x.0.to_ascii_lowercase()));
     let inner_w = area.width.saturating_sub(4);
     let cols = (inner_w / 42).clamp(1, 4) as usize;
     let rows = v.len().div_ceil(cols).max(1);
@@ -821,6 +825,7 @@ fn key_guide(b: &mut Buffer, area: Rect, app: &mut App, typed: &str) {
         runs(b, cx, cy, (cx + cw).min(r.right().saturating_sub(1)), &[(&k, t.bold(if *group { t.accent2 } else { t.accent })), (&pad, Style::new()), (&desc, t.s(if *group { t.accent2 } else { t.text }))]);
         app.pointer.hits.push((Rect { x: cx, y: cy, width: cw.saturating_sub(2), height: 1 }, Hit::Leader(*c)));
     }
+    r.y
 }
 
 /// Helix-style compact bottom-right Which-Key card for `Ctrl+W` and `Ctrl+X` chords.
@@ -1600,7 +1605,7 @@ fn chat_hints(app: &App, q: &crate::app::state::QueryTab) -> Vec<(&'static str, 
     } else {
         v.extend([("i", "type"), ("j/k", "move")]);
         if let Some(t) = th.on_turn().and_then(|i| th.turns.get(i)) {
-            let has = [(!t.steps.is_empty(), "s", "steps"), (t.steps.iter().any(|a| a.sql.is_some()), "o", "open query"), (t.sql.is_some(), "d", if t.prev_sql.is_some() { "diff" } else { "SQL" }), (t.sql.is_some() && !t.applied, "a", "apply"), (t.prev_sql.is_some(), "u", "revert"), (t.prev_sql.is_some() && !t.bad, "v", "verify"), (t.thought.is_some(), "t", "thought")];
+            let has = [(!t.steps.is_empty(), "s", "steps"), (t.steps.iter().any(|a| a.sql.is_some()), "o", if t.found().count() > 1 { "choose a result" } else { "open its rows" }), (t.sql.is_some(), "d", if t.prev_sql.is_some() { "diff" } else { "SQL" }), (t.sql.is_some() && !t.applied, "a", "apply"), (t.prev_sql.is_some(), "u", "revert"), (t.prev_sql.is_some() && !t.bad, "v", "verify"), (t.thought.is_some(), "t", "thought")];
             v.extend(has.into_iter().filter(|x| x.0).map(|x| (x.1, x.2)));
         }
     }
@@ -1617,7 +1622,8 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     if app.explorer.filtering && app.focus == Focus::Explorer {
         return vec![("Enter", "open"), ("↓", "choose"), ("Tab", "keep the list"), ("Esc", "cancel")];
     }
-    let depth = app.grid().map_or(0, |g| g.sheets.len() + usize::from(g.parent.is_some()));
+    let depth = app.grid().map_or(0, |g| if g.inside() { 2 } else { 1 });
+    let undo = app.grid().is_some_and(|g| g.can_undo());
     let diff = app.grid().is_some_and(|g| g.top().diff.is_some());
     let chart = app.grid().is_some_and(|g| g.top().chart.is_some());
     let again = app.q().is_some_and(|q| !q.past.is_empty());
@@ -1645,6 +1651,8 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
         _ if chart => vec![("h/l", "point"), ("Enter", "rows behind it"), ("m", "measure"), ("s", "split"), ("e", "export"), ("q", "back")],
         _ if diff && depth == 1 => vec![("C", "switch sides"), ("n/N", "next change"), ("v", "both sides"), ("f", "filter"), ("e", "export"), ("?", "help")],
         _ if diff => vec![("C", "switch sides"), ("n/N", "next change"), ("d", "all rows"), ("e", "export"), ("q", "back")],
+        _ if depth > 1 && rows && undo => vec![("u", "undo"), ("q", "back"), ("f", "filter"), ("t", "chart"), ("e", "export"), ("?", "help")],
+        _ if depth == 1 && undo => vec![("u", "undo"), ("f", "filter"), ("t", "chart"), ("e", "export"), ("Space", "menu"), ("?", "help")],
         _ if depth > 1 && rows => vec![("q", "back"), ("f", "filter"), ("t", "chart"), ("e", "export"), ("Ctrl+K", "commands"), ("?", "help")],
         _ if depth > 1 => vec![("Enter", "drill in"), ("q", "back"), ("f", "filter"), ("e", "export"), ("?", "help")],
         _ if depth == 1 && again => vec![("C", "compare with last"), ("f", "filter"), ("t", "chart"), ("e", "export"), ("Ctrl+K", "commands"), ("?", "help")],
@@ -1689,6 +1697,7 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::AiThreadClear => Some(("Clear thread and start a fresh AI conversation".into(), "n".into())),
         Hit::AiData => Some((if app.cfg.ai.read_results { "The AI runs SELECTs and reads their rows. Click to turn it off" } else { "The AI sees schemas, never rows of results. Click to let it look" }.into(), "Space a r".into())),
         Hit::AiAct(..) => Some(("Open this query and its result in a tab".into(), "Enter".into())),
+        Hit::AiTurnFound(_) => Some(("Open the rows the AI got. After several queries: choose one".into(), "o".into())),
         Hit::AiTurnSteps(_) => Some(("Show or hide what the AI did".into(), "s".into())),
         Hit::AiAutoApply => Some(("Toggle auto-applying validated SQL vs preview-first".into(), String::new())),
         Hit::AiTurnThought(_) => Some(("Expand or collapse this turn's AI thinking trace".into(), "t".into())),

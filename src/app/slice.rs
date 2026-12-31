@@ -458,38 +458,83 @@ impl App {
         }
     }
 
-    /// Undoes the last step: a filter, a sort, a drill-down, or the sheet
-    /// itself. False when nothing is left to undo.
+    /// `u`: takes back the last filter, sort or drill-down, and never leaves
+    /// a view otherwise.
+    pub(super) fn grid_undo(&mut self) {
+        let Some(g) = self.grid() else { return };
+        if g.reading() || self.stop_counting() {
+            return;
+        }
+        let Some(g) = self.grid() else { return };
+        if g.drilled_to().is_some_and(|at| g.top().steps() <= at + 1) {
+            self.leave_drill();
+        } else if g.top().undo() {
+        } else if g.is_step() {
+            // A filter or sort that ran in BigQuery is a grid of its own.
+            self.leave_grid();
+        } else {
+            let more = g.inside();
+            self.toast(Tone::Info, if more { "Nothing to undo in this view. q leaves it" } else { "Nothing to undo" });
+        }
+    }
+
+    /// `q`: leaves this view, with all its filters and sorts, for the one it
+    /// was opened from. False when this is the first one.
     pub(super) fn grid_back(&mut self) -> bool {
         let Some(g) = self.grid() else { return false };
         if g.reading() {
             self.close_tab();
             return true;
         }
-        let steps = g.top().steps();
-        // The filter of a drill-down that is not in yet: go back to the count.
-        let drilling = g.trail.last().is_some_and(|t| t.2 == g.sheets.len() && steps <= t.1);
-        if g.counting.take().is_some_and(|a| a.step.is_none() || !drilling) {
+        if self.stop_counting() {
             return true;
         }
-        if g.trail.last().is_some_and(|t| t.2 == g.sheets.len() && steps <= t.1 + 1) {
-            let Some((from, at, _)) = g.trail.pop() else { return false };
-            g.pending = None;
-            if steps > at {
-                g.top().undo();
-            }
-            g.drilled = Some(from);
-            let tab = self.tab().id;
-            self.undrill(tab);
-        } else if g.top().undo() {
+        let Some(g) = self.grid() else { return false };
+        if g.drilled_to().is_some() {
+            self.leave_drill();
         } else if g.sheets.len() > 1 {
             g.sheets.pop();
-        } else if let Some(p) = g.parent.take() {
-            *g = *p;
+        } else if g.inside() {
+            while self.grid().is_some_and(|g| g.is_step() && g.parent.as_ref().is_some_and(|p| p.is_rows())) {
+                self.leave_grid();
+                // The rows may have been reached from a count of their own.
+                if self.grid().is_some_and(|g| g.drilled_to().is_some()) {
+                    self.leave_drill();
+                    return true;
+                }
+            }
+            self.leave_grid();
         } else {
             return false;
         }
         true
+    }
+
+    /// Gives up on a count or a sort under way. False when there is none, or
+    /// when it is the filter of a drill-down, which has to be left as well.
+    fn stop_counting(&mut self) -> bool {
+        let Some(g) = self.grid() else { return false };
+        let drilling = g.drilled_to().is_some_and(|at| g.top().steps() <= at);
+        g.counting.take().is_some_and(|a| a.step.is_none() || !drilling)
+    }
+
+    /// From the rows behind a count back to the count.
+    fn leave_drill(&mut self) {
+        let tab = self.tab().id;
+        let Some(g) = self.grid() else { return };
+        let Some((from, at, _)) = g.trail.pop() else { return };
+        g.pending = None;
+        g.top().undo_to(at);
+        g.drilled = Some(from);
+        self.undrill(tab);
+    }
+
+    fn leave_grid(&mut self) {
+        if let Some(g) = self.grid()
+            && let Some(p) = g.parent.take()
+        {
+            *g = *p;
+        }
     }
 
     pub(super) fn aggregate(&mut self, a: Action) {

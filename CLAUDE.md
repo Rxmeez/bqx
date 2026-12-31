@@ -81,7 +81,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Columns of bqx's own sheets carry a `Unit`; never key formatting on names or descriptions.
 - Model predictions are dry-run before they show; history and rules must be valid by construction.
 - Tables of projects with more than 60 datasets load on demand; search must work from dataset names alone.
-- `Sheet::mark` goes before every filter or sort; `Grid::trail` and `Grid::parent` are the way back: every step in the grid must be undone by `q`.
+- `Sheet::mark` goes before every filter or sort; `Grid::trail` and `Grid::parent` are the way back. `u` (`grid_undo`) takes back one filter, sort or drill-down and never leaves a view; `q` (`grid_back`) leaves the view with all its steps. A filter or sort that ran in BigQuery is a grid of its own (`Grid::is_step`), but for these keys it is a step, not a view: ask `Grid::inside`, never count `sheets` and `parent`.
 - Editor rows are wrapped: map cells with `Editor::at_cell`, never `top + row`.
 - The text of the editor changes in `Editor::splice` only, which keeps lines, tokens and counts true by looking at the edit alone (`sql::relex` reads on until the tokens match the old ones). Many edits at once are one `replace_many`, never a loop of `replace`: each would look at everything behind it.
 - Vim: `src/editor/parity.txt` lists key sequences checked against the real vim. About 20 differ, mostly because the comparison sets `nosol` and counts all keys as one undo.
@@ -113,7 +113,7 @@ and leave the code simpler than you found it. Keep this file true.
 - The AI looks at data through text (a `bqx` block with one JSON object for each step), not through the tool calls of a provider, so all of them work the same. No block means final answer. There is no limit of steps; after three rounds without anything new it asks. A final query that never ran is questioned once. Queries go through `Bench::run` only: dry run, `SELECT` only, budget (`too_much`), then `maximumBytesBilled`.
 - A tab opened from a step of the AI knows it (`QueryTab::step`, not kept over a restart). `give_step_back` sends the user's version as a `Note::Edit` while the AI works, else as a new turn; `Bench::take` lists it as a step and keeps its rows as `edit1`, a name of its own because the agent remembers what it saw under a name.
 - The result of a step is found by its job (`AiAct::job`): rows of the latest ones are in `AiSession::rows` (100 MB), older ones are read again with `Client::wait`, which is free. Only the job goes to the store, never rows. `QueryTab::waits_for_step` decides whether a tab may still get them.
-- The chat has one cursor (`AiThread::stops`): answers and queries, those of the answer under way with `live`. A letter on a button or in the footer (`chat_hints`) is a promise: show it only where pressing it works, so not while typing.
+- The chat has one cursor (`AiThread::stops`): answers and queries, those of the answer under way with `live`. A letter on a button or in the footer (`chat_hints`) is a promise: show it only where pressing it works, so not while typing. Rows of the AI never open by themselves, that would take the user out of the chat: `AiTurn::found` feeds a button, and several results are listed to choose from (`show_found`).
 - When results may not be sent, answers that were based on them may not either: `build_chat_messages` leaves them out of the history. Values with hidden characters are quoted (`ai_data::cell`), or the model guesses.
 - Notes belong to a project (`Note::project`): by `x-bqx-project`, the address of the table, or a first folder named after a known project; else they hold everywhere. `scope` orders the projects of a question, those of its tables before the one that pays. Any other first folder must not hide a note, because other tools group theirs in their own way.
 - Notes (`knowledge.rs`) are written only after a yes of the user: they may go to git and to the AI provider, even while results may not be sent. bqx chooses them (`Bundle::pick`), never the AI, and `ROOM` caps them, so more notes must not cost more. No lists of columns in them: the schema goes along anyway. Unknown keys of the frontmatter are kept. OKF is below 1.0 and may change; our own key is `x-bqx-columns`. Tests must set `knowledge_dir` (`Rig::new` does), or they use the real folder.
@@ -163,5 +163,7 @@ alone does not hide your Google login: both scripts do unless `LOGIN=1`, and
 start the binary by hand.
 
 New command: add it to `Action` and `SPECS` (with a leader key), handle it in `App::act`.
+A leader key that moves goes in `MOVED`, so that the old one names the new one. Names in the
+`Space` menu must fit at 120 columns; what else people may search for goes in `Action::also`.
 A key that only works in one pane goes in `PANE_KEYS`, so that the finder has it. Every bug fix
 gets a test, in `e2e.rs` when it involves keys or messages.

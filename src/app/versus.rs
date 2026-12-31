@@ -184,7 +184,7 @@ impl App {
         }
     }
 
-    // ---- Verify Refactor (`Space v`): parallel Before vs After run + cost/time/row diff ----
+    // ---- Verify Refactor (`Space c v`): parallel Before vs After run + cost/time/row diff ----
 
     /// Lists other open query tabs, prior runs on this tab, and history to verify a refactor against.
     pub(super) fn verify_refactor(&mut self) {

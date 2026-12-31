@@ -520,7 +520,7 @@ impl App {
         let is_zoomed = matches!(&self.tabs[self.active].kind, TabKind::Dashboard(d) if d.zoomed.is_some());
         if is_zoomed {
             let unzoom = matches!(k.code, K::Char('q') | K::Esc)
-                && self.active_dash().and_then(|d| d.zoom_grid.as_ref()).is_some_and(|g| g.sheets.len() <= 1);
+                && self.active_dash().and_then(|d| d.zoom_grid.as_ref()).is_some_and(|g| !g.inside());
             if unzoom {
                 if let Some(d) = self.active_dash() {
                     d.zoomed = None;
