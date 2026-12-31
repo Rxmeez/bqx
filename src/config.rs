@@ -198,10 +198,10 @@ pub const SETTINGS: &[Setting] = &[
     s("ai.ask_model", "Model for drafts", "AI Assistant", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
     s("ai.effort", "Reasoning effort", "AI Assistant", Kind::Choice(&["low", "medium", "high", "max"]), "Reasoning depth for Claude, Codex, Ollama thinking, and reasoning models"),
     s("ai.debounce_ms", "Pause before ghost text", "AI Assistant", Kind::Count, "Milliseconds without typing before the model is asked"),
-    s("ai.read_results", "AI may read results", "AI Data & Knowledge (all providers)", Kind::Bool, "The chat runs SELECTs and reads rows to check its answers. Off never sends result rows to the AI"),
-    s("ai.budget_gb", "AI budget per question", "AI Data & Knowledge (all providers)", Kind::Number("", " GB"), "What its queries may scan before it asks you. 0 asks before every query that costs money"),
-    s("ai.suggest_notes", "AI suggests notes", "AI Data & Knowledge (all providers)", Kind::Bool, "After an answer it may propose a note about a table or term. Nothing is saved without your yes"),
-    s("knowledge_dir", "Knowledge folder", "AI Data & Knowledge (all providers)", Kind::Text, "Notes about tables and terms for the AI, one .md file each. Existing notes are not moved"),
+    s("ai.read_results", "AI may read results", "AI Data & Knowledge", Kind::Bool, "The chat runs SELECTs and reads rows to check its answers. Off never sends result rows to the AI"),
+    s("ai.budget_gb", "AI budget per question", "AI Data & Knowledge", Kind::Number("", " GB"), "What its queries may scan before it asks you. 0 asks before every query that costs money"),
+    s("ai.suggest_notes", "AI suggests notes", "AI Data & Knowledge", Kind::Bool, "After an answer it may propose a note about a table or term. Nothing is saved without your yes"),
+    s("knowledge_dir", "Knowledge folder", "AI Data & Knowledge", Kind::Text, "Notes about tables and terms for the AI, one .md file each. Existing notes are not moved"),
 ];
 
 impl Setting {
