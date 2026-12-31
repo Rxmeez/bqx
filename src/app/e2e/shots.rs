@@ -466,7 +466,7 @@ fn ai() {
         took_ms: 14_200,
         spent: crate::ai::cost::Spent { read: 12_600, written: 510, usd: 0.017, unpriced: false },
         used: vec!["Revenue".into()],
-        steps: vec![step("Orders by status · query", "5 values", Some(180 << 20)), step("Rows with status T", "37 rows", None)],
+        steps: vec![step("Orders by status · query", "5 rows", Some(180 << 20)), step("Rows with status T", "37 rows", None)],
         learned: vec![
             Learned { topic: term("Net revenue"), fact: fact("Net revenue leaves out refunded orders."), file: "acme-analytics/metrics/net-revenue.md".into(), keep: Keep::Saved },
             Learned { topic: orders, fact: fact("`status` = 'T' marks test orders. Leave them out."), file: "acme-analytics/tables/shop/orders.md".into(), keep: Keep::Open },
