@@ -1102,13 +1102,13 @@ impl App {
                 }
             }
             Some(Drag::Text(r)) => {
-                let m = MouseEvent { column: m.column.clamp(r.x, r.right() - 1), row: m.row.clamp(r.y, r.bottom() - 1), ..m };
+                let m = MouseEvent { column: m.column.max(r.x).min(r.right() - 1), row: m.row.max(r.y).min(r.bottom() - 1), ..m };
                 self.place_cursor(r, m, true);
             }
             Some(Drag::Input(r, geo)) => {
                 let m = MouseEvent {
                     column: m.column.clamp(r.x, r.right()),
-                    row: m.row.clamp(r.y, r.bottom().saturating_sub(1)),
+                    row: m.row.max(r.y).min(r.bottom().saturating_sub(1)),
                     ..m
                 };
                 self.place_input_cursor(r, geo, m, true);
@@ -1117,7 +1117,7 @@ impl App {
                 if let Some(q) = self.q()
                     && let Some((anc, _)) = q.ai_thread.transcript_sel
                 {
-                    let row = top + m.row.clamp(r.y, r.bottom().saturating_sub(1)).saturating_sub(r.y) as usize;
+                    let row = top + m.row.max(r.y).min(r.bottom().saturating_sub(1)).saturating_sub(r.y) as usize;
                     let col = m.column.clamp(r.x, r.right()).saturating_sub(r.x) as usize;
                     q.ai_thread.transcript_sel = Some((anc, (row, col)));
                 }

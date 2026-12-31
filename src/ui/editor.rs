@@ -646,7 +646,7 @@ pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
     let n = p.c.items.len().min(9);
     let lw = p.c.items.iter().take(60).map(|i| width(&i.label)).max().unwrap_or(0).min(56);
     let dw = p.c.items.iter().take(60).map(|i| width(&i.detail)).max().unwrap_or(0).min(40);
-    let w = ((lw + dw + 7) as u16).clamp(20, area.width.saturating_sub(2));
+    let w = ((lw + dw + 7) as u16).max(20).min(area.width.saturating_sub(2));
     let below = area.bottom().saturating_sub(y + 1) >= n as u16;
     let r = Rect {
         x: x.saturating_sub(3).min(area.right().saturating_sub(w)).max(area.x),
@@ -654,7 +654,7 @@ pub fn popup(b: &mut Buffer, area: Rect, app: &mut App) {
         width: w,
         height: n as u16,
     };
-    p.top = p.top.clamp((p.sel + 1).saturating_sub(n), p.sel);
+    p.top = p.top.max((p.sel + 1).saturating_sub(n)).min(p.sel);
     fill(b, r, t.raised);
     for (row, i) in (p.top..(p.top + n).min(p.c.items.len())).enumerate() {
         let it = &p.c.items[i];

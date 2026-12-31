@@ -192,7 +192,15 @@ impl App {
                         if let Some(id) = p.current().map(|r| self.pick_item(p, r).id).filter(|&id| id != usize::MAX)
                             && let Some(d) = self.dashboards.get(id).cloned()
                         {
-                            let _ = std::fs::remove_file(&d.path);
+                            if !self.sure(&format!("delete {}", d.path.display()), format!("Ctrl+D again deletes the dashboard \"{}\" and its file", d.def.name)) {
+                                self.overlay = Some(o);
+                                return;
+                            }
+                            if let Err(e) = std::fs::remove_file(&d.path) {
+                                self.toast(Tone::Bad, format!("Could not delete {}: {e}", d.path.display()));
+                                self.overlay = Some(o);
+                                return;
+                            }
                             if let Some(ti) = self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Dashboard(x) if x.path == d.path)) {
                                 self.switch(ti);
                                 self.close_tab();
@@ -205,6 +213,10 @@ impl App {
                         if let Some(id) = p.current().map(|r| self.pick_item(p, r).id).filter(|&id| id != usize::MAX)
                             && let Some(name) = self.workspace_names.get(id).cloned()
                         {
+                            if !self.sure(&format!("workspace {name}"), format!("Ctrl+D again deletes the workspace \"{name}\" with its tabs")) {
+                                self.overlay = Some(o);
+                                return;
+                            }
                             self.delete_workspace(&name);
                             self.open_workspaces();
                             return;
@@ -330,8 +342,10 @@ impl App {
             Overlay::Export { format, all, can_all, path, .. } => match k.code {
                 K::Enter => {
                     let (f, all, p) = (Format::ALL[*format], *all, util::expand_home(path.text.trim()));
-                    self.export(f, all, p);
-                    return;
+                    if !p.is_file() || self.sure(&format!("export {}", p.display()), format!("{} exists already. Enter again replaces it", p.display())) {
+                        self.export(f, all, p);
+                        return;
+                    }
                 }
                 K::Tab | K::BackTab => {
                     *format = (*format + if k.code == K::Tab { 1 } else { 2 }) % 3;
@@ -732,17 +746,13 @@ impl App {
                             if empty && !alt {
                                 if let Some(q) = self.q() {
                                     q.ed.set(&sql);
-                                    q.file_path = Some(f.path.clone());
-                                    q.saved_version = Some(q.ed.version);
-                                    q.named = true;
+                                    q.link(f.path.clone(), sql.clone());
                                 }
                                 self.tab().title = title;
                             } else {
                                 self.new_query(&sql, Some(title));
                                 if let Some(q) = self.q() {
-                                    q.file_path = Some(f.path.clone());
-                                    q.saved_version = Some(q.ed.version);
-                                    q.named = true;
+                                    q.link(f.path.clone(), sql.clone());
                                 }
                             }
                             self.focus = Focus::Editor;
@@ -870,14 +880,20 @@ impl App {
                 let Some(q) = self.q() else { return };
                 let sql = q.ed.text().to_string();
                 let dir = util::expand_home(&self.cfg.queries_dir);
+                // Every session starts with a "query 1", so names meet again.
+                if let Ok(path) = crate::queries::place(&dir, text.trim())
+                    && path.is_file()
+                    && self.q().is_none_or(|q| q.file_path.as_ref() != Some(&path))
+                    && !self.sure(&format!("replace {}", path.display()), format!("{} exists already. Enter again replaces it", text.trim()))
+                {
+                    return self.prompt(PromptKind::SaveFile, "Save SQL file", "Relative path inside queries_dir (subfolders allowed)", text.trim().to_string());
+                }
                 match crate::queries::save(&dir, text.trim(), &sql) {
                     Ok(path) => {
                         let rel = path.strip_prefix(&dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
                         let title = rel.trim_end_matches(".sql").to_string();
                         if let Some(q) = self.q() {
-                            q.file_path = Some(path);
-                            q.saved_version = Some(q.ed.version);
-                            q.named = true;
+                            q.link(path, sql);
                         }
                         self.tab().title = title;
                         self.queue_save();

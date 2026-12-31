@@ -24,6 +24,8 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct WidgetRun {
     pub frame: Option<Arc<Frame>>,
+    /// Rows of the whole answer, of which `frame` has the first ones.
+    pub total: u64,
     pub chart_sheet: Option<Sheet>,
     pub dry: Dry,
     pub dry_key: u64,
@@ -228,10 +230,9 @@ impl App {
         for w in &def.widgets {
             let mut run = WidgetRun::default();
             let k = dash_cache_key(&path, &def, &w.id);
-            if let Some(snap) = self.store.cache_get::<FrameSnap>(&k) {
-                let (f, at) = snap.into_frame();
+            if let Some((f, total, at)) = self.store.cache_get::<FrameSnap>(&k).and_then(FrameSnap::into_frame) {
                 run.frame = Some(Arc::new(f));
-                run.updated_at = at;
+                (run.total, run.updated_at) = (total, at);
             }
             widgets.push(run);
         }
@@ -476,7 +477,7 @@ impl App {
         let bq = self.bq.clone();
         let started_at = std::time::Instant::now();
         self.spawn(|tx| async move {
-            let res = bq.start_wait(&project, &wdef.sql, &o, 2000).await;
+            let res = bq.start_rows(&project, &wdef.sql, &o, dashboard::rows_for(wdef.kind)).await;
             let took = started_at.elapsed().as_millis() as i64;
             _ = tx.send(Msg::DashResult { tab, run_id, took, res });
         });
@@ -498,13 +499,14 @@ impl App {
             Ok((job_id, first)) => {
                 let frame = Arc::new(first.frame);
                 w.job_id = Some(job_id);
+                w.total = first.total;
                 w.frame = Some(frame.clone());
                 w.stale = false;
                 w.error = None;
                 w.updated_at = now;
                 d.rebuild_widget(idx);
                 if let Some(k) = cache_key {
-                    self.store.cache_put(&k, &FrameSnap::from_frame(&frame, now));
+                    self.store.cache_put(&k, &FrameSnap::from_frame(&frame, first.total, now));
                 }
             }
             Err(e) => {
@@ -520,7 +522,11 @@ impl App {
         let is_zoomed = matches!(&self.tabs[self.active].kind, TabKind::Dashboard(d) if d.zoomed.is_some());
         if is_zoomed {
             let unzoom = matches!(k.code, K::Char('q') | K::Esc)
-                && self.active_dash().and_then(|d| d.zoom_grid.as_ref()).is_some_and(|g| !g.inside());
+                && self.active_dash().is_some_and(|d| {
+                    // The chart of a chart widget is where the zoom began.
+                    let own = d.zoomed.and_then(|i| d.def.widgets.get(i)).is_some_and(|w| w.kind == WidgetKind::Chart);
+                    d.zoom_grid.as_ref().is_some_and(|g| !g.inside() || own && g.sheets.len() == 2 && g.parent.is_none() && g.sheets[1].chart.is_some())
+                });
             if unzoom {
                 if let Some(d) = self.active_dash() {
                     d.zoomed = None;
@@ -645,7 +651,7 @@ impl App {
         let Some(d) = self.active_dash() else {
             return self.toast(Tone::Info, "Open a dashboard tab first to copy a Markdown snapshot");
         };
-        let frames: Vec<Option<&Frame>> = d.widgets.iter().map(|w| w.frame.as_deref()).collect();
+        let frames: Vec<Option<(&Frame, u64)>> = d.widgets.iter().map(|w| Some((w.frame.as_deref()?, w.total))).collect();
         let md = dashboard::snapshot_markdown(&d.def, &frames);
         let name = d.def.name.clone();
         util::copy(&md);
@@ -662,15 +668,12 @@ impl App {
         };
         let title = d.def.widgets[idx].title.clone();
         let src = w.job_id.clone().map(Source::Job);
-        let sheet = if d.def.widgets[idx].kind == WidgetKind::Chart
-            && let Some(cs) = w.chart_sheet.clone()
-        {
-            cs
-        } else {
-            Sheet::new(title, SheetKind::Data, frame.clone())
-        };
-        let total = frame.len as u64;
+        let mut g = Grid::new(Sheet::new(title, SheetKind::Data, frame), src, w.total, gen_id);
+        // A chart lies on its rows, as everywhere: its keys and Enter need them.
+        if d.def.widgets[idx].kind == WidgetKind::Chart {
+            g.sheets.extend(w.chart_sheet.clone());
+        }
         d.zoomed = Some(idx);
-        d.zoom_grid = Some(Grid::new(sheet, src, total, gen_id));
+        d.zoom_grid = Some(g);
     }
 }

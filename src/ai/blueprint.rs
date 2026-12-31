@@ -118,7 +118,7 @@ pub fn parse_blueprint(raw: &str) -> Result<Blueprint> {
         None => raw,
     };
     let start = stripped.find('{').context("AI reply did not contain a JSON blueprint")?;
-    let end = stripped.rfind('}').context("AI reply JSON blueprint was truncated")?;
+    let end = stripped.rfind('}').filter(|&e| e > start).context("AI reply JSON blueprint was truncated")?;
     let json_str = &stripped[start..=end];
     let mut bp: Blueprint = serde_json::from_str(json_str).context("Could not parse dashboard blueprint JSON")?;
     if bp.name.trim().is_empty() {
@@ -221,4 +221,9 @@ pub fn bind_widget_from_fields(fields: &[Field], kind_hint: (WidgetKind, bool)) 
             bars,
         }),
     )
+}
+
+#[test]
+fn a_reply_with_its_braces_the_wrong_way_round_is_an_error() {
+    assert!(parse_blueprint("} {").is_err());
 }

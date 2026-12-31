@@ -151,7 +151,7 @@ fn settings(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, d: &mut crate:
     // Keep the selected row (and its section heading if directly above) in view.
     let anchor = if sel_row > 0 && matches!(rows.get(sel_row - 1), Some(Row::Head(_))) { sel_row - 1 } else { sel_row };
     let max_top = rows.len().saturating_sub(page);
-    d.top = d.top.clamp((sel_row + 1).saturating_sub(page), anchor).min(max_top);
+    d.top = d.top.max((sel_row + 1).saturating_sub(page)).min(anchor).min(max_top);
     let defaults = crate::config::Config::default();
     if rows.is_empty() {
         put(b, x + 1, list_y, right.saturating_sub(x + 1), "No matching settings — press Esc to clear filter", t.s(t.dim));
@@ -630,7 +630,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         Overlay::Cell(cv) => {
             if cv.has_tree() {
                 let w = (area.width * 76 / 100).clamp(50, 118).min(area.width.saturating_sub(2));
-                let h = (cv.view.len() as u16 + 10).clamp(15, area.height.saturating_sub(4).min(32));
+                let h = (cv.view.len() as u16 + 10).max(15).min(area.height.saturating_sub(4).min(32));
                 let r = card(b, area, &t, w, h);
                 app.pointer.hits.push((r, Hit::Card));
                 let kind_badge = if cv.is_record { "STRUCT / ARRAY" } else { "JSON" };
@@ -656,7 +656,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
                 let list_h = r.height.saturating_sub(9).max(3);
                 let list = Rect { x: r.x + 1, y: r.y + 4, width: r.width - 2, height: list_h };
                 let vis = list.height as usize;
-                cv.top = cv.top.clamp((cv.sel + 1).saturating_sub(vis), cv.sel);
+                cv.top = cv.top.max((cv.sel + 1).saturating_sub(vis)).min(cv.sel);
                 for (row, &ei) in cv.view.iter().skip(cv.top).take(vis).enumerate() {
                     let e = &cv.entries[ei];
                     let y = list.y + row as u16;
@@ -786,7 +786,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
         }
         Overlay::Facet(st) => {
             let w = area.width.saturating_sub(8).clamp(48, 92).min(area.width.saturating_sub(2));
-            let h = (st.entries.len() as u16 + 8).clamp(14, area.height.saturating_sub(4).min(28));
+            let h = (st.entries.len() as u16 + 8).max(14).min(area.height.saturating_sub(4).min(28));
             let r = card(b, area, &t, w, h);
             app.pointer.hits.push((r, Hit::Card));
             let title_s = format!("Filter values · {}", st.col_name);
@@ -802,7 +802,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) -> Option<(u16, u16)> {
             // Checkbox rows
             let list = Rect { x: r.x + 1, y: r.y + 4, width: r.width - 2, height: r.height.saturating_sub(7).max(2) };
             let vis = list.height as usize;
-            st.top = st.top.clamp((st.sel + 1).saturating_sub(vis), st.sel);
+            st.top = st.top.max((st.sel + 1).saturating_sub(vis)).min(st.sel);
             let max_c = st.entries.iter().map(|e| e.count).max().unwrap_or(1).max(1);
             for (row, &ei) in st.view.iter().skip(st.top).take(vis).enumerate() {
                 let e = &st.entries[ei];
@@ -947,7 +947,7 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
     }
     let n = list.height as usize;
     p.page = n.max(1);
-    p.top = p.top.clamp((p.sel + 1).saturating_sub(p.page), p.sel);
+    p.top = p.top.max((p.sel + 1).saturating_sub(p.page)).min(p.sel);
     let mut before = p.top.checked_sub(1).and_then(|i| p.view.get(i)).map(|&r| app.pick_item(p, r));
     for (row, &i) in p.view.iter().skip(p.top).take(n).enumerate() {
         let above = before.replace(app.pick_item(p, i));
@@ -1264,7 +1264,7 @@ fn script_jobs(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, s: &mut cra
     let preview_h = r.bottom().saturating_sub(preview_y + 2);
     let page = list_h as usize;
     s.sel = s.sel.min(s.jobs.len() - 1);
-    s.top = s.top.clamp((s.sel + 1).saturating_sub(page), s.sel);
+    s.top = s.top.max((s.sel + 1).saturating_sub(page)).min(s.sel);
     let usd = app.cfg.usd_per_tib;
     for (row, (i, j)) in s.jobs.iter().enumerate().skip(s.top).take(page).enumerate() {
         let y = r.y + 3 + row as u16;

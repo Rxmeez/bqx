@@ -513,7 +513,7 @@ fn main() -> Result<()> {
         let sql = match args.exec.as_deref() {
             Some("-") | None => {
                 if let Some(f) = &args.file {
-                    std::fs::read_to_string(f)?
+                    cli::sql_of(f)?
                 } else {
                     let mut buf = String::new();
                     std::io::stdin().read_to_string(&mut buf)?;
@@ -569,10 +569,10 @@ fn main() -> Result<()> {
     } else if let Some(f) = &args.file {
         if f.extension().is_some_and(|e| e == "sql") {
             let name = f.file_stem().map(|s| s.to_string_lossy().into_owned());
-            app.new_query(&std::fs::read_to_string(f)?, name);
+            let sql = std::fs::read_to_string(f)?;
+            app.new_query(&sql, name);
             if let Some(q) = app.q() {
-                q.file_path = Some(f.clone());
-                q.named = true;
+                q.link(f.clone(), sql);
             }
         } else {
             app.open_file(f)?;
@@ -918,7 +918,10 @@ fn open_external_editor(term: &mut ratatui::DefaultTerminal, app: &mut App) -> R
     };
     let (path, temp) = match linked {
         Some(p) => {
-            std::fs::write(&p, &sql)?;
+            // Asks first when the file was changed elsewhere.
+            if app.save_linked("The same key")?.is_none() {
+                return Ok(());
+            }
             (p, false)
         }
         None => {
@@ -936,6 +939,9 @@ fn open_external_editor(term: &mut ratatui::DefaultTerminal, app: &mut App) -> R
             q.ed.replace(0..len, &updated);
             q.popup = None;
             q.ghost = None;
+        }
+        if let Some(q) = app.q().filter(|q| !temp && q.file_path.is_some()) {
+            q.link(path.clone(), updated);
         }
         Ok(())
     });

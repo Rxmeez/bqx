@@ -876,7 +876,7 @@ fn query(b: &mut Buffer, r: Rect, app: &mut App) -> Option<(u16, u16)> {
             let lines = app.q().map_or(0, |q| q.ed.height(200)) as u16;
             h = h.min((lines + 4).max(8));
         }
-        let h = h.clamp(4, r.height.saturating_sub(4));
+        let h = h.max(4).min(r.height.saturating_sub(4));
         top.height = h;
         bottom = Rect { y: r.y + h, height: r.height - h, ..r };
     }

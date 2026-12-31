@@ -242,6 +242,8 @@ pub struct App {
     pub explorer: Explorer,
     pub overlay: Option<Overlay>,
     pub toast: Option<Toast>,
+    /// What the same key would do for good if it is pressed again (`sure`).
+    asked: Option<String>,
     pub history: Vec<HistoryItem>,
     /// Older entries than those in `history` are still being read.
     history_partial: bool,
@@ -374,6 +376,7 @@ impl App {
             explorer: Explorer::default(),
             overlay: None,
             toast: None,
+            asked: None,
             history: vec![],
             history_partial: false,
             hist_lines: vec![],
@@ -583,7 +586,7 @@ impl App {
 
     pub fn reopen(&mut self) {
         if let Some(t) = self.closed.pop() {
-            self.restore(t);
+            self.restore_workspace_tab(t);
             self.switch(self.tabs.len() - 1);
         }
     }
@@ -1042,7 +1045,7 @@ impl App {
         let typed = &q.ed.text()[c.range.0..q.ed.cur];
         let done = c.items.first().is_some_and(|i| i.insert.eq_ignore_ascii_case(typed) || i.label.eq_ignore_ascii_case(typed));
         if !c.items.is_empty() && (manual || !done) {
-            q.popup = Some(Popup { c, sel: 0, top: 0, touched: false });
+            q.popup = Some(Popup { at: (q.ed.version, q.ed.cur), c, sel: 0, top: 0, touched: false });
         }
         for r in needs {
             self.fetch_table(&r, false);
@@ -1137,10 +1140,85 @@ impl App {
         // The pieces of a draft come with the frames of its spinner.
         self.redraw |= !matches!(&m, Msg::AiText { .. } | Msg::AiThink { .. } | Msg::AiDashThink { .. } | Msg::AiDashText { .. })
             && !matches!(&m, Msg::Input(Event::Mouse(e)) if e.kind == ratatui::crossterm::event::MouseEventKind::Moved);
+        let (over, ghost) = (self.dialog_about(), self.ghosted());
+        let asked = self.asked.clone().filter(|_| matches!(&m, Msg::Input(Event::Key(_) | Event::Paste(_))));
         self.handle(m);
+        self.asked.take_if(|a| asked.is_some_and(|b| *a == b));
+        self.let_go(over, ghost);
         self.tutorial_observe();
         self.think();
         self.profile_aside();
+    }
+
+    /// Asks before something is lost for good. The same key again is the answer,
+    /// any other key a no.
+    pub(super) fn sure(&mut self, what: &str, ask: String) -> bool {
+        if self.asked.take().is_some_and(|w| w == what) {
+            return true;
+        }
+        self.asked = Some(what.into());
+        self.toast(Tone::Warn, ask);
+        false
+    }
+
+    /// Writes the query to the file it belongs to, and says where. `None` when
+    /// something else has changed the file since: then `key` has to be pressed again.
+    pub fn save_linked(&mut self, key: &str) -> Result<Option<std::path::PathBuf>> {
+        let Some((path, was, text)) = self.q().and_then(|q| Some((q.file_path.clone()?, q.file_was.clone(), q.ed.text().to_string()))) else { return Ok(None) };
+        let body = if text.ends_with('\n') { text } else { format!("{text}\n") };
+        let now = std::fs::read_to_string(&path).ok();
+        let same = |a: &str, b: &str| a.trim_end() == b.trim_end();
+        if now.is_some_and(|n| !was.is_some_and(|w| same(&n, &w)) && !same(&n, &body))
+            && !self.sure(&format!("save {}", path.display()), format!("{} has other changes on disk. {key} again overwrites them", path.display()))
+        {
+            return Ok(None);
+        }
+        std::fs::write(&path, &body)?;
+        if let Some(q) = self.q() {
+            (q.saved_version, q.file_was) = (Some(q.ed.version), Some(body));
+        }
+        Ok(Some(path))
+    }
+
+    /// The query or the sheet that the open dialog is about, if it is about one.
+    /// The dialog knows columns and filters of a sheet by their position.
+    fn dialog_about(&mut self) -> Option<(u64, u64, usize)> {
+        use overlay::{MenuDo, PickKind, PromptKind};
+        let about = match self.overlay.as_ref()? {
+            // A yes is for the query it was asked about.
+            Overlay::ApproveWrite { yes: Action::ForceRun, .. } | Overlay::Confirm { yes: Action::ForceRun, .. } | Overlay::Params { .. } => {
+                let tab = self.tab().id;
+                return Some((tab, self.q().map_or(0, |q| dry_key(q)), usize::MAX));
+            }
+            Overlay::Scope(_) | Overlay::Facet(_) | Overlay::CopyAs { .. } | Overlay::Export { .. } => true,
+            Overlay::Prompt { kind, .. } => matches!(kind, PromptKind::Filter | PromptKind::ComputeCol | PromptKind::SearchGrid),
+            Overlay::Picker(p) => p.kind == PickKind::Columns,
+            Overlay::Menu { items, .. } => items.iter().any(|i| matches!(i.what, MenuDo::Drop(_))),
+            _ => false,
+        };
+        let tab = self.tab().id;
+        // No grid is a place of its own: the old result is gone, the new one not here yet.
+        about.then(|| self.grid().map_or((tab, 0, 0), |g| (tab, g.gen_id, g.sheets.len())))
+    }
+
+    fn ghosted(&mut self) -> Option<(u64, usize, String)> {
+        let q = self.q()?;
+        Some((q.ed.version, q.ed.cur, q.ghost.as_ref()?.0.clone()))
+    }
+
+    /// Closes what belonged to a result or a text that has been replaced
+    /// meanwhile. Its Enter would filter another column or complete another word.
+    fn let_go(&mut self, over: Option<(u64, u64, usize)>, ghost: Option<(u64, usize, String)>) {
+        if over.is_some() && self.dialog_about().is_some_and(|now| Some(now) != over) {
+            self.overlay = None;
+            let query = over.is_some_and(|o| o.2 == usize::MAX);
+            self.toast(Tone::Info, if query { "The query has changed, so nothing was run. Run it again" } else { "The result has changed, so its dialog was closed" });
+        }
+        if let Some(q) = self.q() {
+            let at = (q.ed.version, q.ed.cur);
+            q.popup.take_if(|p| p.at != at);
+            q.ghost.take_if(|g| ghost.is_some_and(|(v, cur, text)| (v, cur) != at && g.0 == text));
+        }
     }
 
     /// Profiles the column under the cursor on another thread when it has many
@@ -1607,9 +1685,17 @@ impl App {
                     (ms, self.ai.client.provider().badge().to_string(), w.full_thinking)
                 });
                 match res {
+                    Ok(s) if sql && self.q_by(tab).is_none_or(|q| q.ed.statement_or(&w.stmt).is_none()) => {
+                        // What it was about has been edited or closed meanwhile.
+                        let here = self.active;
+                        self.new_query(&s, None);
+                        let title = self.tab().title.clone();
+                        self.switch(here);
+                        self.toast(Tone::Info, format!("Your query has changed since, so the draft is in the tab \"{title}\""));
+                    }
                     Ok(s) if sql => {
                         if let Some(q) = self.q_by(tab) {
-                            let r = q.ed.statement();
+                            let r = q.ed.statement_or(&w.stmt).unwrap_or(q.ed.body());
                             // Replaces the statement as one undoable edit.
                             q.ed.replace(r.0..r.1, &s);
                             q.popup = None;
@@ -2180,7 +2266,9 @@ impl App {
     pub(super) fn browsed(&mut self) -> Option<TableRef> {
         let TabKind::Catalog(g) = &mut self.tabs[self.active].kind else { return None };
         let s = g.top();
-        let r = s.cur().filter(|_| s.kind == Kind::Data)?;
+        // A chart of the list, or the numbers behind it, has no tables.
+        let named = |c: usize, n: &str| s.frame.fields.get(c).is_some_and(|f| f.name == n);
+        let r = s.cur().filter(|_| s.kind == Kind::Data && named(0, "table") && named(6, "project"))?;
         Some(TableRef::new(&s.frame.text(6, r), &s.frame.text(1, r), &s.frame.text(0, r)))
     }
 
@@ -2387,6 +2475,17 @@ fn tab_busy(t: &Tab) -> bool {
 }
 
 impl QueryTab {
+    /// Belongs to this file from now on, which holds `text`.
+    pub fn link(&mut self, path: std::path::PathBuf, text: String) {
+        // Started from another folder, a relative path would be another file.
+        self.file_path = Some(std::path::absolute(&path).unwrap_or(path));
+        // A text of an earlier session may be ahead of its file.
+        let same = text.trim_end() == self.ed.text().trim_end();
+        self.saved_version = Some(if same { self.ed.version } else { u64::MAX });
+        self.file_was = same.then_some(text);
+        self.named = true;
+    }
+
     /// Nothing but closing brackets or quotes between the cursor and the end.
     pub fn at_line_end(&self) -> bool {
         let l = self.ed.line(self.ed.line_of(self.ed.cur));

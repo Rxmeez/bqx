@@ -551,9 +551,10 @@ impl Frame {
         }
     }
 
-    /// True when the column holds numbers stored as text (NUMERIC family).
+    /// True when the column holds numbers stored as text (NUMERIC family). A list
+    /// of numbers is none.
     pub fn numeric_text(&self, col: usize) -> bool {
-        self.fields[col].ty.numeric() && matches!(self.cols[col].data, Data::Text(_))
+        self.fields[col].ty.numeric() && !self.fields[col].repeated && matches!(self.cols[col].data, Data::Text(_))
     }
 
     /// The first `n` rows.

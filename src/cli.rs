@@ -306,6 +306,15 @@ fn emit_sql_error(err: &str, suggestions: &[String], as_json: bool) -> anyhow::E
     }
 }
 
+/// The SQL of `bqx query <what>`: a file, or SQL that was given without `-e`.
+pub fn sql_of(what: &Path) -> Result<String> {
+    let text = what.to_string_lossy();
+    if !what.is_file() && text.trim().contains(char::is_whitespace) {
+        return Ok(text.into_owned());
+    }
+    std::fs::read_to_string(what).with_context(|| format!("Could not read {}", what.display()))
+}
+
 pub fn run(cfg: &Config, exec: ExecOpts) -> Result<()> {
     let project = resolve_project(exec.project, cfg)?;
     if exec.format == OutFormat::Parquet && exec.output.is_none() {
@@ -1504,6 +1513,19 @@ mod tests {
         let head = Frame::new(vec![Field::new("id", Ty::Int), Field::new("note", Ty::String)]);
         let e = text_rows(&bq, Some("p"), src, head, 70_000, false, &mut vec![], OutFormat::Tsv).await.unwrap_err();
         assert!(e.to_string().starts_with("The answer broke off after "), "{e}");
+    }
+
+    #[test]
+    fn sql_without_a_flag_is_not_a_file() {
+        let long = format!("select {}", "1, ".repeat(400));
+        for sql in ["select 1", "select\n1", &long] {
+            assert_eq!(sql_of(Path::new(sql)).unwrap(), sql);
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("my query.sql");
+        std::fs::write(&p, "select 2").unwrap();
+        assert_eq!(sql_of(&p).unwrap(), "select 2");
+        assert!(sql_of(Path::new("gone.sql")).unwrap_err().to_string().contains("gone.sql"));
     }
 
     #[test]

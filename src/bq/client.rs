@@ -501,6 +501,17 @@ impl Client {
         Ok((s.job, first))
     }
 
+    /// The same, with up to `most` rows of the answer instead of one page.
+    pub async fn start_rows(&self, project: &str, sql: &str, o: &RunOpts, most: u64) -> Result<(JobId, FirstPage)> {
+        let (job, mut p) = self.start_wait(project, sql, o, most.min(2000)).await?;
+        let (have, want) = (p.frame.len as u64, most.min(p.total));
+        if have > 0 && have < want {
+            let fields = Arc::new(p.frame.fields.clone());
+            p.frame.append(self.rows(&Source::Job(job.clone()), &fields, have, want - have).await?.0);
+        }
+        Ok((job, p))
+    }
+
     async fn start_timeout(&self, project: &str, sql: &str, o: &RunOpts, page: u64, timeout_ms: u64) -> Result<Started> {
         let mut body = json!({
             "query": sql, "useLegacySql": false, "maxResults": page, "timeoutMs": timeout_ms,

@@ -80,7 +80,10 @@ impl App {
         if let Some(p) = path
             && let Some(TabKind::Query(q)) = self.tabs.last_mut().map(|tab| &mut tab.kind)
         {
-            q.file_path = Some(p);
+            match std::fs::read_to_string(&p) {
+                Ok(text) => q.link(p, text),
+                Err(_) => q.file_path = Some(p),
+            }
         }
     }
 

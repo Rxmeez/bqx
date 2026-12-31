@@ -72,9 +72,9 @@ fn read(root: &Path, path: &Path, known: &HashMap<PathBuf, SavedFile>) -> SavedF
     }
 }
 
-/// Writes `sql` to `<dir>/<name>.sql`, creating nested directories as needed.
+/// Where a query of this name goes: `<dir>/<name>.sql`.
 /// Rejects path traversal (`..`) so writes always stay within `dir`.
-pub fn save(dir: &Path, name: &str, sql: &str) -> Result<PathBuf> {
+pub fn place(dir: &Path, name: &str) -> Result<PathBuf> {
     let mut clean = name.trim().replace('\\', "/");
     while clean.starts_with('/') {
         clean.remove(0);
@@ -90,6 +90,12 @@ pub fn save(dir: &Path, name: &str, sql: &str) -> Result<PathBuf> {
     if path.extension().is_none() {
         path.set_extension("sql");
     }
+    Ok(path)
+}
+
+/// Writes `sql` there, creating nested directories as needed.
+pub fn save(dir: &Path, name: &str, sql: &str) -> Result<PathBuf> {
+    let path = place(dir, name)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("Cannot create {}", parent.display()))?;
     }

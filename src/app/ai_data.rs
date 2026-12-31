@@ -350,7 +350,9 @@ impl Bench {
                 let cols = columns_of(&s.frame, columns)?;
                 let n = limit.unwrap_or(20).clamp(1, 50);
                 let rows: Vec<u32> = s.rows.iter().skip(*from).take(n).copied().collect();
-                let head = format!("{} match, these are {} to {}\n", plural(s.rows.len() as u64, "row"), from + usize::from(!rows.is_empty()), from + rows.len());
+                let (here, all) = (s.rows.len() as u64, self.held[of].total);
+                let head = if here < all && r#where.is_empty() { format!("Of {} the first {} are here", plural(all, "row"), util::count(here)) } else { format!("{} match", plural(here, "row")) };
+                let head = head + &format!(", these are {} to {}\n", from + usize::from(!rows.is_empty()), from + rows.len());
                 Ok((head + &self.table(&s.frame, &cols, &rows), plural(rows.len() as u64, "row")))
             }
             What::Count { of, by, sum, r#where } => {

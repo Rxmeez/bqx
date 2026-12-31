@@ -79,7 +79,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
 
     // Top KPI Strip: auto-flow 1..6 tiles per row based on width.
     if !tiles.is_empty() {
-        let per_row = ((inner_w as usize) / 24).clamp(1, tiles.len().min(6));
+        let per_row = ((inner_w as usize) / 24).max(1).min(tiles.len().min(6));
         let tile_h = if body.height >= 16 { 5usize } else { 4usize };
         for chunk in tiles.chunks(per_row) {
             let cols = chunk.len();
@@ -337,7 +337,13 @@ fn draw_card(
     } else if run.stale {
         ("stale".into(), t.warn)
     } else if let Some(f) = &run.frame {
-        if def.kind == WidgetKind::Table { (format!("{} rows", util::count(f.len as u64)), t.faint) } else { (String::new(), t.faint) }
+        let part = (f.len as u64) < run.total;
+        match def.kind {
+            // Its numbers are not those of the whole answer.
+            WidgetKind::Chart | WidgetKind::Tile if part => (format!("first {} of {} rows only", util::count(f.len as u64), util::short_count(run.total)), t.warn),
+            WidgetKind::Table => (format!("{} rows", util::count(run.total.max(f.len as u64))), t.faint),
+            _ => (String::new(), t.faint),
+        }
     } else {
         ("not run".into(), t.faint)
     };
@@ -417,11 +423,9 @@ pub fn draw_tile_body(b: &mut Buffer, r: Rect, t: &Theme, frame: &crate::grid::f
         let lo = kpi.spark.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = kpi.spark.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let span = (hi - lo).max(1e-12);
-        let max_pts = (w as usize).min(kpi.spark.len());
-        let step = kpi.spark.len() as f64 / max_pts.max(1) as f64;
-        let line: String = (0..max_pts)
-            .map(|i| {
-                let v = kpi.spark[((i as f64 * step) as usize).min(kpi.spark.len() - 1)];
+        let line: String = dashboard::thin(kpi.spark, w as usize)
+            .into_iter()
+            .map(|v| {
                 let idx = (((v - lo) / span) * 7.0).round().clamp(0.0, 7.0) as usize;
                 SPARK[idx]
             })

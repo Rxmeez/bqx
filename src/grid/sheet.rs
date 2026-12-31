@@ -1199,6 +1199,16 @@ pub mod tests {
     }
 
     #[test]
+    fn a_list_of_numbers_can_be_sorted() {
+        let mut f = Frame::new(vec![Field { repeated: true, ..Field::new("l", Ty::Int) }]);
+        ["[2,1]", "[1,9]", "[3]"].iter().for_each(|v| f.cols[0].push_str(v));
+        f.len = 3;
+        let mut s = Sheet::new("t", Kind::Data, Arc::new(f));
+        s.sort(Sort::Only(false));
+        assert_eq!(s.rows, [1, 0, 2]);
+    }
+
+    #[test]
     fn sweeping_a_selection_selects_what_lies_between() {
         let mut s = Sheet::new("t", Kind::Data, Arc::new(odd_frame(60)));
         s.row = 30;

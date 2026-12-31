@@ -576,8 +576,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
                 }
                 let on = i == st.model_idx;
                 let pst = if on { t.bold(t.bg).bg(brand_col) } else { t.s(t.text).bg(t.raised) };
-                put(b, mx, y + mrow, pw.min(rx0 + rw - mx), &lbl, pst);
-                app.pointer.hits.push((Rect { x: mx, y: y + mrow, width: pw.min(rx0 + rw - mx), height: 1 }, Hit::AiSetupModel(i)));
+                put(b, mx, y + mrow, pw.min((rx0 + rw).saturating_sub(mx)), &lbl, pst);
+                app.pointer.hits.push((Rect { x: mx, y: y + mrow, width: pw.min((rx0 + rw).saturating_sub(mx)), height: 1 }, Hit::AiSetupModel(i)));
                 mx += pw + 1;
             }
             y += 3;
@@ -594,8 +594,8 @@ pub fn draw_ai_setup(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &
                 let pw = width(&lbl) as u16;
                 let on = i == st.effort_idx;
                 let est = if on { t.bold(t.bg).bg(t.accent2) } else { t.s(t.dim).bg(t.raised) };
-                put(b, ex, y, pw.min(rx0 + rw - ex), &lbl, est);
-                app.pointer.hits.push((Rect { x: ex, y, width: pw.min(rx0 + rw - ex), height: 1 }, Hit::AiSetupEffort(i)));
+                put(b, ex, y, pw.min((rx0 + rw).saturating_sub(ex)), &lbl, est);
+                app.pointer.hits.push((Rect { x: ex, y, width: pw.min((rx0 + rw).saturating_sub(ex)), height: 1 }, Hit::AiSetupEffort(i)));
                 ex += pw + 1;
             }
             y += 1;

@@ -294,6 +294,31 @@ impl Editor {
     pub fn selected(&self) -> Option<&str> {
         self.selection().map(|r| &self.text[r])
     }
+    /// The statement around the cursor without its `;`, which a draft in its
+    /// place must not take away.
+    pub fn body(&self) -> (usize, usize) {
+        self.bare(self.statement())
+    }
+    fn bare(&self, (a, z): (usize, usize)) -> (usize, usize) {
+        (a, a + self.text[a..z].trim_end_matches(|c: char| c == ';' || c.is_whitespace()).len())
+    }
+    pub fn around(&self) -> &str {
+        let r = self.body();
+        &self.text[r.0..r.1]
+    }
+    /// Where this body of a statement is now: around the cursor, else the only
+    /// place that has it. `None` when it was edited.
+    pub fn statement_or(&self, was: &str) -> Option<(usize, usize)> {
+        if self.around() == was {
+            return Some(self.body());
+        }
+        if was.trim().is_empty() {
+            return None;
+        }
+        // Whole ones only: `select 1` is not what it was as `select 10`.
+        let mut at = self.text.match_indices(was).map(|(i, _)| (i, i + was.len())).filter(|r| self.bare(sql::statement_at(&self.text, &self.toks, r.1)) == *r);
+        at.next().filter(|_| at.next().is_none())
+    }
     /// Byte range of the statement around the cursor.
     pub fn statement(&self) -> (usize, usize) {
         let at = (self.version, self.cur);
@@ -621,9 +646,10 @@ impl Editor {
         let s = v.join("\n");
         let (cur, anchor) = (self.cur, self.anchor);
         self.grouped(|e| e.replace(r, &s));
-        let m = |p: usize| if down { p + shift } else { p - shift };
-        self.cur = if down { cur + shift } else { cur - shift };
+        // A selection may end on the line below, which has moved up.
+        let m = |p: usize| if down { (p + shift).min(self.text.len()) } else { p - shift };
         self.anchor = anchor.map(m);
+        self.cur = m(cur);
     }
 
     /// Removes the current line (or selected lines) and returns the text.
@@ -797,7 +823,7 @@ impl Editor {
         self.page = h.max(1);
         self.wrap = w;
         let l = self.line_of(self.cur);
-        self.top = self.top.clamp((l + 1).saturating_sub(h), l).min(self.lines.len().saturating_sub(1));
+        self.top = self.top.max((l + 1).saturating_sub(h)).min(l).min(self.lines.len().saturating_sub(1));
         let row = Self::seg_of(&self.segments(l), self.cur);
         // Wrapped lines take more rows, so the top may have to move further.
         let mut above: Vec<usize> = (self.top..l).map(|n| self.segments(n).len()).collect();
@@ -847,6 +873,33 @@ mod tests {
                 assert_eq!(e.toks, sql::lex(&e.text));
             }
         }
+    }
+
+    #[test]
+    fn a_statement_is_found_again_only_whole() {
+        let mut e = Editor::new("select 1;\nselect 2");
+        e.cur = 3;
+        assert_eq!(e.statement_or("select 1"), Some((0, 8)));
+        // The cursor has moved on, or lines came in above.
+        e.cur = e.text.len();
+        assert_eq!(e.statement_or("select 1"), Some((0, 8)));
+        e.replace(0..0, "-- hi\nselect 0;\n");
+        e.cur = 0;
+        assert_eq!(e.statement_or("select 1").map(|r| &e.text[r.0..r.1]), Some("select 1"));
+        // Edited, or there twice.
+        let e = Editor::new("select 10");
+        assert_eq!(e.statement_or("select 1"), None);
+        let mut e = Editor::new("select 1; select 1; select 2");
+        e.cur = e.text.len();
+        assert_eq!((e.statement_or("select 1"), e.statement_or("")), (None, None));
+    }
+
+    #[test]
+    fn a_selection_to_the_end_moves_down() {
+        let mut e = Editor::new("a\nb\nc");
+        (e.anchor, e.cur) = (Some(0), 4);
+        e.move_lines(true);
+        assert_eq!((e.text.as_str(), e.cur <= e.text.len()), ("c\na\nb", true));
     }
 
     fn at(s: &str) -> Editor {
