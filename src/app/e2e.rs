@@ -7255,7 +7255,7 @@ fn agent_rig(bytes: u64, replies: Vec<&'static str>) -> (Rig, Heard) {
         if body.contains("\"dryRun\":true") {
             return ok(format!(r#"{{"statistics":{{"totalBytesProcessed":"{bytes}","query":{{"totalBytesProcessed":"{bytes}","totalBytesProcessedAccuracy":"PRECISE","statementType":"SELECT"}}}}}}"#));
         }
-        if req.starts_with("POST") && req.contains("/queries") {
+        if req.starts_with("POST") && req.contains("/queries") || req.contains("/queries/j1") {
             return ok(format!(r#"{{"jobComplete":true,{job},"schema":{{"fields":[{{"name":"city","type":"STRING"}},{{"name":"n","type":"INT64"}}]}},"rows":[{{"f":[{{"v":"Atlantis"}},{{"v":"7"}}]}},{{"f":[{{"v":"Oslo"}},{{"v":"3"}}]}}],"totalRows":"2"}}"#));
         }
         if req.contains("/tables/refunds") {
@@ -7319,6 +7319,85 @@ fn the_ai_looks_at_data_only_when_allowed() {
     r.click(MouseButton::Left, &Hit::AiAct(Some(0), 0));
     assert!(r.app.tabs.len() == 2 && r.text().to_lowercase().contains("group by"), "{}", r.text());
     assert_eq!(r.app.tab().title, "AI step 1");
+}
+
+#[test]
+fn a_step_opens_with_the_result_the_ai_got() {
+    let ran = |h: &Heard| h.lock().unwrap().iter().filter(|x| x.0.starts_with("POST") && x.0.contains("/queries") && !x.2.contains("\"dryRun\":true")).count();
+    let read = |h: &Heard| h.lock().unwrap().iter().filter(|x| x.0.starts_with("GET") && x.0.contains("/queries/j1")).count();
+    let (mut r, heard) = agent_rig(20 << 20, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("so");
+    assert!(r.app.tab().title == "AI step 1" && r.app.focus == Focus::Editor);
+    let s = r.screen();
+    assert!(s.contains("group by 1") && s.contains("Atlantis") && s.contains("Oslo") && s.contains("nothing ran again"), "{s}");
+    assert_eq!((ran(&heard), read(&heard)), (1, 0), "the rows were here");
+    // It is a result like any other, and there is nothing to give back yet.
+    wait_for(&mut r, |a| a.q().unwrap().job.is_some());
+    assert_eq!(r.app.spend_today, 20 << 20, "it is not paid twice");
+    assert!(!r.app.step_changed() && r.app.grid().unwrap().total == 2);
+
+    // After a restart the rows are gone, but BigQuery still has them.
+    let chat = r.app.tabs.iter().position(|t| t.title != "AI step 1").unwrap();
+    let kept = crate::app::ai_chat::AiThread::from_store_json(&match &r.app.tabs[chat].kind {
+        TabKind::Query(q) => q.ai_thread.to_store_json(),
+        _ => unreachable!(),
+    });
+    let json = kept.to_store_json();
+    assert!(!json.contains("Atlantis\""), "rows are not stored: {json}");
+    r.app.tabs.retain(|t| t.title != "AI step 1");
+    r.app.active = 0;
+    r.app.q().unwrap().ai_thread = kept;
+    r.app.ai.rows.clear();
+    r.app.open_ai_act(Some(0), 0);
+    assert!(r.app.q().unwrap().grid.is_none());
+    wait_for(&mut r, |a| a.q().unwrap().grid.is_some());
+    assert!(r.screen().contains("Atlantis"));
+    assert_eq!((ran(&heard), read(&heard)), (1, 1));
+
+    // A late answer does not replace what the user has typed since.
+    r.app.tabs.retain(|t| t.title != "AI step 1");
+    r.app.active = 0;
+    r.app.open_ai_act(Some(0), 0);
+    let q = r.app.q().unwrap();
+    q.ed.replace(0..6, "SELECT distinct");
+    r.app.after_input();
+    let end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < end {
+        if let Ok(m) = r._rx.recv_timeout(Duration::from_millis(20)) {
+            r.app.update(m);
+        }
+    }
+    assert!(read(&heard) == 2 && r.app.q().unwrap().grid.is_none());
+
+    // One that BigQuery has dropped says what to do.
+    let act = crate::app::state::AiAct { job: Some(JobId::default()), ..Default::default() };
+    let q = r.app.q().unwrap();
+    let end = q.ed.text().len();
+    let sql = q.step.as_ref().unwrap().sql.clone();
+    q.ed.replace(0..end, &sql);
+    let (tab, run) = (r.app.tab().id, r.app.q().unwrap().run_id);
+    r.app.update(Msg::AiStepRows { tab, run, act: Box::new(act), res: Err(anyhow::anyhow!("Not found: Table")) });
+    assert!(r.screen().contains("run the query to see it"));
+}
+
+#[test]
+fn a_step_opened_while_it_runs_gets_its_result_later() {
+    let (mut r, heard) = agent_rig(3 << 30, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.as_ref().is_some_and(|w| w.ask.is_some()));
+    r.app.open_ai_act(None, 0);
+    let s = r.screen();
+    assert!(r.app.q().unwrap().grid.is_none() && s.contains("as soon as the AI has it"), "{s}");
+    r.app.answer_ai(crate::app::ai_data::Allow::Once);
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    assert_eq!(r.app.tab().title, "AI step 1");
+    assert!(r.screen().contains("Atlantis"));
+    assert!(!heard.lock().unwrap().iter().any(|x| x.0.starts_with("GET") && x.0.contains("/queries/j1")));
 }
 
 #[test]

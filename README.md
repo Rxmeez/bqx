@@ -141,15 +141,15 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 |---|---|
 | ![A question to the user when a query is over the budget](docs/screenshots/ai-budget.png) | ![Reading results, the budget and the knowledge folder in the settings](docs/screenshots/ai-settings.png) |
 
-| Change a query of the AI, then `Ctrl+N` | It goes on from your version |
+| Open a query of the AI with its rows, change it, then `Ctrl+N` | It goes on from your version |
 |---|---|
-| ![A query of the AI with a filter added by the user](docs/screenshots/ai-step.png) | ![The AI corrects its answer with the rows of that query](docs/screenshots/ai-goes-on.png) |
+| ![A query of the AI above the rows it got, with a filter added by the user](docs/screenshots/ai-step.png) | ![The AI corrects its answer with the rows of that query](docs/screenshots/ai-goes-on.png) |
 
 Off by default. Turn it on with `Data off` above the chat, `Space a r`, in the settings or in the first setup. The AI then sends queries, reads rows and corrects itself before it answers.
 
 - **Looking is free.** It filters, sorts, counts and describes a result inside of bqx instead of asking BigQuery again.
 - **It has a budget.** Queries for one question may scan 1 GB, then it asks you. You choose the amount. Each query is dry-run first, and only `SELECT` runs.
-- **Work on it together.** Type while it works to correct it. `s` shows the steps of an answer and `o` opens the query of one in a tab. Change it and press `Ctrl+N`: the AI goes on from your version, at once if it is still working. If you have run it, its rows go along and nothing is paid for twice.
+- **Work on it together.** Type while it works to correct it. `s` shows the steps of an answer and `o` opens one in a tab: its query, and below it the rows the AI got. Nothing runs again, also not the next day, because BigQuery keeps results for about 24 hours. Change the query and press `Ctrl+N`: the AI goes on from your version, at once if it is still working. If you have run it, its rows go along and nothing is paid for twice.
 - **Files too**: `Ctrl+L` on a local CSV, TSV or Parquet file asks about that file, without a Google login.
 - **Use a capable model.** Claude Sonnet and Haiku solved all three of our test questions with traps in the data. Local models of up to 8 billion parameters solved none.
 
@@ -289,7 +289,7 @@ Run `bqx <subcommand> --help` for all flags.
 | **Editor** | `Ctrl+]` | Run CTE under cursor (`LIMIT 1000`, cost-guarded) |
 | **Editor** | `Ctrl+L` | Ask AI (with `[[ query1 ]]` paste chips & hover preview) |
 | **AI chat** | `Enter` / `Esc` | Send, also while it works / stop, or browse the answers |
-| **AI chat** | `s` / `J` `K` / `o` | While browsing: show the steps / select one / open its query |
+| **AI chat** | `s` / `J` `K` / `o` | While browsing: show the steps / select one / open its query and result |
 | **AI chat** | `Ctrl+N` / `Space a g` | In a step you changed: the AI goes on from it |
 | **AI chat** | `m` / `e` / `x` | Save, edit or skip a note the AI proposes |
 | **Editor** | `Alt+P` | Insert 7-day partition filter |

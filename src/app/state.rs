@@ -68,6 +68,8 @@ pub struct AiSession {
     /// What is left of the subscriptions.
     pub limits: super::ai_usage::Limits,
     pub work: Option<AiWork>,
+    /// Results of its latest queries, newest first.
+    pub rows: VecDeque<AiRows>,
     /// Hosted provider key (`provider:url`) the user explicitly approved sending schemas to.
     pub confirmed_remote: Option<String>,
     /// Dashboard prompt preserved across one-time privacy confirmation / model probe.
@@ -76,7 +78,20 @@ pub struct AiSession {
 
 impl AiSession {
     pub fn new(client: crate::ai::Ai) -> Self {
-        Self { client, ready: false, ask_ready: false, want: None, models: vec![], detected: vec![], limits: Default::default(), work: None, confirmed_remote: None, pending_dash_prompt: None }
+        Self { client, ready: false, ask_ready: false, want: None, models: vec![], detected: vec![], limits: Default::default(), work: None, rows: VecDeque::new(), confirmed_remote: None, pending_dash_prompt: None }
+    }
+
+    /// Keeps a result as long as there is room. The newest always stays.
+    pub fn keep_rows(&mut self, new: AiRows) {
+        const ROOM: usize = 100 << 20;
+        self.rows.push_front(new);
+        let mut bytes = 0;
+        let fit = self.rows.iter().take_while(|r| {
+            bytes += r.frame.bytes();
+            bytes <= ROOM
+        });
+        let n = fit.count().max(1);
+        self.rows.truncate(n);
     }
 }
 
@@ -294,6 +309,18 @@ pub struct AiAct {
     pub out: String,
     pub bytes: Option<u64>,
     pub state: Outcome,
+    /// The query as BigQuery knows it, and how long it took. Its result can be
+    /// read again for free, for about a day.
+    pub job: Option<JobId>,
+    pub ms: u64,
+}
+
+/// The rows of a query of the AI, kept to show them without asking again.
+#[derive(Clone)]
+pub struct AiRows {
+    pub job: JobId,
+    pub frame: Arc<crate::grid::frame::Frame>,
+    pub total: u64,
 }
 
 /// Where the query of a tab came from, so that it can go back there.

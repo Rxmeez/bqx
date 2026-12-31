@@ -2,7 +2,7 @@
 //! budget, and look at their results without paying again. Rows stay in memory
 //! for one question; the user sees every step.
 use super::Msg;
-use super::state::{AiAct, Outcome};
+use super::state::{AiAct, AiRows, Outcome};
 use crate::ai::agent::{Act, Desk, Names, What};
 use crate::bq::{
     Client,
@@ -55,6 +55,19 @@ pub struct Edit {
     pub sql: String,
     /// Its result and how many rows that has, when the user has run it.
     pub rows: Option<(Arc<Frame>, u64)>,
+    /// The run those rows came from, and how long it took.
+    pub job: Option<JobId>,
+    pub ms: u64,
+}
+
+/// What came of a query.
+struct Ran {
+    /// For the model, and in a few words for the user.
+    text: String,
+    short: String,
+    bytes: u64,
+    job: JobId,
+    ms: u64,
 }
 
 impl Edit {
@@ -154,7 +167,7 @@ impl Bench {
                 "not run yet".into()
             }
         };
-        let act = AiAct { what: format!("{} · your query", e.why), sql: Some(e.sql), out, bytes: None, state: Outcome::Good };
+        let act = AiAct { what: format!("{} · your query", e.why), sql: Some(e.sql), out, bytes: None, state: Outcome::Good, job: e.job, ms: e.ms };
         _ = self.tx.send(Msg::AiAct { id: self.id, at: self.count, act });
         self.count += 1;
         text
@@ -195,7 +208,7 @@ impl Bench {
         })
     }
 
-    async fn run(&mut self, sql: &str, name: &str) -> Result<(String, String, u64), String> {
+    async fn run(&mut self, sql: &str, name: &str) -> Result<Ran, String> {
         let writes = crate::sql::classify_write(sql, "");
         if writes.is_mutating() {
             return Err(format!("only SELECT may run here, not {}", writes.ops().join(", ")));
@@ -232,6 +245,7 @@ impl Bench {
         // On its own, so that a job that has just started is known, and can be
         // cancelled, even when the AI is stopped at this very moment.
         let (bq, tx, project, s, id) = (self.bq.clone(), self.tx.clone(), self.project.clone(), sql.to_string(), self.id);
+        let since = std::time::Instant::now();
         let started = tokio::spawn(async move {
             let r = bq.start(&project, &s, &o, 10_000).await;
             if let Ok(st) = &r {
@@ -245,6 +259,7 @@ impl Bench {
             None => self.bq.wait(&started.job, 10_000).await,
         };
         _ = self.tx.send(Msg::AiJob { id: self.id, job: None });
+        let ms = since.elapsed().as_millis() as u64;
         let mut bytes = 0;
         if d.bytes > 0 || d.unknown {
             // Until BigQuery has said it, the estimate counts.
@@ -262,15 +277,16 @@ impl Bench {
         let have = frame.len as u64;
         if have < total && total <= KEEP {
             let fields = Arc::new(frame.fields.clone());
-            let (rest, _) = self.bq.rows(&Source::Job(started.job), &fields, have, total - have).await.map_err(|e| e.to_string())?;
+            let (rest, _) = self.bq.rows(&Source::Job(started.job.clone()), &fields, have, total - have).await.map_err(|e| e.to_string())?;
             frame.append(rest);
         }
         let frame = Arc::new(frame);
         let all: Vec<usize> = (0..frame.fields.len()).collect();
         let rows: Vec<u32> = (0..frame.len.min(20) as u32).collect();
-        let out = format!("\"{name}\": {}\n{}", size(&frame, total), self.table(&frame, &all, &rows));
+        let text = format!("\"{name}\": {}\n{}", size(&frame, total), self.table(&frame, &all, &rows));
+        _ = self.tx.send(Msg::AiRows(AiRows { job: started.job.clone(), frame: frame.clone(), total }));
         self.held.insert(name.into(), Held { frame, total });
-        Ok((out, plural(total, "row"), bytes))
+        Ok(Ran { text, short: plural(total, "row"), bytes, job: started.job, ms })
     }
 
     /// A sheet of a result with its filters set, or why that is impossible.
@@ -370,7 +386,7 @@ impl Desk for Bench {
     async fn act(&mut self, act: &Act) -> Result<String, String> {
         let at = self.count;
         self.count += 1;
-        let mut step = AiAct { what: headline(act), sql: None, out: String::new(), bytes: None, state: Outcome::Going };
+        let mut step = AiAct { what: headline(act), sql: None, state: Outcome::Going, ..Default::default() };
         let name = match &act.what {
             What::Run { sql, name } => {
                 step.sql = Some(sql.clone());
@@ -380,9 +396,9 @@ impl Desk for Bench {
         };
         _ = self.tx.send(Msg::AiAct { id: self.id, at, act: step.clone() });
         let res = match &act.what {
-            What::Run { sql, .. } => self.run(sql, &name).await.map(|(out, short, bytes)| {
-                step.bytes = Some(bytes);
-                (out, short)
+            What::Run { sql, .. } => self.run(sql, &name).await.map(|r| {
+                (step.bytes, step.job, step.ms) = (Some(r.bytes), Some(r.job), r.ms);
+                (r.text, r.short)
             }),
             What::Schema { of } => match (self.lookup)(format!("`{of}` `{of}.INFORMATION_SCHEMA`")).await {
                 Some(s) => Ok((s, "free".into())),
@@ -653,7 +669,7 @@ mod tests {
                     let res = if matches!(how, "looks" | "edited") {
                         let mut b = Swap(Bench::new(1, tx, (bq.clone(), project.clone(), RunOpts::default()), &Config::default(), ai.is_local()));
                         if how == "edited" {
-                            b.0.notes.lock().unwrap().push(Note::Edit(Edit { why: "Orders".into(), sql: EDITED.0.into(), rows: None }));
+                            b.0.notes.lock().unwrap().push(Note::Edit(Edit { why: "Orders".into(), sql: EDITED.0.into(), rows: None, job: None, ms: 0 }));
                         }
                         crate::ai::agent::agent_turn(&ai, model, &[], &prompt, ask, true, &[], &mut b, check, |_, _| {}, |_| {}, |_| {}).await
                     } else {

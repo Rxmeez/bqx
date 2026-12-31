@@ -88,6 +88,11 @@ fn keep(past: &mut VecDeque<Past>, new: Past) {
 }
 
 impl QueryTab {
+    /// Opened from a step of the AI, unchanged, and without a result so far.
+    pub fn waits_for_step(&self) -> bool {
+        self.grid.is_none() && !matches!(self.state, RunState::Running { .. }) && self.step.as_ref().is_some_and(|s| s.sql == self.statement_text().trim_end_matches([';', ' ', '\n']))
+    }
+
     /// Takes the result off the screen, and keeps it to compare with.
     pub fn retire(&mut self) {
         if let Some(g) = self.grid.take() {

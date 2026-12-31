@@ -1668,7 +1668,7 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::BottomTab(BottomView::Plan) => Some(("Switch bottom pane to Query Execution Plan".into(), "p".into())),
         Hit::AiThreadClear => Some(("Clear thread and start a fresh AI conversation".into(), "n".into())),
         Hit::AiData => Some((if app.cfg.ai.read_results { "The AI runs SELECTs and reads their rows. Click to turn it off" } else { "The AI sees schemas, never rows of results. Click to let it look" }.into(), "Space a r".into())),
-        Hit::AiAct(..) => Some(("Open this query in a tab of its own".into(), "o".into())),
+        Hit::AiAct(..) => Some(("Open this query and its result in a tab".into(), "o".into())),
         Hit::AiTurnSteps(_) => Some(("Show or hide what the AI did".into(), "s".into())),
         Hit::AiAutoApply => Some(("Toggle auto-applying validated SQL vs preview-first".into(), String::new())),
         Hit::AiTurnThought(_) => Some(("Expand or collapse this turn's AI thinking trace".into(), "t".into())),

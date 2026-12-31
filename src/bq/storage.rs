@@ -736,6 +736,9 @@ pub mod tests {
             assert!(dry.bytes == 0 && !dry.unknown && dry.statement == "SELECT", "not free");
             let (job, first) = bq.start_wait(&project, &sql, &o, 0).await.unwrap();
             assert_eq!(first.total, rows);
+            // Steps of the AI open with a result that is read again like this.
+            let again = bq.wait(&job, 5).await.unwrap();
+            assert!(again.total == rows && again.frame.len == 5 && !again.frame.fields.is_empty());
             let (src, fields) = (Source::Job(job), Arc::new(first.frame.fields.clone()));
             let table = bq.stored(&src).await.unwrap().unwrap();
 

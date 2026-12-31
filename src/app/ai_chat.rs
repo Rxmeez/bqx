@@ -10,8 +10,10 @@ use super::overlay::Input;
 use super::state::*;
 use super::{App, Msg, Tone};
 use crate::ai::{self, ChatMsg};
+use crate::bq::client::{FirstPage, Source};
 use crate::bq::types::*;
 use crate::grid::frame::Frame;
+use crate::grid::sheet::{Kind, Sheet};
 use crate::util;
 use crate::values::Column;
 use futures::{FutureExt, StreamExt};
@@ -816,7 +818,8 @@ impl App {
         }
         let ran = self.cfg.ai.read_results && self.q().is_some_and(|q| q.sql == q.statement_text() && !matches!(q.state, RunState::Failed(_)) && q.grid.as_ref().is_some_and(|g| !g.loading));
         let rows = if ran { self.rows_of(id) } else { None };
-        let edit = Edit { why: s.why.clone(), sql: sql.clone(), rows };
+        let (job, ms) = self.q().filter(|_| rows.is_some()).map_or((None, 0), |q| (q.job_id.clone(), q.took.max(0) as u64));
+        let edit = Edit { why: s.why.clone(), sql: sql.clone(), rows, job, ms };
         let said = format!("Go on from my version of \"{}\"", s.why);
         match busy {
             Some(None) => return self.toast(Tone::Info, "AI is still answering. Give it back when it is done"),
@@ -884,31 +887,102 @@ impl App {
         }
     }
 
-    /// Opens the query of a step in a tab of its own, to change and run it.
+    /// Opens the query of a step in a tab of its own, with its result, to look at
+    /// it or to change it.
     pub(super) fn open_ai_act(&mut self, turn: Option<usize>, i: usize) {
         let act = match turn {
             Some(t) => self.q().and_then(|q| q.ai_thread.turns.get(t)?.steps.get(i).cloned()),
             None => self.ai.work.as_ref().and_then(|w| w.acts.get(i).cloned()),
         };
         let chat = if turn.is_some() { Some(self.tab().id) } else { self.ai.work.as_ref().map(|w| w.tab) };
-        match act.and_then(|a| Some((a.sql?, a.what))) {
-            Some((sql, what)) => {
-                let sql = step_sql(&sql);
-                // Opened before and not changed since.
-                let same = |t: &super::Tab| matches!(&t.kind, TabKind::Query(q) if q.step.as_ref().is_some_and(|s| Some(s.chat) == chat && s.sql == sql));
-                if let Some(i) = self.tabs.iter().position(same) {
-                    return self.switch(i);
-                }
-                self.new_query(&sql, Some(format!("AI step {}", i + 1)));
-                let why = what.rsplit_once(" · ").map_or(what.as_str(), |x| x.0).to_string();
-                if let (Some(q), Some(chat)) = (self.q(), chat) {
-                    q.step = Some(StepOf { chat, why, sql });
-                }
-                self.toast(Tone::Info, "Change it, then Ctrl+N gives it back to the AI");
-                self.after_input();
-            }
-            None => self.toast(Tone::Info, "This step looked at a result, it has no query"),
+        let Some((act, sql)) = act.and_then(|a| Some((a.clone(), step_sql(a.sql.as_ref()?)))) else {
+            return self.toast(Tone::Info, "This step looked at a result, it has no query");
+        };
+        // Opened before and not changed since.
+        let same = |t: &super::Tab| matches!(&t.kind, TabKind::Query(q) if q.step.as_ref().is_some_and(|s| Some(s.chat) == chat && s.sql == sql));
+        if let Some(i) = self.tabs.iter().position(same) {
+            let tab = self.tabs[i].id;
+            self.switch(i);
+            self.fill_step(tab, &act);
+            return;
         }
+        self.new_query(&sql, Some(format!("AI step {}", i + 1)));
+        let why = act.what.rsplit_once(" · ").map_or(act.what.as_str(), |x| x.0).to_string();
+        if let (Some(q), Some(chat)) = (self.q(), chat) {
+            q.step = Some(StepOf { chat, why, sql });
+        }
+        self.after_input();
+        let tab = self.tab().id;
+        let text = if self.fill_step(tab, &act) {
+            "The AI's result, nothing ran again. Change the query, then Ctrl+N gives it back"
+        } else if act.state == Outcome::Going {
+            "The result comes here as soon as the AI has it"
+        } else {
+            "Change it, then Ctrl+N gives it back to the AI"
+        };
+        self.toast(Tone::Info, text);
+    }
+
+    /// Shows the result of a step in its tab, if that has none. The rows are here
+    /// or BigQuery still has them: nothing runs, nothing is paid. False when
+    /// there is nothing to show.
+    fn fill_step(&mut self, tab: u64, act: &AiAct) -> bool {
+        let Some(job) = act.job.clone() else { return false };
+        let Some(run) = self.q_by(tab).filter(|q| q.waits_for_step()).map(|q| q.run_id) else { return false };
+        if let Some(r) = self.ai.rows.iter().find(|r| r.job == job).cloned() {
+            self.put_step_rows(tab, act, job, r.frame, r.total);
+            return true;
+        }
+        let (bq, act) = (self.bq.clone(), Box::new(act.clone()));
+        self.spawn(|tx| async move {
+            let res = bq.wait(&job, super::FIRST_PAGE).await;
+            _ = tx.send(Msg::AiStepRows { tab, run, act, res });
+        });
+        true
+    }
+
+    /// A step has ended: its tab may have been opened before.
+    pub(super) fn fill_steps(&mut self, chat: u64, act: &AiAct) {
+        let Some(sql) = act.sql.as_ref().filter(|_| act.job.is_some()) else { return };
+        let of_chat = |t: &super::Tab| matches!(&t.kind, TabKind::Query(q) if q.step.as_ref().is_some_and(|s| s.chat == chat));
+        if !self.tabs.iter().any(of_chat) {
+            return;
+        }
+        let sql = step_sql(sql);
+        let same = |t: &&super::Tab| matches!(&t.kind, TabKind::Query(q) if q.step.as_ref().is_some_and(|s| s.chat == chat && s.sql == sql));
+        if let Some(tab) = self.tabs.iter().find(same).map(|t| t.id) {
+            self.fill_step(tab, act);
+        }
+    }
+
+    pub(super) fn got_step_rows(&mut self, tab: u64, run: u64, act: &AiAct, res: anyhow::Result<FirstPage>) {
+        // Whoever ran or changed the query meanwhile wants that instead.
+        if !self.q_by(tab).is_some_and(|q| q.run_id == run && q.waits_for_step()) {
+            return;
+        }
+        match (res, act.job.clone()) {
+            (Ok(p), Some(job)) => self.put_step_rows(tab, act, job, Arc::new(p.frame), p.total),
+            (Err(e), _) => self.toast(Tone::Warn, format!("BigQuery did not return the AI's result, run the query to see it: {}", util::one_line(&e.to_string(), 120))),
+            _ => {}
+        }
+    }
+
+    fn put_step_rows(&mut self, tab: u64, act: &AiAct, job: JobId, frame: Arc<Frame>, total: u64) {
+        let run = self.id();
+        let Some(q) = self.q_by(tab) else { return };
+        q.run_id = run;
+        q.sql = q.statement_text().to_string();
+        q.at = util::now_ms();
+        q.took = act.ms as i64;
+        q.job_id = Some(job.clone());
+        q.state = RunState::Done;
+        q.bottom = BottomView::Results;
+        q.grid = Some(Grid::new(Sheet::new("results", Kind::Data, frame), Some(Source::Job(job.clone())), total, run));
+        if self.tab().id == tab {
+            self.show(crate::ui::fx::What::Rows(tab));
+        }
+        self.fetch_job_info(tab, run, job);
+        self.load_rows(tab, self.cfg.autoload_rows);
     }
 
     /// Keeps what the AI has done when it ends without an answer.
