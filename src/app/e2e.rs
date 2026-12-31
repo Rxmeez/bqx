@@ -567,7 +567,7 @@ impl Heavy {
         let spend: Vec<_> = (0..self.queries).map(|i| (format!("job{i}"), now - i as i64 * 600_000, 1 << 30)).collect();
         store.import(&old, &spend).unwrap();
         let tabs: Vec<SavedTab> = (0..self.tabs).map(|i| SavedTab { title: format!("tab {i}"), sql: self.sql(i * 100), project: "p".into(), ..Default::default() }).collect();
-        store.save_workspace("default", "p", &tabs, 0).unwrap();
+        store.save_workspace("default", "p", &tabs, 0, true).unwrap();
         let files = dir.join("queries");
         for i in 0..self.files {
             crate::queries::save(&files, &format!("team{}/report_{i}", i % 20), &self.sql(i + 1)).unwrap();

@@ -144,7 +144,7 @@ and leave the code simpler than you found it. Keep this file true.
 - `remote::text` must write a value exactly as the grid shows it, or a filter finds here what it misses in BigQuery. `live_filters` compares every type and operator, free; run it after a change to either side.
 - Partial data must say so. `Client::start_rows` reads up to a number of rows, `total` has all of them: anything that adds up or compares looks at both.
 - What is lost for good (a file replaced or deleted) goes through `App::sure`: the same key twice. A tab gets its file with `QueryTab::link` and writes it with `App::save_linked`.
-- Two windows of bqx on one workspace overwrite each other's list of tabs; the last one wins. Not solved.
+- Windows on one workspace overwrite each other's list of tabs; the last one wins. So each sits in its own: `Store::sit` holds a shared lock on a file (`open/`), which ends with the process, and a new window goes where it is alone (`sit_alone`, `App::aside`). Whatever enters, renames or deletes a workspace asks `App::elsewhere` first. A test that opens two apps on one folder has two windows.
 
 ## Working on it
 

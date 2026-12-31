@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.48.0 — A Workspace for Each Window
+- **A second window of bqx gets tabs of its own.** Two windows on one workspace overwrote each other's tabs. If "default" is open already, the next window starts as "default 2", says so, and finds its tabs there again next time. It is kept only while something is in it.
+- **Sharing one is still possible**: choose it in `Space t w` and press `Enter` twice. Then the tabs of whichever window saves last are kept. The list shows what is open in another window, and such a workspace cannot be renamed or deleted.
+- **`bqx check` names the first mistake in the file** when there are several, not the one that BigQuery answered first.
+
 ## v0.47.0 — An Audit
 Found with random keys, clicks and answers, by comparing bqx with BigQuery, and by reading.
 
