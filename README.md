@@ -102,18 +102,18 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 - **Large results stay in BigQuery.** The same keys then write SQL for you, priced before it runs. `Q` turns what you did in the grid into SQL.
 - **Column profile (`i`) and heatmap (`H`)**: distribution, percentiles and nulls. Click a bar to filter by it.
 - **Copy as (`Y`)** Markdown, a SQL `IN` list, an `UNNEST` CTE, CSV, JSON or TSV. In a JSON value, `c` copies the `JSON_VALUE(...)` that reads it.
-- **Verify a refactor (`Space v`)**: runs the old and the new query side by side and compares rows, cost and time. `Space d j` compares two queries inside BigQuery.
+- **Verify a refactor (`Space c v`)**: runs the old and the new query side by side and compares rows, cost and time. `Space c q` compares two queries inside BigQuery.
 - **Query plan (`p`)** with skew and spills, **script steps (`J`)** and **jobs (`F3`)**.
 - **Export (`e`)** to CSV, Parquet or JSONL, or **save to a table (`W`)**. Local files can be uploaded the same way. Values such as `INTERVAL`, `RANGE` and nested JSON come out the same in ten rows or ten million.
-- **Tables**: schema, free preview, details, lineage, and a schema comparison down to nested fields (`Space t d`).
+- **Tables**: schema, free preview, details, lineage, and a schema comparison down to nested fields (`Space c s`).
 
 ### Dashboards in a text file
 
 ![A dashboard with three figures, a chart and a table](docs/screenshots/dashboard.png)
 
-- **Figures, lines, bars and tables** in one TOML file that fits into git. `Space D` opens or creates one; `+` adds a widget with a live preview.
+- **Figures, lines, bars and tables** in one TOML file that fits into git. `Space D D` opens or creates one; `+` adds a widget with a live preview.
 - **Shared filters** for the date and any `@param`. Click a point or a row to filter the other widgets.
-- **Described in words** (`Space a d`): AI proposes a plan you can edit, writes a query for each widget and checks them with free dry runs.
+- **Described in words** (`Space D a`): AI proposes a plan you can edit, writes a query for each widget and checks them with free dry runs.
 - **For reports and alerts**: `M` copies the board as Markdown, and `bqx dashboard snapshot board.toml --check` fails when a figure crosses its limit.
 
 ### AI, if you want it
@@ -188,7 +188,7 @@ Some things are in no schema: that status `T` marks test orders, that a date is 
 | ![Search over commands, tables, columns, files and history](docs/screenshots/palette.png) | ![The light theme](docs/screenshots/daylight.png) |
 
 - **`Ctrl+K`** searches commands, `@` tables, `.` columns, `/` saved files and `#` past queries. **`Space`** shows every command one key at a time.
-- **Workspaces (`Space W`)** keep tabs, dashboards and the project of each piece of work apart.
+- **Workspaces (`Space t w`)** keep tabs, dashboards and the project of each piece of work apart.
 - **Mouse and keyboard** both reach everything. `Alt+Z` fills the screen with one pane; `Alt+M` gives the mouse back to the terminal for selecting text.
 - **Six themes**: `midnight`, `mocha`, `tokyo`, `ember`, `forest` and `daylight`; `auto` picks a dark or a light one.
 
@@ -276,12 +276,12 @@ Run `bqx <subcommand> --help` for all flags.
 | **Global** | `Space` | Leader menu (all actions discoverable one key at a time) |
 | **Global** | `Ctrl+O` / `Ctrl+R` | Jump to a table / search past queries |
 | **Global** | `Ctrl+N` | Take the suggested next step |
-| **Global** | `Space W` | Named Workspaces / Tab Groups switcher |
-| **Global** | `Space D` | Open or create Mini-Dashboard |
+| **Global** | `Space t w` | Named Workspaces / Tab Groups switcher |
+| **Global** | `Space D D` | Open or create Mini-Dashboard |
 | **Global** | `Space a p` | AI provider, model, sign-in and what is left of your plan |
 | **Global** | `Space a r` | Let the AI read query results (on / off) |
 | **Global** | `Space a n` | Notes about tables and terms: open one or write one |
-| **Global** | `Space a d` | AI Mini-Dashboard Builder |
+| **Global** | `Space D a` | AI Mini-Dashboard Builder |
 | **Global** | `Space ,` | Live Settings |
 | **Global** | `Alt+Z` (Mac: `Option`) / `z` | Toggle fullscreen on Editor or Results (`Esc` exits) |
 | **Global** | `Alt+M` | Toggle `Mouse: App` ↔ `Mouse: Select` (native terminal copy) |
@@ -298,9 +298,10 @@ Run `bqx <subcommand> --help` for all flags.
 | **Results** | `f` / `I` | Filter expression / Checkbox Facet Filter |
 | **Results** | `s` / `S` | Sort by this column, ascending / descending (again: off) |
 | **Results** | `Alt+s` / `Alt+S` (Mac: `Option`) | Add this column to the sort (again: take it out) |
+| **Results** | `u` / `q` | Undo the last filter or sort / leave a count, chart or other view |
 | **Results** | `Enter` | JSON / `STRUCT` Path Extractor (`c` copies BigQuery SQL) |
 | **Results** | `Y` | Copy results as Markdown / SQL `IN` / `UNNEST` CTE / CSV / JSON / TSV |
-| **Results** | `C` / `Space v` | Compare with the last run / verify a refactor |
+| **Results** | `C` / `Space c v` | Compare with the last run / verify a refactor |
 | **Results** | `t` / `i` / `p` / `J` | Chart / Column profile / Query plan / Script child jobs |
 | **Results** | `e` / `W` | Export (CSV/Parquet/JSONL) / Save to BigQuery table |
 

@@ -1,5 +1,5 @@
 //! Global keybindings, leader sequences, ex commands, pickers and command dispatch.
-use super::super::action::{Action, PANE_KEYS, SPECS};
+use super::super::action::{Action, MOVED, PANE_KEYS, SPECS};
 use super::super::overlay::*;
 use super::super::state::*;
 use super::super::{App, web};
@@ -191,6 +191,9 @@ impl App {
                 } else {
                     if SPECS.iter().any(|x| x.leader.starts_with(s)) {
                         self.prefix = Some(seq);
+                    } else if let Some(x) = MOVED.iter().find(|m| m.0 == s).and_then(|m| SPECS.iter().find(|x| x.leader == m.1)) {
+                        let keys: Vec<_> = x.leader.chars().map(String::from).collect();
+                        self.toast(Tone::Info, format!("{} is now Space {}", x.name.trim_end_matches('…'), keys.join(" ")));
                     } else {
                         self.toast(Tone::Info, format!("Space {s} is not a command. Space Space finds them all"));
                     }

@@ -1280,6 +1280,7 @@ impl App {
                         ("Pin column", 'P', Key('P')),
                         ("Hide column", 'x', Key('x')),
                         ("View row vertically", 'v', Key('v')),
+                        ("Undo last filter or sort", 'u', Key('u')),
                         ("Copy cell", 'y', Key('y')),
                         ("Copy rows as… (Markdown/IN/CSV/JSON)", 'Y', Act(Action::CopyAs)),
                         ("Export CSV / Parquet / JSON…", 'e', Key('e')),

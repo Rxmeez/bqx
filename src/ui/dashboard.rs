@@ -49,7 +49,7 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App) {
     if d.def.widgets.is_empty() {
         fill(b, body, t.panel);
         let cy = body.y + body.height / 2;
-        let msg = "Empty mini-dashboard. Add a widget, build with AI, or pin any query result (Space d P).";
+        let msg = "Empty mini-dashboard. Add a widget, build with AI, or pin any query result (Space D p).";
         let x = body.x + body.width.saturating_sub(width(msg) as u16) / 2;
         put(b, x, cy.saturating_sub(1), body.width.saturating_sub(2), msg, t.s(t.dim));
         if cy + 1 < body.bottom() {

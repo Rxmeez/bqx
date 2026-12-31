@@ -328,7 +328,7 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
             ("Ctrl+Enter", "run the statement under the cursor", crate::app::Action::Run),
             ("Ctrl+O", "jump to any table", crate::app::Action::FindTable),
             ("Ctrl+K", "find anything or run any command", crate::app::Action::Palette),
-            ("Space D", "open or create a mini-dashboard", crate::app::Action::Dashboards),
+            ("Space D D", "open or create a mini-dashboard", crate::app::Action::Dashboards),
             ("Space f q", "open saved .sql library", crate::app::Action::SavedFiles),
             ("Space a p", "configure AI provider & model", crate::app::Action::AiProvider),
         ];

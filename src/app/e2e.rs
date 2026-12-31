@@ -1444,7 +1444,13 @@ fn huge_results_are_sliced_in_bigquery() {
     assert_eq!(r.scope().total, 700_000_000, "the drill-in filters the parent");
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     assert!(r.screen().contains("› city = Oslo › freq city"), "cancelling keeps the count");
-    r.typed("qq");
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().total, 700_000_000, "the rows that were counted");
+    // The filter ran in BigQuery, but for the user it is a filter like any other.
+    r.typed("q");
+    assert_eq!(r.app.grid().unwrap().total, 700_000_000);
+    assert!(r.screen().contains("This is the first view. u takes back"));
+    r.typed("u");
     assert_eq!(r.app.grid().unwrap().total, 2_000_000_000);
 }
 
@@ -1947,14 +1953,83 @@ fn filters_and_sorts_are_steps_too() {
     let some = shown(&mut r).3;
     r.typed("h=sS");
     assert_eq!(shown(&mut r), (1, 2, 1, 1));
-    r.typed("q");
+    r.typed("u");
     assert_eq!(shown(&mut r), (1, 2, 0, 1), "both sorts are one step");
-    r.typed("q");
+    r.typed("u");
     assert_eq!(shown(&mut r), (1, 1, 0, some));
-    r.typed("q");
+    r.typed("u");
     assert_eq!(shown(&mut r).0, 2, "back at the count");
-    r.typed("qq");
+    r.typed("u");
+    assert_eq!(shown(&mut r).0, 2, "a view is never left by undoing");
+    assert!(r.screen().contains("q leaves it"));
+    r.typed("q");
     assert_eq!(shown(&mut r), (1, 0, 0, 500));
+}
+
+#[test]
+fn leaving_a_view_takes_all_its_steps_along() {
+    let mut r = Rig::with_rows(500);
+    let shown = |r: &mut Rig| {
+        let g = r.app.grid().unwrap();
+        (g.sheets.len(), g.top().filters.len(), g.top().sorts.len())
+    };
+    // Two steps in the rows behind a count, then one key back to the count.
+    r.typed("lF\nh=s");
+    assert_eq!(shown(&mut r), (1, 2, 1));
+    r.typed("q");
+    assert_eq!(shown(&mut r), (2, 0, 0));
+    // The same for steps in the count itself.
+    r.typed("s=q");
+    assert_eq!(shown(&mut r), (1, 0, 0));
+    // In the first view the filters stay, whether by q or on the way to the editor.
+    r.typed("=");
+    assert!(r.screen().contains(" u undo"));
+    r.typed("q");
+    assert_eq!(shown(&mut r), (1, 1, 0));
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!((r.app.focus, shown(&mut r)), (Focus::Editor, (1, 1, 0)));
+    r.app.focus = Focus::Results;
+    r.typed("u");
+    assert_eq!(shown(&mut r), (1, 0, 0));
+    r.typed("u");
+    assert!(r.screen().contains("Nothing to undo") && !r.screen().contains("q leaves it"));
+    // A chart has nothing to undo, only a way back.
+    r.typed("Ft");
+    assert_eq!(shown(&mut r).0, 3);
+    r.typed("u");
+    assert_eq!(shown(&mut r).0, 3);
+    r.typed("qq");
+    assert_eq!(shown(&mut r).0, 1);
+}
+
+#[test]
+fn the_space_menu_is_readable_and_knows_the_old_keys() {
+    use action::{LEADERS, SPECS};
+    let mut r = Rig::new(120, 36);
+    r.app.focus = Focus::Results;
+    r.app.toast(Tone::Info, "a message");
+    for (group, _) in [(' ', "")].iter().chain(LEADERS) {
+        r.typed(" ");
+        if *group != ' ' {
+            r.typed(&group.to_string());
+        }
+        let s = r.screen();
+        let start = group.to_string();
+        let here = SPECS.iter().filter(|s| if *group == ' ' { s.leader.len() == 1 } else { s.leader.len() == 2 && s.leader.starts_with(&start) });
+        for x in here.map(|s| if *group == 'a' { s.name.trim_start_matches("AI: ") } else { s.name }) {
+            assert!(s.contains(x), "{x} is cut or covered\n{s}");
+        }
+        assert!(s.contains("a message"), "{s}");
+        r.key(KeyCode::Esc, KeyModifiers::NONE);
+    }
+    for (old, said) in [("td", "Compare the schemas of two tables is now Space c s"), ("v", "is now Space c v"), ("W", "is now Space t w")] {
+        r.typed(&format!(" {old}"));
+        assert!(r.app.overlay.is_none() && r.screen().contains(said), "{}", r.screen());
+    }
+    // One key fewer for the rows: what followed `Space y` before still does.
+    let mut r = Rig::with_rows(5);
+    r.typed(" ym");
+    assert!(r.app.toast.as_ref().unwrap().text.contains("as Markdown"), "{}", r.screen());
 }
 
 #[test]
@@ -2059,7 +2134,7 @@ fn grid_keys_are_in_the_finder() {
     assert_eq!(r.app.grid().unwrap().top().sorts.len(), 1);
     r.ctrl('k');
     r.typed("download");
-    assert!(r.screen().contains("Export results"));
+    assert!(r.screen().contains("Export to CSV, Parquet or JSON"));
 }
 
 #[test]
@@ -4859,7 +4934,7 @@ fn multiline_ai_prompts_expand_and_named_workspaces_swap_tabs_and_dashboards() {
     dump_buf(&mut r, "02_ai_dash_expanded");
     r.key(KeyCode::Esc, KeyModifiers::NONE);
 
-    // 4. Named Workspaces (`Space W`): populate `default` with 2 queries + 1 open dashboard.
+    // 4. Named Workspaces (`Space t w`): populate `default` with 2 queries + 1 open dashboard.
     r.typed("SELECT 'from_default_tab1' AS src");
     r.app.new_query("SELECT 'from_default_tab2' AS src", Some("orders-check".into()));
     let board_path = dir.path().join("q4.toml");
@@ -4891,7 +4966,7 @@ fn multiline_ai_prompts_expand_and_named_workspaces_swap_tabs_and_dashboards() {
     assert!(!s_ws_bar.contains("Q4 Board"), "other workspace tabs must stay isolated:\n{s_ws_bar}");
     dump_buf(&mut r, "04_workspace_active_topbar");
 
-    // Open `Space W` picker -> shows both workspaces with live tab/board counts & projects!
+    // Open `Space t w` picker -> shows both workspaces with live tab/board counts & projects!
     r.app.act(Action::Workspaces);
     let s_ws_pick = r.screen();
     assert!(s_ws_pick.contains("Workspaces (tab groups)") && s_ws_pick.contains("checkout-bug") && s_ws_pick.contains("default") && s_ws_pick.contains("1 board"), "{s_ws_pick}");
@@ -5402,12 +5477,12 @@ fn ui_ux_polish_v033_gutter_file_profile_auth_err_whichkey_and_palette() {
     assert!(!s2.contains("F Fix"), "auth error should not offer AI SQL Fix button:\n{s2}");
     assert_eq!(s2.matches("No Google credentials found").count(), 1, "auth error should not render twice:\n{s2}");
 
-    // 4. Space Which-Key uses `Space` (not `␣`) and fits full labels without mid-word clipping.
+    // 4. Space t which-Key uses `Space` (not `␣`) and fits full labels without mid-word clipping.
     r2.app.focus = Focus::Results;
     r2.key(KeyCode::Char(' '), KeyModifiers::NONE);
     let sw = r2.screen();
     assert!(!sw.contains('␣') && sw.contains("Space"), "Which-Key should render Space instead of ␣:\n{sw}");
-    assert!(sw.contains("Named workspaces / tab groups"), "Which-Key should size columns to fit wide labels:\n{sw}");
+    assert!(sw.contains("Explore projects, datasets and tables"), "Which-Key should size columns to fit wide labels:\n{sw}");
 
     // 5. Ctrl+K Command Palette renders `Space ` instead of `␣` and active scope pills.
     r2.key(KeyCode::Esc, KeyModifiers::NONE);

@@ -467,6 +467,41 @@ impl Grid {
     pub fn loaded(&self) -> u64 {
         self.sheets[0].frame.len as u64
     }
+    /// Whether these are rows, rather than a count, a chart or a record.
+    pub fn is_rows(&self) -> bool {
+        self.sheets.len() == 1 && self.sheets[0].kind == crate::grid::sheet::Kind::Data && self.sheets[0].chart.is_none()
+    }
+
+    /// Whether BigQuery made this from its parent by a filter or a sort.
+    pub fn is_step(&self) -> bool {
+        self.parent.is_some() && self.is_rows()
+    }
+
+    /// For the rows behind a count: how many steps they had before.
+    pub fn drilled_to(&self) -> Option<usize> {
+        self.trail.last().filter(|t| t.2 == self.sheets.len()).map(|t| t.1)
+    }
+
+    /// Whether this view was opened from another one, so that `q` leads there.
+    /// Filters and sorts alone do not make a view.
+    pub fn inside(&self) -> bool {
+        let mut g = self;
+        loop {
+            if g.sheets.len() > 1 || g.drilled_to().is_some() {
+                return true;
+            }
+            match &g.parent {
+                Some(p) if g.is_step() && p.is_rows() => g = p,
+                p => return p.is_some(),
+            }
+        }
+    }
+
+    /// Whether `u` has a filter, a sort or a drill-down to take back.
+    pub fn can_undo(&self) -> bool {
+        self.sheets.last().is_some_and(|s| s.steps() > 0) || self.is_step()
+    }
+
     pub fn busy(&self) -> bool {
         self.loading || self.slicing.is_some() || self.counting.is_some()
     }

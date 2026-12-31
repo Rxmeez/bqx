@@ -81,7 +81,7 @@ and leave the code simpler than you found it. Keep this file true.
 - Columns of bqx's own sheets carry a `Unit`; never key formatting on names or descriptions.
 - Model predictions are dry-run before they show; history and rules must be valid by construction.
 - Tables of projects with more than 60 datasets load on demand; search must work from dataset names alone.
-- `Sheet::mark` goes before every filter or sort; `Grid::trail` and `Grid::parent` are the way back: every step in the grid must be undone by `q`.
+- `Sheet::mark` goes before every filter or sort; `Grid::trail` and `Grid::parent` are the way back. `u` (`grid_undo`) takes back one filter, sort or drill-down and never leaves a view; `q` (`grid_back`) leaves the view with all its steps. A filter or sort that ran in BigQuery is a grid of its own (`Grid::is_step`), but for these keys it is a step, not a view: ask `Grid::inside`, never count `sheets` and `parent`.
 - Editor rows are wrapped: map cells with `Editor::at_cell`, never `top + row`.
 - The text of the editor changes in `Editor::splice` only, which keeps lines, tokens and counts true by looking at the edit alone (`sql::relex` reads on until the tokens match the old ones). Many edits at once are one `replace_many`, never a loop of `replace`: each would look at everything behind it.
 - Vim: `src/editor/parity.txt` lists key sequences checked against the real vim. About 20 differ, mostly because the comparison sets `nosol` and counts all keys as one undo.
@@ -163,5 +163,7 @@ alone does not hide your Google login: both scripts do unless `LOGIN=1`, and
 start the binary by hand.
 
 New command: add it to `Action` and `SPECS` (with a leader key), handle it in `App::act`.
+A leader key that moves goes in `MOVED`, so that the old one names the new one. Names in the
+`Space` menu must fit at 120 columns; what else people may search for goes in `Action::also`.
 A key that only works in one pane goes in `PANE_KEYS`, so that the finder has it. Every bug fix
 gets a test, in `e2e.rs` when it involves keys or messages.

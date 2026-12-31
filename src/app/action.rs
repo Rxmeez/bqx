@@ -147,8 +147,14 @@ pub enum Action {
     ConfirmClearAiChat,
 }
 
-/// Names of the leader groups, for the key guide.
-pub const LEADERS: &[(char, &str)] = &[('f', "find"), ('q', "query"), ('d', "data"), ('a', "ask AI"), ('t', "tabs"), ('y', "copy"), ('u', "view")];
+/// Names of the leader groups, for the key guide, in its order.
+pub const LEADERS: &[(char, &str)] = &[('f', "find"), ('q', "query"), ('d', "data"), ('c', "compare"), ('a', "AI"), ('D', "dashboards"), ('t', "tabs"), ('u', "view")];
+
+/// Leader keys of before 0.46 and what replaced them, for fingers that still
+/// know the old ones.
+pub const MOVED: &[(&str, &str)] = &[
+    ("v", "cv"), ("dv", "cc"), ("dV", "cr"), ("dj", "cq"), ("td", "cs"), ("dP", "Dp"), ("dM", "Dy"), ("ad", "Da"), ("W", "tw"), ("dh", "uh"),
+];
 
 pub struct Spec {
     pub action: Action,
@@ -171,21 +177,21 @@ pub const SPECS: &[Spec] = &[
     s(A::WebConsole, "Open in the Google Cloud console", "gx", "o", "Navigate"),
     s(A::Peek, "Peek at the table under the cursor", "K", "k", "Query"),
     s(A::Browse, "Browse all tables: size, age, use", "", "b", "Navigate"),
-    s(A::Dashboards, "Mini-dashboards (open, create, delete)", "", "D", "Navigate"),
-    s(A::PinToDashboard, "Pin query or chart to a dashboard", "", "dP", "Results"),
+    s(A::Dashboards, "Open or create a mini-dashboard", "", "DD", "Navigate"),
+    s(A::PinToDashboard, "Pin query or chart to a dashboard", "", "Dp", "Results"),
     s(A::Columns, "Show columns beside the query", "", "us", "View"),
     s(A::Menu, "Actions for the item under the cursor", "right click", "m", "App"),
     s(A::History, "Search query history", "Ctrl+R", "fh", "Query"),
     s(A::Ask, "Ask AI to write a query", "Ctrl+L", "aa", "Query"),
     s(A::Fix, "Fix query error with AI", "", "af", "Query"),
     s(A::Explain, "Explain query with AI", "", "ae", "Query"),
-    s(A::ShowThought, "Toggle / inspect AI thinking trace", "", "at", "Query"),
-    s(A::AiDashboard, "AI: Create mini-dashboard (blueprint preview)", "", "ad", "Navigate"),
-    s(A::AiStepBack, "AI: Go on from this query (a step you changed)", "", "ag", "Query"),
+    s(A::ShowThought, "Show what the AI was thinking", "", "at", "Query"),
+    s(A::AiDashboard, "AI: Create a dashboard from a description", "", "Da", "Navigate"),
+    s(A::AiStepBack, "AI: Go on from the step you changed", "", "ag", "Query"),
     s(A::KeepNote, "AI: Save the note it proposes", "", "am", "Query"),
     s(A::Notes, "AI: Notes about tables and terms", "", "an", "App"),
     s(A::AiData, "AI: Let it read results (on / off)", "", "ar", "App"),
-    s(A::AiProvider, "AI: Switch provider (Claude, Codex, Ollama…)", "", "ap", "App"),
+    s(A::AiProvider, "AI: Switch provider or model", "", "ap", "App"),
     s(A::Format, "Format SQL", "F8 / Alt+F", "qf", "Query"),
     s(A::RunCte, "Preview CTE under cursor (LIMIT 1000)", "Ctrl+]", "qC", "Query"),
     s(A::ExpandStar, "Expand SELECT * into columns", "F9", "qe", "Query"),
@@ -198,7 +204,7 @@ pub const SPECS: &[Spec] = &[
     s(A::Cheaper, "Make this query cheaper", "click the cost", "q$", "Query"),
     s(A::AddPartitionFilter, "Add partition filter to query", "Alt+P", "qp", "Query"),
     s(A::EditParams, "Edit query @parameters", "", "qP", "Query"),
-    s(A::DashCopyMarkdown, "Copy dashboard snapshot as Markdown", "M", "dM", "Results"),
+    s(A::DashCopyMarkdown, "Copy the dashboard as Markdown", "M", "Dy", "Results"),
     s(A::ToggleMouse, "Toggle mouse mode (App / Select text)", "Alt+M", "um", "View"),
     s(A::Find, "Find in query", "Ctrl+F", "q/", "Query"),
     s(A::Replace, "Replace all in query", "Ctrl+H", "qr", "Query"),
@@ -208,7 +214,7 @@ pub const SPECS: &[Spec] = &[
     s(A::FindTable, "Find table", "Ctrl+O", "ft", "Navigate"),
     s(A::Jobs, "Job history", "F3", "j", "Navigate"),
     s(A::TabList, "Switch tab", "Ctrl+G", "fb", "Navigate"),
-    s(A::Workspaces, "Named workspaces / tab groups (switch, create, delete)", "", "W", "Navigate"),
+    s(A::Workspaces, "Switch workspace (a group of tabs)", "", "tw", "Navigate"),
     s(A::NextTab, "Next tab", "gt / ]", "tl", "Navigate"),
     s(A::PrevTab, "Previous tab", "gT / [", "th", "Navigate"),
     s(A::NewTab, "New query tab", "Ctrl+T", "tn", "Navigate"),
@@ -219,39 +225,39 @@ pub const SPECS: &[Spec] = &[
     s(A::FocusExplorer, "Explore projects, datasets and tables", "Ctrl+E", "e", "Navigate"),
     s(A::FocusEditor, "Focus editor", "", "", "Navigate"),
     s(A::FocusResults, "Focus results", "Ctrl+W j", "", "Navigate"),
-    s(A::ToggleExplorer, "Pin the explorer as a sidebar, or unpin it", "Ctrl+B", "ue", "View"),
+    s(A::ToggleExplorer, "Pin or unpin the explorer", "Ctrl+B", "ue", "View"),
     s(A::Zoom, "Fullscreen / split current pane", "Alt+Z / z / F11", "uz", "View"),
     s(A::Theme, "Change theme", "", "ut", "View"),
     s(A::ToggleVim, "Toggle vim keys", "", "uv", "View"),
     s(A::ToggleGhost, "Toggle AI ghost text", "", "ug", "View"),
     s(A::Refresh, "Refresh metadata", "r", "ur", "View"),
-    s(A::Export, "Export results to CSV, Parquet or JSON", "e", "de", "Results"),
+    s(A::Export, "Export to CSV, Parquet or JSON", "e", "de", "Results"),
     s(A::SaveTable, "Save results to BigQuery table", "W", "dm", "Results"),
-    s(A::ScriptJobs, "Browse script child statements", "J", "ds", "Results"),
+    s(A::ScriptJobs, "Statements of a script", "J", "ds", "Results"),
     s(A::LoadAll, "Load all rows", "L", "dl", "Results"),
-    s(A::Filters, "List filters and remove one", "", "dx", "Results"),
-    s(A::FacetFilter, "Filter column values (checkbox facets)", "I", "dF", "Results"),
-    s(A::ToggleHeatmap, "Toggle numeric heatmap & header sparklines", "H", "dh", "Results"),
-    s(A::RecipeSql, "Compile Results filters & sorts into SQL", "Q", "dq", "Results"),
-    s(A::SavingsVault, "Savings Vault & query activity heatmap", "", "u$", "View"),
+    s(A::Filters, "Remove one of the filters", "", "dx", "Results"),
+    s(A::FacetFilter, "Filter by a list of values", "I", "dF", "Results"),
+    s(A::ToggleHeatmap, "Shade numbers as a heatmap", "H", "uh", "View"),
+    s(A::RecipeSql, "Turn filters and sorts into SQL", "Q", "dq", "Results"),
+    s(A::SavingsVault, "Savings and query activity", "", "u$", "View"),
     s(A::Freq, "Frequency table of column", "F", "df", "Results"),
     s(A::Group, "Group by pinned columns", "A", "dg", "Results"),
     s(A::Describe, "Describe all columns", "D", "dd", "Results"),
-    s(A::Chart, "Draw a chart over time or by category", "t", "dt", "Results"),
-    s(A::Compare, "Compare with the last result; again to switch sides", "C", "dv", "Results"),
-    s(A::CompareWith, "Compare with another result…", "", "dV", "Results"),
-    s(A::Versus, "Compare with another query in BigQuery, by dimensions", "", "dj", "Results"),
-    s(A::VerifyRefactor, "Verify refactor: run two queries & diff cost/time/rows", "", "v", "Query"),
-    s(A::SchemaDiff, "Schema diff: compare two tables & nested STRUCTs ($0)", "", "td", "Navigate"),
+    s(A::Chart, "Draw a chart", "t", "dt", "Results"),
+    s(A::Compare, "Compare with the last result", "C", "cc", "Compare"),
+    s(A::CompareWith, "Compare with another result…", "", "cr", "Compare"),
+    s(A::Versus, "Compare with another query in BigQuery", "", "cq", "Compare"),
+    s(A::VerifyRefactor, "Verify a refactor: rows, cost and time", "", "cv", "Compare"),
+    s(A::SchemaDiff, "Compare the schemas of two tables", "", "cs", "Compare"),
     s(A::Profile, "Column profile panel", "i", "dp", "Results"),
     s(A::GotoColumn, "Go to column", "c", "dc", "Results"),
     s(A::Plan, "Query plan and job details", "p", "di", "Results"),
-    s(A::OptimizePlan, "Optimize slow query plan stage with AI", "O", "ao", "Query"),
-    s(A::CopyAs, "Copy rows as… (Markdown, SQL IN, UNNEST, CSV, JSON, TSV)", "Y", "ya", "Results"),
-    s(A::CopyTsv, "Copy rows as TSV (for Sheets)", "", "yt", "Results"),
-    s(A::CopyMarkdown, "Copy rows as Markdown", "", "ym", "Results"),
-    s(A::CopyJson, "Copy rows as JSON", "", "yj", "Results"),
-    s(A::CopyIn, "Copy column as SQL IN (…) list", "", "yi", "Results"),
+    s(A::OptimizePlan, "Speed up the slowest stage with AI", "O", "ao", "Query"),
+    s(A::CopyAs, "Copy rows as…", "Y", "y", "Results"),
+    s(A::CopyTsv, "Copy rows as TSV (for Sheets)", "", "", "Results"),
+    s(A::CopyMarkdown, "Copy rows as Markdown", "", "", "Results"),
+    s(A::CopyJson, "Copy rows as JSON", "", "", "Results"),
+    s(A::CopyIn, "Copy column as SQL IN (…) list", "", "", "Results"),
     s(A::Palette, "Find anything", "Ctrl+K / Ctrl+Shift+P", " ", "App"),
     s(A::Config, "Settings", "", ",", "App"),
     s(A::Help, "Keyboard shortcuts", "F1 / ?", "?", "App"),
@@ -264,14 +270,14 @@ impl Action {
     /// Words people look for that the name does not contain.
     pub fn also(self) -> &'static str {
         match self {
-            A::Export => "download save file excel xlsx",
+            A::Export => "results download save file excel xlsx",
             A::SaveTable => "materialize destination table write persist overwrite append bq",
-            A::ScriptJobs => "script child jobs statements declare temp multi",
+            A::ScriptJobs => "browse script child jobs statements declare temp multi",
             A::SavedFiles => "snippet sql folder git file open",
             A::SaveFile => "write sql file git disk snippet",
             A::ExternalEditor => "vim nvim vscode editor external open",
-            A::Dashboards => "dashboard board monitor kpi tile widgets temp mini",
-            A::Workspaces => "workspace workspaces tab group session switch context project",
+            A::Dashboards => "delete dashboard board monitor kpi tile widgets temp mini",
+            A::Workspaces => "named create delete workspace workspaces tab group session switch context project",
             A::Tutorial => "walkthrough onboarding guide learn tour intro help sandbox",
             A::SetupWizard => "setup wizard onboarding first run welcome gcloud ai provider theme vim",
             A::AiStepBack => "ai step edit give back continue pair resume hand over",
@@ -279,32 +285,32 @@ impl Action {
             A::KeepNote => "ai remember memory learn keep accept note",
             A::AiData => "ai data rows results read access privacy agent investigate budget",
             A::AiProvider => "ai provider claude codex antigravity gemini ollama openai anthropic model connect login switch usage limit quota credits left weekly session",
-        A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",
+        A::AiDashboard => "ai mini dashboard preview words board blueprint generate monitor metrics build create",
             A::AddPartitionFilter => "partition filter where date timestamp scan cost cheaper",
             A::EditParams => "parameters params query template form variables",
             A::ToggleMouse => "mouse capture select copy highlight text native terminal",
-            A::DashCopyMarkdown => "dashboard snapshot markdown share slack copy export summary",
+            A::DashCopyMarkdown => "mini dashboard snapshot markdown share slack copy export summary",
             A::PinToDashboard => "dashboard pin tile widget chart monitor save",
             A::Freq => "count values distinct histogram unique",
             A::Group => "pivot aggregate sum summarise summarize",
             A::Describe => "statistics stats summary null min max mean",
-            A::Compare => "diff difference changes before after previous run flip switch toggle old new",
-            A::Chart => "graph plot line bar trend visualise visualize histogram timeline",
+            A::Compare => "sides diff difference changes before after previous run flip switch toggle old new",
+            A::Chart => "over time category graph plot line bar trend visualise visualize histogram timeline",
             A::Cheaper => "cost price save money bytes scan reduce lower optimise optimize partition",
-            A::Versus => "diff difference join changes added removed fingerprint key two queries a b versus",
-            A::VerifyRefactor => "verify refactor benchmark compare two queries tabs cost latency speed diff equivalence",
-            A::SchemaDiff => "schema diff ddl compare two tables columns struct partition cluster staging prod",
+            A::Versus => "dimensions diff difference join changes added removed fingerprint key two queries a b versus",
+            A::VerifyRefactor => "run side by side verify refactor benchmark compare two queries tabs cost latency speed diff equivalence",
+            A::SchemaDiff => "nested structs schema diff ddl compare two tables columns struct partition cluster staging prod",
             A::CompareWith => "diff difference changes before after previous run tab",
             A::Profile => "histogram distribution stats",
             A::CopyAs => "markdown slack sql in unnest csv json tsv clipboard export",
             A::CopyTsv => "excel spreadsheet clipboard",
-            A::FacetFilter => "checkboxes multi select values filter facets in list include exclude",
-            A::ToggleHeatmap => "heatmap sparkline histogram color shade numeric outlier distribution",
-            A::RecipeSql => "actions to sql recipe compile filter sort generate query visidata",
+            A::FacetFilter => "column checkboxes multi select values filter facets in list include exclude",
+            A::ToggleHeatmap => "toggle header sparklines heatmap sparkline histogram color shade numeric outlier distribution",
+            A::RecipeSql => "results actions to sql recipe compile filter sort generate query visidata",
             A::SavingsVault => "savings vault stats wrapped heatmap money saved bytes streak trophy",
             A::RunCte => "cte step through debug intermediate with preview cursor",
             A::FocusExplorer => "sidebar tree browse schema filter find search",
-            A::ToggleExplorer => "sidebar tree show hide",
+            A::ToggleExplorer => "projects datasets tables sidebar tree show hide",
             A::WebConsole => "browser ui url link web",
             A::History => "past recent previous open query queries starred saved favourites favorites",
             A::Jobs => "history running queries open query of a job",
@@ -312,10 +318,10 @@ impl Action {
             A::Format => "prettify beautify indent",
             A::Projects => "change billing account",
             A::Zoom => "fullscreen maximise maximize",
-            A::Filters => "clear remove last filter where drop",
+            A::Filters => "list clear remove last filter where drop",
             A::Plan => "execution stages slots explain",
-            A::OptimizePlan => "optimize slow stage skew spill shuffle plan ai performance speed",
-            A::ShowThought => "ai thinking reasoning thought trace inspect drawer expand",
+            A::OptimizePlan => "query optimize slow stage skew spill shuffle plan ai performance speed",
+            A::ShowThought => "toggle ai thinking reasoning thought trace inspect drawer expand",
             A::Config => "config configuration options preferences toml limit model price url location",
             A::Theme => "colour color dark light",
             A::Refresh => "reload",
@@ -331,7 +337,7 @@ pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Grid", "f", "Filter column…", "where search"),
     ("Grid", "=", "Keep only this value", "filter equals where"),
     ("Grid", "-", "Exclude this value", "filter not where"),
-    ("Grid", "u", "Undo the last step in the grid", "back reset remove last filter"),
+    ("Grid", "u", "Undo the last filter, sort or drill-down", "back step reset remove last filter"),
     ("Grid", "/", "Search rows", "find"),
     ("Grid", "P", "Pin or unpin column", "freeze"),
     ("Grid", "x", "Hide column", "remove drop delete"),
@@ -400,7 +406,7 @@ pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Grid", "n", "Next match, or next change in a comparison", "search find"),
     ("Grid", "N", "Previous match, or previous change in a comparison", "search find"),
     ("Grid", "*", "Search for this value", "find same"),
-    ("Grid", "q", "Back to the previous sheet", "return close"),
+    ("Grid", "q", "Leave this view, back to the one before", "return close previous sheet"),
     ("Explorer", "Enter", "Open, expand or collapse", "fold unfold close"),
     ("Explorer", "←", "Collapse, or go to the parent", "fold close up"),
     ("Editor", "Ctrl+Z", "Undo in the query", "revert back"),
@@ -438,7 +444,8 @@ pub const EXTRA_KEYS: &[(&str, &str, &str)] = &[
     ("Grid", "Alt+s / Alt+S", "Sort by this column too; Option on a Mac"),
     ("Grid", "f", "Filter column: text, >10, !=x, null"),
     ("Grid", "= / -", "Keep / exclude rows with this value"),
-    ("Grid", "u / q", "Undo the last step, or back to the sheet before"),
+    ("Grid", "u", "Undo the last filter, sort or drill-down"),
+    ("Grid", "q", "Leave this view, back to the one before"),
     ("Grid", "/ n N", "Search, next, previous"),
     ("Grid", "x / X / P", "Hide column / show all / pin"),
     ("Grid", "_ < >", "Fit, shrink, widen column"),
@@ -494,6 +501,51 @@ mod tests {
             if a.leader.len() > 1 {
                 assert!(LEADERS.iter().any(|l| a.leader.starts_with(l.0)), "{}", a.leader);
             }
+        }
+    }
+
+    /// Texts name keys by hand, so a key that moves would leave them behind.
+    #[test]
+    fn every_leader_key_named_in_a_text_exists() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![root.join("README.md"), root.join("CLAUDE.md"), root.join("ARCHITECTURE.md")];
+        let mut dirs = vec![root.join("src")];
+        while let Some(d) = dirs.pop() {
+            for f in std::fs::read_dir(d).unwrap().map(|f| f.unwrap().path()) {
+                if f.is_dir() { dirs.push(f) } else if matches!(f.extension().and_then(|e| e.to_str()), Some("rs" | "md")) { files.push(f) }
+            }
+        }
+        let mut seen = 0;
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            for (at, _) in text.match_indices("Space ") {
+                // `Space d m`, then anything that is not a word.
+                let mut keys = String::new();
+                let mut rest = &text[at + 6..];
+                while let Some(c) = rest.chars().next().filter(|c| c.is_ascii_alphabetic() || "$/".contains(*c)) {
+                    let after = rest[1..].chars().next();
+                    if after.is_some_and(|c| c.is_alphanumeric()) || keys.len() == 2 {
+                        break;
+                    }
+                    keys.push(c);
+                    rest = rest[1..].strip_prefix(' ').unwrap_or("");
+                }
+                if keys.is_empty() {
+                    continue;
+                }
+                seen += 1;
+                let known = SPECS.iter().any(|s| s.leader == keys) || LEADERS.iter().any(|l| l.0.to_string() == keys);
+                assert!(known, "Space {keys} in {}", f.display());
+            }
+        }
+        assert!(seen > 20, "{seen}");
+    }
+
+    #[test]
+    fn keys_that_moved_lead_to_a_command() {
+        for (old, new) in MOVED {
+            assert!(SPECS.iter().any(|s| s.leader == *new), "{new}");
+            assert!(!SPECS.iter().any(|s| s.leader.starts_with(old)), "{old} is in use");
         }
     }
 }
