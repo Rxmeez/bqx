@@ -260,7 +260,7 @@ impl TableInfo {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JobId {
     pub project: String,
     pub id: String,

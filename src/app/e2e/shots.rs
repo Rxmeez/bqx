@@ -135,6 +135,18 @@ fn daily(change: f64) -> Frame {
     f
 }
 
+/// The first order of some customers, and how many they made.
+fn customers() -> Frame {
+    let mut f = Frame::new(vec![Field::new("customer_id", Ty::Int), Field::new("first_order", Ty::Date), Field::new("orders", Ty::Int)]);
+    for i in 0..500_i64 {
+        f.cols[0].push_int(10_482 + i * 7);
+        f.cols[1].push_str(&format!("2026-11-{:02}", i * 11 % 30 + 1));
+        f.cols[2].push_int(i * i % 5 % 4 + 1);
+        f.len += 1;
+    }
+    f
+}
+
 fn price(r: &mut Rig, bytes: u64, tables: &[&str]) {
     let (tab, key) = (r.app.tab().id, r.app.q().unwrap().dry_key);
     let tables = tables.iter().map(|t| TableRef::new(PROJECT, "shop", t)).collect();
@@ -355,7 +367,7 @@ fn ai() {
     let mut r = ran(136, 40);
     r.app.open_ai_pane();
     r.app.cfg.ai.read_results = true;
-    let step = |what: &str, out: &str, bytes: Option<u64>| AiAct { what: what.into(), sql: bytes.map(|_| DAILY.into()), out: out.into(), bytes, state: Outcome::Good };
+    let step = |what: &str, out: &str, bytes: Option<u64>| AiAct { what: what.into(), sql: bytes.map(|_| DAILY.into()), out: out.into(), bytes, state: Outcome::Good, ..Default::default() };
     let spent = crate::ai::cost::Spent { read: 14_200, written: 900, usd: 0.021, unpriced: false };
     r.app.q().unwrap().ai_thread.turns.push(AiTurn {
         sql: Some(DAILY.into()),
@@ -404,9 +416,15 @@ fn ai() {
     // A query of the AI that the user has changed, and how it goes on.
     const FIRST: &str = "SELECT customer_id, MIN(order_date) AS first_order, COUNT(*) AS orders\nFROM `acme-analytics.shop.orders`\nWHERE order_date >= '2026-11-01'\nGROUP BY customer_id";
     let mut r = ran(124, 34);
-    let chat = r.app.tab().id;
-    r.app.new_query(&FIRST.replace("GROUP BY", "  AND status = 'paid'\n  AND NOT refunded\nGROUP BY"), Some("AI step 1".into()));
-    r.app.q().unwrap().step = Some(StepOf { chat, why: "First order of each customer".into(), sql: FIRST.into() });
+    let job = JobId { id: "first".into(), ..Default::default() };
+    r.app.ai.keep_rows(AiRows { job: job.clone(), frame: Arc::new(customers()), total: 11_208 });
+    let act = AiAct { sql: Some(FIRST.into()), job: Some(job), ms: 1_180, ..step("First order of each customer · query", "11,208 rows", Some(700 << 20)) };
+    r.app.q().unwrap().ai_thread.turns.push(AiTurn { steps: vec![act], ..Default::default() });
+    r.app.open_ai_act(Some(0), 0);
+    r.app.grid().unwrap().loading = false;
+    let q = r.app.q().unwrap();
+    let at = q.ed.text().find("GROUP BY").unwrap();
+    q.ed.replace(at..at, "  AND status = 'paid'\n  AND NOT refunded\n");
     r.app.after_input();
     let key = r.app.q().unwrap().dry_key;
     let tab = r.app.tab().id;

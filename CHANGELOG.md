@@ -2,6 +2,11 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.44.0 — See What the AI Saw
+- **A step of the AI opens with its result**: `o` or a click on a query in the chat shows the query and, below it, the rows the AI got. Nothing runs again and nothing is paid. Sort, filter, chart or export them like any other result.
+- **Opened while the query still runs**, the tab gets the result as soon as the AI has it.
+- **After a restart too**: BigQuery keeps the result of a query for about 24 hours, and bqx reads it from there for free. When it is gone, bqx says so, and running the query brings it back. Steps from before this version open with their query only.
+
 ## v0.43.0 — Knowledge for Each Project
 - **Each project has a folder of its own** for notes: `<project>/tables/<dataset>/<table>.md` and `<project>/metrics/<term>.md`. Two projects can have a table of the same name and define the same term in their own way.
 - **A question gets the terms of its own projects**: those of the tables it reads come first, then the project in use. A term that holds everywhere goes into `metrics/` at the top; a project's own definition replaces it.

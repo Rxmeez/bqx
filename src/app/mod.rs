@@ -92,6 +92,10 @@ pub enum Msg {
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
     /// A step of the AI with data, first as it starts and then as it went.
     AiAct { id: u64, at: usize, act: AiAct },
+    /// The rows of a query of the AI, before the step says that it is done.
+    AiRows(AiRows),
+    /// The same, read again for the tab of a step; `run` is what the tab had run.
+    AiStepRows { tab: u64, run: u64, act: Box<AiAct>, res: Result<FirstPage> },
     AiAllow { id: u64, ask: ai_data::Ask },
     /// The query the AI runs in BigQuery.
     AiJob { id: u64, job: Option<JobId> },
@@ -1574,9 +1578,13 @@ impl App {
             }
             Msg::AiAct { id, at, act } => {
                 if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
-                    w.put_act(at, act);
+                    let chat = w.tab;
+                    w.put_act(at, act.clone());
+                    self.fill_steps(chat, &act);
                 }
             }
+            Msg::AiRows(r) => self.ai.keep_rows(r),
+            Msg::AiStepRows { tab, run, act, res } => self.got_step_rows(tab, run, &act, res),
             Msg::AiAllow { id, ask } => self.ai_asks(id, ask),
             Msg::AiJob { id, job } => match self.ai.work.as_mut().filter(|w| w.id == id) {
                 Some(w) => w.job = job,
