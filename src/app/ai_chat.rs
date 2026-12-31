@@ -573,7 +573,7 @@ impl App {
         };
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
         let lower = crate::sql::writes_lower(&sample);
-        let (dir, learn) = (self.notes_dir(), self.cfg.ai.suggest_notes);
+        let (dir, learn) = (self.notes_folder(), self.cfg.ai.suggest_notes);
         // "Now by month" is still about the revenue of the question before.
         let topics = thread_snap.turns.iter().rev().take(3).fold(request.clone(), |s, t| s + "\n" + &t.user);
 
@@ -658,7 +658,7 @@ impl App {
                 notes += &super::work::schema_note_pub(t, &infos[t], &project);
             }
             let value_notes = crate::values::notes(&values, &used);
-            let picked = bundle.pick(&tables, sure, &topics, &infos, crate::knowledge::ROOM);
+            let picked = bundle.pick(&tables, sure, &topics, &project, &infos, crate::knowledge::ROOM);
             let team_ctx = crate::context::prompt_block();
             let grounded_names: Vec<String> = tables.iter().map(|t| t.table.clone()).collect();
             let _ = tx.send(Msg::AiGrounded { id, tables: grounded_names.clone(), has_context: !team_ctx.is_empty(), notes: picked.names.len() });
@@ -696,7 +696,7 @@ impl App {
                     None => (None, Default::default()),
                 };
                 let grounded_refs: Vec<TableRef> = known.lock().await.iter().cloned().collect();
-                let learned = if learn { notes::proposals(&bundle, tr.facts, &project, &grounded_refs) } else { vec![] };
+                let learned = if learn { notes::proposals(&bundle, tr.facts, &project, &grounded_refs, sql.as_deref()) } else { vec![] };
                 anyhow::Ok(Box::new(AiChatResult {
                     user: display_user,
                     reply: tr.reply,

@@ -11,7 +11,7 @@ Write SQL with the price always in view, then filter, chart and compare the resu
 
 ![A query with its price, and its results with a heatmap and a column profile](docs/screenshots/workbench.png)
 
-[Install](#install) · [What's new](#whats-new) · [Features](#features) · [Command line](#command-line) · [Keys](#keys) · [Settings](#settings-and-docs)
+[Install](#install) · [Features](#features) · [Speed](#speed) · [Command line](#command-line) · [Keys](#keys) · [Settings](#settings-and-docs)
 
 ---
 
@@ -22,6 +22,7 @@ Write SQL with the price always in view, then filter, chart and compare the resu
 | **Cost** | Every edit is dry-run for free; expensive queries ask first | A badge with bytes | A flag you have to remember |
 | **Writes** | Only `SELECT` runs without asking | Run at once | Run at once |
 | **Results** | Filter, group, chart, profile, compare, copy as SQL | Pages of rows, basic charts | Text or JSON |
+| **Export** | CSV, Parquet or JSONL to your disk, of any size | [CSV up to 10 MB](https://docs.cloud.google.com/bigquery/docs/export-file), more through Drive or Cloud Storage | Text or JSON |
 | **Refactoring** | Runs old and new SQL and compares rows, cost and time | By hand | By hand |
 | **Dashboards** | Small TOML files, open in the terminal | Looker Studio | None |
 | **AI** | Claude, Codex, Antigravity, Ollama or an API, or none | Gemini | None |
@@ -50,7 +51,7 @@ bqx doctor --live   # checks the login, BigQuery and the Storage Read API, for f
 bqx                 # starts the app
 ```
 
-The first start opens a short setup in three steps: BigQuery and cost limits, AI provider, keys and theme. You can skip it and open it again with `bqx --setup`. No Google login yet? `bqx data.parquet` opens a local file without one.
+The first start opens a short setup in three steps: BigQuery and cost limits, AI provider, keys and theme. It finds the AI tools you already have. You can skip it and open it again with `bqx --setup`. No Google login yet? `bqx data.parquet` opens a local file without one.
 
 `bqx` uses your Application Default Credentials, including `quota_project_id`, and the metadata server on GCE, GKE and Cloud Run.
 
@@ -75,34 +76,6 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 
 ---
 
-## What's new
-
-- **The AI remembers** (0.42): it proposes notes about your tables and terms, you decide, and each question gets only the ones that fit. [How it works](#it-remembers-what-you-agree-to)
-- **Change a query of the AI and it goes on from yours** (0.41): open a step with `o`, edit it, press `Ctrl+N`.
-- **AI that checks its answers** (0.40): if you allow it, the chat runs queries, looks at the rows and goes on until it is sure. You see each step, what it cost, and can join in.
-- **Sort by several columns** (0.39): `Alt+s` and `Alt+S` (`Option` on a Mac) add the column under the cursor to the sort. The same key again takes it out.
-- **What is left of your AI plan** (0.38): the bottom bar shows it, and when it is used up bqx offers a provider that has some left.
-- **CTE preview on `Ctrl+]`** (0.38): macOS and some terminals keep `Ctrl+Shift+Enter` for themselves.
-- **Faster with a lot of data** (0.35 and 0.37): see the numbers below.
-- **Correct values in large results** (0.37): `INTERVAL`, `RANGE`, `JSON` and nested values now read the same however many rows there are.
-- **`bqx update` never goes back** to an older version (0.36).
-- **Setup in three steps** that finds the AI tools you already have (0.34).
-
-Measured on an Apple silicon laptop. The export ran against BigQuery itself, the checks against a local server that answers as slowly as the real one:
-
-| | Before | Now |
-|---|---|---|
-| Export 3 million rows from BigQuery to Parquet | 8.0 s | **3.7 s** |
-| Sort 1 million rows by a text column | 56 ms | **9 ms** |
-| Describe all columns of 1 million rows | 133 ms | **37 ms** |
-| Search 200,000 tables in the explorer | 73 ms | **12 ms** |
-| Open the history of 50,000 queries | 33 ms | **2.6 ms** |
-| Price 12 checks with `bqx check` | 2.8 s | **0.4 s** |
-
-Everything else is in the [changelog](CHANGELOG.md).
-
----
-
 ## Features
 
 ### Know the price before you run
@@ -113,7 +86,7 @@ Everything else is in the [changelog](CHANGELOG.md).
 - **Expensive queries ask first.** The limit is $0.50 unless you change it. A cost that BigQuery cannot tell is shown as unknown, never as $0.
 - **Only `SELECT` runs by itself** (`RO` in the top bar). Everything that writes, scripts included, needs your approval, in dashboards and on the command line too.
 - **Missing partition filter?** `Alt+P` adds one for the last seven days. `Ctrl+N` suggests cheaper versions of a query, each proven by a dry run.
-- **`Ctrl+]` previews the CTE under the cursor**, with the same cost guard.
+- **Preview one step of a query**: `Ctrl+]` runs the CTE under the cursor, with the same cost guard.
 - **An editor that knows your tables**: completion for tables, columns and pipe syntax (`|>`), a formatter, `@param` fields, a schema sidebar, "did you mean" for typos, and `F` to let AI repair a failed query.
 - **Vim or standard keys.** `Ctrl+X Ctrl+E` opens the query in your `$EDITOR`.
 
@@ -125,13 +98,13 @@ Everything else is in the [changelog](CHANGELOG.md).
 | **Pick values (`I`)** | **Look into JSON and `STRUCT` (`Enter`)** |
 | ![A list of values with their counts](docs/screenshots/facet-filter.png) | ![A JSON value as a tree, with the SQL that reads the selected path](docs/screenshots/json-inspector.png) |
 
-- **Filter, sort, group**: `f` filters by an expression or a regular expression, `s` and `S` sort up and down, `Alt+s` and `Alt+S` add further columns, `F` counts values, `A` groups, `D` describes all columns, `+` adds a computed column. `q` goes back one step.
+- **Filter, sort, group**: `f` filters by an expression or a regular expression, `s` and `S` sort up and down, `Alt+s` and `Alt+S` (`Option` on a Mac) add further columns in the order you pick them, `F` counts values, `A` groups, `D` describes all columns, `+` adds a computed column. `q` goes back one step.
 - **Large results stay in BigQuery.** The same keys then write SQL for you, priced before it runs. `Q` turns what you did in the grid into SQL.
 - **Column profile (`i`) and heatmap (`H`)**: distribution, percentiles and nulls. Click a bar to filter by it.
 - **Copy as (`Y`)** Markdown, a SQL `IN` list, an `UNNEST` CTE, CSV, JSON or TSV. In a JSON value, `c` copies the `JSON_VALUE(...)` that reads it.
 - **Verify a refactor (`Space v`)**: runs the old and the new query side by side and compares rows, cost and time. `Space d j` compares two queries inside BigQuery.
 - **Query plan (`p`)** with skew and spills, **script steps (`J`)** and **jobs (`F3`)**.
-- **Export (`e`)** to CSV, Parquet or JSONL, or **save to a table (`W`)**. Local files can be uploaded the same way.
+- **Export (`e`)** to CSV, Parquet or JSONL, or **save to a table (`W`)**. Local files can be uploaded the same way. Values such as `INTERVAL`, `RANGE` and nested JSON come out the same in ten rows or ten million.
 - **Tables**: schema, free preview, details, lineage, and a schema comparison down to nested fields (`Space t d`).
 
 ### Dashboards in a text file
@@ -191,6 +164,7 @@ Some things are in no schema: that status `T` marks test orders, that a date is 
 - **Nothing is kept without your yes.** Save a note with `m`, change it first with `e`, skip it with `x`.
 - **Hundreds of tables stay cheap.** Each table and each term has a small file of its own, and a question gets only the ones that fit, at most about 1,500 tokens.
 - **It is worth it.** With notes, Claude Sonnet and Haiku solved all three of our test questions without seeing any rows, for about a quarter of the tokens or less. From the schema alone they solved two and one.
+- **Each project has its own folder.** The same table or term can mean something else in another project, and a question gets the notes of the projects it is about. What holds everywhere goes into `metrics/` at the top.
 - **They are your files.** Markdown in the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format), which other tools can read and write too. The **Knowledge folder** in the settings says where: `~/.config/bqx/knowledge`, or one that your team keeps in git.
 - **Old notes are caught.** When a note mentions a column that the table no longer has, bqx says so.
 - **Write your own**: `Space a n` lists all notes, opens one in `$EDITOR` and starts one about a table of your query. `bqx context shop.orders` prints it for scripts and other agents.
@@ -198,9 +172,13 @@ Some things are in no schema: that status `T` marks test orders, that a date is 
 ```
 ~/.config/bqx/knowledge
 ├── index.md
-├── tables/shop/orders.md        `status` = 'T' marks test orders. Leave them out.
-├── tables/shop/customers.md     Guests share `customer_id` 0.
-└── metrics/net-revenue.md       Sum of `amount` without refunded orders.
+├── acme-europe/
+│   ├── tables/shop/orders.md      `status` = 'T' marks test orders. Leave them out.
+│   └── metrics/net-revenue.md     Sum of `amount` without refunded orders.
+├── acme-america/
+│   ├── tables/shop/orders.md      Loaded once a day at 6:00 UTC.
+│   └── metrics/net-revenue.md     Without refunds and sales tax.
+└── metrics/fiscal-year.md         Starts in April. Holds in every project.
 ```
 
 ### Find anything, in any light
@@ -213,6 +191,31 @@ Some things are in no schema: that status `T` marks test orders, that a date is 
 - **Workspaces (`Space W`)** keep tabs, dashboards and the project of each piece of work apart.
 - **Mouse and keyboard** both reach everything. `Alt+Z` fills the screen with one pane; `Alt+M` gives the mouse back to the terminal for selecting text.
 - **Six themes**: `midnight`, `mocha`, `tokyo`, `ember`, `forest` and `daylight`; `auto` picks a dark or a light one.
+
+---
+
+## Speed
+
+The same tasks with Google's `bq` command and with `bqx`:
+
+| | `bq` | `bqx` | |
+|---|---|---|---|
+| List the tables of a dataset | 1.1 s | **0.2 s** | 4× faster |
+| Show the schema of a table | 1.1 s | **0.4 s** | 3× faster |
+| Preview 20 rows | 1.4 s | **0.3 s** | 4× faster |
+| Price a query | 1.3 s | **0.5 s** | 2.5× faster |
+| Price 12 queries | 14.8 s | **1.0 s** | 15× faster |
+| Run a small query | 1.7 s | **0.8 s** | 2× faster |
+| Save 1 million rows as CSV | 69.7 s | **6.7 s** | 10× faster |
+
+Medians of 3 to 7 runs that took turns, on an Apple M3 Pro against BigQuery itself, with `bq` 2.1.43 and `bqx` 0.42. `bq` priced the 12 queries one after the other, `bqx check` does so at once. Measure it on your machine, for free: `PROJECT=my-project scripts/versus.py`.
+
+**And the web UI?** It has no command to time, but these are the waits that `bqx` saves you:
+
+| | BigQuery web UI | `bqx` |
+|---|---|---|
+| **Get a large result as a file** | [Up to 10 MB](https://docs.cloud.google.com/bigquery/docs/export-file) as CSV on your disk, up to 1 GB through Google Drive | Straight to your disk, of any size: 1 million rows in 7 seconds |
+| **Sort a result** | [A menu on each column](https://docs.cloud.google.com/bigquery/docs/running-queries), which shows the bytes if sorting has to process any | One key: 1 million loaded rows in about 10 ms, for free |
 
 ---
 

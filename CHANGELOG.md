@@ -2,6 +2,13 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.43.0 — Knowledge for Each Project
+- **Each project has a folder of its own** for notes: `<project>/tables/<dataset>/<table>.md` and `<project>/metrics/<term>.md`. Two projects can have a table of the same name and define the same term in their own way.
+- **A question gets the terms of its own projects**: those of the tables it reads come first, then the project in use. A term that holds everywhere goes into `metrics/` at the top; a project's own definition replaces it.
+- **Written by hand?** A folder named after one of your projects is enough.
+- Notes from v0.42.0 keep working where they are. Terms saved then hold for all projects until you move the file into the folder of one.
+- `bqx context` and `Space a n` show the project of each note.
+
 ## v0.42.0 — The AI Remembers
 - **Notes about your tables and terms**: when an answer taught the AI something lasting, such as "`status` = 'T' marks test orders", it proposes a note below the answer. You see the text and the file, then save (`m`), edit (`e`) or skip (`x`). Nothing is written without your yes. Turn the proposals off with `ai.suggest_notes`.
 - **Many notes cost no more than a few**: there is one small file for each table or term, and bqx sends only those that fit the question, at most about 1,500 tokens. The line above an answer says how many were used.

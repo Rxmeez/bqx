@@ -778,7 +778,7 @@ impl App {
             .collect();
         let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         let (ai_client, bq, model) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone());
-        let dir = self.notes_dir();
+        let dir = self.notes_folder();
 
         let stop = self.spawn(move |tx| async move {
             let bundle = super::notes::load(dir).await;
@@ -856,7 +856,7 @@ impl App {
                 (notes, vnotes, values, tables)
             };
 
-            let picked = bundle.pick(&tables, tables.len(), &request, &infos, crate::knowledge::ROOM);
+            let picked = bundle.pick(&tables, tables.len(), &request, &project, &infos, crate::knowledge::ROOM);
             let team_ctx = crate::context::prompt_block();
             let ground_step = if tables.is_empty() {
                 format!("Designing blueprint with {}…", ai_client.provider().badge())
@@ -949,7 +949,7 @@ impl App {
         let base_opts = self.opts(vec![]);
         let lower = self.history.first().is_some_and(|h| crate::sql::writes_lower(&h.sql));
         let team_ctx = Arc::new(st_team);
-        let dir = self.notes_dir();
+        let dir = self.notes_folder();
 
         let stop = self.spawn(move |tx| async move {
             let bundle = super::notes::load(dir).await;

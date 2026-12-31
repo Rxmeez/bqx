@@ -980,11 +980,11 @@ pub fn run_context(cfg: &Config, init: bool, about: Option<&str>, as_json: bool)
         }
         return Ok(());
     }
-    let notes = crate::knowledge::Bundle::load(&crate::util::expand_home(&cfg.knowledge_dir));
+    let notes = crate::knowledge::Bundle::load(&crate::util::expand_home(&cfg.knowledge_dir), &cfg.projects());
     if let Some(about) = about {
         let found = notes.find(about);
         if as_json {
-            let all: Vec<_> = found.iter().map(|n| json!({"path": n.path, "type": n.kind, "title": n.title, "description": n.description, "resource": n.resource, "tags": n.tags, "text": n.body})).collect();
+            let all: Vec<_> = found.iter().map(|n| json!({"path": n.path, "type": n.kind, "title": n.title, "project": n.project, "description": n.description, "resource": n.resource, "tags": n.tags, "text": n.body})).collect();
             println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "about": about, "notes": all}))?);
         } else if found.is_empty() {
             println!("No note about {about} in {}", notes.dir.display());
@@ -997,7 +997,7 @@ pub fn run_context(cfg: &Config, init: bool, about: Option<&str>, as_json: bool)
     }
     let loaded = crate::context::load();
     if as_json {
-        let all: Vec<_> = notes.notes.iter().map(|n| json!({"title": n.title, "type": n.kind, "about": n.line()})).collect();
+        let all: Vec<_> = notes.notes.iter().map(|n| json!({"title": n.title, "type": n.kind, "project": n.project, "about": n.line()})).collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -1021,8 +1021,9 @@ pub fn run_context(cfg: &Config, init: bool, about: Option<&str>, as_json: bool)
     if !notes.notes.is_empty() {
         println!("\nNOTES in {} (`bqx context <table or term>` shows one):", notes.dir.display());
         let w = notes.notes.iter().map(|n| n.title.chars().count()).max().unwrap_or(0).min(40);
+        let p = notes.notes.iter().map(|n| n.project.chars().count()).max().unwrap_or(0).min(30);
         for n in &notes.notes {
-            println!("  {:<w$}  {}", n.title, n.line());
+            println!("  {:<p$}  {:<w$}  {}", n.project, n.title, n.line());
         }
     }
     Ok(())

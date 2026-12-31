@@ -171,7 +171,7 @@ async fn collect_report(cfg: &Config, explicit_project: Option<String>, live_ai:
 
     // 4. Team context file
     let ctx_paths = crate::context::load().sources;
-    let notes = crate::knowledge::Bundle::load(&crate::util::expand_home(&cfg.knowledge_dir)).notes.len();
+    let notes = crate::knowledge::Bundle::load(&crate::util::expand_home(&cfg.knowledge_dir), &cfg.projects()).notes.len();
     let notes = if notes == 0 { String::new() } else { format!(" · {notes} notes in {}", cfg.knowledge_dir) };
     checks.push(DoctorCheck {
         name: "context".into(),

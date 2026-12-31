@@ -728,7 +728,7 @@ impl App {
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
         let lower = crate::sql::writes_lower(&sample);
         let version = self.q().map_or(0, |q| q.ed.version);
-        let dir = self.notes_dir();
+        let dir = self.notes_folder();
         let stop = self.spawn(|tx| async move {
             let step = |s: &str, why: Option<String>| _ = tx.send(Msg::AiStep { id, step: s.into(), why });
             let write = |s: &str| _ = tx.send(Msg::AiText { id, text: s.into() });
@@ -799,7 +799,7 @@ impl App {
             for t in &tables {
                 notes += &schema_note(t, &infos[t], &project);
             }
-            let picked = bundle.pick(&tables, sure, &request, &infos, crate::knowledge::ROOM);
+            let picked = bundle.pick(&tables, sure, &request, &project, &infos, crate::knowledge::ROOM);
             let team_ctx = crate::context::prompt_block();
             let _ = tx.send(Msg::AiGrounded {
                 id,

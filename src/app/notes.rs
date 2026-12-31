@@ -39,16 +39,23 @@ pub struct Writing {
     from: Option<(u64, Fact)>,
 }
 
+/// The folder of notes, and the projects that may have a part of it.
+pub(super) type Folder = (PathBuf, Vec<String>);
+
 /// Reads the folder away from the threads that answer others.
-pub(super) async fn load(dir: PathBuf) -> Arc<Bundle> {
-    Arc::new(tokio::task::spawn_blocking(move || Bundle::load(&dir)).await.unwrap_or_default())
+pub(super) async fn load((dir, projects): Folder) -> Arc<Bundle> {
+    Arc::new(tokio::task::spawn_blocking(move || Bundle::load(&dir, &projects)).await.unwrap_or_default())
 }
 
-/// Proposals that are new, with their place.
-pub(super) fn proposals(b: &Bundle, facts: Vec<Fact>, project: &str, known: &[TableRef]) -> Vec<Learned> {
+/// Proposals that are new, with their place. A term belongs to the project
+/// whose tables the answer reads, which need not be the one that pays.
+pub(super) fn proposals(b: &Bundle, facts: Vec<Fact>, project: &str, known: &[TableRef], sql: Option<&str>) -> Vec<Learned> {
+    let read = sql.map(|s| crate::sql::scope::Ctx::new(s, &crate::sql::lex(s), (0, s.len()), project).tables()).unwrap_or_default();
+    let of = if read.is_empty() { known } else { &read };
+    let home = of.first().filter(|t| of.iter().all(|o| o.project == t.project)).map_or(project, |t| &t.project);
     let mut out: Vec<Learned> = vec![];
     for fact in facts {
-        let Some(topic) = Topic::read(&fact.about, project, known) else { continue };
+        let Some(topic) = Topic::read(&fact.about, project, known, home) else { continue };
         let Some(file) = b.place(&topic, &fact) else { continue };
         if !out.iter().any(|l| l.fact.note == fact.note) {
             out.push(Learned { topic, fact, file, keep: Keep::Open });
@@ -78,6 +85,11 @@ pub fn short(p: &Path) -> String {
 impl App {
     pub fn notes_dir(&self) -> PathBuf {
         util::expand_home(&self.cfg.knowledge_dir)
+    }
+
+    pub(super) fn notes_folder(&self) -> Folder {
+        let own = [&self.project].into_iter().chain(&self.cat.projects).chain(&self.cfg.extra_projects).cloned().collect();
+        (self.notes_dir(), own)
     }
 
     /// The first open proposal of the chosen answer.
@@ -170,7 +182,7 @@ impl App {
 
     /// Reads the notes, then lists them.
     pub(super) fn open_notes(&mut self) {
-        let dir = self.notes_dir();
+        let dir = self.notes_folder();
         self.spawn(|tx| async move { _ = tx.send(Msg::Notes(load(dir).await)) });
     }
 
@@ -183,7 +195,7 @@ impl App {
             .notes
             .iter()
             .enumerate()
-            .map(|(id, n)| PickItem { also: "note", label: n.title.clone(), detail: n.line(), right: n.kind.clone(), icon: if n.is_table() { "▤" } else { "◆" }, id, kind: PickKind::Notes })
+            .map(|(id, n)| PickItem { also: "note", label: n.title.clone(), detail: n.line(), right: if n.project.is_empty() { n.kind.clone() } else { format!("{} · {}", n.kind, n.project) }, icon: if n.is_table() { "▤" } else { "◆" }, id, kind: PickKind::Notes })
             .collect();
         // Tables of the query at hand can be written about.
         self.note_tables = self.query_tables();

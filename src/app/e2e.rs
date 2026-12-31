@@ -7561,7 +7561,7 @@ fn some_notes() -> tempfile::TempDir {
     let note = |about: Topic, note: &str| save(dir.path(), &about, &Fact { note: note.into(), ..Default::default() }, None).unwrap();
     note(Topic::Table(TableRef::new("p", "shop", "orders")), "Test orders have an `id` below 100.");
     note(Topic::Table(TableRef::new("p", "shop", "refunds")), "Refunds arrive a day late.");
-    note(Topic::Term("Churn".into()), "No order for 90 days.");
+    note(Topic::Metric { project: "p".into(), name: "Churn".into() }, "No order for 90 days.");
     dir
 }
 
@@ -7602,7 +7602,7 @@ fn what_the_ai_learned_is_kept_only_after_a_yes() {
     r.typed("orders by city\n");
     wait_for(&mut r, |a| a.ai.work.is_none());
     let s = r.screen();
-    assert!(s.contains("Remember about shop.orders?") && s.contains("is where the order was packed") && s.contains(" Save m ") && s.contains("tables/shop/orders.md"), "{s}");
+    assert!(s.contains("Remember about shop.orders?") && s.contains("is where the order was packed") && s.contains(" Save m ") && s.contains("p/tables/shop/orders.md"), "{s}");
     assert!(!s.contains("\"about\""), "the block itself is not part of the answer: {s}");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing is written before a yes");
 
@@ -7613,8 +7613,8 @@ fn what_the_ai_learned_is_kept_only_after_a_yes() {
     r.key(KeyCode::Esc, KeyModifiers::NONE);
     r.typed("m");
     wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Saved to")));
-    assert!(at("tables/shop/orders.md").contains("- `city` is where the order was packed.") && at("index.md").contains("okf_version"));
-    assert!(r.screen().contains("Noted in tables/shop/orders.md"));
+    assert!(at("p/tables/shop/orders.md").contains("- `city` is where the order was packed.") && at("index.md").contains("okf_version"));
+    assert!(r.screen().contains("Noted in p/tables/shop/orders.md"));
 
     // The other one is changed first.
     r.typed("e");
@@ -7623,7 +7623,7 @@ fn what_the_ai_learned_is_kept_only_after_a_yes() {
     r.typed(" Without tests.");
     r.key(KeyCode::Enter, KeyModifiers::NONE);
     wait_for(&mut r, |a| a.q().unwrap().ai_thread.turns[0].learned.iter().all(|l| l.keep == crate::app::notes::Keep::Saved));
-    assert!(at("metrics/packing-rate.md").contains("- Packed orders by all orders. Without tests."));
+    assert!(at("p/metrics/packing-rate.md").contains("- Packed orders by all orders. Without tests."));
 
     // What is known already is not proposed again, and the next question has it.
     r.typed("i");
@@ -7633,9 +7633,9 @@ fn what_the_ai_learned_is_kept_only_after_a_yes() {
     let l = r.app.q().unwrap().ai_thread.turns[1].learned.clone();
     assert!(l.len() == 1 && l[0].topic.name() == "packing rate", "{l:?}");
     r.key(KeyCode::Esc, KeyModifiers::NONE);
-    let before = at("metrics/packing-rate.md");
+    let before = at("p/metrics/packing-rate.md");
     r.click(MouseButton::Left, &Hit::AiNote(1, 0, 'x'));
-    assert!(!r.screen().contains("Remember about") && at("metrics/packing-rate.md") == before);
+    assert!(!r.screen().contains("Remember about") && at("p/metrics/packing-rate.md") == before);
 
     // All of it is still known after a restart.
     let json = r.app.q().unwrap().ai_thread.to_store_json();
@@ -7677,7 +7677,7 @@ fn notes_are_listed_opened_and_written_by_hand() {
     let s = r.screen();
     assert!(s.contains("Churn") && s.contains("No order for 90 days") && s.contains("Refunds arrive"), "{s}");
     r.typed("churn\n");
-    assert!(r.app.edit_file.take().is_some_and(|p| p.ends_with("metrics/churn.md")) && r.app.overlay.is_none());
+    assert!(r.app.edit_file.take().is_some_and(|p| p.ends_with("p/metrics/churn.md")) && r.app.overlay.is_none());
 
     // The table of the query at hand comes first.
     r.typed("select * from shop.customers");
@@ -7687,5 +7687,5 @@ fn notes_are_listed_opened_and_written_by_hand() {
     assert!(r.screen().contains("Note about shop.customers"));
     r.typed("Guests share `id` 0.\n");
     wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Saved to")));
-    assert!(std::fs::read_to_string(dir.path().join("tables/shop/customers.md")).unwrap().contains("- Guests share `id` 0."));
+    assert!(std::fs::read_to_string(dir.path().join("p/tables/shop/customers.md")).unwrap().contains("- Guests share `id` 0."));
 }
