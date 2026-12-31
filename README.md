@@ -1,4 +1,9 @@
-# bqx
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/logo-dark.svg">
+    <img src="docs/logo/logo-light.svg" alt="bqx" height="96">
+  </picture>
+</h1>
 
 [![Release](https://img.shields.io/github/v/release/Rxmeez/bqx?style=flat-square&color=58a6ff)](https://github.com/Rxmeez/bqx/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Rxmeez/bqx/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Rxmeez/bqx/actions/workflows/ci.yml)

@@ -50,6 +50,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
 | `src/app/e2e/audit.rs`, `src/app/e2e/fuzz.rs` | what the audit found, as tests; random keys, clicks, answers and texts |
 | `src/app/e2e/shots.rs`, `scripts/readme.py` | the pictures of the README, from made-up data |
+| `scripts/logo.py` | draws the logo into `docs/logo/`; `icon.svg` leaves out the x, for small sizes (`icon.png` is a picture of it) |
 | `src/app/e2e/film.rs`, `scripts/film/` | the promo videos in `docs/video/`: scenes recorded from the real app, and the page around them |
 | `src/bq/` | credentials, REST client, API types, streaming row decoder (`decode.rs`), recursive `STRUCT` schema diff (`schema_diff.rs`), Arrow Storage Read API (`storage.rs`) |
 | `src/cli.rs`, `src/cli_ops.rs`, `src/cli_doctor.rs`, `src/check.rs` | agent-first CLI (`query`, `dry-run --audit`, `diff`, `schema-diff`, `check`, `doctor`, `ls`, `head`, `show`, `schema`, `search`, `profile`, `lineage`, `spend`, `load`, `dashboard`, `context`, `skill`, `completions`) |
