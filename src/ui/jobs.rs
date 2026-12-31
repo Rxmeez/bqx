@@ -98,7 +98,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App) {
     put(b, cx + 1, list.y, 20, "query", t.bold(t.dim));
     let h = list.height.saturating_sub(1) as usize;
     j.page = h.max(1);
-    j.top = j.top.clamp((j.sel + 1).saturating_sub(h), j.sel);
+    j.top = j.top.max((j.sel + 1).saturating_sub(h)).min(j.sel);
     for (row, &i) in j.view.iter().skip(j.top).take(h).enumerate() {
         let job = &j.jobs[i];
         let y = list.y + 1 + row as u16;

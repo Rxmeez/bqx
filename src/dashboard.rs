@@ -4,7 +4,7 @@
 //! single/multi-series chart, or table).
 use crate::bq::types::{Field, Param, Ty};
 use crate::grid::chart::{self, Agg, Grain};
-use crate::grid::frame::Frame;
+use crate::grid::frame::{Data, Frame};
 use crate::grid::sheet::{Kind as SheetKind, Sheet};
 use anyhow::{Context, Result};
 use chrono::{Days, NaiveDate};
@@ -366,11 +366,13 @@ pub fn extract_kpi(f: &Frame) -> KpiSummary {
     } else {
         None
     };
-    if vals.len() > 48 {
-        let step = vals.len() as f64 / 48.0;
-        vals = (0..48).map(|i| vals[((i as f64 * step) as usize).min(vals.len() - 1)]).collect();
-    }
+    vals = thin(vals, 48);
     KpiSummary { value, delta, spark: vals, subtitle: f.fields[y].name.clone() }
+}
+
+/// `n` of the values from all over, the first and the last among them.
+pub fn thin(v: Vec<f64>, n: usize) -> Vec<f64> {
+    if v.len() <= n { v } else { (0..n).map(|i| v[i * (v.len() - 1) / (n - 1).max(1)]).collect() }
 }
 
 /// Extracts the primary numeric KPI value from `frame` (last row of first numeric column).
@@ -406,7 +408,8 @@ const MD_SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '�
 
 /// Renders a dashboard's current widget results into a crisp GitHub-Flavored
 /// Markdown snapshot (KPI table with deltas/sparklines + chart/table previews).
-pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> String {
+/// Each frame comes with the number of rows of the whole answer.
+pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<(&Frame, u64)>]) -> String {
     let mut out = format!("# {}\n", def.name);
     let mut meta = vec![format!("Date: {}", date_range_label(&def.date_range))];
     for f in &def.filters {
@@ -420,7 +423,7 @@ pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> Strin
         out.push_str("## KPIs\n| Metric | Value | Delta | Trend |\n| --- | ---: | ---: | --- |\n");
         for (i, w) in tiles {
             let (val, delta, trend) = match frames.get(i).and_then(|x| *x) {
-                Some(f) => {
+                Some((f, _)) => {
                     let k = extract_kpi(f);
                     let d = k.delta.map(|(s, _)| s).unwrap_or_default();
                     let sp = if k.spark.is_empty() {
@@ -429,9 +432,8 @@ pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> Strin
                         let lo = k.spark.iter().copied().fold(f64::INFINITY, f64::min);
                         let hi = k.spark.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         let span = (hi - lo).max(1e-12);
-                        k.spark
+                        thin(k.spark, 16)
                             .iter()
-                            .take(16)
                             .map(|&v| MD_SPARK[(((v - lo) / span) * 7.0).round().clamp(0.0, 7.0) as usize])
                             .collect()
                     };
@@ -451,13 +453,13 @@ pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> Strin
 
     for (i, w) in def.widgets.iter().enumerate().filter(|(_, w)| w.kind != WidgetKind::Tile) {
         out.push_str(&format!("## {}\n", w.title));
-        if let Some(f) = frames.get(i).and_then(|x| *x)
+        if let Some((f, _)) = frames.get(i).and_then(|x| *x)
             && let Some(msg) = evaluate_alert(w, f)
         {
             out.push_str(&format!("> ⚠️ **Alert:** {msg}\n\n"));
         }
         match frames.get(i).and_then(|x| *x) {
-            Some(f) if !f.fields.is_empty() && f.len > 0 => {
+            Some((f, total)) if !f.fields.is_empty() && f.len > 0 => {
                 let cols = f.fields.len().min(8);
                 out.push('|');
                 for field in f.fields.iter().take(cols) {
@@ -477,8 +479,9 @@ pub fn snapshot_markdown(def: &DashboardDef, frames: &[Option<&Frame>]) -> Strin
                     }
                     out.push('\n');
                 }
-                if f.len > 15 {
-                    out.push_str(&format!("\n_… {} more rows_\n", f.len - 15));
+                let total = total.max(f.len as u64);
+                if total > 15 {
+                    out.push_str(&format!("\n_… {} more rows_\n", crate::util::count(total - 15)));
                 }
                 out.push('\n');
             }
@@ -524,24 +527,42 @@ pub fn fmt_num_compact(v: f64, col_name: &str) -> String {
     format!("{sign}{prefix}{body}{suffix}")
 }
 
+/// Rows a widget works with. A chart adds up all of them and a number is the
+/// last one, so both need them all; a table shows the first ones.
+pub fn rows_for(kind: WidgetKind) -> u64 {
+    if kind == WidgetKind::Table { 2_000 } else { 50_000 }
+}
+
 /// Compact serializable snapshot cached in SQLite so dashboards reopen at $0.
 #[derive(Serialize, Deserialize)]
 pub struct FrameSnap {
     pub updated_at: i64,
+    /// Rows of the whole answer. 0 in copies from before it was kept.
+    #[serde(default)]
+    pub total: u64,
     pub fields: Vec<Field>,
     pub rows: Vec<Vec<Option<String>>>,
 }
 
 impl FrameSnap {
-    pub fn from_frame(f: &Frame, updated_at: i64) -> Self {
-        let cap = f.len.min(2000);
-        let rows = (0..cap)
-            .map(|r| (0..f.cols.len()).map(|c| (!f.cols[c].is_null(r)).then(|| f.text(c, r))).collect())
-            .collect();
-        Self { updated_at, fields: f.fields.clone(), rows }
+    pub fn from_frame(f: &Frame, total: u64, updated_at: i64) -> Self {
+        // As BigQuery sends it: a time as text would not be read again.
+        let cell = |c: usize, r: usize| match &f.cols[c].data {
+            Data::Ts(v) => v[r].to_string(),
+            _ => f.text(c, r),
+        };
+        let cap = f.len.min(10_000);
+        let rows = (0..cap).map(|r| (0..f.cols.len()).map(|c| (!f.cols[c].is_null(r)).then(|| cell(c, r))).collect()).collect();
+        Self { updated_at, total, fields: f.fields.clone(), rows }
     }
 
-    pub fn into_frame(self) -> (Frame, i64) {
+    /// The rows, how many the whole answer had, and when it came. Copies from
+    /// before `total` have lost their times.
+    pub fn into_frame(self) -> Option<(Frame, u64, i64)> {
+        if self.total == 0 && self.fields.iter().any(|f| f.ty == Ty::Timestamp) {
+            return None;
+        }
+        let total = self.total.max(self.rows.len() as u64);
         let mut f = Frame::new(self.fields);
         for row in &self.rows {
             for (c, v) in f.cols.iter_mut().zip(row) {
@@ -552,7 +573,7 @@ impl FrameSnap {
             }
             f.len += 1;
         }
-        (f, self.updated_at)
+        Some((f, total, self.updated_at))
     }
 }
 
@@ -588,7 +609,7 @@ mod tests {
         f.cols[0].push_float(42.5);
         f.len = 1;
         assert!(evaluate_alert(&def.widgets[0], &f).is_some());
-        let md = snapshot_markdown(&def, &[Some(&f)]);
+        let md = snapshot_markdown(&def, &[Some((&f, 2))]);
         assert!(md.contains("42.50") && md.contains("warn_below"), "{md}");
     }
 
@@ -621,8 +642,34 @@ mod tests {
         assert_eq!(kpi.delta.unwrap().0, "▲ +25.0%");
         assert_eq!(kpi.spark, [1000.0, 1250.0]);
 
-        let snap = FrameSnap::from_frame(&f, 999);
-        let (f2, at) = snap.into_frame();
+        let snap = FrameSnap::from_frame(&f, 2, 999);
+        let (f2, _, at) = snap.into_frame().unwrap();
         assert_eq!((f2.len, at, f2.text(0, 1)), (2, 999, "2026-12-27".into()));
+
+        // Times survive the copy. Copies from before `total` have lost theirs.
+        let mut f = Frame::new(vec![Field::new("at", Ty::Timestamp)]);
+        f.cols[0].push_int(1_700_000_000_123_456);
+        f.len = 1;
+        let mut snap = FrameSnap::from_frame(&f, 70_000, 1);
+        let (f2, total, _) = serde_json::from_str::<FrameSnap>(&serde_json::to_string(&snap).unwrap()).unwrap().into_frame().unwrap();
+        assert_eq!((f2.text(0, 0), total), (f.text(0, 0), 70_000));
+        assert!(!f2.cols[0].is_null(0));
+        snap.total = 0;
+        assert!(snap.into_frame().is_none());
+    }
+
+    /// The trend of a long series ends with its newest value, as the number does.
+    #[test]
+    fn a_trend_covers_the_whole_series() {
+        let mut f = Frame::new(vec![Field::new("n", Ty::Int)]);
+        (0..1000).for_each(|i| f.cols[0].push_int(if i < 900 { 0 } else { i }));
+        f.len = 1000;
+        let k = extract_kpi(&f);
+        assert_eq!((k.spark.len(), k.spark[0], k.spark[47]), (48, 0.0, 999.0));
+        let def = DashboardDef { widgets: vec![WidgetDef { title: "N".into(), kind: WidgetKind::Tile, ..Default::default() }], ..Default::default() };
+        let md = snapshot_markdown(&def, &[Some((&f, 1000))]);
+        assert!(md.contains("▁") && md.contains("█"), "{md}");
+        let def = DashboardDef { widgets: vec![WidgetDef { kind: WidgetKind::Table, ..Default::default() }], ..Default::default() };
+        assert!(snapshot_markdown(&def, &[Some((&f, 70_000))]).contains("69,985 more rows"));
     }
 }

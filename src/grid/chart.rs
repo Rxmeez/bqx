@@ -761,6 +761,10 @@ pub fn ticks(lo: f64, hi: f64, n: usize) -> Vec<f64> {
     let step = [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= raw * 0.999).unwrap_or(10.0 * mag);
     let first = (lo / step).floor() as i64;
     let last = (hi / step).ceil() as i64;
+    // So far from zero that the steps are lost in the digits of the number.
+    if first.unsigned_abs().max(last.unsigned_abs()) > 1 << 53 {
+        return vec![lo];
+    }
     (first..=last.min(first + 50)).map(|i| i as f64 * step).collect()
 }
 
@@ -869,6 +873,8 @@ mod tests {
         for g in GRAINS {
             assert!(g.next(g.floor(t)) > t && g.floor(g.next(g.floor(t))) == g.next(g.floor(t)));
         }
+        assert_eq!(ticks(1e18, 1e18, 4), [1e18]);
+        assert_eq!(ticks(-1e300, -1e300, 4), [-1e300]);
         assert_eq!(ticks(0.0, 97.0, 4), [0.0, 25.0, 50.0, 75.0, 100.0]);
         assert_eq!(ticks(-3.0, 7.0, 4), [-5.0, -2.5, 0.0, 2.5, 5.0, 7.5]);
         assert!(parse("2026-13-01").is_none() && parse("hello wo").is_none() && parse("12345678").is_none());

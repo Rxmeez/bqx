@@ -197,7 +197,8 @@ impl App {
         } else if partial {
             Some((Tone::Warn, "Only the first rows of each result are compared, so rows may look added or removed that are not. Space c q compares every row in BigQuery".into()))
         } else if !d.differs() {
-            Some((Tone::Good, format!("No differences in {} rows", util::count(d.same as u64))))
+            let of = if d.lost + d.gained > 0 { ", in the columns both have" } else { "" };
+            Some((Tone::Good, format!("No differences in {} rows{of}", util::count(d.same as u64))))
         } else if matches!(d.by, diff::By::Position | diff::By::Whole) && s.frame.len > 1 {
             let how = if d.by == diff::By::Position { "by row number" } else { "only when equal" };
             Some((Tone::Info, format!("No column names each row, so rows are matched {how}. To choose: q, pin key columns with P, then C")))

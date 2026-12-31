@@ -6,6 +6,8 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
+mod audit;
+mod fuzz;
 mod shots;
 
 struct Rig {
@@ -4526,7 +4528,7 @@ fn dashboard_card_quick_actions_reorder_and_markdown_snapshot() {
     // Press M -> copies Markdown snapshot!
     r.typed("M");
     assert!(r.app.toast.as_ref().unwrap().text.contains("Copied Markdown snapshot"));
-    let md = crate::dashboard::snapshot_markdown(&def, &[Some(&f1), Some(&f2)]);
+    let md = crate::dashboard::snapshot_markdown(&def, &[Some((&f1, f1.len as u64)), Some((&f2, f2.len as u64))]);
     assert!(md.contains("# Sales") && md.contains("1,420") && md.contains("2026-12-22") && md.contains("@status: Complete"), "{md}");
 }
 

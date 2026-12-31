@@ -294,6 +294,11 @@ impl App {
             // Show the problem; a second press runs it regardless (still gated by read_only_guard).
             Dry::Err(m, _) => match &q.state {
                 RunState::Failed(p) if *p == m => {
+                    // It was never priced: the line was down, not the query wrong.
+                    if !forced && ["Network ", "BigQuery returned "].iter().any(|w| m.starts_with(w)) {
+                        (q.dry, q.state, q.run_after_dry) = (Dry::Pending, RunState::Idle, true);
+                        return self.start_dry();
+                    }
                     if !forced
                         && guard
                         && let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&exec_sql, "")
@@ -306,6 +311,12 @@ impl App {
                             scroll: 0,
                             yes: super::Action::ForceRun,
                         });
+                        return;
+                    }
+                    if !forced {
+                        let mut body = vec!["BigQuery gives no price for this query, so nobody knows what it will cost:".to_string(), util::one_line(&m, 300)];
+                        body.push(if cap > 0.0 { format!("Each statement stops at your limit of {cap} GB.") } else { "No limit is set. max_gb_billed in the config sets one.".into() });
+                        self.overlay = Some(Overlay::Confirm { title: "Run it anyway?".into(), body, yes: super::Action::ForceRun });
                         return;
                     }
                     self.launch();
@@ -836,7 +847,9 @@ impl App {
             .await;
             _ = tx.send(Msg::AiDone { id, res, sql: true, bad, note });
         });
-        self.ai.work = Some(AiWork::new(id, tab, true, "reading tables", version, stop));
+        let mut w = AiWork::new(id, tab, true, "reading tables", version, stop);
+        w.stmt = self.q().map_or(String::new(), |q| q.ed.around().to_string());
+        self.ai.work = Some(w);
     }
 
     /// Whether the model can start. When it was not there the last time, asks

@@ -265,7 +265,9 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
             .take(want as usize)
             .map(|r| r as u32)
             .collect();
-        let equal = added == 0 && removed == 0 && changed == 0 && real_rows.is_empty();
+        let rows_equal = added == 0 && removed == 0 && changed == 0 && real_rows.is_empty();
+        // A column that only one side has, or that could not be compared, is a difference.
+        let equal = rows_equal && notes.is_empty();
         let keys: Vec<String> = shared.iter().filter(|c| c.role == Role::Match).map(|c| c.b.name.clone()).collect();
 
         // Build compact diff rows excluding internal `totals` struct column.
@@ -352,6 +354,8 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
             }
             if equal {
                 println!("\n✓ Identical — no differences found.");
+            } else if rows_equal {
+                println!("\nThe rows are the same in the columns that were compared, but not all were.");
             } else {
                 println!();
                 let mut out = std::io::stdout().lock();
@@ -361,7 +365,7 @@ pub fn run_diff(cfg: &Config, d: DiffOpts) -> Result<()> {
             }
         }
         if d.fail_on_diff && !equal {
-            bail!("Differences found (+{added} -{removed} ~{changed})");
+            bail!("Differences found (+{added} -{removed} ~{changed}{})", if notes.is_empty() { "" } else { ", and in the columns" });
         }
         Ok(())
     })
@@ -1086,10 +1090,13 @@ pub fn cost_guard(what: &str, bytes: u64, unknown: bool, cfg: &Config, max_usd: 
     bail!("{what} scans {} (~{}), above limit ({}). Pass --max-usd or --yes to run", util::bytes(bytes), util::usd(usd), util::usd(limit))
 }
 
+/// Rows, and how many the whole answer has.
+type Answer = (crate::grid::frame::Frame, u64);
+
 /// What the widgets of a dashboard answered.
 struct Snapshot {
     /// One for each widget, `None` where there is nothing to show.
-    frames: Vec<Option<crate::grid::frame::Frame>>,
+    frames: Vec<Option<Answer>>,
     alerts: Vec<Value>,
     bytes: u64,
     unknown: bool,
@@ -1136,12 +1143,12 @@ async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDe
     // may be what the next one reads: then one at a time.
     let at_once = if writes { 1 } else { AT_ONCE };
     let max_bytes = (cfg.max_gb_billed > 0.0).then_some((cfg.max_gb_billed * (1u64 << 30) as f64) as u64);
-    let mut ran: Vec<(usize, &crate::dashboard::WidgetDef, Result<Option<crate::grid::frame::Frame>>)> = futures::stream::iter(def.widgets.iter().enumerate())
+    let mut ran: Vec<(usize, &crate::dashboard::WidgetDef, Result<Option<Answer>>)> = futures::stream::iter(def.widgets.iter().enumerate())
         .map(async |(idx, w)| {
             if w.sql.trim().is_empty() {
                 return (idx, w, Ok(None));
             }
-            let res = bq.start_wait(proj, &w.sql, &options(w, max_bytes), 2_000).await.map(|(_, p)| Some(p.frame));
+            let res = bq.start_rows(proj, &w.sql, &options(w, max_bytes), crate::dashboard::rows_for(w.kind)).await.map(|(_, p)| Some((p.frame, p.total)));
             (idx, w, res)
         })
         .buffer_unordered(at_once)
@@ -1151,7 +1158,7 @@ async fn snapshot(bq: &Client, cfg: &Config, def: &crate::dashboard::DashboardDe
     let mut out = Snapshot { frames: Vec::with_capacity(def.widgets.len()), alerts: vec![], bytes, unknown, errors: vec![] };
     for (_, w, res) in ran {
         match &res {
-            Ok(Some(frame)) => {
+            Ok(Some((frame, _))) => {
                 if let Some(msg) = crate::dashboard::evaluate_alert(w, frame) {
                     out.alerts.push(json!({"id": w.id, "title": w.title, "reason": msg}));
                 }
@@ -1184,7 +1191,7 @@ pub fn run_dashboard_snapshot(
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     let Snapshot { frames, alerts, bytes: total_bytes, unknown, errors } = rt.block_on(async { snapshot(&Client::new()?, cfg, &def, &proj, max_usd, yes).await })?;
 
-    let refs: Vec<Option<&crate::grid::frame::Frame>> = frames.iter().map(|f| f.as_ref()).collect();
+    let refs: Vec<_> = frames.iter().map(|f| f.as_ref().map(|(f, total)| (f, *total))).collect();
     let md = crate::dashboard::snapshot_markdown(&def, &refs);
     if as_json {
         println!(
@@ -1455,7 +1462,7 @@ pub(crate) mod tests {
         let cfg = Config { read_only_guard: true, ..Default::default() };
         let b = board(&["select 1", "", "select 2", "select 3", "select 4", "select 5"]);
         let s = snapshot(&bq, &cfg, &b, "p", None, false).await.unwrap();
-        let shown: Vec<_> = s.frames.iter().map(|f| f.as_ref().map(|f| f.cols[0].num(0).unwrap())).collect();
+        let shown: Vec<_> = s.frames.iter().map(|f| f.as_ref().map(|f| f.0.cols[0].num(0).unwrap())).collect();
         assert_eq!(shown, [Some(1.0), None, Some(2.0), None, Some(4.0), Some(5.0)], "in the order of the widgets");
         assert_eq!((s.bytes, s.errors.len(), s.errors[0]["id"].as_str()), (500, 1, Some("w3")));
         assert!(slow.at(&["got", "/jobs"]).iter().max() < slow.at(&["ask", "/queries"]).iter().min(), "the cost guard comes first");

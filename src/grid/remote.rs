@@ -46,12 +46,20 @@ fn scalar(f: &Field) -> bool {
     !f.repeated && !matches!(f.ty, Ty::Record | Ty::Json | Ty::Geography | Ty::Bytes | Ty::Range | Ty::Interval)
 }
 
-/// The value as text, close to what the grid shows.
+/// The value as text, as the grid shows it: people filter by what they see.
 fn text(f: &Field) -> String {
     let p = path(f);
     match f.ty {
         Ty::String if !f.repeated => p,
+        // The grid leaves out the zone, writes a T and six digits, as the API does.
+        Ty::Timestamp if !f.repeated => format!("replace(cast({p} as string), '+00', '')"),
+        Ty::Datetime | Ty::Time if !f.repeated => format!(r"regexp_replace(replace(cast({p} as string), ' ', 'T'), r'(\.\d\d\d)$', r'\1000')"),
+        Ty::Interval | Ty::Range if !f.repeated => format!("cast({p} as string)"),
+        Ty::Bytes if !f.repeated => format!("to_base64({p})"),
+        Ty::Geography if !f.repeated => format!("st_astext({p})"),
         _ if scalar(f) => format!("cast({p} as string)"),
+        // It writes a null as a text, too.
+        Ty::Json | Ty::Record if !f.repeated => format!("nullif(to_json_string({p}), 'null')"),
         _ => format!("to_json_string({p})"),
     }
 }
@@ -73,6 +81,7 @@ fn literal(f: &Field, v: &str) -> Option<String> {
         Ty::BigNumeric => number().map(|n| format!("bignumeric '{n}'")),
         Ty::Bool => v.parse::<bool>().ok().map(|b| b.to_string()),
         Ty::Date if v.len() == 10 && day => Some(format!("date '{v}'")),
+        Ty::Time if chrono::NaiveTime::parse_from_str(v, "%H:%M:%S%.f").is_ok() => Some(format!("time '{v}'")),
         Ty::Datetime if day && tail => Some(format!("datetime {}", quote(v))),
         Ty::Timestamp if day && tail => Some(format!("timestamp {}", quote(v))),
         _ => None,
@@ -258,7 +267,14 @@ mod tests {
         assert_eq!(c(Ty::Date, ">=2026-01-31"), "`x` >= date '2026-01-31'");
         assert_eq!(c(Ty::Date, ">=2026"), "cast(`x` as string) >= '2026'");
         assert_eq!(c(Ty::Timestamp, "<2026-01-31 10:00:00"), "`x` < timestamp '2026-01-31 10:00:00'");
-        assert_eq!(c(Ty::Json, "a"), "contains_substr(to_json_string(`x`), 'a')");
+        assert_eq!(c(Ty::Json, "a"), "contains_substr(nullif(to_json_string(`x`), 'null'), 'a')");
+        // As the grid shows them, or a value seen there would not be found.
+        assert_eq!(c(Ty::Bytes, "=aGk="), "to_base64(`x`) = 'aGk='");
+        assert_eq!(c(Ty::Geography, "=POINT(1 2)"), "st_astext(`x`) = 'POINT(1 2)'");
+        assert_eq!(c(Ty::Range, "~^.2020"), "regexp_contains(cast(`x` as string), '^.2020')");
+        assert_eq!(c(Ty::Time, "=10:00:00.500000"), "`x` = time '10:00:00.500000'");
+        assert_eq!(c(Ty::Datetime, "31T10"), r"contains_substr(regexp_replace(replace(cast(`x` as string), ' ', 'T'), r'(\.\d\d\d)$', r'\1000'), '31T10')");
+        assert_eq!(c(Ty::Timestamp, "~:00$"), "regexp_contains(replace(cast(`x` as string), '+00', ''), ':00$')");
         assert_eq!(c(Ty::String, "!a"), "not ifnull(contains_substr(`x`, 'a'), false)");
         assert_eq!(c(Ty::Float, "=1e400"), "cast(`x` as string) = '1e400'");
     }
@@ -278,5 +294,76 @@ mod tests {
         assert!(q.contains("timestamp_trunc(`ts`, hour) as x_") && q.contains("where `a` > 1") && q.contains("order by 1"));
         let q = r.chart("t", &b, None, Some(&a), false);
         assert!(q.contains("sum(1)") && q.contains("ifnull(cast(`a` as string), 'null') as part_") && q.contains("rank_ <= 5") && q.contains("sum(ranked.total_)"));
+    }
+
+    /// The same filters on the same rows, here and in BigQuery. Generated rows, so free.
+    /// BQX_PROJECT=.. cargo test --release live_filters -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "needs BigQuery"]
+    async fn live_filters() {
+        use crate::bq::client::{Client, RunOpts};
+        use crate::grid::sheet::{Kind, Sheet};
+        let table = format!("({})", include_str!("../bq/live_rows.sql").replace("@thousands", "1"));
+        let project = std::env::var("BQX_PROJECT").unwrap();
+        let (bq, o) = (Client::new().unwrap(), RunOpts { max_bytes: Some(1), ..Default::default() });
+        let (_, all) = bq.start_wait(&project, &format!("select * from {table} where id <= 40 order by id"), &o, 100).await.unwrap();
+        let f = std::sync::Arc::new(all.frame);
+        assert_eq!(f.len, 40);
+        let mut jobs = vec![];
+        for (col, field) in f.fields.iter().enumerate() {
+            // Known to differ: the digits of times in ranges and of numbers in lists.
+            if matches!(field.name.as_str(), "rdt" | "rts" | "floats") {
+                continue;
+            }
+            let seen: Vec<String> = [0, 9, 12, 21].iter().filter(|&&r| !f.cols[col].is_null(r)).map(|&r| f.text(col, r)).filter(|v| v.len() < 80 && !v.contains('\n')).collect();
+            let mut filters = vec![Filter { col, op: Op::Null, val: String::new() }, Filter { col, op: Op::NotNull, val: String::new() }];
+            for v in seen.iter().filter(|v| !v.is_empty()) {
+                let part: String = v.chars().skip(v.chars().count() / 3).take(4).collect();
+                filters.extend([Op::Eq, Op::Ne, Op::Lt, Op::Le, Op::Gt, Op::Ge, Op::Contains].map(|op| Filter { col, op, val: v.clone() }));
+                filters.extend([Op::Contains, Op::NotContains].map(|op| Filter { col, op, val: part.clone() }));
+                let end: String = v.chars().skip(v.chars().count().saturating_sub(2)).collect();
+                filters.extend([Op::Regex, Op::NotRegex].map(|op| Filter { col, op, val: format!("{}$", end.replace(['(', ')', '[', ']', '{', '}', '"'], ".")) }));
+            }
+            filters.push(Filter { col, op: Op::OneOf { vals: seen, include_null: true }, val: String::new() });
+            let list: Vec<_> = filters.iter().enumerate().map(|(i, x)| format!("string_agg(if({}, cast(id as string), null), ',' order by id) as c{i}", condition(field, &x.op, &x.val))).collect();
+            let sorts = [false, true].map(|d| format!("string_agg(cast(id as string), ',' order by {}, id) as s{}", order(field, d), d as u8));
+            let sql = format!("select {} from {table} where id <= 40", list.into_iter().chain(sorts).collect::<Vec<_>>().join(",\n"));
+            jobs.push((field.clone(), filters, sql));
+        }
+        let ran = futures::future::join_all(jobs.iter().map(|(_, _, sql)| bq.start_wait(&project, sql, &o, 10))).await;
+        let mut bad = 0;
+        for ((field, filters, _), res) in jobs.iter().zip(ran) {
+            let page = match res {
+                Ok((_, p)) => p.frame,
+                Err(e) => {
+                    bad += 1;
+                    println!("{} {:?}: {e:#}", field.name, field.ty);
+                    continue;
+                }
+            };
+            for desc in [false, true] {
+                let mut s = Sheet::new("t", Kind::Data, f.clone());
+                s.goto_src(f.fields.iter().position(|x| x.name == field.name).unwrap());
+                s.sort(crate::grid::sheet::Sort::Only(desc));
+                let here = s.rows.iter().map(|&r| f.text(0, r as usize)).collect::<Vec<_>>().join(",");
+                let there = page.text(filters.len() + desc as usize, 0);
+                if here != there {
+                    bad += 1;
+                    println!("{} {:?} sorted, descending {desc}\n  here  {here}\n  there {there}", field.name, field.ty);
+                }
+            }
+            for (i, x) in filters.iter().enumerate() {
+                let mut s = Sheet::new("t", Kind::Data, f.clone());
+                s.add_filter(x.clone());
+                let here = s.rows.iter().map(|&r| f.text(0, r as usize)).collect::<Vec<_>>().join(",");
+                let there = if page.cols[i].is_null(0) { String::new() } else { page.text(i, 0) };
+                // The last digits of a fraction are written differently.
+                if here != there && !(field.ty == Ty::Float && matches!(x.op, Op::Regex | Op::NotRegex)) {
+                    bad += 1;
+                    println!("{} {:?} {x:?}\n  here  {here}\n  there {there}", field.name, field.ty);
+                }
+            }
+        }
+        assert_eq!(bad, 0);
     }
 }

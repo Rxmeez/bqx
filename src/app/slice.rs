@@ -54,10 +54,10 @@ pub struct Slicing {
     pub job: Option<JobId>,
     pub cancel: bool,
     pub what: String,
-    child: (Remote, String, Kind, bool),
+    pub(super) child: (Remote, String, Kind, bool),
     /// The order of the rows to come, by the names of their columns.
     sorts: Vec<(String, bool)>,
-    chart: Option<Box<Spec>>,
+    pub(super) chart: Option<Box<Spec>>,
 }
 
 /// Loading this many rows takes a moment and is free, so nobody is asked.

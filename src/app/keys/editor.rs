@@ -25,7 +25,7 @@ impl App {
 
     fn accept_popup(&mut self) {
         let Some(q) = self.q() else { return };
-        let Some(p) = q.popup.take() else { return };
+        let Some(p) = q.popup.take().filter(|p| p.at == (q.ed.version, q.ed.cur)) else { return };
         let i = &p.c.items[p.sel];
         let (text, at) = match i.insert.split_once("$0") {
             Some((a, b)) => (format!("{a}{b}"), Some(a.len())),
@@ -222,7 +222,7 @@ impl App {
                 util::copy(&s);
             }
             K::Char('v') if ctrl => {
-                if let Ok(s) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                if let Some(s) = util::paste() {
                     q.ed.insert(&s);
                 }
             }

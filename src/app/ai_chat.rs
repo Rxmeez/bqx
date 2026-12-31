@@ -307,6 +307,7 @@ fn gb(n: f64) -> String {
 }
 
 /// Completed multi-turn chat payload delivered from the async worker back to the UI thread.
+#[derive(Default)]
 pub struct AiChatResult {
     pub user: String,
     pub reply: String,
@@ -769,6 +770,7 @@ impl App {
         });
         let mut w = AiWork::new(id, tab, true, "reading tables", version, stop);
         (w.meter, w.notes) = (Some(meter), notes);
+        w.stmt = self.q().map_or(String::new(), |q| q.ed.around().to_string());
         self.ai.work = Some(w);
     }
 
@@ -1088,8 +1090,8 @@ impl App {
                         && q.ai_thread.auto_apply
                         && !done.bad
                         && q.ed.version == expected_ver
+                        && let Some(r) = q.ed.statement_or(&w.stmt)
                     {
-                        let r = q.ed.statement();
                         q.ed.replace(r.0..r.1, sql);
                         q.popup = None;
                         q.ghost = None;
@@ -1168,8 +1170,8 @@ impl App {
             return self.toast(Tone::Info, "This turn has no SQL to apply");
         };
         if let Some(q) = self.q() {
-            let r = q.ed.statement();
-            q.ed.replace(r.0..r.1, &sql);
+            let r = q.ed.body();
+            q.ed.replace(r.0..r.1, sql.trim_end_matches([';', ' ', '\n']));
             q.popup = None;
             q.ghost = None;
             for (i, t) in q.ai_thread.turns.iter_mut().enumerate() {
@@ -1188,8 +1190,8 @@ impl App {
             return self.toast(Tone::Info, "No previous SQL saved for this turn");
         };
         if let Some(q) = self.q() {
-            let r = q.ed.statement();
-            q.ed.replace(r.0..r.1, &prev);
+            let r = q.ed.body();
+            q.ed.replace(r.0..r.1, prev.trim_end_matches([';', ' ', '\n']));
             q.popup = None;
             q.ghost = None;
             if let Some(t) = q.ai_thread.turns.get_mut(idx) {

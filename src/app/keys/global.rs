@@ -680,11 +680,10 @@ impl App {
                 }
             }
             A::Save => {
-                if let Some(path) = self.q().and_then(|q| q.file_path.clone()) {
-                    let sql = self.q().map(|q| q.ed.text().to_string()).unwrap_or_default();
-                    let body = if sql.ends_with('\n') { sql } else { format!("{sql}\n") };
-                    match std::fs::write(&path, body) {
-                        Ok(()) => self.toast(Tone::Good, format!("Saved {}", path.display())),
+                if self.q().is_some_and(|q| q.file_path.is_some()) {
+                    match self.save_linked("Ctrl+S") {
+                        Ok(Some(path)) => self.toast(Tone::Good, format!("Saved {}", path.display())),
+                        Ok(None) => {}
                         Err(e) => self.toast(Tone::Bad, e.to_string()),
                     }
                 } else if self.q().is_some() {
@@ -1008,6 +1007,9 @@ impl App {
         let cols = if style == "in" { s.src().into_iter().collect() } else { s.visible_src() };
         let rows = s.targets();
         let n = rows.len();
+        if cols.is_empty() {
+            return self.toast(Tone::Info, "There is no column to copy");
+        }
         util::copy(&to_text(&s.frame.take(&cols, &rows), style));
         self.show(What::CopiedRows);
         let lbl = match style {

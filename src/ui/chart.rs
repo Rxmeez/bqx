@@ -83,9 +83,11 @@ fn log_map(v: f64) -> f64 {
 
 /// Decade ticks (`0, 10, 100, 1k, ...`) spanning `lo..hi` for log-scale axes.
 fn log_ticks(lo: f64, hi: f64, max_n: usize) -> Vec<f64> {
+    // A sum may be infinite: that is two billion decades.
+    let (lo, hi) = (lo.max(f64::MIN), hi.min(f64::MAX));
     let mut out = vec![];
     if lo < 0.0 {
-        let max_neg = (-lo).log10().ceil() as i32;
+        let max_neg = ((-lo).log10().ceil() as i32).min(308);
         for p in (0..=max_neg).rev() {
             out.push(-10f64.powi(p));
         }
@@ -95,7 +97,7 @@ fn log_ticks(lo: f64, hi: f64, max_n: usize) -> Vec<f64> {
     }
     if hi > 0.0 {
         let start = if lo > 1.0 { lo.log10().floor() as i32 } else { 0 };
-        let end = hi.log10().ceil() as i32;
+        let end = (hi.log10().ceil() as i32).min(308);
         for p in start..=end {
             let v = 10f64.powi(p);
             if v >= lo * 0.999 || out.is_empty() {
@@ -154,7 +156,8 @@ pub fn draw_sheet(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, hover: Opti
 }
 
 fn value(s: &Sheet, series: usize, point: usize) -> Option<f64> {
-    s.frame.cols[1 + series].num(*s.rows.get(point)? as usize)
+    // Infinity has no height.
+    s.frame.cols[1 + series].num(*s.rows.get(point)? as usize).filter(|v| v.is_finite())
 }
 
 fn write(s: &Sheet, v: f64) -> String {
@@ -547,7 +550,7 @@ fn across(b: &mut Buffer, r: Rect, t: &Theme, s: &mut Sheet, c: &Chart, n: usize
     let page = (r.height as usize).div_ceil(step);
     s.page = page;
     s.row = s.row.min(len.saturating_sub(1));
-    s.top = s.top.clamp((s.row + 1).saturating_sub(page), s.row).min(len.saturating_sub(page));
+    s.top = s.top.max((s.row + 1).saturating_sub(page)).min(s.row).min(len.saturating_sub(page));
     let total = |p: usize| (0..n).filter_map(|i| value(s, i, p)).fold(None, |a: Option<f64>, v| Some(a.unwrap_or(0.0) + v));
     let (lo, hi) = (0..len).filter_map(total).fold((0.0f64, 0.0f64), |a, v| (a.0.min(v), a.1.max(v)));
     let split = n > 1 && (0..len).all(|p| (0..n).all(|i| value(s, i, p).is_none_or(|v| v >= 0.0)));
@@ -713,7 +716,7 @@ fn draw_hover_tooltip(
         })
         .max()
         .unwrap_or(10);
-    let card_w = ((hdr_w.max(body_w) + 5) as u16).clamp(16, bounds.width.saturating_sub(2).min(46));
+    let card_w = ((hdr_w.max(body_w) + 5) as u16).max(16).min(bounds.width.saturating_sub(2).min(46));
     let card_h = (rows.len() as u16 + 1).min(bounds.height);
     if card_h < 2 || card_w < 12 {
         return;
@@ -740,7 +743,7 @@ fn draw_hover_tooltip(
     } else {
         anchor_y
             .saturating_sub(card_h / 2)
-            .clamp(bounds.y, bounds.bottom().saturating_sub(card_h))
+            .max(bounds.y).min(bounds.bottom().saturating_sub(card_h))
     };
 
     let card = Rect { x, y, width: card_w, height: card_h };
@@ -792,6 +795,16 @@ impl Chart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// These counted decades up to two billion, for every frame.
+    #[test]
+    fn an_infinite_value_has_an_axis_too() {
+        for (lo, hi) in [(0.0, f64::INFINITY), (f64::NEG_INFINITY, 5.0), (7.0, f64::INFINITY), (f64::NEG_INFINITY, f64::INFINITY)] {
+            let v = log_ticks(lo, hi, 4);
+            assert!((2..=5).contains(&v.len()) && v.iter().all(|x| x.is_finite()), "{v:?}");
+        }
+        assert_eq!(log_ticks(0.0, 1000.0, 6), [0.0, 1.0, 10.0, 100.0, 1000.0]);
+    }
 
     /// Ten thousand points on 300 columns: the shortcut leaves the same dots.
     #[test]

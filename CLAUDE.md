@@ -48,6 +48,7 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/work.rs` | background tasks: metadata, queries, paging, AI, export |
 | `src/app/state.rs`, `overlay.rs` | `Layout`, `AiSession`, `Timers`, `Macros`, `Pointer`, tabs, grids, pickers, dialogs |
 | `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
+| `src/app/e2e/audit.rs`, `src/app/e2e/fuzz.rs` | what the audit found, as tests; random keys, clicks, answers and texts |
 | `src/app/e2e/shots.rs`, `scripts/readme.py` | the pictures of the README, from made-up data |
 | `src/bq/` | credentials, REST client, API types, streaming row decoder (`decode.rs`), recursive `STRUCT` schema diff (`schema_diff.rs`), Arrow Storage Read API (`storage.rs`) |
 | `src/cli.rs`, `src/cli_ops.rs`, `src/cli_doctor.rs`, `src/check.rs` | agent-first CLI (`query`, `dry-run --audit`, `diff`, `schema-diff`, `check`, `doctor`, `ls`, `head`, `show`, `schema`, `search`, `profile`, `lineage`, `spend`, `load`, `dashboard`, `context`, `skill`, `completions`) |
@@ -137,6 +138,14 @@ and leave the code simpler than you found it. Keep this file true.
 - `read_only_guard` (`RO` badge in top bar) is enforced across Editor, Dashboards, Widget Studio, Filter `options_sql`, Verify Refactor (which dry-runs both sides before `no_cache = true`), `bqx load`, and `bqx check`.
 - `Store::init` enforces `user_version <= SCHEMA_VERSION` and prunes SQLite `cache` rows older than 30 days; `config.toml` writes go through atomic temp-file + `rename`; `Sheet::mark` caps undo depth at 32; `ops::describe` bounds worker threads to `min(cpus, 8)`; and AI CLI providers use async `tokio::process::Command` with `kill_on_drop(true)`.
 
+- A dialog knows a sheet by the position of its columns, and a yes is for one text of the query. `App::let_go` closes both after every message that replaced what they were about. A new dialog like that goes in `dialog_about`.
+- Release builds abort on a panic. Never write `x.clamp(a, b)` with sizes of a window: `a > b` panics. Use `.max(a).min(b)`.
+- A draft of the AI goes where its statement is now (`AiWork::stmt`, `Editor::statement_or`), else into a new tab. Replace `Editor::body`, not `statement`, which includes the `;`.
+- `remote::text` must write a value exactly as the grid shows it, or a filter finds here what it misses in BigQuery. `live_filters` compares every type and operator, free; run it after a change to either side.
+- Partial data must say so. `Client::start_rows` reads up to a number of rows, `total` has all of them: anything that adds up or compares looks at both.
+- What is lost for good (a file replaced or deleted) goes through `App::sure`: the same key twice. A tab gets its file with `QueryTab::link` and writes it with `App::save_linked`.
+- Two windows of bqx on one workspace overwrite each other's list of tabs; the last one wins. Not solved.
+
 ## Working on it
 
 ```sh
@@ -148,6 +157,8 @@ BQX_PROJECT=.. MODELS=a,b cargo test --release model_check -- --ignored --nocapt
 # Questions with traps in made-up rows, with and without a look at them. No bytes billed, but the model is paid.
 BQX_PROJECT=.. MODELS=claude/sonnet,ollama/x cargo test --release agent_check -- --ignored --nocapture
 BQX_PROJECT=.. cargo test --release live_rows -- --ignored --nocapture   # streams against pages, free
+BQX_PROJECT=.. cargo test live_filters -- --ignored --nocapture          # filters and sorts here against BigQuery, free
+SEEDS=0..500 cargo test fuzz_app -- --ignored --nocapture                # random use; also fuzz_text. Sandbox it, see fuzz.rs
 cargo build --release
 scripts/startup.py target/release/bqx                  # time to first frame, set BQX_HOME
 PROJECT=.. BQX=target/release/bqx scripts/versus.py    # against Google's bq, free; build nothing meanwhile

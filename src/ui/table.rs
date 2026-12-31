@@ -164,7 +164,7 @@ fn schema(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, i: &TableInfo) {
     let tw = rows.iter().map(|x| width(&x.2.type_label())).max().unwrap_or(8).clamp(8, 24) as u16 + 2;
     let h = r.height.saturating_sub(1) as usize;
     tab.sel = tab.sel.min(rows.len().saturating_sub(1));
-    tab.top = tab.top.clamp((tab.sel + 1).saturating_sub(h), tab.sel);
+    tab.top = tab.top.max((tab.sel + 1).saturating_sub(h)).min(tab.sel);
     let x0 = r.x + 2;
     fill(b, Rect { height: 1, ..r }, t.raised);
     for (x, s) in [(x0, "column"), (x0 + nw, "type"), (x0 + nw + tw, "notes")] {

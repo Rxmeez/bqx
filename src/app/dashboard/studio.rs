@@ -48,6 +48,8 @@ pub struct WidgetStudio {
     pub ctrl_sel: usize,
     pub editing_text: bool,
     pub frame: Option<Arc<Frame>>,
+    /// Rows of the whole answer, of which `frame` has the first ones.
+    pub total: u64,
     pub preview: Option<Sheet>,
     pub run_id: u64,
     pub running: bool,
@@ -150,6 +152,7 @@ impl App {
     /// Opens Widget Studio pre-loaded from the active QueryTab's SQL + result + chart.
     pub(crate) fn pin_to_dashboard(&mut self) {
         let title = self.tabs[self.active].title.clone();
+        let total = self.grid().map_or(0, |g| g.sheets[0].frame.len.max(g.total as usize) as u64);
         let (sql, frame, chart_spec) = match &self.tabs[self.active].kind {
             TabKind::Query(q) => {
                 let sql = if !q.sql.trim().is_empty() { q.sql.clone() } else { q.statement_text().to_string() };
@@ -199,6 +202,7 @@ impl App {
             ctrl_sel: 0,
             editing_text: false,
             frame,
+            total,
             preview: None,
             run_id: 0,
             running: false,
@@ -224,6 +228,7 @@ impl App {
         let name = d.def.name.clone();
         let range = d.def.date_range.clone();
         let filters = d.def.filters.clone();
+        let total = edit_idx.and_then(|i| d.widgets.get(i)).map_or(0, |w| w.total);
         let (def, frame) = match edit_idx {
             Some(i) => (
                 d.def.widgets.get(i).cloned().unwrap_or_default(),
@@ -263,6 +268,7 @@ impl App {
             ctrl_sel: 0,
             editing_text: false,
             frame: frame.clone(),
+            total,
             preview: None,
             run_id: 0,
             running: false,
@@ -339,12 +345,8 @@ impl App {
                         util::usd(cost)
                     );
                 }
-                let st = bq.start(&project, &sql, &o, 2000).await?;
-                let first = match st.first {
-                    Some(p) => p,
-                    None => bq.wait(&st.job, 2000).await?,
-                };
-                anyhow::Ok(first)
+                // It may become a chart, whatever it is now.
+                anyhow::Ok(bq.start_rows(&project, &sql, &o, dashboard::rows_for(WidgetKind::Chart)).await?.1)
             }
             .await;
             _ = tx.send(Msg::StudioPreview { run_id, res });
@@ -360,6 +362,7 @@ impl App {
         match res {
             Ok(p) => {
                 let had_frame = s.frame.is_some();
+                s.total = p.total;
                 s.frame = Some(Arc::new(p.frame));
                 s.error = None;
                 if !had_frame {
@@ -376,7 +379,7 @@ impl App {
 
     fn studio_save(&mut self, s: WidgetStudio) {
         let wdef = s.to_widget_def();
-        let frame = s.frame.clone();
+        let (frame, total) = (s.frame.clone(), s.total);
         let now = util::now_ms();
         // Saving directly to an existing open DashboardTab if edit_idx is set.
         if let Some(idx) = s.edit_idx {
@@ -390,6 +393,7 @@ impl App {
                 d.def.widgets[idx] = wdef.clone();
                 if let Some(f) = &frame {
                     d.widgets[idx].frame = Some(f.clone());
+                    d.widgets[idx].total = total;
                     d.widgets[idx].updated_at = now;
                     d.widgets[idx].stale = false;
                     cache_key = Some(super::dash_cache_key(&d.path, &d.def, &wdef.id));
@@ -397,7 +401,7 @@ impl App {
                 d.rebuild_widget(idx);
             }
             if let (Some(k), Some(f)) = (cache_key, &frame) {
-                self.store.cache_put(&k, &FrameSnap::from_frame(f, now));
+                self.store.cache_put(&k, &FrameSnap::from_frame(f, total, now));
             }
             self.save_active_dash();
             if sql_changed {
@@ -428,14 +432,14 @@ impl App {
             }
             if let Some(f) = &frame {
                 let k = super::dash_cache_key(&target_path, &def, &wdef.id);
-                self.store.cache_put(&k, &FrameSnap::from_frame(f, now));
+                self.store.cache_put(&k, &FrameSnap::from_frame(f, total, now));
             }
         }
         if let Some(i) = self.tabs.iter().position(|t| matches!(&t.kind, TabKind::Dashboard(d) if d.path == target_path)) {
             let tab_id = self.tabs[i].id;
             if let TabKind::Dashboard(d) = &mut self.tabs[i].kind {
                 d.def.widgets.push(wdef.clone());
-                let mut run = WidgetRun { frame: frame.clone(), updated_at: if frame.is_some() { now } else { 0 }, ..Default::default() };
+                let mut run = WidgetRun { frame: frame.clone(), total, updated_at: if frame.is_some() { now } else { 0 }, ..Default::default() };
                 if frame.is_some() {
                     run.stale = false;
                 }

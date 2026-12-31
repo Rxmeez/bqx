@@ -628,9 +628,12 @@ enum Kind {
 }
 
 impl Kind {
-    /// Codes like 007 are not numbers.
+    /// Codes like 007, phone numbers like +49 and ids too long for a number
+    /// are texts: as numbers they would lose a part of themselves.
     fn plain(s: &str) -> bool {
-        s.len() < 2 || !s.starts_with('0') || s.starts_with("0.")
+        let n = s.strip_prefix('-').unwrap_or(s);
+        let long = n.len() > 18 && n.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_err();
+        !s.starts_with('+') && !long && (n.len() < 2 || !n.starts_with('0') || n.starts_with("0."))
     }
 
     /// The kind that holds this value as well.
@@ -1166,6 +1169,9 @@ fn write_arrow_json(a: &dyn aa::Array, field: Option<&Field>, r: usize, out: &mu
 
 /// Selection as text for the clipboard.
 pub fn to_text(f: &Frame, style: &str) -> String {
+    if f.cols.is_empty() {
+        return String::new();
+    }
     let names: Vec<_> = f.fields.iter().map(|x| x.name.clone()).collect();
     let nc = names.len();
     // Every row on its own line, written by several threads when there are many.
@@ -1315,6 +1321,26 @@ pub fn to_text(f: &Frame, style: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_that_would_lose_a_part_stay_text() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("ids.csv");
+        std::fs::write(&p, "id,phone,code,n\n12345678901234567890,+4915112345,-007,-7\n12345678901234567891,+4915112346,-008,8\n").unwrap();
+        let f = read_file(&p).unwrap();
+        let line: Vec<_> = (0..4).map(|c| f.text(c, 0)).collect();
+        assert_eq!(line, ["12345678901234567890", "+4915112345", "-007", "-7"]);
+        assert_eq!(f.fields.iter().map(|f| f.ty.numeric()).collect::<Vec<_>>(), [false, false, false, true]);
+    }
+
+    #[test]
+    fn nothing_is_copied_of_a_frame_without_columns() {
+        let mut f = Frame::new(vec![]);
+        f.len = 3;
+        for style in ["csv", "tsv", "json", "md", "in"] {
+            assert_eq!(to_text(&f, style), "", "{style}");
+        }
+    }
 
     #[tokio::test]
     async fn a_stream_writes_every_row_and_lets_go_of_the_file() {

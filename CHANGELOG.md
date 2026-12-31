@@ -2,6 +2,31 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.47.0 — An Audit
+Found with random keys, clicks and answers, by comparing bqx with BigQuery, and by reading.
+
+**Wrong numbers**
+- **Charts and numbers of a dashboard use up to 50,000 rows.** They silently used the first 2,000. If there are more, the card says "first 50,000 of 60k rows only". Trends end with the newest value.
+- **"Refactor verified identical" is only said when everything was compared.** It looked at the first 5,000 rows of each side and ignored missing columns. `bqx diff --fail-on-diff` also fails now when a column is on one side only.
+- **Filters on large results find what you see.** Values of `BYTES`, `GEOGRAPHY`, `INTERVAL`, `RANGE`, `DATETIME` and `TIME` columns were compared in another form in BigQuery, so a filter could come back empty. Columns with lists of numbers can be sorted.
+- **`bqx check` no longer passes by mistake**: a misspelt key and an empty file are errors, row counts and freshness of a view fail with a hint instead of reading its metadata, and `expect_zero` fails for several rows whatever is in them.
+- **CSV files**: ids of 19 digits and more and phone numbers with `+` stay as they are.
+- **Dashboards opened again** kept no `TIMESTAMP` values.
+
+**Runs and cost**
+- **A yes is only for the query it was asked about.** When the AI changed the query behind an open "Run this query?", Enter would have run the new one.
+- **A query without a price is never run by pressing twice.** After a network problem it is priced again, else bqx asks first.
+
+**Your work**
+- **A draft of the AI never replaces what you changed meanwhile**; it opens in a tab of its own. It also no longer takes away the `;` between two statements.
+- **Files are not replaced without asking**: saving a query under a name that exists, saving a file that something else has changed, and exporting over a file need the same key twice. So does `Ctrl+D` on a dashboard or a workspace, which deleted at once.
+- **Tabs keep their file** when they are closed and opened again, or when bqx starts in another folder. `Ctrl+S` clears the mark for unsaved changes.
+
+**Crashes**
+- Dialogs, menus and charts in small windows; deleting a word after an emoji or accent; a dialog or suggestion whose result or text had been replaced; a right click on a chart of the list of tables; moving the last line down; copying a result without columns; a chart with an infinite value on a log scale, which froze the app.
+
+**Also new**: `bqx query "select 1"` works without `-e`.
+
 ## v0.46.0 — A Tidy Space Menu
 - **The `Space` menu is sorted by what you want to do.** Everything that compares is under `Space c`: the last result (`c c`), another result (`c r`), another query (`c q`), a refactor (`c v`) and two schemas (`c s`). Dashboards are under `Space D`: open (`D D`), pin (`D p`), copy (`D y`) and build with AI (`D a`). Workspaces are with the tabs (`Space t w`), the heatmap with the view (`Space u h`).
 - **`Space y` copies rows** in the format you pick next, so `Space y m` is still Markdown.

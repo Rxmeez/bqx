@@ -14,6 +14,8 @@ use serde_json::json;
 use std::path::Path;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+// A misspelt key would be a check that never runs and never fails.
+#[serde(deny_unknown_fields)]
 pub struct CheckSuite {
     #[serde(default)]
     pub project: String,
@@ -26,6 +28,7 @@ pub struct CheckSuite {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableCheck {
     #[serde(rename = "ref")]
     pub table_ref: String,
@@ -57,6 +60,7 @@ pub struct TableCheck {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleCheck {
     pub name: String,
     /// Aggregate SQL expression returning a single number (e.g. `100.0 * COUNTIF(status='Cancelled') / COUNT(*)`).
@@ -68,6 +72,7 @@ pub struct RuleCheck {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SqlCheck {
     pub name: String,
     pub sql: String,
@@ -120,7 +125,9 @@ expect_zero = true
 
 pub fn load_suite(path: &Path) -> Result<CheckSuite> {
     let raw = std::fs::read_to_string(path).with_context(|| format!("Could not read {}", path.display()))?;
-    toml::from_str(&raw).with_context(|| format!("Invalid checks TOML in {}", path.display()))
+    let suite: CheckSuite = toml::from_str(&raw).with_context(|| format!("Invalid checks TOML in {}", path.display()))?;
+    anyhow::ensure!(!suite.tables.is_empty() || !suite.sql_checks.is_empty(), "No checks in {}: it needs a [[table]] or a [[sql_check]]", path.display());
+    Ok(suite)
 }
 
 /// Builds a single batched SQL query for all SQL-level assertions on `tc`,
@@ -324,7 +331,7 @@ async fn check(
 
     // A check that writes may be what the next one reads: then one at a time.
     let at_once = if sql_plans.iter().any(|x| x.2) { 1 } else { AT_ONCE };
-    let run = async |sql: &str| bq.start_wait(proj, sql, &base_opts, 10).await.map(|(_, p)| p.frame);
+    let run = async |sql: &str| bq.start_wait(proj, sql, &base_opts, 10).await.map(|(_, p)| p);
 
     // Execute table checks (metadata $0 checks + batched SQL scan if needed).
     let of_table = async |(tc, tr, sql_opt, bytes): TablePlan<'_>| {
@@ -337,24 +344,28 @@ async fn check(
             async { if let Some((sql, _)) = &sql_opt { run(sql).await.map(Some) } else { Ok(None) } }
         );
         if let Some(info) = info? {
+            // Their metadata says nothing about rows, or when these changed.
+            let blind = matches!(info.kind.as_str(), "VIEW" | "EXTERNAL");
+            let what = if info.kind == "VIEW" { "a view" } else { "an external table" };
+            let rows = || if blind { format!("the rows of {what} have to be counted: add where = \"true\"") } else { format!("{} rows (metadata $0)", util::count(info.rows)) };
             if tc.where_sql.trim().is_empty() {
                 if let Some(min_r) = tc.min_rows {
-                    let ok = info.rows >= min_r;
+                    let ok = !blind && info.rows >= min_r;
                     results.push(AssertionResult {
                         target: target.clone(),
                         name: format!("min_rows >= {min_r}"),
                         ok,
-                        detail: format!("{} rows (metadata $0)", util::count(info.rows)),
+                        detail: rows(),
                         bytes: 0,
                     });
                 }
                 if let Some(max_r) = tc.max_rows {
-                    let ok = info.rows <= max_r;
+                    let ok = !blind && info.rows <= max_r;
                     results.push(AssertionResult {
                         target: target.clone(),
                         name: format!("max_rows <= {max_r}"),
                         ok,
-                        detail: format!("{} rows (metadata $0)", util::count(info.rows)),
+                        detail: rows(),
                         bytes: 0,
                     });
                 }
@@ -366,14 +377,14 @@ async fn check(
                 results.push(AssertionResult {
                     target: target.clone(),
                     name: format!("freshness <= {max_age}m"),
-                    ok: age_min <= max_age,
-                    detail: format!("modified {age_min}m ago (metadata $0)"),
+                    ok: !blind && age_min <= max_age,
+                    detail: if blind { format!("nobody knows when {what} got new rows: set freshness_column") } else { format!("modified {age_min}m ago (metadata $0)") },
                     bytes: 0,
                 });
             }
         }
 
-        if let Some(f) = frame? {
+        if let Some(f) = frame?.map(|p| p.frame) {
             let get_num = |alias: &str| -> Option<f64> {
                 let ci = f.fields.iter().position(|c| c.name == alias)?;
                 (f.len > 0).then(|| f.cols[ci].num(0)).flatten()
@@ -459,7 +470,8 @@ async fn check(
 
     // Execute standalone SQL checks.
     let of_sql = async |(sc, bytes, _): (&SqlCheck, u64, bool)| {
-        let f = run(&sc.sql).await?;
+        let page = run(&sc.sql).await?;
+        let f = &page.frame;
         let val = (f.len > 0 && !f.cols.is_empty())
             .then(|| f.cols[0].num(0))
             .flatten();
@@ -468,7 +480,8 @@ async fn check(
                 // Standard dbt-style data tests return 0 failing rows when healthy.
                 (true, "0 rows".into())
             } else {
-                (val.is_some_and(|v| v == 0.0), val.map_or("non-zero rows".into(), |v| format!("{v}")))
+                // One number is a count. Several rows are the bad ones, whatever is in them.
+                (page.total == 1 && val == Some(0.0), if page.total == 1 { val.map_or("1 row".into(), |v| format!("{v}")) } else { format!("{} rows", util::count(page.total)) })
             }
         } else {
             (
@@ -542,6 +555,40 @@ pub(crate) mod tests {
 
     pub(crate) async fn run(bq: &Client, cfg: &Config, s: &CheckSuite) -> Result<()> {
         check(bq, cfg, s, "p", None, None, false, false, false, true).await
+    }
+
+    #[test]
+    fn a_suite_with_a_misspelt_key_or_nothing_in_it_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("c.toml");
+        for bad in ["", "[[tables]]\nref = 'd.t'", "[[table]]\nref = 'd.t'\nnot_nul = ['id']", "[[sql_check]]\nname = 'a'\nsql = 'select 1'\nexpect_zeros = true"] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(load_suite(&p).is_err(), "{bad}");
+        }
+        std::fs::write(&p, STARTER_CHECKS_TOML).unwrap();
+        load_suite(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_check_that_cannot_know_fails() {
+        let (bq, _) = Slow::start(Duration::ZERO, |l, b| {
+            if l.starts_with("GET") {
+                return json!({"type": if l.contains("/tables/v") { "VIEW" } else { "TABLE" }, "numRows": "0", "lastModifiedTime": util::now_ms().to_string()});
+            }
+            let mut v = one_number(l, 0, 0);
+            if b.contains("bad rows") {
+                (v["totalRows"], v["rows"]) = (json!("2"), json!([{"f": [{"v": "0"}]}, {"f": [{"v": "7"}]}]));
+            }
+            v
+        })
+        .await;
+        let cfg = Config::default();
+        let of = |table: &str| CheckSuite { tables: vec![TableCheck { table_ref: format!("p.d.{table}"), max_rows: Some(5), max_age_minutes: Some(5), ..Default::default() }], ..Default::default() };
+        run(&bq, &cfg, &of("t")).await.unwrap();
+        assert!(run(&bq, &cfg, &of("v")).await.unwrap_err().to_string().starts_with("2 data quality"));
+        let zero = |sql: &str| CheckSuite { sql_checks: vec![SqlCheck { name: "z".into(), sql: sql.into(), expect_zero: true, ..Default::default() }], ..Default::default() };
+        run(&bq, &cfg, &zero("select count(*)")).await.unwrap();
+        assert!(run(&bq, &cfg, &zero("select id -- the bad rows")).await.is_err());
     }
 
     #[tokio::test]

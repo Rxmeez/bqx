@@ -169,7 +169,7 @@ pub fn draw(b: &mut Buffer, r: Rect, app: &mut App, look: bool) {
     let h = (r.bottom() - y).saturating_sub(peek) as usize;
     let e = &mut app.explorer;
     e.page = h.max(1);
-    e.top = e.top.clamp((e.sel + 1).saturating_sub(h), e.sel);
+    e.top = e.top.max((e.sel + 1).saturating_sub(h)).min(e.sel);
     if e.nodes.len() <= h {
         e.top = 0;
     }
@@ -294,7 +294,7 @@ pub fn quick_look(b: &mut Buffer, r: Rect, t: &Theme, i: &TableInfo) {
         runs(b, r.x, y, r.right(), &[("by ", t.s(t.dim)), (c, t.s(t.warn)), (" ", t.s(t.dim)), (&g.to_lowercase(), t.s(t.dim))]);
         y += 1;
     }
-    let left = (r.bottom() - y) as usize;
+    let left = r.bottom().saturating_sub(y) as usize;
     for (n, f) in i.fields.iter().enumerate().take(left) {
         if n + 1 == left && i.fields.len() > left {
             put(b, r.x, y, r.width, &format!("+{} more", i.fields.len() - n), t.s(t.faint));

@@ -276,6 +276,8 @@ pub struct AiWork {
     pub draft: String,
     /// `draft` is from the step before.
     pub waiting: bool,
+    /// The statement a draft is for, as it was at the start.
+    pub stmt: String,
     /// Text version at the start. Whoever typed since needs Esc for vim.
     pub version: u64,
     pub stop: tokio::task::AbortHandle,
@@ -357,6 +359,7 @@ impl AiWork {
             why: None,
             draft: String::new(),
             waiting: true,
+            stmt: String::new(),
             version,
             stop,
             meter: None,
@@ -524,6 +527,8 @@ impl Grid {
 }
 
 pub struct Popup {
+    /// Version of the text and place of the cursor it completes.
+    pub at: (u64, usize),
     pub c: Completion,
     pub sel: usize,
     pub top: usize,
@@ -575,6 +580,9 @@ pub struct QueryTab {
     pub file_path: Option<std::path::PathBuf>,
     /// Editor `version` at last save/load of `file_path` (for dirty `●` indicator & quit guard).
     pub saved_version: Option<u64>,
+    /// What the file held when it was last read or written here. `None` when that
+    /// is not known, as for a tab of an earlier session that differs from it.
+    pub file_was: Option<String>,
     /// The query that followed this one last time.
     pub follow: Option<String>,
     /// Active bottom-pane view: `Results` (grid/chart/error), `Ai` (multi-turn thread), or `Plan`.

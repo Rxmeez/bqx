@@ -8,6 +8,9 @@ use crate::grid::join::{self, Role, Shared};
 use crate::util;
 use anyhow::Result;
 
+/// Rows of each side that a refactor is verified with.
+const VERIFY_ROWS: u64 = 100_000;
+
 /// One of the two queries.
 #[derive(Clone, Default)]
 pub struct Operand {
@@ -320,7 +323,7 @@ impl App {
                 let (bq, project, opts) = (bq.clone(), project.clone(), opts.clone());
                 async move {
                     let t0 = std::time::Instant::now();
-                    let (job, first) = bq.start_wait(&project, &sql, &opts, 5_000).await?;
+                    let (job, first) = bq.start_rows(&project, &sql, &opts, VERIFY_ROWS).await?;
                     let ms = t0.elapsed().as_millis() as i64;
                     let billed = bq
                         .job(&job)
@@ -357,20 +360,34 @@ impl App {
             Ok(sheet) => {
                 let summary = sheet.diff.as_ref().map(|d| {
                     let delta = d.refactor.map(|r| r.summary(self.cfg.usd_per_tib)).unwrap_or_default();
-                    let diffs = d.added + d.removed + d.changed;
-                    if diffs == 0 {
+                    let same = !d.differs() && d.lost + d.gained == 0;
+                    let [before, after] = d.part.map(|p| p.map(|(_, all)| all));
+                    if same && (before.is_some() || after.is_some()) {
+                        // What was not looked at is not verified.
+                        let n = |all: Option<u64>| util::count(all.unwrap_or(d.same as u64));
+                        if before != after {
+                            format!("Not the same: {} rows before and {} after. {delta}", n(before), n(after))
+                        } else {
+                            format!("The first {} of {} rows are the same. Space c q compares all of them in BigQuery. {delta}", util::count(d.same as u64), n(before))
+                        }
+                    } else if same {
                         format!("✓ Refactor verified identical! {delta}")
                     } else {
-                        format!("Refactor diff: +{} −{} ~{} · {delta}", d.added, d.removed, d.changed)
+                        let part = if before.is_some() || after.is_some() { " in the first rows" } else { "" };
+                        let cols = if d.lost + d.gained > 0 { format!(" · columns +{} −{}", d.gained, d.lost) } else { String::new() };
+                        format!("Refactor diff{part}: +{} −{} ~{}{cols} · {delta}", d.added, d.removed, d.changed)
                     }
                 });
                 let gen_id = self.id();
                 if let Some(q) = self.q_by(tab) {
                     let total = sheet.frame.len as u64;
                     q.state = RunState::Done;
+                    q.retire();
                     q.grid = Some(Grid::new(*sheet, None, total, gen_id));
                 }
-                self.focus = Focus::Results;
+                if self.tab().id == tab {
+                    self.focus = Focus::Results;
+                }
                 if let Some(msg) = summary {
                     let tone = if msg.starts_with('✓') { Tone::Good } else { Tone::Warn };
                     self.toast(tone, msg);

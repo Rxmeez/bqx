@@ -266,7 +266,7 @@ impl Input {
             let t = s[..c].trim_end();
             t.rfind(|c: char| !c.is_alphanumeric() && c != '_')
                 .map_or(0, |i| i + t[i..].chars().next().unwrap().len_utf8())
-                .min(t.len().saturating_sub(1))
+                .min(prev(t, t.len()))
         };
         let word_end = |s: &str, c: usize| {
             let rest = &s[c..];
