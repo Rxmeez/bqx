@@ -14,9 +14,9 @@
 
 Write SQL with the price always in view, then filter, chart and compare the results without leaving the keyboard. `bqx` is also a command line tool with JSON output for scripts and AI agents.
 
-[![Watch bqx in 1 minute 44 seconds: one SELECT * costs $312.50, everything shown in the video costs $0.063](docs/video/receipt.png)](https://cdn.jsdelivr.net/gh/Rxmeez/bqx@main/docs/video/receipt.mp4)
+https://github.com/user-attachments/assets/2d5e9432-23f4-43fa-8516-ac09ba785918
 
-<sub>▶ 1:44, with sound. The real app with made-up data.</sub>
+<sub>1:44, with sound. The real app with made-up data.</sub>
 
 ![A query with its price, and its results with a heatmap and a column profile](docs/screenshots/workbench.png)
 

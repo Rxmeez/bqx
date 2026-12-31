@@ -26,6 +26,6 @@ AT = [(860, 90, -4), (1180, 330, 3), (830, 470, 2), (1260, 60, 5), (980, 230, -3
 pile = "".join(f'<div class="web" id="web-{i}" style="left:{x}px;top:{y}px"><header><em></em><em></em><em></em><span>{esc(s["closes"])}</span></header>{inside[s["closes"]]}</div>' for i, (s, (x, y, _)) in enumerate(zip(plan, AT)))
 audio = f'<audio id="mix" src="assets/mix.wav" data-start="0" data-duration="{END}" data-track-index="20" data-volume="1"></audio>'
 page = pathlib.Path("page.html").read_text()
-for k, v in dict(HEADS=heads, TABS=tabs, GONE=gone, GROUNDS=grounds, SAYS=says, RECS=recs, WHO=who, PILE=pile, AUDIO=audio, TILT=json.dumps([a[2] for a in AT]), END=str(END)).items():
+for k, v in dict(MARK=pathlib.Path("mark-light.svg").read_text().strip(), HEADS=heads, TABS=tabs, GONE=gone, GROUNDS=grounds, SAYS=says, RECS=recs, WHO=who, PILE=pile, AUDIO=audio, TILT=json.dumps([a[2] for a in AT]), END=str(END)).items():
     page = page.replace("{{" + k + "}}", v)
 pathlib.Path("index.html").write_text(page)

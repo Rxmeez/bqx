@@ -49,8 +49,8 @@ kbd { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 44px
 /* reveal */
 #reveal .name { position: absolute; left: 86px; top: 30px; font-family: "FiraCode Nerd Font Mono"; font-weight: 700; font-size: 210px; letter-spacing: -0.04em; line-height: 1; white-space: nowrap; }
 #reveal .what { position: absolute; left: 850px; top: 48px; font-size: 112px; line-height: 0.95; white-space: nowrap; }
-.mark i { display: inline-block; width: 0.42em; height: 0.3em; transform: skewX(-24deg); margin-right: 0.1em; vertical-align: 0.17em; background: var(--ink); }
-.mark i:nth-child(2) { opacity: 0.55; margin-right: 0.34em; }
+.name svg { height: 1.12em; width: auto; vertical-align: -0.29em; margin: 0 0.02em 0 -0.18em; }
+#end .name svg [fill^="#"] { fill: currentColor; } #end .name svg [stroke] { stroke: currentColor; }
 /* who */
 .who { position: absolute; inset: 0; }
 .who .for { position: absolute; left: 90px; top: 70px; font-family: "League Gothic", sans-serif; font-size: 150px; line-height: 1; }
@@ -75,7 +75,7 @@ kbd { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 44px
   <div class="ground" id="ground-first" style="background:#b9f2d0"></div>
   {{GROUNDS}}
   <div id="reveal" class="full">
-    <div class="name mark"><i></i><i></i>bqx</div>
+    <div class="name">{{MARK}}bqx</div>
     <div class="what type">BigQuery in your terminal,<br>with the price before you run</div>
   </div>
   <div id="win"><canvas id="screen" width="1344" height="816"></canvas></div>
@@ -105,7 +105,7 @@ kbd { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 44px
 <div id="people" class="clip" data-start="88" data-duration="8.4" data-track-index="3">{{WHO}}</div>
 
 <div id="end" class="clip" data-start="96" data-duration="8" data-track-index="4">
-  <div class="name mark"><i></i><i></i>bqx</div>
+  <div class="name">{{MARK}}bqx</div>
   <div class="what type">Know the price.<br>Then press run.</div>
   <div class="url">github.com/Rxmeez/bqx</div>
   <div class="free">Free and open source. macOS and Linux.</div>

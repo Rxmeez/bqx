@@ -26,13 +26,8 @@ pub fn draw(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut Setup
     let inner_w = right.saturating_sub(x);
 
     // Header row: Brand welcome on left, 3-step clickable progress stepper on right.
-    let mut hx = runs(
-        b,
-        x,
-        r.y + 1,
-        right,
-        &[("✦ ", t.bold(t.accent2)), ("Welcome to bqx", t.bold(t.text))],
-    );
+    let mut hx = put(b, x, r.y + 1, right.saturating_sub(x), "Welcome to ", t.bold(t.text));
+    hx = runs(b, hx, r.y + 1, right, &super::logos::name(t));
     let steps_meta = [
         (SetupStep::BigQuery, "1", "BigQuery"),
         (SetupStep::AiProvider, "2", "AI Provider"),

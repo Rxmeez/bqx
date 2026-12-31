@@ -43,8 +43,8 @@ kbd { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 44px
 #reveal .name, #end .name { position: absolute; font-family: "FiraCode Nerd Font Mono"; font-weight: 700; letter-spacing: -0.04em; line-height: 1; white-space: nowrap; }
 #reveal .name { left: 86px; top: 30px; font-size: 210px; }
 #reveal .what { position: absolute; left: 850px; top: 48px; font-size: 116px; line-height: 0.95; }
-.mark i { display: inline-block; width: 0.42em; height: 0.3em; transform: skewX(-24deg); margin-right: 0.1em; vertical-align: 0.17em; background: currentColor; }
-.mark i:nth-child(2) { opacity: 0.55; margin-right: 0.34em; }
+.name svg { height: 1.12em; width: auto; vertical-align: -0.29em; margin: 0 0.02em 0 -0.18em; }
+#end .name svg [fill^="#"] { fill: currentColor; } #end .name svg [stroke] { stroke: currentColor; }
 /* race */
 #race { position: absolute; left: 0; top: 0; width: 1348px; height: 844px; background: #0a0c12; color: #fffdf4; padding: 50px 54px; }
 #race .what { font-size: 104px; } #race .lane { position: relative; margin-top: 34px; height: 154px; }
@@ -78,7 +78,7 @@ kbd { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 44px
   <div class="ground" style="background:#b9f2d0"></div>
   {{GROUNDS}}
   <div id="reveal" class="full">
-    <div class="name mark"><i></i><i></i>bqx</div>
+    <div class="name">{{MARK}}bqx</div>
     <div class="what type">All of BigQuery,<br>in one terminal window</div>
   </div>
   <div id="win"><canvas id="screen" width="1344" height="816"></canvas>
@@ -105,7 +105,7 @@ kbd { font-family: "IBM Plex Mono", monospace; font-weight: 700; font-size: 44px
 <div id="people" class="clip" data-start="87.8" data-duration="8.6" data-track-index="3">{{WHO}}</div>
 
 <div id="end" class="clip" data-start="96" data-duration="8" data-track-index="4">
-  <div class="name mark"><i></i><i></i>bqx</div>
+  <div class="name">{{MARK}}bqx</div>
   <div class="what type">Close the tabs.<br>Keep the flow.</div>
   <div class="url">github.com/Rxmeez/bqx</div>
   <div class="free">Free and open source. macOS and Linux.</div>

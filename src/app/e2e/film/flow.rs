@@ -67,6 +67,16 @@ fn write() {
     let items = ["orders", "customers"].map(|t| TableItem { id: t.into(), kind: "TABLE".into(), ..Default::default() });
     r.app.cat.tables.insert((PROJECT.into(), "shop".into()), items.to_vec());
     r.app.cat.changes += 1;
+    // Whoever writes this has asked before.
+    let past = [
+        ("SELECT channel, COUNT(*) AS orders FROM shop.orders WHERE order_date = CURRENT_DATE() GROUP BY channel", 25, 190),
+        ("SELECT country, AVG(revenue_usd) AS basket FROM shop.orders WHERE order_date >= '2026-12-01' GROUP BY country", 80, 1300),
+        ("SELECT customer_id, SUM(revenue_usd) AS spent FROM shop.orders GROUP BY customer_id ORDER BY spent DESC LIMIT 50", 190, 6400),
+        ("SELECT signup_channel, COUNT(*) AS customers FROM shop.customers GROUP BY signup_channel", 1500, 40),
+        ("SELECT order_date, COUNTIF(refunded) AS refunds FROM shop.orders GROUP BY order_date ORDER BY order_date", 3100, 2200),
+    ];
+    let now = crate::util::now_ms();
+    r.app.history = past.map(|(sql, min, mb)| HistoryItem { sql: sql.into(), project: PROJECT.into(), at: now - min * 60_000, bytes: mb << 20, runs: 1, ..Default::default() }).into();
     let mut f = Film::new("write", r);
     f.hold(0.5);
     f.typed("SELECT country, channel, SUM(revenue_usd) AS revenue\nFROM shop.or", 20.0);

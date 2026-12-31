@@ -1138,13 +1138,7 @@ fn top_bar(b: &mut Buffer, r: Rect, app: &mut App) {
     let hover = app.pointer.hover;
     let is_hov = |rx: u16, rw: u16| hover.is_some_and(|(hx, hy)| hy == r.y && hx >= rx && hx < rx + rw);
 
-    let mut x = runs(
-        b,
-        r.x + 1,
-        r.y,
-        r.right(),
-        &[("▰", t.s(t.accent2)), ("▰ ", t.s(t.accent)), ("bqx", t.bold(t.text)), (" ", Style::new())],
-    );
+    let mut x = runs(b, r.x + 1, r.y, r.right(), &logos::name(&t)) + 1;
 
     // Compact left icon buttons (`≡` Explore, `⊞` Dashboards) keep mouse entry points
     // 1 click away (hover coach reveals labels & shortcuts) while reclaiming ~21 cols for tabs.

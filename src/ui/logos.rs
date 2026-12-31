@@ -12,7 +12,10 @@ pub const LOGO_H: u16 = 10;
 
 /// Draws a 20×20 pixel brand logo into `r` (up to 20×10 cells) over `bg`.
 pub fn draw(b: &mut Buffer, r: Rect, p: Option<Provider>, bg: Color, t: &Theme) {
-    let grid = pixels(p, t);
+    blit(b, r, &pixels(p, t), bg);
+}
+
+fn blit(b: &mut Buffer, r: Rect, grid: &[[Option<Color>; 20]; 20], bg: Color) {
     let rows = (r.height as usize).min(10);
     let cols = (r.width as usize).min(20);
     for cy in 0..rows {
@@ -35,6 +38,48 @@ pub fn draw(b: &mut Buffer, r: Rect, p: Option<Provider>, bg: Color, t: &Theme) 
             }
         }
     }
+}
+
+/// The mark of bqx: the b and the q are one shape, turned by half a circle around the x.
+/// `scripts/logo.py` draws the same one for paper.
+const BQX: [&str; 20] = [
+    "bbb...........",
+    "bbb...........",
+    "bbb...........",
+    "bbb..bbbb.....",
+    "bbbbbbbbbbb...",
+    "bbbbbbbbbb.q..",
+    "bbbbb.....qqq.",
+    "bbbb......qqqq",
+    "bbb..x..x..qqq",
+    "bbb...xx...qqq",
+    "bbb...xx...qqq",
+    "bbb..x..x..qqq",
+    "bbbb......qqqq",
+    ".bbb.....qqqqq",
+    "..b.qqqqqqqqqq",
+    "...qqqqqqqqqqq",
+    ".....qqqq..qqq",
+    "...........qqq",
+    "...........qqq",
+    "...........qqq",
+];
+pub const BQX_W: u16 = 14;
+
+/// The mark of bqx in the colours of the theme, `BQX_W` × `LOGO_H` cells.
+pub fn bqx(b: &mut Buffer, r: Rect, bg: Color, t: &Theme) {
+    let grid = raster(BQX, |ch, _, _| match ch {
+        'b' => Some(t.accent2),
+        'q' => Some(t.accent),
+        'x' => Some(t.text),
+        _ => None,
+    });
+    blit(b, r, &grid, bg);
+}
+
+/// The name of bqx where there is one line only: its letters wear the colours of the mark.
+pub fn name(t: &Theme) -> [(&'static str, Style); 3] {
+    [("b", t.bold(t.accent2)), ("q", t.bold(t.accent)), ("x", t.bold(t.text))]
 }
 
 /// Brand accent color used for headers, borders, and active pills.

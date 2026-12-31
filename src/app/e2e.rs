@@ -8046,3 +8046,15 @@ fn notes_are_listed_opened_and_written_by_hand() {
     wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Saved to")));
     assert!(std::fs::read_to_string(dir.path().join("p/tables/shop/customers.md")).unwrap().contains("- Guests share `id` 0."));
 }
+
+#[test]
+fn the_logo_shows_where_there_is_room() {
+    // Nothing has run yet: the mark stands beside the first keys, and never covers them.
+    for (w, h, mark) in [(140, 45, true), (140, 24, false), (70, 45, false)] {
+        let mut r = Rig::new(w, h);
+        let s = r.screen();
+        assert!(s.lines().next().unwrap().starts_with(" bqx "), "{s}");
+        assert_eq!(s.contains("██████████▀▄"), mark, "{w}x{h}\n{s}");
+        assert!(s.contains("run the statement under the cursor"), "{w}x{h}\n{s}");
+    }
+}

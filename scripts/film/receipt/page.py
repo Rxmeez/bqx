@@ -15,6 +15,6 @@ who = "".join(f'<div class="who" id="who-{i}" style="background:{c}"><div class=
 bill = "".join(row(s["title"][0] + " " + " ".join(s["title"][1:]), s["item"][1]) for s in plan)
 audio = f'<audio id="mix" src="assets/mix.wav" data-start="0" data-duration="{END}" data-track-index="20" data-volume="1"></audio>'
 page = pathlib.Path("page.html").read_text()
-for k, v in dict(ITEMS=items, GROUNDS=grounds, SAYS=says, RECS=recs, WHO=who, BILL=bill, AUDIO=audio, TOTAL="$0.063", END=str(END)).items():
+for k, v in dict(MARK=pathlib.Path("mark-light.svg").read_text().strip(), ITEMS=items, GROUNDS=grounds, SAYS=says, RECS=recs, WHO=who, BILL=bill, AUDIO=audio, TOTAL="$0.063", END=str(END)).items():
     page = page.replace("{{" + k + "}}", v)
 pathlib.Path("index.html").write_text(page)
