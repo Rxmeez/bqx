@@ -290,7 +290,7 @@ Run `bqx <subcommand> --help` for all flags.
 | **Editor** | `Ctrl+L` | Ask AI (with `[[ query1 ]]` paste chips & hover preview) |
 | **AI chat** | `Enter` / `Esc` | Send, also while it works / stop the AI |
 | **AI chat** | `↑` / `↓` | From the empty prompt to the answers and queries / back to it |
-| **AI chat** | `Enter` / `s` | On a query: open it with its result / show the steps of an answer |
+| **AI chat** | `o` / `s` | Open the rows behind an answer, or choose from several queries / show its steps |
 | **AI chat** | `Ctrl+N` / `Space a g` | In a step you changed: the AI goes on from it |
 | **AI chat** | `m` / `e` / `x` | Save, edit or skip a note the AI proposes |
 | **Editor** | `Alt+P` | Insert 7-day partition filter |

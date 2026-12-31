@@ -7776,6 +7776,56 @@ fn the_chat_names_only_keys_that_work() {
 }
 
 #[test]
+fn an_answer_offers_the_rows_behind_it() {
+    use crate::app::state::{AiAct, Outcome};
+    let mut r = Rig::new(120, 40);
+    let step = |n: usize, sql: bool, state| AiAct { what: format!("look {n} · query"), sql: sql.then(|| format!("select {n}")), out: format!("{n} rows"), state, job: Some(JobId::default()), ..Default::default() };
+    let turn = |steps| crate::app::ai_chat::AiTurn { user: "why?".into(), reply: "Because.".into(), sql: Some("select 1".into()), steps, ..Default::default() };
+    let show = |r: &mut Rig, steps| {
+        r.app.switch(0);
+        let q = r.app.q().unwrap();
+        q.bottom = BottomView::Ai;
+        q.ai_thread = Default::default();
+        q.ai_thread.turns = vec![turn(steps)];
+        q.ai_thread.typing = true;
+        r.app.focus = Focus::Results;
+        r.app.toast = None;
+    };
+    // One query: its rows are one key away. While typing the letter would be text.
+    show(&mut r, vec![step(3, false, Outcome::Good), step(6, true, Outcome::Good), step(7, true, Outcome::Bad)]);
+    let s = r.screen();
+    assert!(s.contains("▤ 6 rows ") && !s.contains("6 rows o"), "{s}");
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    let s = r.screen();
+    assert!(s.contains("▤ 6 rows o") && footer(&mut r).contains("o open its rows"), "{s}");
+    r.typed("o");
+    assert_eq!(r.app.tab().title, "AI step 2");
+    // Several: they are listed, the cursor on the last good one, and the chat stays.
+    let many = || vec![step(4, true, Outcome::Good), step(5, false, Outcome::Good), step(6, true, Outcome::Good), step(7, true, Outcome::Bad)];
+    show(&mut r, many());
+    r.key(KeyCode::Up, KeyModifiers::NONE);
+    let s = r.screen();
+    assert!(s.contains("▤ 2 results o") && footer(&mut r).contains("o choose a result"), "{s}");
+    r.typed("o");
+    assert_eq!((r.app.active, r.app.q().unwrap().ai_thread.act), (0, Some(2)));
+    assert!(r.screen().contains("look 6") && footer(&mut r).contains("Enter open the query"));
+    r.typed("k");
+    assert_eq!(r.app.q().unwrap().ai_thread.act, Some(0));
+    r.typed("\n");
+    assert!(r.app.tab().title == "AI step 1" && r.text().contains('4'), "{}", r.text());
+    // Twice the same key takes the last one, and a click does what the key does.
+    show(&mut r, many());
+    r.screen();
+    r.click(MouseButton::Left, &Hit::AiTurnFound(0));
+    assert_eq!((r.app.active, r.app.q().unwrap().ai_thread.act), (0, Some(2)));
+    r.typed("o");
+    assert!(r.app.active != 0 && r.text().contains('6'), "the tab it was opened in before");
+    // Nothing found, nothing offered.
+    show(&mut r, vec![step(5, false, Outcome::Good)]);
+    assert!(!r.screen().contains('▤'), "{}", r.screen());
+}
+
+#[test]
 fn a_long_answer_is_read_with_the_arrows() {
     let mut r = Rig::new(100, 30);
     let turn = |n: usize| crate::app::ai_chat::AiTurn { user: format!("question {n}"), reply: (0..40).map(|i| format!("line {n}.{i}.\n\n")).collect(), ..Default::default() };

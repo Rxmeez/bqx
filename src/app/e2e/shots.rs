@@ -367,7 +367,7 @@ fn ai() {
     let mut r = ran(136, 40);
     r.app.open_ai_pane();
     r.app.cfg.ai.read_results = true;
-    let step = |what: &str, out: &str, bytes: Option<u64>| AiAct { what: what.into(), sql: bytes.map(|_| DAILY.into()), out: out.into(), bytes, state: Outcome::Good, ..Default::default() };
+    let step = |what: &str, out: &str, bytes: Option<u64>| AiAct { what: what.into(), sql: bytes.map(|_| DAILY.into()), out: out.into(), bytes, state: Outcome::Good, job: bytes.map(|_| JobId::default()), ..Default::default() };
     let spent = crate::ai::cost::Spent { read: 14_200, written: 900, usd: 0.021, unpriced: false };
     r.app.q().unwrap().ai_thread.turns.push(AiTurn {
         sql: Some(DAILY.into()),

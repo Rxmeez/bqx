@@ -369,7 +369,7 @@ pub const PANE_KEYS: &[(&str, &str, &str, &str)] = &[
     ("Chart", "y", "Copy the value of this point", "yank clipboard"),
     ("Chart", "Enter", "Show the rows behind this point", "drill"),
     ("Chart", "L", "Toggle log scale on value axis", "logarithmic log10 scale"),
-    ("AI chat", "o", "Open the query of the AI with its result", "step rows data show"),
+    ("AI chat", "o", "Open the rows the AI got, or choose from several queries", "step result data show"),
     ("AI chat", "s", "Show the steps of this answer", "queries looked work"),
     ("AI chat", "d", "Show the SQL of this answer, or what it changed", "diff difference"),
     ("AI chat", "a", "Apply the SQL of this answer", "use insert accept"),

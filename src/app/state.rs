@@ -799,6 +799,8 @@ pub enum Hit {
     AiData,
     /// The steps of a finished turn, shown or hidden.
     AiTurnSteps(usize),
+    /// The rows behind a finished turn.
+    AiTurnFound(usize),
     /// One step: of a turn, or of the work going on.
     AiAct(Option<usize>, usize),
     AiAllow(super::ai_data::Allow),

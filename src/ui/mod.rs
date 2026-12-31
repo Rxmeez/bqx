@@ -1605,7 +1605,7 @@ fn chat_hints(app: &App, q: &crate::app::state::QueryTab) -> Vec<(&'static str, 
     } else {
         v.extend([("i", "type"), ("j/k", "move")]);
         if let Some(t) = th.on_turn().and_then(|i| th.turns.get(i)) {
-            let has = [(!t.steps.is_empty(), "s", "steps"), (t.steps.iter().any(|a| a.sql.is_some()), "o", "open query"), (t.sql.is_some(), "d", if t.prev_sql.is_some() { "diff" } else { "SQL" }), (t.sql.is_some() && !t.applied, "a", "apply"), (t.prev_sql.is_some(), "u", "revert"), (t.prev_sql.is_some() && !t.bad, "v", "verify"), (t.thought.is_some(), "t", "thought")];
+            let has = [(!t.steps.is_empty(), "s", "steps"), (t.steps.iter().any(|a| a.sql.is_some()), "o", if t.found().count() > 1 { "choose a result" } else { "open its rows" }), (t.sql.is_some(), "d", if t.prev_sql.is_some() { "diff" } else { "SQL" }), (t.sql.is_some() && !t.applied, "a", "apply"), (t.prev_sql.is_some(), "u", "revert"), (t.prev_sql.is_some() && !t.bad, "v", "verify"), (t.thought.is_some(), "t", "thought")];
             v.extend(has.into_iter().filter(|x| x.0).map(|x| (x.1, x.2)));
         }
     }
@@ -1697,6 +1697,7 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::AiThreadClear => Some(("Clear thread and start a fresh AI conversation".into(), "n".into())),
         Hit::AiData => Some((if app.cfg.ai.read_results { "The AI runs SELECTs and reads their rows. Click to turn it off" } else { "The AI sees schemas, never rows of results. Click to let it look" }.into(), "Space a r".into())),
         Hit::AiAct(..) => Some(("Open this query and its result in a tab".into(), "Enter".into())),
+        Hit::AiTurnFound(_) => Some(("Open the rows the AI got. After several queries: choose one".into(), "o".into())),
         Hit::AiTurnSteps(_) => Some(("Show or hide what the AI did".into(), "s".into())),
         Hit::AiAutoApply => Some(("Toggle auto-applying validated SQL vs preview-first".into(), String::new())),
         Hit::AiTurnThought(_) => Some(("Expand or collapse this turn's AI thinking trace".into(), "t".into())),

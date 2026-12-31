@@ -158,6 +158,13 @@ impl Default for AiThread {
     }
 }
 
+impl AiTurn {
+    /// The queries whose rows can be shown.
+    pub fn found(&self) -> impl Iterator<Item = usize> + '_ {
+        self.steps.iter().enumerate().filter(|(_, a)| a.sql.is_some() && a.job.is_some() && a.state == Outcome::Good).map(|x| x.0)
+    }
+}
+
 impl AiThread {
     /// Serializes a compact copy for SQLite (capped at last 20 turns & 4 KB thinking/turn).
     pub fn to_store_json(&self) -> String {
@@ -1253,6 +1260,28 @@ impl App {
         true
     }
 
+    /// Opens the rows behind an answer. After several queries they are listed
+    /// with the cursor on the last one, which mostly led to the answer.
+    pub(super) fn show_found(&mut self, turn: usize) {
+        let Some(q) = self.q() else { return };
+        let Some(t) = q.ai_thread.turns.get_mut(turn) else { return };
+        let mut found: Vec<usize> = t.found().collect();
+        if found.is_empty() {
+            // Failed ones, and those from before their results were kept.
+            found = (0..t.steps.len()).filter(|&i| t.steps[i].sql.is_some()).collect();
+        }
+        match found[..] {
+            [] => self.toast(Tone::Info, "The AI ran no query for this answer"),
+            [one] => self.open_ai_act(Some(turn), one),
+            [.., last] => {
+                t.show_steps = true;
+                q.ai_thread.typing = false;
+                q.ai_thread.stand_on((Some(turn), Some(last)));
+                self.focus = Focus::Results;
+            }
+        }
+    }
+
     /// Moves the cursor to the next answer or query. What is out of sight is
     /// scrolled to first, so that a long answer can be read on the way. Below
     /// the last one is the prompt; `j` stops above it, or it would be typed.
@@ -1507,19 +1536,10 @@ impl App {
                     q.ai_thread.act = None;
                 }
             }
-            // Without a choice it is the last query, which led to the answer.
-            K::Char('o') => {
-                let turn = self.q().and_then(|q| q.ai_thread.on_turn());
-                let last = |steps: &[AiAct]| steps.iter().rposition(|a| a.sql.is_some());
-                let i = match turn {
-                    Some(t) => self.q().and_then(|q| last(&q.ai_thread.turns[t].steps)),
-                    None => self.ai.work.as_ref().and_then(|w| last(&w.acts)),
-                };
-                match i {
-                    Some(i) => self.open_ai_act(turn, i),
-                    None => self.toast(Tone::Info, "The AI ran no query for this answer"),
-                }
-            }
+            K::Char('o') => match self.q().and_then(|q| q.ai_thread.on_turn()) {
+                Some(turn) => self.show_found(turn),
+                None => self.toast(Tone::Info, "The AI ran no query for this answer"),
+            },
             K::Char('d') => {
                 if let Some(q) = self.q()
                     && let Some(idx) = q.ai_thread.on_turn()

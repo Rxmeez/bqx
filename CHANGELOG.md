@@ -5,6 +5,7 @@ All notable changes to `bqx` are documented here. Every user-facing release bump
 ## v0.46.0 — A Tidy Space Menu
 - **The `Space` menu is sorted by what you want to do.** Everything that compares is under `Space c`: the last result (`c c`), another result (`c r`), another query (`c q`), a refactor (`c v`) and two schemas (`c s`). Dashboards are under `Space D`: open (`D D`), pin (`D p`), copy (`D y`) and build with AI (`D a`). Workspaces are with the tabs (`Space t w`), the heatmap with the view (`Space u h`).
 - **`Space y` copies rows** in the format you pick next, so `Space y m` is still Markdown.
+- **An answer of the AI shows what it found**: a button such as `▤ 6 rows` below it opens the rows with `o` or a click. When the AI ran several queries it says `▤ 3 results` and lists them, so that you choose one with `j` / `k` and `Enter`; `o` again takes the last. The chat stays where it is.
 - **An old key tells you the new one**, for example "Compare the schemas of two tables is now Space c s".
 - **Shorter names**, so none is cut off in a window of 120 columns, and messages no longer cover the menu.
 - **`u` and `q` do different things in results.** `u` takes back one filter, sort or drill-down. `q` leaves a count, chart or other view at once, however many filters you set in it. Before, both went back one step at a time.
