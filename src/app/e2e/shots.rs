@@ -386,6 +386,8 @@ fn ai() {
     r.app.layout.split = 25;
     r.app.layout.split_set = true;
     r.app.toast = None;
+    r.app.q().unwrap().ai_thread.typing = false;
+    r.app.q().unwrap().ai_thread.act = Some(4);
     save(&mut r, "ai-data");
 
     // While it works: a word from the user, and a query above the budget.

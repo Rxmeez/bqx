@@ -149,7 +149,7 @@ Off by default. Turn it on with `Data off` above the chat, `Space a r`, in the s
 
 - **Looking is free.** It filters, sorts, counts and describes a result inside of bqx instead of asking BigQuery again.
 - **It has a budget.** Queries for one question may scan 1 GB, then it asks you. You choose the amount. Each query is dry-run first, and only `SELECT` runs.
-- **Work on it together.** Type while it works to correct it. `s` shows the steps of an answer and `o` opens one in a tab: its query, and below it the rows the AI got. Nothing runs again, also not the next day, because BigQuery keeps results for about 24 hours. Change the query and press `Ctrl+N`: the AI goes on from your version, at once if it is still working. If you have run it, its rows go along and nothing is paid for twice.
+- **Work on it together.** Type while it works to correct it. `↑` goes to the answers and their queries, also while it works, and `Enter` opens the one under the cursor in a tab: the query, and below it the rows the AI got. Nothing runs again, also not the next day, because BigQuery keeps results for about 24 hours. Change the query and press `Ctrl+N`: the AI goes on from your version, at once if it is still working. If you have run it, its rows go along and nothing is paid for twice.
 - **Files too**: `Ctrl+L` on a local CSV, TSV or Parquet file asks about that file, without a Google login.
 - **Use a capable model.** Claude Sonnet and Haiku solved all three of our test questions with traps in the data. Local models of up to 8 billion parameters solved none.
 
@@ -283,13 +283,14 @@ Run `bqx <subcommand> --help` for all flags.
 | **Global** | `Space a n` | Notes about tables and terms: open one or write one |
 | **Global** | `Space a d` | AI Mini-Dashboard Builder |
 | **Global** | `Space ,` | Live Settings |
-| **Global** | `Alt+Z` / `z` | Toggle fullscreen on Editor or Results (`Esc` exits) |
+| **Global** | `Alt+Z` (Mac: `Option`) / `z` | Toggle fullscreen on Editor or Results (`Esc` exits) |
 | **Global** | `Alt+M` | Toggle `Mouse: App` ↔ `Mouse: Select` (native terminal copy) |
 | **Editor** | `Ctrl+Enter` | Run statement under cursor |
 | **Editor** | `Ctrl+]` | Run CTE under cursor (`LIMIT 1000`, cost-guarded) |
 | **Editor** | `Ctrl+L` | Ask AI (with `[[ query1 ]]` paste chips & hover preview) |
-| **AI chat** | `Enter` / `Esc` | Send, also while it works / stop, or browse the answers |
-| **AI chat** | `s` / `J` `K` / `o` | While browsing: show the steps / select one / open its query and result |
+| **AI chat** | `Enter` / `Esc` | Send, also while it works / stop the AI |
+| **AI chat** | `↑` / `↓` | From the empty prompt to the answers and queries / back to it |
+| **AI chat** | `Enter` / `s` | On a query: open it with its result / show the steps of an answer |
 | **AI chat** | `Ctrl+N` / `Space a g` | In a step you changed: the AI goes on from it |
 | **AI chat** | `m` / `e` / `x` | Save, edit or skip a note the AI proposes |
 | **Editor** | `Alt+P` | Insert 7-day partition filter |

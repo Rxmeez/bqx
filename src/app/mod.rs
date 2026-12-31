@@ -285,6 +285,10 @@ pub struct App {
     pub recent_actions: Vec<Action>,
     /// Active interactive first-run walkthrough (if open).
     pub tutorial: Option<tutorial::Tutorial>,
+    /// The keyboard has an Option key instead of Alt.
+    pub mac: bool,
+    /// Greek letters have been typed, so none of them is an Option key.
+    pub greek: bool,
     /// Set by `Action::ExternalEditor` so the main event loop suspends the TUI for `$EDITOR`.
     pub edit_external: bool,
     /// The same for a file, such as a note.
@@ -395,6 +399,8 @@ impl App {
             workspace_renaming: None,
             recent_actions: vec![],
             tutorial: None,
+            mac: cfg!(target_os = "macos"),
+            greek: false,
             edit_external: false,
             edit_file: None,
             knowledge: Default::default(),

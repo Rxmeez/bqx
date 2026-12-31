@@ -1576,6 +1576,42 @@ pub fn key_of(l: &str) -> Option<(KeyCode, KeyModifiers)> {
     Some((c, m))
 }
 
+/// Keys of the chat that do something at this moment.
+fn chat_hints(app: &App, q: &crate::app::state::QueryTab) -> Vec<(&'static str, &'static str)> {
+    let th = &q.ai_thread;
+    let work = app.ai.work.as_ref().filter(|w| w.tab == app.tabs[app.active].id);
+    let asks = work.is_some_and(|w| w.ask.is_some());
+    let mut v = vec![];
+    if asks && (!th.typing || th.input.text.is_empty()) {
+        v.extend([("y", "yes"), ("n", "no")]);
+    }
+    if th.typing {
+        if !asks {
+            v.push(("Enter", if work.is_some() { "add to the question" } else { "send" }));
+        }
+        if work.is_some_and(|w| w.acts.iter().any(|a| a.sql.is_some())) {
+            v.push(("↑", "open its queries"));
+        } else if !th.turns.is_empty() {
+            v.push(("↑", "answers"));
+        }
+        v.push(("Shift+Enter", "newline"));
+    } else if th.act.is_some() {
+        v.extend([("Enter", "open the query"), ("j/k", "move"), ("i", "type")]);
+    } else {
+        v.extend([("i", "type"), ("j/k", "move")]);
+        if let Some(t) = th.on_turn().and_then(|i| th.turns.get(i)) {
+            let has = [(!t.steps.is_empty(), "s", "steps"), (t.steps.iter().any(|a| a.sql.is_some()), "o", "open query"), (t.sql.is_some(), "d", if t.prev_sql.is_some() { "diff" } else { "SQL" }), (t.sql.is_some() && !t.applied, "a", "apply"), (t.prev_sql.is_some(), "u", "revert"), (t.prev_sql.is_some() && !t.bad, "v", "verify"), (t.thought.is_some(), "t", "thought")];
+            v.extend(has.into_iter().filter(|x| x.0).map(|x| (x.1, x.2)));
+        }
+    }
+    match work {
+        Some(_) => v.push(("Esc", "stop the AI")),
+        None if th.typing && !th.turns.is_empty() => v.push(("Alt+Z", if app.layout.zoom { "split" } else { "full" })),
+        None => v.push(("Esc", if app.layout.zoom { "split" } else { "editor" })),
+    }
+    v
+}
+
 /// The handful of keys most useful right now.
 fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
     if app.explorer.filtering && app.focus == Focus::Explorer {
@@ -1598,23 +1634,7 @@ fn hints(app: &mut App) -> Vec<(&'static str, &'static str)> {
             vec![("i", "insert"), ("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+K", "commands"), ("Space", "menu"), ("?", "help")]
         }
         (Focus::Editor, _) => vec![("Ctrl+Enter", "run"), ("Ctrl+R", "history"), ("Ctrl+E", "explore"), ("Ctrl+K", "commands"), ("Esc", "results"), ("F1", "help")],
-        (_, TabKind::Query(q)) if q.bottom == BottomView::Ai && q.ai_thread.typing => {
-            vec![("Enter", "send"), ("Shift+Enter", "newline"), ("Esc", "browse"), ("Alt+Z", if app.layout.zoom { "split" } else { "full" })]
-        }
-        (_, TabKind::Query(q)) if q.bottom == BottomView::Ai => {
-            vec![
-                ("i", "type"),
-                ("j/k", "turn"),
-                ("s", "steps"),
-                ("o", "open step"),
-                ("t", "thought"),
-                ("d", "diff"),
-                ("a", "apply"),
-                ("v", "verify"),
-                ("u", "revert"),
-                ("Esc", if app.layout.zoom { "split" } else { "editor" }),
-            ]
-        }
+        (_, TabKind::Query(q)) if q.bottom == BottomView::Ai => chat_hints(app, q),
         (_, TabKind::Query(q)) if q.bottom == BottomView::Plan => {
             vec![("j/k", "scroll"), ("O", "optimize with AI"), ("p", "results"), ("Esc", "results")]
         }
@@ -1668,7 +1688,7 @@ fn hover_tip(app: &App) -> Option<(String, String)> {
         Hit::BottomTab(BottomView::Plan) => Some(("Switch bottom pane to Query Execution Plan".into(), "p".into())),
         Hit::AiThreadClear => Some(("Clear thread and start a fresh AI conversation".into(), "n".into())),
         Hit::AiData => Some((if app.cfg.ai.read_results { "The AI runs SELECTs and reads their rows. Click to turn it off" } else { "The AI sees schemas, never rows of results. Click to let it look" }.into(), "Space a r".into())),
-        Hit::AiAct(..) => Some(("Open this query and its result in a tab".into(), "o".into())),
+        Hit::AiAct(..) => Some(("Open this query and its result in a tab".into(), "Enter".into())),
         Hit::AiTurnSteps(_) => Some(("Show or hide what the AI did".into(), "s".into())),
         Hit::AiAutoApply => Some(("Toggle auto-applying validated SQL vs preview-first".into(), String::new())),
         Hit::AiTurnThought(_) => Some(("Expand or collapse this turn's AI thinking trace".into(), "t".into())),

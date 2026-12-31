@@ -88,6 +88,10 @@ pub struct AiTurn {
     pub show_sql: bool,
 }
 
+/// A place the cursor of the chat can stand on: an answer (without a step), a
+/// query among its steps, or one of the answer under way (without a turn).
+pub type Stop = (Option<usize>, Option<usize>);
+
 /// Per-tab multi-turn conversational AI state (persisted in SQLite per workspace tab).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiThread {
@@ -108,9 +112,17 @@ pub struct AiThread {
     /// Selected turn index when browsing (`None` = pinned to latest).
     #[serde(skip)]
     pub sel: Option<usize>,
-    /// The step chosen with `J` and `K`.
+    /// The query of a step the cursor is on: of the selected turn or, when
+    /// `live`, of the answer under way.
     #[serde(skip)]
     pub act: Option<usize>,
+    #[serde(skip)]
+    pub live: bool,
+    /// Where the last frame drew each stop, and which rows it showed.
+    #[serde(skip)]
+    pub stops_at: Vec<(Stop, usize)>,
+    #[serde(skip)]
+    pub shown: std::ops::Range<usize>,
     /// Lines scrolled up from the bottom (`0` = anchored to latest message / stream).
     #[serde(skip)]
     pub scroll_up: usize,
@@ -135,6 +147,9 @@ impl Default for AiThread {
             typing: true,
             sel: None,
             act: None,
+            live: false,
+            stops_at: vec![],
+            shown: 0..0,
             scroll_up: 0,
             pending_user: None,
             transcript_sel: None,
@@ -188,6 +203,9 @@ impl AiThread {
 
     /// Adds a turn at the end and goes there.
     fn add(&mut self, mut t: AiTurn) {
+        // Whoever is at a step of the answer under way stays there.
+        let stay = std::mem::take(&mut self.live) && t.steps.len() <= 60;
+        t.show_steps |= stay;
         // The last ones led to the answer.
         t.steps.drain(..t.steps.len().saturating_sub(60));
         self.turns.push(t);
@@ -195,8 +213,32 @@ impl AiThread {
             self.turns.remove(0);
         }
         self.sel = Some(self.turns.len() - 1);
-        self.act = None;
+        self.act = self.act.filter(|_| stay);
         self.scroll_up = 0;
+    }
+
+    /// The answer that keys such as `a` are about.
+    pub fn on_turn(&self) -> Option<usize> {
+        self.selected_idx().filter(|_| !self.live)
+    }
+
+    /// Everything the cursor can stand on, from top to bottom.
+    fn stops(&self, work: Option<&AiWork>) -> Vec<Stop> {
+        let queries = |steps: &[AiAct]| steps.iter().enumerate().filter(|(_, a)| a.sql.is_some()).map(|(i, _)| Some(i)).collect::<Vec<_>>();
+        let mut all = vec![];
+        for (i, t) in self.turns.iter().enumerate() {
+            all.push((Some(i), None));
+            if t.show_steps {
+                all.extend(queries(&t.steps).into_iter().map(|a| (Some(i), a)));
+            }
+        }
+        all.extend(work.map_or(vec![], |w| queries(&w.acts)).into_iter().map(|a| (None, a)));
+        all
+    }
+
+    fn stand_on(&mut self, (turn, act): Stop) {
+        (self.live, self.act) = (turn.is_none(), act);
+        self.sel = turn.or(self.sel);
     }
 
     /// What all answers have cost so far.
@@ -1195,6 +1237,43 @@ impl App {
         self.toast(Tone::Info, "Started a new AI thread for this tab");
     }
 
+    fn chat_stops(&mut self) -> Vec<Stop> {
+        let tab = self.tab().id;
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return vec![] };
+        q.ai_thread.stops(self.ai.work.as_ref().filter(|w| w.tab == tab))
+    }
+
+    /// Leaves the prompt for the last answer or query. False when there is none.
+    fn browse_chat(&mut self) -> bool {
+        let Some(&last) = self.chat_stops().last() else { return false };
+        if let Some(q) = self.q() {
+            q.ai_thread.typing = false;
+            q.ai_thread.stand_on(last);
+        }
+        true
+    }
+
+    /// Moves the cursor to the next answer or query. What is out of sight is
+    /// scrolled to first, so that a long answer can be read on the way. Below
+    /// the last one is the prompt; `j` stops above it, or it would be typed.
+    fn move_in_chat(&mut self, down: bool, into_prompt: bool) {
+        const LINES: usize = 3;
+        let stops = self.chat_stops();
+        let Some(q) = self.q() else { return };
+        let th = &mut q.ai_thread;
+        let here = if th.live { (None, th.act) } else { (th.selected_idx(), th.act) };
+        let at = stops.iter().position(|s| *s == here).or_else(|| stops.iter().position(|s| *s == (here.0, None))).unwrap_or(stops.len());
+        let next = if down { stops.get(at + 1) } else { at.checked_sub(1).and_then(|i| stops.get(i)) };
+        let hidden = |s: &Stop| th.stops_at.iter().find(|x| x.0 == *s).is_some_and(|x| !th.shown.contains(&x.1));
+        match next {
+            Some(s) if !hidden(s) => th.stand_on(*s),
+            None if down && th.scroll_up == 0 => th.typing |= into_prompt,
+            _ if down => th.scroll_up = th.scroll_up.saturating_sub(LINES),
+            // The next frame stops it at the top.
+            _ => th.scroll_up += LINES,
+        }
+    }
+
     /// Keyboard controller when `focus == Focus::Results` and `q.bottom == BottomView::Ai`.
     pub(super) fn ai_chat_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(M::CONTROL);
@@ -1209,7 +1288,9 @@ impl App {
         let asks = busy && !cmd && !alt && self.ai.work.as_ref().and_then(|w| w.ask.as_ref()).is_some_and(|a| a.since.elapsed().as_millis() >= 700);
         if asks && (!typing || self.q().is_some_and(|q| q.ai_thread.input.text.is_empty())) {
             match k.code {
-                K::Char('y') | K::Enter => return self.answer_ai(Allow::Once),
+                K::Char('y') => return self.answer_ai(Allow::Once),
+                // While browsing it opens what the cursor is on.
+                K::Enter if typing => return self.answer_ai(Allow::Once),
                 K::Char('a') => return self.answer_ai(Allow::Budget),
                 K::Char('n') => return self.answer_ai(Allow::No),
                 _ => {}
@@ -1245,10 +1326,7 @@ impl App {
                     }
                     let has_turns = self.q().is_some_and(|q| !q.ai_thread.turns.is_empty());
                     if has_turns {
-                        if let Some(q) = self.q() {
-                            q.ai_thread.typing = false;
-                            q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
-                        }
+                        self.browse_chat();
                     } else if self.layout.zoom {
                         self.layout.zoom = false;
                     } else {
@@ -1289,13 +1367,11 @@ impl App {
                     }
                 }
                 K::Up => {
-                    if let Some(q) = self.q() {
-                        if !shift && q.ai_thread.input.text.is_empty() && !q.ai_thread.turns.is_empty() {
-                            q.ai_thread.typing = false;
-                            q.ai_thread.sel = Some(q.ai_thread.turns.len() - 1);
-                        } else {
-                            q.ai_thread.input.move_vert(-1, 84, shift);
-                        }
+                    let empty = !shift && self.q().is_some_and(|q| q.ai_thread.input.text.is_empty());
+                    if !(empty && self.browse_chat())
+                        && let Some(q) = self.q()
+                    {
+                        q.ai_thread.input.move_vert(-1, 84, shift);
                     }
                 }
                 K::Down => {
@@ -1342,7 +1418,10 @@ impl App {
             return;
         }
 
-        // Browse mode: navigate turns, expand thinking/diff, apply/revert/verify.
+        // Browsing: one cursor for answers and queries, and a key for each button.
+        if let Some(q) = self.q().filter(|q| q.ai_thread.live && !busy) {
+            (q.ai_thread.live, q.ai_thread.act) = (false, None);
+        }
         match k.code {
             K::Char('c') if cmd => {
                 if let Some(sel) = self.q().and_then(|q| q.ai_thread.selected_transcript_text()) {
@@ -1369,42 +1448,18 @@ impl App {
                     self.focus = Focus::Editor;
                 }
             }
+            K::Enter | K::Char('o') if self.q().is_some_and(|q| q.ai_thread.act.is_some()) => {
+                let Some((turn, i)) = self.q().and_then(|q| Some((q.ai_thread.on_turn(), q.ai_thread.act?))) else { return };
+                self.open_ai_act(turn, i);
+            }
             K::Char('i') | K::Enter => {
                 if let Some(q) = self.q() {
                     q.ai_thread.typing = true;
                     q.ai_thread.scroll_up = 0;
                 }
             }
-            K::Char('j') | K::Down => {
-                if let Some(q) = self.q() {
-                    let n = q.ai_thread.turns.len();
-                    if n > 0 {
-                        let cur = q.ai_thread.selected_idx().unwrap_or(0);
-                        if cur + 1 < n {
-                            q.ai_thread.sel = Some(cur + 1);
-                            q.ai_thread.act = None;
-                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(4);
-                        } else {
-                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_sub(2);
-                        }
-                    }
-                }
-            }
-            K::Char('k') | K::Up => {
-                if let Some(q) = self.q() {
-                    let n = q.ai_thread.turns.len();
-                    if n > 0 {
-                        let cur = q.ai_thread.selected_idx().unwrap_or(n - 1);
-                        if cur > 0 {
-                            q.ai_thread.sel = Some(cur - 1);
-                            q.ai_thread.act = None;
-                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(4);
-                        } else {
-                            q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(2);
-                        }
-                    }
-                }
-            }
+            K::Char('j') | K::Down => self.move_in_chat(true, k.code == K::Down),
+            K::Char('k') | K::Up => self.move_in_chat(false, true),
             K::PageUp => {
                 if let Some(q) = self.q() {
                     q.ai_thread.scroll_up = q.ai_thread.scroll_up.saturating_add(8);
@@ -1419,6 +1474,7 @@ impl App {
                 if let Some(q) = self.q() {
                     q.ai_thread.scroll_up = 0;
                     q.ai_thread.sel = q.ai_thread.turns.len().checked_sub(1);
+                    (q.ai_thread.live, q.ai_thread.act) = (false, None);
                 }
             }
             K::Char('g') | K::Home => {
@@ -1427,13 +1483,14 @@ impl App {
                     if !q.ai_thread.turns.is_empty() {
                         q.ai_thread.sel = Some(0);
                     }
+                    (q.ai_thread.live, q.ai_thread.act) = (false, None);
                 }
             }
             K::Char('t') => {
                 if let Some(w) = self.ai.work.as_mut().filter(|w| w.tab == tab) {
                     w.show_thinking = !w.show_thinking;
                 } else if let Some(q) = self.q()
-                    && let Some(idx) = q.ai_thread.selected_idx()
+                    && let Some(idx) = q.ai_thread.on_turn()
                     && let Some(t) = q.ai_thread.turns.get_mut(idx)
                     && t.thought.is_some()
                 {
@@ -1442,43 +1499,30 @@ impl App {
             }
             K::Char('s') => {
                 if let Some(q) = self.q()
-                    && let Some(idx) = q.ai_thread.selected_idx()
+                    && let Some(idx) = q.ai_thread.on_turn()
                     && let Some(t) = q.ai_thread.turns.get_mut(idx)
                     && !t.steps.is_empty()
                 {
                     t.show_steps = !t.show_steps;
+                    q.ai_thread.act = None;
                 }
             }
-            K::Char('J' | 'K' | 'o') => {
-                let turn = if busy { None } else { self.q().and_then(|q| q.ai_thread.selected_idx()) };
-                let has_sql: Vec<bool> = match turn {
-                    None => self.ai.work.as_ref().map_or(vec![], |w| w.acts.iter().map(|a| a.sql.is_some()).collect()),
-                    Some(t) => self.q().map_or(vec![], |q| q.ai_thread.turns[t].steps.iter().map(|a| a.sql.is_some()).collect()),
+            // Without a choice it is the last query, which led to the answer.
+            K::Char('o') => {
+                let turn = self.q().and_then(|q| q.ai_thread.on_turn());
+                let last = |steps: &[AiAct]| steps.iter().rposition(|a| a.sql.is_some());
+                let i = match turn {
+                    Some(t) => self.q().and_then(|q| last(&q.ai_thread.turns[t].steps)),
+                    None => self.ai.work.as_ref().and_then(|w| last(&w.acts)),
                 };
-                if has_sql.is_empty() {
-                    return;
-                }
-                let Some(q) = self.q() else { return };
-                let at = q.ai_thread.act.filter(|i| *i < has_sql.len());
-                if k.code == K::Char('o') {
-                    if let Some(i) = at.or(has_sql.iter().rposition(|x| *x)) {
-                        self.open_ai_act(turn, i);
-                    }
-                    return;
-                }
-                let down = k.code == K::Char('J');
-                q.ai_thread.act = Some(match at {
-                    None => has_sql.len() - 1,
-                    Some(i) if down => (i + 1).min(has_sql.len() - 1),
-                    Some(i) => i.saturating_sub(1),
-                });
-                if let Some(t) = turn {
-                    q.ai_thread.turns[t].show_steps = true;
+                match i {
+                    Some(i) => self.open_ai_act(turn, i),
+                    None => self.toast(Tone::Info, "The AI ran no query for this answer"),
                 }
             }
             K::Char('d') => {
                 if let Some(q) = self.q()
-                    && let Some(idx) = q.ai_thread.selected_idx()
+                    && let Some(idx) = q.ai_thread.on_turn()
                     && let Some(t) = q.ai_thread.turns.get_mut(idx)
                     && t.sql.is_some()
                 {
@@ -1486,17 +1530,17 @@ impl App {
                 }
             }
             K::Char('a') => {
-                if let Some(idx) = self.q().and_then(|q| q.ai_thread.selected_idx()) {
+                if let Some(idx) = self.q().and_then(|q| q.ai_thread.on_turn()) {
                     self.apply_turn_sql(idx);
                 }
             }
             K::Char('u') => {
-                if let Some(idx) = self.q().and_then(|q| q.ai_thread.selected_idx()) {
+                if let Some(idx) = self.q().and_then(|q| q.ai_thread.on_turn()) {
                     self.revert_turn_sql(idx);
                 }
             }
             K::Char('v') => {
-                if let Some(idx) = self.q().and_then(|q| q.ai_thread.selected_idx()) {
+                if let Some(idx) = self.q().and_then(|q| q.ai_thread.on_turn()) {
                     self.verify_turn_sql(idx);
                 }
             }
@@ -1507,7 +1551,7 @@ impl App {
                     return;
                 }
                 let copy_str = self.q().and_then(|q| {
-                    let idx = q.ai_thread.selected_idx()?;
+                    let idx = q.ai_thread.on_turn()?;
                     let t = q.ai_thread.turns.get(idx)?;
                     t.sql.clone().or_else(|| (!t.reply.is_empty()).then(|| t.reply.clone()))
                 });
