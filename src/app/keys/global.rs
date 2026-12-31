@@ -695,6 +695,7 @@ impl App {
                 }
             }
             A::SwitchAi => self.switch_ai(),
+            A::AiStepBack => self.give_step_back(),
             A::AiData => self.toggle_ai_data(),
             A::ConfirmAiData => self.set_ai_data(true),
             A::AiProvider => self.open_ai_provider_picker(),

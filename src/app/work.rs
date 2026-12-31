@@ -855,7 +855,7 @@ impl App {
             return false;
         }
         // Only the chat ever sends rows.
-        if !self.ai_approved(then == Action::Ask) {
+        if !self.ai_approved(matches!(then, Action::Ask | Action::AiStepBack)) {
             let p = self.ai.client.provider();
             self.ai.want = Some(then);
             let where_desc = if p.cli_bin().is_some() {

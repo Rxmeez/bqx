@@ -7433,3 +7433,117 @@ fn a_file_can_be_asked_about() {
     assert!(sent[0].contains("4 rows, columns: city STRING") && sent[0].contains("local file towns.csv"), "{}", sent[0]);
     assert!(sent[1].contains("Oslo | 2"), "{}", sent[1]);
 }
+
+/// Waits for the price of the query, which comes from a timer.
+fn priced(r: &mut Rig) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !matches!(r.app.q().unwrap().dry, Dry::Ok(_)) {
+        assert!(Instant::now() < end, "no price");
+        r.app.tick();
+        if let Ok(m) = r._rx.recv_timeout(Duration::from_millis(20)) {
+            r.app.update(m);
+        }
+    }
+    r.app.tick();
+}
+
+/// Opens the first query the AI made and changes it to one that BigQuery accepts.
+fn change_step(r: &mut Rig) {
+    let hit = r.app.pointer.hits.iter().find(|(_, h)| matches!(h, Hit::AiAct(..))).map(|(_, h)| h.clone()).expect("a step to open");
+    let chat = r.app.active;
+    r.click(MouseButton::Left, &hit);
+    // Opened again while it is unchanged, it is the same tab.
+    let tabs = r.app.tabs.len();
+    r.app.switch(chat);
+    r.screen();
+    r.click(MouseButton::Left, &hit);
+    assert_eq!(r.app.tabs.len(), tabs);
+    assert!(r.app.tab().title.starts_with("AI step 1") && r.app.focus == Focus::Editor);
+    priced(r);
+    assert!(!r.app.step_changed() && !r.screen().contains("Go on from this"), "nothing to give back yet");
+    let q = r.app.q().unwrap();
+    let end = q.ed.text().len();
+    q.ed.replace(0..end, "select city, 1 as n from shop.orders limit 5");
+    r.app.after_input();
+    priced(r);
+    let s = r.screen();
+    assert!(s.contains("Go on from this with"), "{s}");
+}
+
+#[test]
+fn the_ai_goes_on_from_a_query_the_user_changed() {
+    // After its answer, with the rows of a query the user has run.
+    let (mut r, heard) = agent_rig(20 << 20, vec![LOOK, FOUND, "Only five cities now."]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let chat = r.app.tab().id;
+    r.app.q().unwrap().ai_thread.turns[0].show_steps = true;
+    r.screen();
+    change_step(&mut r);
+    let step = r.app.tab().id;
+    r.app.act(Action::Run);
+    wait_for(&mut r, |a| a.q().unwrap().grid.as_ref().is_some_and(|g| !g.loading) && !matches!(a.q().unwrap().state, RunState::Running { .. }));
+    r.app.tick();
+    let asked = told(&heard).len();
+    r.ctrl('n');
+    assert_eq!(r.app.tab().id, chat, "the chat shows how it goes on");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard)[asked].clone();
+    assert!(sent.contains("I changed your query \\\"Orders by city\\\"") && sent.contains("limit 5"), "{sent}");
+    assert!(sent.contains("I have run it") && sent.contains("\\\"edit1\\\"") && sent.contains("Atlantis | 7"), "{sent}");
+    let t = r.app.q().unwrap().ai_thread.turns.last().unwrap().clone();
+    assert_eq!(t.user, "Go on from my version of \"Orders by city\"");
+    assert_eq!((t.steps[0].what.as_str(), t.steps[0].out.as_str()), ("Orders by city · your query", "2 rows"));
+    assert_eq!(t.reply, "Only five cities now.");
+    // It has this version now, so there is nothing to give back.
+    r.app.switch(r.app.tabs.iter().position(|t| t.id == step).unwrap());
+    assert!(!r.app.step_changed());
+    r.app.act(Action::AiStepBack);
+    assert!(r.app.ai.work.is_none() && r.screen().contains("Change the query first"));
+
+    // Without data the query goes, but no rows.
+    r.app.cfg.ai.read_results = false;
+    let q = r.app.q().unwrap();
+    q.ed.replace(0..6, "SELECT distinct");
+    r.app.after_input();
+    let asked = told(&heard).len();
+    r.app.act(Action::AiStepBack);
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard)[asked].clone();
+    assert!(sent.contains("distinct city") && !sent.contains("Atlantis") && !sent.contains("I have run it"), "{sent}");
+}
+
+#[test]
+fn a_changed_query_replaces_the_one_that_waits_for_the_budget() {
+    let (mut r, heard) = agent_rig(3 << 30, vec![LOOK, FOUND]);
+    r.app.cfg.ai.read_results = true;
+    r.typed("top city?\n");
+    wait_for(&mut r, |a| a.ai.work.as_ref().is_some_and(|w| w.ask.is_some()));
+    let chat = r.app.tab().id;
+    r.screen();
+    change_step(&mut r);
+    r.app.act(Action::AiStepBack);
+    assert_eq!(r.app.tab().id, chat);
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    assert!(!heard.lock().unwrap().iter().any(|x| x.0.starts_with("POST") && x.0.contains("/queries")), "neither version ran");
+    let sent = &told(&heard)[1];
+    assert!(sent.contains("did not allow this query") && sent.contains("The user adds while you work: I changed your query") && sent.contains("I have not run it"), "{sent}");
+    let t = r.app.q().unwrap().ai_thread.turns[0].clone();
+    assert_eq!(t.user, "top city?\n+ Go on from my version of \"Orders by city\"");
+    assert!(t.steps.iter().any(|s| s.what == "Orders by city · your query" && s.out == "not run yet"), "{:?}", t.steps);
+
+    // What writes, or whose chat is gone, does not go back.
+    let step = r.app.tabs.iter().position(|t| t.title.starts_with("AI step")).unwrap();
+    r.app.switch(step);
+    let q = r.app.q().unwrap();
+    let end = q.ed.text().len();
+    q.ed.replace(0..end, "delete from shop.orders where true");
+    r.app.after_input();
+    r.app.act(Action::AiStepBack);
+    assert!(r.app.ai.work.is_none() && r.screen().contains("a SELECT only"));
+    r.app.tabs.retain(|t| t.id != chat);
+    r.app.active = 0;
+    r.app.act(Action::AiStepBack);
+    assert!(r.app.ai.work.is_none() && r.screen().contains("chat of this step is closed"));
+}

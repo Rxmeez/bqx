@@ -2,6 +2,12 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.41.0 — Go On from My Query
+- **Change a query of the AI, and it goes on from yours**: open a step of the chat with `o` or a click, edit it, and press `Ctrl+N` (or `Space a g`). While the AI works it hears of it at once; after its answer the chat goes on with a new one.
+- **Nothing is paid for twice**: if you have run your version, its result goes along, provided that the AI may read results. Else it gets the query only.
+- **An expensive query that waits for your yes** can be made cheaper instead: giving back your version turns the other one down.
+- Opening the same step again goes to its tab instead of making another one.
+
 ## v0.40.0 — AI That Checks Its Answers
 - **The AI chat can look at the data**, if you allow it: it runs `SELECT`s, reads rows and filters, sorts, counts and describes a result inside of bqx, without another query. It goes on until it is sure, with no fixed number of steps. This is off by default, and as long as it is off no result ever goes to the AI. Turn it on in the first setup, in the settings, with `Space a r` or with `Data off` above the chat. A provider outside of your machine needs your approval again before it gets rows.
 - **A budget for each question**: its queries may scan 1 GB before it has to ask you. The amount is in the setup and in the settings (`ai.budget_gb`; 0 asks before every query that costs money). Each query is dry-run first, only `SELECT` runs, and a cost that is unknown or above your own limit always asks.

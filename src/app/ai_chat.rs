@@ -4,12 +4,13 @@
 //! delta badges, inline diff, 1-click Apply/Revert/Verify Refactor) and
 //! pure Q&A without touching the SQL editor.
 use super::action::Action;
-use super::ai_data::{Allow, Ask, Bench};
+use super::ai_data::{Allow, Ask, Bench, Edit, Note};
 use super::overlay::Input;
 use super::state::*;
 use super::{App, Msg, Tone};
 use crate::ai::{self, ChatMsg};
 use crate::bq::types::*;
+use crate::grid::frame::Frame;
 use crate::util;
 use crate::values::Column;
 use futures::{FutureExt, StreamExt};
@@ -235,6 +236,11 @@ impl AiThread {
 
 fn with_notes(user: String, said: &[String]) -> String {
     said.iter().fold(user, |u, n| format!("{u}\n+ {n}"))
+}
+
+/// The query of a step as it looks in a tab.
+fn step_sql(sql: &str) -> String {
+    crate::sql::format::format(sql).trim_end_matches([';', ' ', '\n']).to_string()
 }
 
 /// `1 GB`, or `nothing` for a budget of zero.
@@ -484,6 +490,11 @@ impl App {
     /// grounded tables, includes current editor SQL + dry-run cost/error + prior
     /// conversation turns, and streams live progress right inside the `✦ AI` pane.
     pub fn ask_thread(&mut self, display_prompt: &str, expanded_prompt: &str) {
+        self.ask_with(display_prompt, expanded_prompt, None);
+    }
+
+    /// `edit` is a query of the AI that the user has changed.
+    fn ask_with(&mut self, display_prompt: &str, expanded_prompt: &str, edit: Option<Edit>) {
         if expanded_prompt.trim().is_empty() {
             return;
         }
@@ -545,7 +556,10 @@ impl App {
         let notes = desk.as_ref().map(|d| d.notes.clone());
         let screen = desk.as_mut().map_or(String::new(), |d| self.show_to(d));
         let display_user = display_prompt.to_string();
-        let request = expanded_prompt.to_string();
+        let request = match (&mut desk, edit) {
+            (Some(d), Some(e)) => d.take(e),
+            _ => expanded_prompt.to_string(),
+        };
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
         let lower = crate::sql::writes_lower(&sample);
 
@@ -695,13 +709,19 @@ impl App {
             TabKind::Table(_) => format!("It is a part of the table {}.\n\n", t.title),
             _ => String::new(),
         });
-        let Some(mut g) = tab.and_then(|t| self.tab_grid(t)).map(|g| &*g).filter(|g| !g.fields.is_empty() || !g.sheets[0].frame.fields.is_empty()) else { return NONE.into() };
+        let Some((frame, total)) = tab.and_then(|t| self.rows_of(t)) else { return NONE.into() };
+        d.show(frame, total) + &from.unwrap_or_default()
+    }
+
+    /// The result of a tab below all filters and groups, and how many rows it has.
+    fn rows_of(&mut self, tab: u64) -> Option<(Arc<Frame>, u64)> {
+        let mut g = self.tab_grid(tab).map(|g| &*g).filter(|g| !g.fields.is_empty() || !g.sheets[0].frame.fields.is_empty())?;
         while let Some(p) = &g.parent {
             g = p;
         }
         // A result that was cut off has more rows than anyone can say.
         let total = if g.truncated { g.total.max(g.loaded() + 1) } else { g.total };
-        d.show(g.sheets[0].frame.clone(), total) + &from.unwrap_or_default()
+        Some((g.sheets[0].frame.clone(), total))
     }
 
     /// `sonnet · medium`
@@ -736,9 +756,82 @@ impl App {
     fn tell_ai(&mut self, text: &str) -> bool {
         let Some(w) = self.ai.work.as_mut() else { return false };
         let Some(n) = &w.notes else { return false };
-        n.lock().unwrap().push(text.into());
+        n.lock().unwrap().push(Note::Said(text.into()));
         w.said.push(text.into());
         true
+    }
+
+    /// Whether the user has changed the query of a step in this tab, so that
+    /// the AI can go on from it.
+    pub(super) fn step_changed(&self) -> bool {
+        let TabKind::Query(q) = &self.tabs[self.active].kind else { return false };
+        q.step.as_ref().is_some_and(|s| q.statement_text().trim_end_matches([';', ' ', '\n']) != s.sql && self.tabs.iter().any(|t| t.id == s.chat))
+    }
+
+    /// Gives a query that the user has changed back to the AI, which goes on
+    /// from there: at once while it works, else with a new answer.
+    pub(super) fn give_step_back(&mut self) {
+        let id = self.tab().id;
+        let Some((s, sql)) = self.q().and_then(|q| Some((q.step.clone()?, q.statement_text().trim_end_matches([';', ' ', '\n']).to_string()))) else {
+            return self.toast(Tone::Info, "Open a step of the AI first: o in the chat");
+        };
+        if !self.tabs.iter().any(|t| t.id == s.chat) {
+            return self.toast(Tone::Info, "The chat of this step is closed");
+        }
+        if sql.is_empty() || sql == s.sql {
+            return self.toast(Tone::Info, "Change the query first, then the AI goes on from it");
+        }
+        if crate::sql::classify_write(&sql, "").is_mutating() {
+            return self.toast(Tone::Warn, "The AI goes on from a SELECT only");
+        }
+        if self.q().is_some_and(|q| matches!(q.dry, Dry::Err(..))) {
+            return self.toast(Tone::Warn, "BigQuery does not accept this query yet");
+        }
+        let busy = self.ai.work.as_ref().filter(|w| w.tab == s.chat).map(|w| w.notes.clone());
+        if busy.is_none() && !self.need_ai(Action::AiStepBack) {
+            return;
+        }
+        let ran = self.cfg.ai.read_results && self.q().is_some_and(|q| q.sql == q.statement_text() && !matches!(q.state, RunState::Failed(_)) && q.grid.as_ref().is_some_and(|g| !g.loading));
+        let rows = if ran { self.rows_of(id) } else { None };
+        let edit = Edit { why: s.why.clone(), sql: sql.clone(), rows };
+        let said = format!("Go on from my version of \"{}\"", s.why);
+        match busy {
+            Some(None) => return self.toast(Tone::Info, "AI is still answering. Give it back when it is done"),
+            Some(Some(notes)) => {
+                notes.lock().unwrap().push(Note::Edit(edit));
+                let mut waits = false;
+                if let Some(w) = self.ai.work.as_mut() {
+                    w.said.push(said);
+                    // Its own version waits for a yes that has become pointless.
+                    waits = w.ask.is_some() && w.acts.iter().any(|a| a.state == Outcome::Going && a.sql.as_deref().is_some_and(|x| step_sql(x) == s.sql));
+                }
+                if waits {
+                    self.answer_ai(Allow::No);
+                }
+                self.go_to_chat(s.chat);
+            }
+            None => {
+                self.go_to_chat(s.chat);
+                let text = edit.text();
+                self.ask_with(&said, &text, Some(edit));
+            }
+        }
+        if let Some(q) = self.q_by(id) {
+            q.step = Some(StepOf { sql, ..s });
+        }
+        self.next_key = 0;
+    }
+
+    fn go_to_chat(&mut self, tab: u64) {
+        if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
+            self.switch(i);
+        }
+        if let Some(q) = self.q() {
+            q.bottom = BottomView::Ai;
+            q.ai_thread.typing = true;
+            q.ai_thread.scroll_up = 0;
+        }
+        self.focus = Focus::Results;
     }
 
     pub(super) fn toggle_ai_data(&mut self) {
@@ -774,10 +867,21 @@ impl App {
             Some(t) => self.q().and_then(|q| q.ai_thread.turns.get(t)?.steps.get(i).cloned()),
             None => self.ai.work.as_ref().and_then(|w| w.acts.get(i).cloned()),
         };
-        match act.and_then(|a| a.sql) {
-            Some(sql) => {
-                let sql = crate::sql::format::format(&sql).trim_end().to_string();
+        let chat = if turn.is_some() { Some(self.tab().id) } else { self.ai.work.as_ref().map(|w| w.tab) };
+        match act.and_then(|a| Some((a.sql?, a.what))) {
+            Some((sql, what)) => {
+                let sql = step_sql(&sql);
+                // Opened before and not changed since.
+                let same = |t: &super::Tab| matches!(&t.kind, TabKind::Query(q) if q.step.as_ref().is_some_and(|s| Some(s.chat) == chat && s.sql == sql));
+                if let Some(i) = self.tabs.iter().position(same) {
+                    return self.switch(i);
+                }
                 self.new_query(&sql, Some(format!("AI step {}", i + 1)));
+                let why = what.rsplit_once(" · ").map_or(what.as_str(), |x| x.0).to_string();
+                if let (Some(q), Some(chat)) = (self.q(), chat) {
+                    q.step = Some(StepOf { chat, why, sql });
+                }
+                self.toast(Tone::Info, "Change it, then Ctrl+N gives it back to the AI");
                 self.after_input();
             }
             None => self.toast(Tone::Info, "This step looked at a result, it has no query"),
@@ -812,7 +916,7 @@ impl App {
         let tab = w.tab;
         let base = self.turn_of(&w);
         // Written too late for this answer, so it waits in the prompt.
-        let late: Vec<String> = w.notes.as_ref().map(|n| std::mem::take(&mut *n.lock().unwrap())).unwrap_or_default();
+        let late: Vec<String> = w.notes.as_ref().map(|n| std::mem::take(&mut *n.lock().unwrap())).unwrap_or_default().iter().map(Note::text).collect();
         w.said.truncate(w.said.len() - late.len());
         if let Some(q) = self.q_by(tab).filter(|_| !late.is_empty()) {
             let typed = q.ai_thread.input.expanded();
