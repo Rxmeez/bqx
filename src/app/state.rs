@@ -254,6 +254,8 @@ pub struct AiWork {
     pub grounded: Vec<String>,
     /// True when `.bqx/context.md` team context was included.
     pub has_context: bool,
+    /// How many notes about tables and terms went with the question.
+    pub used: usize,
     /// The error being repaired.
     pub why: Option<String>,
     pub draft: String,
@@ -324,6 +326,7 @@ impl AiWork {
             attempt: 1,
             grounded: vec![],
             has_context: false,
+            used: 0,
             why: None,
             draft: String::new(),
             waiting: true,
@@ -737,6 +740,8 @@ pub enum Hit {
     /// One step: of a turn, or of the work going on.
     AiAct(Option<usize>, usize),
     AiAllow(super::ai_data::Allow),
+    /// A proposed note: its turn, its place there and the key that does the same.
+    AiNote(usize, usize, char),
     /// Sends the current prompt text inside the bottom AI pane.
     AiChatSend,
     /// Sends a clickable starter prompt chip inside an empty AI pane.
@@ -794,7 +799,6 @@ pub enum Hit {
     SetupReadOnly,
     SetupConfirm(usize),
     SetupAiData,
-    SetupBudget(usize),
     SetupTheme(usize),
     SetupVim(bool),
     SetupNext,

@@ -13,6 +13,7 @@ mod dashboard;
 mod editor;
 mod export;
 mod grid;
+mod knowledge;
 mod notify;
 #[cfg(test)]
 mod perf_tests;
@@ -78,7 +79,8 @@ enum SubCmd {
     Lineage(String),
     Spend,
     Load { file: std::path::PathBuf, dest: String },
-    Context { init: bool },
+    /// Without a topic: everything there is.
+    Context { init: bool, about: Option<String> },
     Schema(String),
     Search(String),
     Profile(String),
@@ -363,8 +365,9 @@ fn args(it: impl Iterator<Item = String>) -> Result<Option<Args>> {
                 a.cmd = SubCmd::Load { file: file.into(), dest };
             }
             "context" => {
-                let init = pit.next().is_some_and(|x| x == "init");
-                a.cmd = SubCmd::Context { init };
+                let about = pit.by_ref().collect::<Vec<_>>().join(" ");
+                let init = about == "init";
+                a.cmd = SubCmd::Context { init, about: (!init && !about.is_empty()).then_some(about) };
             }
             "schema" => {
                 let tbl = pit.next().ok_or_else(|| anyhow::anyhow!("bqx schema needs <table> (e.g. project.dataset.table)"))?;
@@ -420,7 +423,7 @@ fn main() -> Result<()> {
         SubCmd::Skill { install, target, dir } => return cli::run_skill(install, target.as_deref(), dir.as_deref()),
         SubCmd::Doctor { live } => return cli_doctor::run(&cfg, args.project, live, args.json),
         SubCmd::Completions(sh) => return cli_ops::run_completions(&sh),
-        SubCmd::Context { init } => return cli_ops::run_context(init, args.json),
+        SubCmd::Context { init, about } => return cli_ops::run_context(&cfg, init, about.as_deref(), args.json),
         SubCmd::Lineage(tbl) => return cli_ops::run_lineage(&cfg, &tbl, args.project, args.days.unwrap_or(14), args.json),
         SubCmd::DashSnapshot(p) => {
             return cli_ops::run_dashboard_snapshot(&cfg, &p, args.project, args.max_usd, args.yes, args.check, args.json);
@@ -788,6 +791,13 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut App, early: Vec<Msg>, rx: 
         {
             app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}"));
         }
+        if let Some(p) = app.edit_file.take() {
+            let res = lend(app, &rx, gate, |app| run_editor(term, app, &p));
+            match res {
+                Ok(()) => app.toast(app::state::Tone::Info, "The AI uses the note as it is now"),
+                Err(e) => app.toast(app::state::Tone::Bad, format!("$EDITOR failed: {e}")),
+            }
+        }
         if let Some((prov, cmd)) = app.ai_login_cmd.take() {
             let ok = lend(app, &rx, gate, |app| run_interactive_ai_login(term, app, prov, &cmd));
             app.after_ai_login(prov, ok);
@@ -917,34 +927,39 @@ fn open_external_editor(term: &mut ratatui::DefaultTerminal, app: &mut App) -> R
             (p, true)
         }
     };
+    let res = run_editor(term, app, &path).and_then(|()| {
+        let updated = std::fs::read_to_string(&path)?;
+        if updated != sql
+            && let Some(q) = app.q()
+        {
+            let len = q.ed.text().len();
+            q.ed.replace(0..len, &updated);
+            q.popup = None;
+            q.ghost = None;
+        }
+        Ok(())
+    });
+    if temp {
+        let _ = std::fs::remove_file(&path);
+    }
+    res
+}
+
+/// Lends the terminal to `$VISUAL`, `$EDITOR` or `vi` until it is done with a file.
+fn run_editor(term: &mut ratatui::DefaultTerminal, app: &mut App, path: &std::path::Path) -> Result<()> {
     leave();
     ratatui::restore();
     let editor_cmd = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
     let parts: Vec<&str> = editor_cmd.split_whitespace().collect();
     let (prog, extra) = parts.split_first().map_or(("vi", &[][..]), |(p, r)| (*p, r));
-    let status = std::process::Command::new(prog).args(extra).arg(&path).status();
+    let status = std::process::Command::new(prog).args(extra).arg(path).status();
     *term = ratatui::init();
     enter(app.cfg.mouse)?;
-    let res = match status {
-        Ok(s) if s.success() => {
-            let updated = std::fs::read_to_string(&path)?;
-            if updated != sql
-                && let Some(q) = app.q()
-            {
-                let len = q.ed.text().len();
-                q.ed.replace(0..len, &updated);
-                q.popup = None;
-                q.ghost = None;
-            }
-            Ok(())
-        }
+    match status {
+        Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(anyhow::anyhow!("{prog} exited with {s}")),
         Err(e) => Err(anyhow::anyhow!("Cannot start {prog}: {e}")),
-    };
-    if temp {
-        let _ = std::fs::remove_file(&path);
     }
-    res
 }
 
 fn cursor_style_for(app: &mut App) -> cursor::SetCursorStyle {

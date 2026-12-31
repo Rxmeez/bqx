@@ -1,6 +1,6 @@
 [package]
 name = "bqx"
-version = "0.41.0"
+version = "0.42.0"
 edition = "2024"
 description = "Fast, cost-guarded BigQuery TUI and agent-first CLI"
 license = "MIT"
@@ -42,6 +42,7 @@ toml = "1"
 toml_edit = "0.25.22"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+yaml-rust2 = { version = "0.13.2", default-features = false }
 
 # Already in the tree through crossterm.
 [target.'cfg(unix)'.dependencies]

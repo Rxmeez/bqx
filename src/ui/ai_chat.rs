@@ -6,6 +6,7 @@
 use super::*;
 use crate::app::ai_data::Allow;
 use crate::app::ai_chat::{AiTurn, compute_sql_diff, format_cost_delta};
+use crate::app::notes::Keep;
 use crate::app::state::*;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -647,6 +648,9 @@ enum ChatRow {
     SqlLine { text: String },
     LiveStep { label: String, done: bool, extra: String },
     LiveError { text: String },
+    /// A note the AI proposes: a line of it, and the keys below.
+    Learned { text: String, first: bool },
+    LearnedKeys { turn: usize, i: usize, first: bool },
     LiveThinkHdr,
     LiveThinkLine { text: String },
     LiveDraft { text: String, is_sql: bool, caret: bool },
@@ -713,7 +717,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         }
         // Clean 1-row breathing gap separating the elevated `YOU` strip from the Agent's reply.
         rows.push(ChatRow::Blank);
-        rows.push(ChatRow::AssistantHeader { prov: turn.provider.clone(), meta: meta(&turn.model, turn.took_ms, &turn.spent), selected });
+        rows.push(ChatRow::AssistantHeader { prov: turn.provider.clone(), meta: { let m = meta(&turn.model, turn.took_ms, &turn.spent); let n = crate::app::notes::count(turn.used.len()); if m.is_empty() { n.trim_start_matches(" + ").to_string() } else { m + &n.replace(" + ", " · ") } }, selected });
 
         let prose = if !turn.reply.trim().is_empty() {
             turn.reply.trim().to_string()
@@ -791,7 +795,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
         if let Some(note) = &turn.note
             && !note.trim().is_empty()
         {
-            for l in wrap(note.trim(), text_w.saturating_sub(2)).into_iter().take(2) {
+            for l in wrap(note.trim(), text_w.saturating_sub(2)).into_iter().take(3) {
                 rows.push(ChatRow::Note { text: l });
             }
         }
@@ -867,6 +871,24 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                 }
             }
         }
+        // What it wants to remember stands last, next to the prompt.
+        if turn.learned.iter().any(|l| l.keep != Keep::Skipped) {
+            rows.push(ChatRow::Blank);
+        }
+        for (i, l) in turn.learned.iter().enumerate().filter(|(_, l)| l.keep != Keep::Skipped) {
+            let mut say = |text: String, first: bool| rows.extend(wrap(&text, text_w.saturating_sub(4)).into_iter().enumerate().map(|(n, text)| ChatRow::Learned { text, first: first && n == 0 }));
+            if l.keep == Keep::Saved {
+                say(format!("✓ Noted in {}: {}", l.file, l.fact.note), false);
+                continue;
+            }
+            say(format!("Remember about {}?", l.topic.name()), true);
+            say(l.fact.note.clone(), false);
+            if !l.fact.instead.is_empty() {
+                say(format!("instead of: {}", l.fact.instead), false);
+            }
+            let first = turn.learned.iter().position(|l| l.keep == Keep::Open) == Some(i);
+            rows.push(ChatRow::LearnedKeys { turn: idx, i, first });
+        }
     }
 
     // Live streaming turn at the bottom of the transcript!
@@ -926,7 +948,7 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
             }
         }
         // What it asks bqx to do is shown as steps.
-        let trimmed_draft = draft.split("```bqx").next().unwrap_or("").trim();
+        let trimmed_draft = draft.split("```bqx").next().unwrap_or("").split("```note").next().unwrap_or("").trim();
         if let Some(ask) = work.and_then(|w| w.ask.as_ref()) {
             rows.push(ChatRow::Blank);
             rows.extend(wrap(&ask.text, text_w.saturating_sub(4)).into_iter().enumerate().map(|(i, text)| ChatRow::Ask { text, first: i == 0 }));
@@ -1058,6 +1080,27 @@ fn draw_transcript(b: &mut Buffer, r: Rect, app: &mut App, t: &Theme, brand: Col
                     hits.push((Rect { x: kx, y, width: kw, height: 1 }, Hit::AiAllow(a)));
                     kx += kw + 1;
                 }
+            }
+            ChatRow::Learned { text, first } => {
+                put(b, x + 2, y, 1, "▌", t.s(t.accent2));
+                put(b, x + 4, y, w.saturating_sub(4), text, if *first { t.bold(t.text) } else { t.s(t.dim) });
+            }
+            ChatRow::LearnedKeys { turn, i, first } => {
+                put(b, x + 2, y, 1, "▌", t.s(t.accent2));
+                let mut kx = x + 4;
+                for (l, c) in [(" Save m ", 'm'), (" Edit e ", 'e'), (" Skip x ", 'x')] {
+                    // The keys act on the first one.
+                    let l = if *first { l } else { &l[..6] };
+                    let kw = width(l) as u16;
+                    if kx + kw > right {
+                        break;
+                    }
+                    put(b, kx, y, kw, l, if c == 'm' { t.bold(t.pill_fg).bg(t.accent2) } else { t.s(t.text).bg(t.raised) });
+                    hits.push((Rect { x: kx, y, width: kw, height: 1 }, Hit::AiNote(*turn, *i, c)));
+                    kx += kw + 1;
+                }
+                let file = turns.get(*turn).and_then(|t| t.learned.get(*i)).map_or("", |l| &l.file);
+                put(b, kx + 1, y, right.saturating_sub(kx + 1), &util::fit(file, right.saturating_sub(kx + 1) as usize), t.s(t.faint));
             }
             ChatRow::AssistantLine { spans, selected } => {
                 if *selected {

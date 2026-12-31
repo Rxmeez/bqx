@@ -14,6 +14,7 @@ pub mod keys;
 pub mod materialize;
 pub mod mouse;
 pub mod next;
+pub mod notes;
 pub mod overlay;
 pub mod saver;
 pub mod script;
@@ -23,7 +24,7 @@ pub mod slice;
 pub mod state;
 pub mod tutorial;
 pub mod versus;
-mod web;
+pub mod web;
 mod work;
 pub mod workspace;
 #[cfg(test)]
@@ -81,7 +82,11 @@ pub enum Msg {
     /// Live thinking/reasoning delta streamed by the model.
     AiThink { id: u64, text: String },
     /// Grounded tables & `.bqx/context.md` indicator ready for the AI prompt.
-    AiGrounded { id: u64, tables: Vec<String>, has_context: bool },
+    AiGrounded { id: u64, tables: Vec<String>, has_context: bool, notes: usize },
+    /// A note was written, or could not be. `from` is the proposal it came from.
+    NoteSaved { from: Option<(u64, crate::knowledge::Fact)>, note: String, res: Result<std::path::PathBuf> },
+    /// All notes, to be listed.
+    Notes(Arc<crate::knowledge::Bundle>),
     /// What a draft has got to, with the error it is about.
     AiStep { id: u64, step: String, why: Option<String> },
     Derived { tab: u64, id: u64, sheet: Option<Box<crate::grid::sheet::Sheet>> },
@@ -278,6 +283,13 @@ pub struct App {
     pub tutorial: Option<tutorial::Tutorial>,
     /// Set by `Action::ExternalEditor` so the main event loop suspends the TUI for `$EDITOR`.
     pub edit_external: bool,
+    /// The same for a file, such as a note.
+    pub edit_file: Option<std::path::PathBuf>,
+    /// Notes in the open picker, and the tables it offers to write about.
+    pub knowledge: Arc<crate::knowledge::Bundle>,
+    pub note_tables: Vec<TableRef>,
+    /// What the open prompt writes a note about.
+    pub writing: Option<notes::Writing>,
     /// Set by AI Connection Studio to suspend the TUI and run an interactive CLI login (`agy login`, etc.).
     pub ai_login_cmd: Option<(crate::ai::Provider, Vec<String>)>,
     /// Set by the Setup Wizard to suspend the TUI and run `gcloud auth application-default login`.
@@ -380,6 +392,10 @@ impl App {
             recent_actions: vec![],
             tutorial: None,
             edit_external: false,
+            edit_file: None,
+            knowledge: Default::default(),
+            note_tables: vec![],
+            writing: None,
             ai_login_cmd: None,
             gcloud_login_cmd: false,
             scope_cache: None,
@@ -1544,12 +1560,13 @@ impl App {
                     w.push_think(&text);
                 }
             }
-            Msg::AiGrounded { id, tables, has_context } => {
+            Msg::AiGrounded { id, tables, has_context, notes } => {
                 if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
-                    w.grounded = tables;
-                    w.has_context = has_context;
+                    (w.grounded, w.has_context, w.used) = (tables, has_context, notes);
                 }
             }
+            Msg::NoteSaved { from, note, res } => self.note_saved(from, &note, res),
+            Msg::Notes(b) => self.list_notes(b),
             Msg::AiStep { id, step, why } => {
                 if let Some(w) = self.ai.work.as_mut().filter(|w| w.id == id) {
                     w.push_step(step, why);

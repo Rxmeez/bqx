@@ -728,11 +728,14 @@ impl App {
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
         let lower = crate::sql::writes_lower(&sample);
         let version = self.q().map_or(0, |q| q.ed.version);
+        let dir = self.notes_dir();
         let stop = self.spawn(|tx| async move {
             let step = |s: &str, why: Option<String>| _ = tx.send(Msg::AiStep { id, step: s.into(), why });
             let write = |s: &str| _ = tx.send(Msg::AiText { id, text: s.into() });
             let think = |s: &str| _ = tx.send(Msg::AiThink { id, text: s.into() });
 
+            let bundle = super::notes::load(dir).await;
+            bundle.hint(&request, &project, &mut tables, &mut ranked);
             // If we didn't find an exact bare-table match in the loaded catalog yet
             // and the active project has unloaded datasets, list them at $0 cost.
             if ranked.first().map_or(0, |x| x.0) < 1000 && !unloaded_datasets.is_empty() && !intact_tokens.is_empty() {
@@ -786,6 +789,7 @@ impl App {
                 has.iter().for_each(|&i| ranked[i].0 += 120 / has.len() as u32);
             }
             ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+            let sure = tables.iter().filter(|t| infos.contains_key(t)).count();
             tables.extend(ranked.into_iter().take(6).map(|x| x.1));
             tables.retain(|t| infos.contains_key(t));
             let mut values: Vec<Column> = sampled.into_values().flatten().collect();
@@ -795,12 +799,15 @@ impl App {
             for t in &tables {
                 notes += &schema_note(t, &infos[t], &project);
             }
+            let picked = bundle.pick(&tables, sure, &request, &infos, crate::knowledge::ROOM);
             let team_ctx = crate::context::prompt_block();
             let _ = tx.send(Msg::AiGrounded {
                 id,
                 tables: tables.iter().map(|t| t.table.clone()).collect(),
                 has_context: !team_ctx.is_empty(),
+                notes: picked.names.len(),
             });
+            let team_ctx = team_ctx + &crate::knowledge::block(&picked);
             let mut user = format!("{team_ctx}Tables:\n{notes}{}\n{}Request: {request}", crate::values::notes(&values, &used), ai::recipes(&request));
             // What the query at hand already says counts as asked for.
             let mut asked = request.clone();
@@ -816,7 +823,7 @@ impl App {
                     let (bq, project, o) = (bq.clone(), project.clone(), o.clone());
                     async move { bq.dry_run(&project, &s, &o).await.map(|_| ()) }.boxed()
                 };
-                let lookup = make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone());
+                let lookup = make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone(), bundle.clone());
                 let (sql, wrong) = ai::draft(&ai, &m, &user, &asked, &values, check, lookup, step, write, think).await?;
                 bad = wrong.is_some();
                 if !bad {
@@ -1381,9 +1388,10 @@ pub(super) fn make_schema_lookup(
     tx: std::sync::mpsc::Sender<Msg>,
     project: String,
     known: Arc<tokio::sync::Mutex<HashSet<TableRef>>>,
+    notes: Arc<crate::knowledge::Bundle>,
 ) -> impl Fn(String) -> futures::future::BoxFuture<'static, Option<String>> {
     move |text: String| {
-        let (bq, tx, project, known) = (bq.clone(), tx.clone(), project.clone(), known.clone());
+        let (bq, tx, project, known, notes) = (bq.clone(), tx.clone(), project.clone(), known.clone(), notes.clone());
         async move {
             let (cand_tables, cand_datasets) = extract_sql_table_hints(&text, &project);
             let mut to_fetch = Vec::new();
@@ -1404,6 +1412,7 @@ pub(super) fn make_schema_lookup(
             while let Some((res, _, resolved)) = futs.next().await {
                 if let Ok(info) = res {
                     out.push_str(&schema_note(&resolved, &info, &project));
+                    out.push_str(&notes.about(&resolved, &info));
                     _ = tx.send(Msg::Table(resolved, Ok(info)));
                 }
             }

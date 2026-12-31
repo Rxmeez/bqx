@@ -154,18 +154,18 @@ Everything else is in the [changelog](CHANGELOG.md).
 
 - **Use what you have**: Claude Code, OpenAI Codex, Google Antigravity, Ollama on your machine, the Anthropic API or any OpenAI-compatible one. Or turn AI off; everything else works without it.
 - **What is left of your plan**: the 5-hour, weekly and monthly limits of Claude Code, Codex and Antigravity, and when they reset. When one is used up, `Enter` goes on with the signed-in provider that has most left, else with Ollama. An API that charges by the request is never suggested. The numbers come from the tools' own usage commands: free, and without touching your credentials.
-- **What is sent**: your prompt, table names, schemas, notes from `.bqx/context.md` and a few sample values of columns. Never your query results, unless you turn that on (see below). Providers outside of your machine ask for your approval once per session.
+- **What is sent**: your prompt, table names, schemas, `.bqx/context.md`, the notes that fit your question and a few sample values of columns. Never your query results, unless you turn that on (see below). Providers outside of your machine ask for your approval once per session.
 - **What it costs**: every answer shows the model, effort, time, tokens and dollars. For Claude these are API prices, also when you have a subscription.
 - **Long SQL stays out of the way**: pasted queries fold into a `[[ query1 ]]` chip; hover it to read them.
-- **Shared knowledge**: `bqx context init` creates `.bqx/context.md` for table names, definitions and pitfalls that AI and your team should know.
+- **Rules for every question**: `bqx context init` creates `.bqx/context.md` for the few things that always hold. Facts about one table or term belong in a note, see below.
 
 #### Let it look at the data
 
 ![The chat finds orders that are in the table twice, step by step](docs/screenshots/ai-data.png)
 
-| It asks before it spends more | You choose in the first setup |
+| It asks before it spends more | Shared by all providers, in the settings |
 |---|---|
-| ![A question to the user when a query is over the budget](docs/screenshots/ai-budget.png) | ![Reading results and the budget in the setup](docs/screenshots/ai-setup.png) |
+| ![A question to the user when a query is over the budget](docs/screenshots/ai-budget.png) | ![Reading results, the budget and notes in the settings](docs/screenshots/ai-settings.png) |
 
 | Change a query of the AI, then `Ctrl+N` | It goes on from your version |
 |---|---|
@@ -178,6 +178,18 @@ Off by default. Turn it on with `Data off` above the chat, `Space a r`, in the s
 - **Work on it together.** Type while it works to correct it. `s` shows the steps of an answer and `o` opens the query of one in a tab. Change it and press `Ctrl+N`: the AI goes on from your version, at once if it is still working. If you have run it, its rows go along and nothing is paid for twice.
 - **Files too**: `Ctrl+L` on a local CSV, TSV or Parquet file asks about that file, without a Google login.
 - **Use a capable model.** Claude Sonnet and Haiku solved all three of our test questions with traps in the data. Local models of up to 8 billion parameters solved none.
+
+#### It remembers what you agree to
+
+| It proposes a note, you decide | All notes (`Space a n`) |
+|---|---|
+| ![A proposed note about a table below an answer](docs/screenshots/ai-notes.png) | ![The list of notes about tables and terms](docs/screenshots/ai-notes-list.png) |
+
+- **Nothing is kept without your yes.** Save a note with `m`, change it first with `e`, skip it with `x`.
+- **Hundreds of tables stay cheap.** Each table and each term has a small file of its own, and a question gets only the ones that fit, at most about 1,500 tokens.
+- **It is worth it.** With notes, Claude Sonnet and Haiku solved all three of our test questions without seeing any rows, for about a quarter of the tokens or less. From the schema alone they solved two and one.
+- **They are your files.** Markdown in `~/.config/bqx/knowledge`, in the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format). Choose another folder in the settings, such as one your team keeps in git.
+- **Old notes are caught.** When a note mentions a column that the table no longer has, bqx says so.
 
 ### Find anything, in any light
 
@@ -201,7 +213,7 @@ All commands take `--json`, both `project.dataset.table` and `project:dataset.ta
 bqx doctor [--live] [--json]
 
 # Look around (no table is scanned)
-bqx context [init] [--json]                         # show or scaffold .bqx/context.md
+bqx context [init | <table or term>] [--json]       # rules and notes, or the notes about one thing
 bqx ls [project | project.dataset] [--jobs] [--json]
 bqx search "orders" [--project my-proj] [--json]    # fuzzy search cached tables & columns
 bqx schema proj.ds.orders --sample 5 --json         # full schema + free preview rows

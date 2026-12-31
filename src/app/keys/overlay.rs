@@ -748,6 +748,7 @@ impl App {
                     }
                 }
             }
+            PickKind::Notes => self.picked_note(i.id),
             PickKind::Dashboards => {
                 if i.id == usize::MAX - 1 {
                     self.open_ai_dashboard(false);
@@ -824,6 +825,7 @@ impl App {
                     }
                 }
             }
+            PromptKind::Note => self.written(text),
             PromptKind::SearchGrid => {}
             PromptKind::Find => {
                 if let Some(q) = self.q() {

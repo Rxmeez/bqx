@@ -135,6 +135,8 @@ pub struct BlueprintReady {
     pub value_notes: String,
     pub values: Vec<Column>,
     pub tables: Vec<TableRef>,
+    /// Notes about them and about the terms of the request.
+    pub team_ctx: String,
 }
 
 pub struct AiDashState {
@@ -146,6 +148,7 @@ pub struct AiDashState {
     pub edit_field: usize,
     pub blueprint: Option<Blueprint>,
     pub sel: usize,
+    pub team_ctx: String,
     pub tables_notes: String,
     pub value_notes: String,
     pub values: Vec<Column>,
@@ -178,6 +181,7 @@ impl AiDashState {
             blueprint: None,
             sel: 0,
             tables_notes: String::new(),
+            team_ctx: String::new(),
             value_notes: String::new(),
             values: vec![],
             tables: vec![],
@@ -774,11 +778,14 @@ impl App {
             .collect();
         let mut sampled: HashMap<TableRef, Vec<Column>> = self.cat.samples.clone();
         let (ai_client, bq, model) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone());
+        let dir = self.notes_dir();
 
         let stop = self.spawn(move |tx| async move {
+            let bundle = super::notes::load(dir).await;
             let (tables_notes, value_notes, values, tables) = if let Some(cached) = cached_notes {
                 cached
             } else {
+                bundle.hint(&request, &project, &mut seed_tables, &mut ranked);
                 if ranked.first().map_or(0, |x| x.0) < 1000 && !unloaded_datasets.is_empty() && !intact_tokens.is_empty() {
                     let extra = super::work::discover_in_unloaded_datasets(&bq, &tx, &project, &unloaded_datasets, &intact_tokens, &words, &seed_tables).await;
                     if !extra.is_empty() {
@@ -849,14 +856,17 @@ impl App {
                 (notes, vnotes, values, tables)
             };
 
+            let picked = bundle.pick(&tables, tables.len(), &request, &infos, crate::knowledge::ROOM);
             let team_ctx = crate::context::prompt_block();
             let ground_step = if tables.is_empty() {
                 format!("Designing blueprint with {}…", ai_client.provider().badge())
             } else {
-                let ctx_tag = if team_ctx.is_empty() { "" } else { " + context.md" };
+                let mut ctx_tag = if team_ctx.is_empty() { "" } else { " + context.md" }.to_string();
+                ctx_tag += &super::notes::count(picked.names.len());
                 format!("Grounded {} table{}{ctx_tag} · designing blueprint…", tables.len(), if tables.len() == 1 { "" } else { "s" })
             };
             let _ = tx.send(Msg::AiDashStep { id: gen_id, idx: usize::MAX, step: ground_step, bytes: None, err: None });
+            let team_ctx = team_ctx + &crate::knowledge::block(&picked);
             let user_prompt = if let (Some(tweak), Some(bp)) = (revision, prev_bp) {
                 let prev_json = serde_json::to_string_pretty(&bp).unwrap_or_default();
                 format!("{team_ctx}Tables:\n{tables_notes}{value_notes}\nOriginal problem: {request}\n\nCurrent blueprint:\n```json\n{prev_json}\n```\n\nUser revision request: {tweak}\nReply with the updated JSON blueprint only.")
@@ -880,7 +890,7 @@ impl App {
                     )
                     .await?;
                 let blueprint = ai::parse_blueprint(&raw)?;
-                anyhow::Ok(Box::new(BlueprintReady { blueprint, tables_notes, value_notes, values, tables }))
+                anyhow::Ok(Box::new(BlueprintReady { blueprint, tables_notes, value_notes, values, tables, team_ctx }))
             }
             .await;
             _ = tx.send(Msg::AiDashBlueprint { id: gen_id, res });
@@ -926,6 +936,7 @@ impl App {
             })
             .collect();
 
+        let st_team = st.team_ctx.clone();
         let (tables_notes, value_notes, values, grounded_tables) = (st.tables_notes.clone(), st.value_notes.clone(), st.values.clone(), st.tables.clone());
         let project = self.project.clone();
         let (ai_client, bq, model) = (self.ai.client.clone(), self.bq.clone(), self.cfg.ai.ask_model.clone());
@@ -937,9 +948,11 @@ impl App {
         let today = chrono::Utc::now().date_naive();
         let base_opts = self.opts(vec![]);
         let lower = self.history.first().is_some_and(|h| crate::sql::writes_lower(&h.sql));
-        let team_ctx = Arc::new(crate::context::prompt_block());
+        let team_ctx = Arc::new(st_team);
+        let dir = self.notes_dir();
 
         let stop = self.spawn(move |tx| async move {
+            let bundle = super::notes::load(dir).await;
             let tables_notes = Arc::new(tables_notes);
             let value_notes = Arc::new(value_notes);
             let values = Arc::new(values);
@@ -950,7 +963,7 @@ impl App {
             let mut results: Vec<(usize, Option<GenWidget>)> = futures::stream::iter(enabled.into_iter().enumerate().map(|(idx, w)| {
                 let (tx, ai_client, bq, model, project, base_opts) = (tx.clone(), ai_client.clone(), bq.clone(), model.clone(), project.clone(), base_opts.clone());
                 let (tables_notes, value_notes, team_ctx, values, filters_arc, known) = (tables_notes.clone(), value_notes.clone(), team_ctx.clone(), values.clone(), filters_arc.clone(), known.clone());
-                let range_c = range.clone();
+                let (range_c, bundle) = (range.clone(), bundle.clone());
                 async move {
                     let prompt = ai::widget_sql_prompt(&tables_notes, &value_notes, &team_ctx, &range_c, &filters_arc, &w);
                     let last_dry: Arc<std::sync::Mutex<Option<DryRun>>> = Arc::new(std::sync::Mutex::new(None));
@@ -968,7 +981,7 @@ impl App {
                         }
                         .boxed()
                     };
-                    let lookup = super::work::make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone());
+                    let lookup = super::work::make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone(), bundle);
                     let tx_step = tx.clone();
                     let step_cb = move |s: &str, why: Option<String>| {
                         let _ = tx_step.send(Msg::AiDashStep { id: gen_id, idx, step: s.into(), bytes: None, err: why });
@@ -1054,6 +1067,7 @@ impl App {
             Ok(ready) => {
                 st.blueprint = Some(ready.blueprint);
                 st.tables_notes = ready.tables_notes;
+                st.team_ctx = ready.team_ctx;
                 st.value_notes = ready.value_notes;
                 st.values = ready.values;
                 st.tables = ready.tables;

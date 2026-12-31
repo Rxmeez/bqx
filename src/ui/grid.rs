@@ -190,7 +190,8 @@ fn draft(b: &mut Buffer, r: Rect, app: &mut App) {
     let badge = format!(" {} {} · {model_short} ", prov.icon(), prov.badge());
     let mut hx = put(b, x0, r.y, right.saturating_sub(x0), &badge, t.bold(brand).bg(t.raised));
     if !w.grounded.is_empty() && hx + 12 < right {
-        let ctx_tag = if w.has_context { " + context.md" } else { "" };
+        let mut ctx_tag = if w.has_context { " + context.md".to_string() } else { String::new() };
+        ctx_tag += &crate::app::notes::count(w.used);
         let g = format!("  {} table{}{ctx_tag}", w.grounded.len(), if w.grounded.len() == 1 { "" } else { "s" });
         hx = put(b, hx, r.y, right.saturating_sub(hx), &g, t.s(t.dim));
     }

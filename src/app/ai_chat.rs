@@ -5,6 +5,7 @@
 //! pure Q&A without touching the SQL editor.
 use super::action::Action;
 use super::ai_data::{Allow, Ask, Bench, Edit, Note};
+use super::notes::{self, Learned};
 use super::overlay::Input;
 use super::state::*;
 use super::{App, Msg, Tone};
@@ -69,6 +70,12 @@ pub struct AiTurn {
     pub spent: ai::Spent,
     #[serde(default)]
     pub took_ms: u64,
+    /// Notes that went with the question, by title.
+    #[serde(default)]
+    pub used: Vec<String>,
+    /// Notes it proposes.
+    #[serde(default)]
+    pub learned: Vec<Learned>,
     #[serde(skip)]
     pub show_steps: bool,
     /// Transient UI state: whether this turn's thinking trace is expanded inline.
@@ -260,6 +267,10 @@ pub struct AiChatResult {
     pub grounded_refs: Vec<TableRef>,
     pub bad: bool,
     pub note: (String, bool),
+    pub used: Vec<String>,
+    /// What may be wrong with the notes that were used.
+    pub doubts: Vec<String>,
+    pub learned: Vec<Learned>,
 }
 
 /// Builds compacted provider-agnostic conversation history + current turn prompt.
@@ -562,12 +573,17 @@ impl App {
         };
         let sample = if current.is_empty() { self.history.first().map(|h| h.sql.clone()).unwrap_or_default() } else { current.clone() };
         let lower = crate::sql::writes_lower(&sample);
+        let (dir, learn) = (self.notes_dir(), self.cfg.ai.suggest_notes);
+        // "Now by month" is still about the revenue of the question before.
+        let topics = thread_snap.turns.iter().rev().take(3).fold(request.clone(), |s, t| s + "\n" + &t.user);
 
         let stop = self.spawn(|tx| async move {
             let step = |s: &str, why: Option<String>| _ = tx.send(Msg::AiStep { id, step: s.into(), why });
             let write = |s: &str| _ = tx.send(Msg::AiText { id, text: s.into() });
             let think = |s: &str| _ = tx.send(Msg::AiThink { id, text: s.into() });
 
+            let bundle = notes::load(dir).await;
+            bundle.hint(&topics, &project, &mut tables, &mut ranked);
             if ranked.first().map_or(0, |x| x.0) < 1000 && !unloaded_datasets.is_empty() && !intact_tokens.is_empty() {
                 let extra = super::work::discover_in_unloaded_datasets(&bq, &tx, &project, &unloaded_datasets, &intact_tokens, &words, &tables).await;
                 if !extra.is_empty() {
@@ -627,6 +643,7 @@ impl App {
                 has.iter().for_each(|&i| ranked[i].0 += 120 / has.len() as u32);
             }
             ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.full().cmp(&b.1.full())));
+            let sure = tables.iter().filter(|t| infos.contains_key(t)).count();
             for (_, tr) in ranked.into_iter().take(6) {
                 if !tables.contains(&tr) {
                     tables.push(tr);
@@ -641,9 +658,11 @@ impl App {
                 notes += &super::work::schema_note_pub(t, &infos[t], &project);
             }
             let value_notes = crate::values::notes(&values, &used);
+            let picked = bundle.pick(&tables, sure, &topics, &infos, crate::knowledge::ROOM);
             let team_ctx = crate::context::prompt_block();
             let grounded_names: Vec<String> = tables.iter().map(|t| t.table.clone()).collect();
-            let _ = tx.send(Msg::AiGrounded { id, tables: grounded_names.clone(), has_context: !team_ctx.is_empty() });
+            let _ = tx.send(Msg::AiGrounded { id, tables: grounded_names.clone(), has_context: !team_ctx.is_empty(), notes: picked.names.len() });
+            let team_ctx = team_ctx + &crate::knowledge::block(&picked);
 
             let (history, prompt) = build_chat_messages(&thread_snap, &current, &dry_summary, &notes, &value_notes, &team_ctx, &request, data);
             let mut asked = request.clone();
@@ -657,14 +676,14 @@ impl App {
                     let (bq, project, o) = (bq.clone(), project.clone(), o.clone());
                     async move { bq.dry_run(&project, &s, &o).await.map(|d| d.bytes) }.boxed()
                 };
-                let lookup = super::work::make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone());
+                let lookup = super::work::make_schema_lookup(bq.clone(), tx.clone(), project.clone(), known.clone(), bundle.clone());
                 let tr = match desk {
                     Some(mut d) => {
                         d.asked = request.clone();
                         d.lookup = Box::new(lookup);
-                        ai::agent::agent_turn(&ai_client, &m, &history, &format!("{screen}{prompt}"), &asked, &values, &mut d, check, step, write, think).await?
+                        ai::agent::agent_turn(&ai_client, &m, &history, &format!("{screen}{prompt}"), &asked, learn, &values, &mut d, check, step, write, think).await?
                     }
-                    None => ai::chat_turn(&ai_client, &m, &history, &prompt, &asked, &values, check, lookup, step, write, think).await?,
+                    None => ai::chat_turn(&ai_client, &m, &history, &prompt, &asked, learn, &values, check, lookup, step, write, think).await?,
                 };
                 let bad = tr.wrong.is_some();
                 let (sql, note) = match tr.sql {
@@ -677,6 +696,7 @@ impl App {
                     None => (None, Default::default()),
                 };
                 let grounded_refs: Vec<TableRef> = known.lock().await.iter().cloned().collect();
+                let learned = if learn { notes::proposals(&bundle, tr.facts, &project, &grounded_refs) } else { vec![] };
                 anyhow::Ok(Box::new(AiChatResult {
                     user: display_user,
                     reply: tr.reply,
@@ -688,6 +708,9 @@ impl App {
                     grounded_refs,
                     bad,
                     note,
+                    used: picked.names,
+                    doubts: picked.doubts,
+                    learned,
                 }))
             }
             .await;
@@ -957,7 +980,8 @@ impl App {
                             q.ai_thread.grounded_refs.push(tr);
                         }
                     }
-                    let note_text = (!done.note.0.trim().is_empty()).then(|| done.note.0.trim().to_string());
+                    let said = [done.note.0.trim().to_string()].into_iter().chain(done.doubts.iter().map(|d| format!("{d}. Space a n lists the notes."))).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+                    let note_text = (!said.is_empty()).then_some(said);
                     let turn = AiTurn {
                         user: with_notes(done.user, &w.said),
                         reply: done.reply,
@@ -970,6 +994,8 @@ impl App {
                         thought: thought_rec,
                         grounded: done.grounded,
                         note: note_text,
+                        used: done.used,
+                        learned: done.learned,
                         show_sql: !applied_now && has_sql,
                         ..base
                     };
@@ -1416,6 +1442,7 @@ impl App {
                     self.toast(Tone::Good, "Copied turn SQL / reply");
                 }
             }
+            K::Char(c @ ('m' | 'e' | 'x')) if !cmd => self.note_key(c),
             K::Char('n') => self.request_clear_ai_thread(),
             K::Char('1') => self.set_bottom_view(BottomView::Results),
             K::Char('2') => self.set_bottom_view(BottomView::Ai),

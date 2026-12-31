@@ -896,12 +896,13 @@ fn picker(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, p: &mut Picker) 
         PickKind::Files => ("Saved SQL files", "Enter: open   Alt+Enter: new tab   Space q S saves the active query"),
         PickKind::Dashboards => ("Mini-dashboards", "Enter: open or create   Ctrl+D: delete dashboard file"),
         PickKind::Workspaces => ("Workspaces (tab groups)", "Enter: switch or create   Ctrl+R: rename   Ctrl+D: delete"),
+        PickKind::Notes => ("Notes about tables and terms", "Enter: open in $EDITOR. The AI gets the ones that fit a question"),
         PickKind::Themes => ("Theme", ""),
     };
     let hist = p.kind == PickKind::History;
     let (w, h) = match p.kind {
         PickKind::History => (area.width.saturating_sub(8).min(170), area.height.saturating_sub(4)),
-        PickKind::Tables | PickKind::Versus | PickKind::VerifyRefactor => (100, 24),
+        PickKind::Tables | PickKind::Versus | PickKind::VerifyRefactor | PickKind::Notes => (110, 24),
         PickKind::Themes => (34, 11),
         PickKind::Workspaces => (78, (p.total() as u16 + 7).clamp(10, 18)),
         PickKind::Anything => (100, area.height * 7 / 10),
