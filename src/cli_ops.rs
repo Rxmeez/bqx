@@ -1004,7 +1004,7 @@ pub fn run_context(cfg: &Config, init: bool, about: Option<&str>, as_json: bool)
                 "ok": true,
                 "sources": loaded.sources,
                 "context": loaded.text,
-                "notes_dir": notes.dir,
+                "knowledge_dir": notes.dir,
                 "notes": all,
             }))?
         );

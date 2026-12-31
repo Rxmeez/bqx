@@ -77,6 +77,7 @@ bqx completions fish > ~/.config/fish/completions/bqx.fish
 
 ## What's new
 
+- **The AI remembers** (0.42): it proposes notes about your tables and terms, you decide, and each question gets only the ones that fit. [How it works](#it-remembers-what-you-agree-to)
 - **Change a query of the AI and it goes on from yours** (0.41): open a step with `o`, edit it, press `Ctrl+N`.
 - **AI that checks its answers** (0.40): if you allow it, the chat runs queries, looks at the rows and goes on until it is sure. You see each step, what it cost, and can join in.
 - **Sort by several columns** (0.39): `Alt+s` and `Alt+S` (`Option` on a Mac) add the column under the cursor to the sort. The same key again takes it out.
@@ -165,7 +166,7 @@ Everything else is in the [changelog](CHANGELOG.md).
 
 | It asks before it spends more | Shared by all providers, in the settings |
 |---|---|
-| ![A question to the user when a query is over the budget](docs/screenshots/ai-budget.png) | ![Reading results, the budget and notes in the settings](docs/screenshots/ai-settings.png) |
+| ![A question to the user when a query is over the budget](docs/screenshots/ai-budget.png) | ![Reading results, the budget and the knowledge folder in the settings](docs/screenshots/ai-settings.png) |
 
 | Change a query of the AI, then `Ctrl+N` | It goes on from your version |
 |---|---|
@@ -181,6 +182,8 @@ Off by default. Turn it on with `Data off` above the chat, `Space a r`, in the s
 
 #### It remembers what you agree to
 
+Some things are in no schema: that status `T` marks test orders, that a date is text, how finance defines revenue. When an answer brings up such a fact, the AI proposes a note, and with your yes every later question about that table or term has it.
+
 | It proposes a note, you decide | All notes (`Space a n`) |
 |---|---|
 | ![A proposed note about a table below an answer](docs/screenshots/ai-notes.png) | ![The list of notes about tables and terms](docs/screenshots/ai-notes-list.png) |
@@ -188,8 +191,17 @@ Off by default. Turn it on with `Data off` above the chat, `Space a r`, in the s
 - **Nothing is kept without your yes.** Save a note with `m`, change it first with `e`, skip it with `x`.
 - **Hundreds of tables stay cheap.** Each table and each term has a small file of its own, and a question gets only the ones that fit, at most about 1,500 tokens.
 - **It is worth it.** With notes, Claude Sonnet and Haiku solved all three of our test questions without seeing any rows, for about a quarter of the tokens or less. From the schema alone they solved two and one.
-- **They are your files.** Markdown in `~/.config/bqx/knowledge`, in the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format). Choose another folder in the settings, such as one your team keeps in git.
+- **They are your files.** Markdown in the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format), which other tools can read and write too. The **Knowledge folder** in the settings says where: `~/.config/bqx/knowledge`, or one that your team keeps in git.
 - **Old notes are caught.** When a note mentions a column that the table no longer has, bqx says so.
+- **Write your own**: `Space a n` lists all notes, opens one in `$EDITOR` and starts one about a table of your query. `bqx context shop.orders` prints it for scripts and other agents.
+
+```
+~/.config/bqx/knowledge
+├── index.md
+├── tables/shop/orders.md        `status` = 'T' marks test orders. Leave them out.
+├── tables/shop/customers.md     Guests share `customer_id` 0.
+└── metrics/net-revenue.md       Sum of `amount` without refunded orders.
+```
 
 ### Find anything, in any light
 
@@ -265,6 +277,7 @@ Run `bqx <subcommand> --help` for all flags.
 | **Global** | `Space D` | Open or create Mini-Dashboard |
 | **Global** | `Space a p` | AI provider, model, sign-in and what is left of your plan |
 | **Global** | `Space a r` | Let the AI read query results (on / off) |
+| **Global** | `Space a n` | Notes about tables and terms: open one or write one |
 | **Global** | `Space a d` | AI Mini-Dashboard Builder |
 | **Global** | `Space ,` | Live Settings |
 | **Global** | `Alt+Z` / `z` | Toggle fullscreen on Editor or Results (`Esc` exits) |
@@ -275,6 +288,7 @@ Run `bqx <subcommand> --help` for all flags.
 | **AI chat** | `Enter` / `Esc` | Send, also while it works / stop, or browse the answers |
 | **AI chat** | `s` / `J` `K` / `o` | While browsing: show the steps / select one / open its query |
 | **AI chat** | `Ctrl+N` / `Space a g` | In a step you changed: the AI goes on from it |
+| **AI chat** | `m` / `e` / `x` | Save, edit or skip a note the AI proposes |
 | **Editor** | `Alt+P` | Insert 7-day partition filter |
 | **Editor** | `Ctrl+X Ctrl+E` | Edit query in `$EDITOR` |
 | **Results** | `f` / `I` | Filter expression / Checkbox Facet Filter |
