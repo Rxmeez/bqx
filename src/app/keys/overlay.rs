@@ -159,6 +159,15 @@ impl App {
                         let typed = p.input.text.clone();
                         let hit = p.current().map(|r| self.pick_item(p, r));
                         let kind = if p.kind == PickKind::Anything { hit.as_ref().map_or(p.kind, |i| i.kind) } else { p.kind };
+                        let to = match &hit {
+                            Some(i) if kind == PickKind::Workspaces => self.workspace_names.get(i.id).cloned(),
+                            None if kind == PickKind::Workspaces => Some(super::super::workspace::clean_workspace_name(&typed)),
+                            _ => None,
+                        };
+                        if to.is_some_and(|name| !self.may_enter(&name)) {
+                            self.overlay = Some(o);
+                            return;
+                        }
                         if let Some(i) = hit {
                             self.picked(kind, i, alt);
                         } else if p.kind == PickKind::Workspaces && !typed.trim().is_empty() {
@@ -213,7 +222,7 @@ impl App {
                         if let Some(id) = p.current().map(|r| self.pick_item(p, r).id).filter(|&id| id != usize::MAX)
                             && let Some(name) = self.workspace_names.get(id).cloned()
                         {
-                            if !self.sure(&format!("workspace {name}"), format!("Ctrl+D again deletes the workspace \"{name}\" with its tabs")) {
+                            if self.held_elsewhere(&name) || !self.sure(&format!("workspace {name}"), format!("Ctrl+D again deletes the workspace \"{name}\" with its tabs")) {
                                 self.overlay = Some(o);
                                 return;
                             }
@@ -773,7 +782,7 @@ impl App {
             }
             PickKind::Workspaces => {
                 if i.id == usize::MAX {
-                    self.prompt(PromptKind::NewWorkspace, "New workspace (tab group)", "e.g. q4-board, checkout-bug, staging-migration", "");
+                    self.new_workspace_prompt("");
                 } else if let Some(name) = self.workspace_names.get(i.id).cloned() {
                     self.switch_workspace(&name);
                 }
@@ -903,7 +912,12 @@ impl App {
                 }
             }
             PromptKind::NewDashboard if !text.trim().is_empty() => self.create_dashboard(text),
-            PromptKind::NewWorkspace if !text.trim().is_empty() => self.create_workspace(text),
+            PromptKind::NewWorkspace if !text.trim().is_empty() => {
+                if !self.may_enter(&super::super::workspace::clean_workspace_name(text)) {
+                    return self.new_workspace_prompt(text);
+                }
+                self.create_workspace(text);
+            }
             PromptKind::RenameWorkspace if !text.trim().is_empty() => {
                 if let Some(old) = self.workspace_renaming.take() {
                     self.rename_workspace(&old, text);

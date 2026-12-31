@@ -253,19 +253,23 @@ async fn check(
     let table_plans = async {
         let mut out: Vec<(usize, _)> = futures::stream::iter(suite.tables.iter().enumerate())
             .map(async |(idx, tc)| {
-                let tr = parse_table_ref(&tc.table_ref, Some(proj))?;
-                let sql_opt = build_table_sql(&tr.full(), tc);
-                let dry = match &sql_opt {
-                    Some((sql, _)) => bq.dry_run(proj, sql, &base_opts).await?,
-                    None => Default::default(),
+                let plan = async {
+                    let tr = parse_table_ref(&tc.table_ref, Some(proj))?;
+                    let sql_opt = build_table_sql(&tr.full(), tc);
+                    let dry = match &sql_opt {
+                        Some((sql, _)) => bq.dry_run(proj, sql, &base_opts).await?,
+                        None => Default::default(),
+                    };
+                    anyhow::Ok(((tc, tr, sql_opt, dry.bytes), dry.unknown))
                 };
-                anyhow::Ok((idx, ((tc, tr, sql_opt, dry.bytes), dry.unknown)))
+                (idx, plan.await)
             })
             .buffer_unordered(AT_ONCE)
-            .try_collect()
-            .await?;
+            .collect()
+            .await;
+        // Of several mistakes, the first in the file is named, not the first to answer.
         out.sort_by_key(|x| x.0);
-        anyhow::Ok(out.into_iter().map(|x| x.1).collect::<Vec<_>>())
+        out.into_iter().map(|x| x.1).collect::<Result<Vec<_>>>()
     };
     let guard = |sc: &SqlCheck, statement: &str| {
         let crate::sql::WriteKind::Mutating(ops) = crate::sql::classify_write(&sc.sql, statement) else { return Ok(false) };
@@ -281,15 +285,19 @@ async fn check(
     let sql_plans = async {
         let mut out: Vec<(usize, _)> = futures::stream::iter(suite.sql_checks.iter().enumerate())
             .map(async |(idx, sc)| {
-                guard(sc, "")?;
-                let dry = bq.dry_run(proj, &sc.sql, &base_opts).await?;
-                anyhow::Ok((idx, ((sc, dry.bytes, guard(sc, &dry.statement)?), dry.unknown)))
+                let plan = async {
+                    guard(sc, "")?;
+                    let dry = bq.dry_run(proj, &sc.sql, &base_opts).await?;
+                    anyhow::Ok(((sc, dry.bytes, guard(sc, &dry.statement)?), dry.unknown))
+                };
+                (idx, plan.await)
             })
             .buffer_unordered(AT_ONCE)
-            .try_collect()
-            .await?;
+            .collect()
+            .await;
+        // Of several mistakes, the first in the file is named, not the first to answer.
         out.sort_by_key(|x| x.0);
-        anyhow::Ok(out.into_iter().map(|x| x.1).collect::<Vec<_>>())
+        out.into_iter().map(|x| x.1).collect::<Result<Vec<_>>>()
     };
     let (table_plans, sql_plans) = futures::join!(table_plans, sql_plans);
     let (table_plans, sql_plans) = (table_plans?, sql_plans?);

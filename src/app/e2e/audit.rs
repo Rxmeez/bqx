@@ -381,3 +381,142 @@ fn a_dashboard_is_deleted_by_the_second_press_only() {
     r.ctrl('d');
     assert!(!path.is_file());
 }
+
+/// A window of bqx on the files in `dir`.
+fn window(dir: &std::path::Path) -> Rig {
+    let mut r = Rig::new(120, 30);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = Config { project: Some("p".into()), vim: false, knowledge_dir: "/dev/null/notes".into(), ..Default::default() };
+    r.app = App::new(cfg, Store::open(dir).unwrap(), r._rt.handle().clone(), tx).unwrap();
+    r._rx = rx;
+    r
+}
+
+/// Where a window is, and what its first tab says.
+fn at(r: &mut Rig) -> (String, String) {
+    (r.app.workspace.clone(), r.app.q().unwrap().ed.text().to_string())
+}
+
+fn is(name: &str, sql: &str) -> (String, String) {
+    (name.into(), sql.into())
+}
+
+fn workspaces(r: &Rig) -> Vec<String> {
+    r.app.store.list_workspaces().unwrap().into_iter().map(|w| w.name).collect()
+}
+
+#[test]
+fn a_second_window_gets_a_workspace_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = window(dir.path());
+    a.typed("select 'first'");
+    a.app.project = "shop".into();
+    a.app.q().unwrap().project = "shop".into();
+    a.app.save_tabs();
+    assert_eq!((a.app.workspace.as_str(), toast(&a).as_str()), ("default", ""));
+
+    let mut b = window(dir.path());
+    assert_eq!((at(&mut b), b.app.project.as_str()), (is("default 2", ""), "shop"));
+    assert!(toast(&b).contains("\"default\" is open in another window"), "{}", toast(&b));
+    let s = b.screen();
+    assert!(s.contains("◈ default 2") && s.contains("This one has tabs of its own, as \"default 2\""), "{s}");
+    b.typed("select 'second'");
+    b.app.save_tabs();
+    let c = window(dir.path());
+    assert_eq!(c.app.workspace, "default 3");
+
+    // However the windows are closed, each finds its tabs again.
+    a.app.save_tabs();
+    b.app.save_tabs();
+    drop((a, b, c));
+    let mut a = window(dir.path());
+    let mut b = window(dir.path());
+    assert_eq!(at(&mut a), is("default", "select 'first'"));
+    assert_eq!(at(&mut b), is("default 2", "select 'second'"));
+}
+
+#[test]
+fn an_unused_second_workspace_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = window(dir.path());
+    a.app.save_tabs();
+    let mut b = window(dir.path());
+    b.app.save_tabs();
+    assert_eq!(workspaces(&a), ["default"]);
+    b.app.act(Action::Workspaces);
+    let s = b.screen();
+    assert!(s.contains("● default 2  empty") && s.contains("◈ default  "), "{s}");
+    b.key(KeyCode::Esc, KeyModifiers::NONE);
+    b.typed("select 1");
+    b.app.save_tabs();
+    assert_eq!(workspaces(&a), ["default", "default 2"]);
+    b.app.q().unwrap().ed.set("");
+    b.app.save_tabs();
+    assert_eq!(workspaces(&a), ["default"]);
+    // One that the user made stays, empty or not.
+    b.app.create_workspace("ideas");
+    b.app.save_tabs();
+    assert_eq!(workspaces(&a), ["default", "ideas"]);
+}
+
+#[test]
+fn a_workspace_of_another_window_is_shared_only_after_a_second_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = window(dir.path());
+    a.typed("select 'first'");
+    a.app.save_tabs();
+    let mut b = window(dir.path());
+    let enter = |r: &mut Rig| r.key(KeyCode::Enter, KeyModifiers::NONE);
+    b.app.act(Action::Workspaces);
+    let s = b.screen();
+    assert!(s.contains("other window"), "{s}");
+    b.typed("default");
+    b.key(KeyCode::Down, KeyModifiers::NONE);
+    b.key(KeyCode::Up, KeyModifiers::NONE);
+    enter(&mut b);
+    assert_eq!(b.app.workspace, "default 2");
+    assert!(b.app.overlay.is_some() && toast(&b).contains("Enter again shares it"), "{}", toast(&b));
+    enter(&mut b);
+    assert_eq!(at(&mut b), is("default", "select 'first'"));
+
+    // Whoever saves last wins, and neither can pull it away from the other.
+    b.typed(" -- b");
+    b.app.save_tabs();
+    a.app.save_tabs();
+    assert_eq!(a.app.store.load_workspace("default").unwrap().1[0].sql, "select 'first'");
+    for r in [&mut a, &mut b] {
+        r.app.rename_workspace("default", "mine");
+        assert!(toast(r).contains("Close it there first"));
+    }
+    // The first window is gone, the second still holds the workspace.
+    drop(a);
+    let c = window(dir.path());
+    assert_eq!(c.app.workspace, "default 2");
+    b.app.rename_workspace("default", "mine");
+    assert_eq!(b.app.workspace, "mine");
+    assert!(c.app.store.taken("mine") && !c.app.store.taken("default"));
+}
+
+#[test]
+fn a_new_workspace_with_the_name_of_an_open_one_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = window(dir.path());
+    a.app.create_workspace("board");
+    let mut b = window(dir.path());
+    assert_eq!(b.app.workspace, "board 2");
+    b.app.new_workspace_prompt("board");
+    b.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(b.app.workspace == "board 2" && b.app.overlay.is_some());
+    b.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(b.app.workspace, "board");
+    // Deleting the one you are in never leads into that of another window.
+    b.app.create_workspace("scratch");
+    a.app.switch_workspace("default");
+    let mut c = window(dir.path());
+    c.app.switch_workspace("board");
+    b.app.delete_workspace("scratch");
+    assert_eq!(b.app.workspace, "scratch", "{}", toast(&b));
+    drop(c);
+    b.app.delete_workspace("scratch");
+    assert_eq!(b.app.workspace, "board");
+}

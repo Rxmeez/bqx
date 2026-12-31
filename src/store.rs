@@ -2,6 +2,7 @@
 //! History is mirrored in memory by the app, so search never touches the disk.
 use anyhow::Result;
 use rusqlite::{Connection, params};
+use std::fs::{File, TryLockError};
 
 const SCHEMA_VERSION: i64 = 4;
 
@@ -49,6 +50,30 @@ pub struct WorkspaceInfo {
 pub struct Store {
     db: Connection,
     path: Option<std::path::PathBuf>,
+}
+
+/// The place of this window in a workspace. A lock on a file says that somebody
+/// is there: it ends with the process, however that ends.
+pub struct Seat(Option<File>);
+
+impl Seat {
+    /// Whether no other window is in the same workspace.
+    pub fn alone(&self) -> bool {
+        self.0.as_ref().is_none_or(|f| {
+            let _ = f.unlock();
+            Self::take(f)
+        })
+    }
+
+    /// Sits down, and says whether nobody else was there. All windows of a
+    /// workspace share its lock, so only the first can have it alone. Where
+    /// files cannot be locked, everybody is alone.
+    fn take(f: &File) -> bool {
+        let alone = !matches!(f.try_lock(), Err(TryLockError::WouldBlock));
+        let _ = f.unlock();
+        let _ = f.lock_shared();
+        alone
+    }
 }
 
 /// Queries that differ only in whitespace share one history entry.
@@ -517,6 +542,45 @@ impl Store {
         self.set("active_workspace", name);
     }
 
+    /// One file for each workspace, named so that any name will do.
+    fn seat_file(&self, name: &str) -> Option<std::path::PathBuf> {
+        let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        // File names end at 255 bytes.
+        let hex = if hex.len() > 200 { format!("{:x}", fingerprint(name)) } else { hex };
+        Some(self.path()?.with_file_name("open").join(hex))
+    }
+
+    /// Sits down in a workspace, and says whether no other window is there.
+    pub fn sit(&self, name: &str) -> (Seat, bool) {
+        let file = self.seat_file(name).and_then(|p| {
+            std::fs::create_dir_all(p.parent()?).ok()?;
+            File::options().create(true).append(true).open(p).ok()
+        });
+        let alone = file.as_ref().is_none_or(Seat::take);
+        (Seat(file), alone)
+    }
+
+    /// Whether a window is in this workspace, this one included.
+    pub fn taken(&self, name: &str) -> bool {
+        self.seat_file(name).and_then(|p| File::open(p).ok()).is_some_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+    }
+
+    /// The workspace for a new window: `wanted`, or if another window is there,
+    /// the first free one of "wanted 2", "wanted 3" and so on.
+    pub fn sit_alone(&self, wanted: &str) -> (String, Seat) {
+        if let (seat, true) = self.sit(wanted) {
+            return (wanted.into(), seat);
+        }
+        // "default 2" is followed by "default 3", but "report 2026" is a name.
+        let base = wanted.rsplit_once(' ').filter(|(_, n)| n.parse().is_ok_and(|n: u32| n < 100)).map_or(wanted, |(b, _)| b);
+        let free = |n| {
+            let name = format!("{base} {n}");
+            let (seat, alone) = self.sit(&name);
+            alone.then_some((name, seat))
+        };
+        (2..).find_map(free).expect("numbers do not end")
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         let mut st = self.db.prepare(
             "SELECT w.name, w.project, w.active_tab, w.updated_at,
@@ -542,7 +606,8 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn save_workspace(&mut self, name: &str, project: &str, tabs: &[SavedTab], active: usize) -> Result<()> {
+    /// With `remember`, the next window starts in this workspace.
+    pub fn save_workspace(&mut self, name: &str, project: &str, tabs: &[SavedTab], active: usize, remember: bool) -> Result<()> {
         let tx = self.db.transaction()?;
         let now = crate::util::now_ms();
         tx.execute(
@@ -567,7 +632,9 @@ impl Store {
             }
         }
         tx.execute("DELETE FROM workspace_tabs WHERE workspace=?1 AND pos>=?2", params![name, tabs.len() as i64])?;
-        tx.execute("INSERT OR REPLACE INTO kv VALUES('active_workspace', ?1)", [name])?;
+        if remember {
+            tx.execute("INSERT OR REPLACE INTO kv VALUES('active_workspace', ?1)", [name])?;
+        }
         if name == "default" {
             let queries: Vec<&SavedTab> = tabs.iter().filter(|t| t.kind != "dashboard").collect();
             {
@@ -833,8 +900,8 @@ mod tests {
         let mut s = Store::memory().unwrap();
         let q1 = SavedTab { title: "orders".into(), sql: "SELECT 1".into(), cursor: 4, project: "prod".into(), kind: "query".into(), path: String::new(), ai_thread: String::new() };
         let d1 = SavedTab { title: "Q4 Board".into(), sql: String::new(), cursor: 0, project: "prod".into(), kind: "dashboard".into(), path: "/tmp/q4.toml".into(), ai_thread: String::new() };
-        s.save_workspace("q4-board", "prod", &[q1, d1], 1).unwrap();
-        s.save_workspace("checkout-bug", "stg", &[SavedTab { title: "repro".into(), sql: "SELECT 2".into(), cursor: 0, project: "stg".into(), kind: "query".into(), path: String::new(), ai_thread: String::new() }], 0).unwrap();
+        s.save_workspace("q4-board", "prod", &[q1, d1], 1, true).unwrap();
+        s.save_workspace("checkout-bug", "stg", &[SavedTab { title: "repro".into(), sql: "SELECT 2".into(), cursor: 0, project: "stg".into(), kind: "query".into(), path: String::new(), ai_thread: String::new() }], 0, true).unwrap();
 
         let list = s.list_workspaces().unwrap();
         assert_eq!(list.len(), 2);
@@ -857,7 +924,7 @@ mod tests {
         let tab = |sql: &str, kind: &str| SavedTab { title: "t".into(), sql: sql.into(), project: "p".into(), kind: kind.into(), ..Default::default() };
         let mut save = |tabs: &[SavedTab]| {
             let was = s.db.total_changes();
-            s.save_workspace("default", "p", tabs, 0).unwrap();
+            s.save_workspace("default", "p", tabs, 0, true).unwrap();
             let sql = |v: Vec<SavedTab>| v.into_iter().map(|t| t.sql).collect::<Vec<_>>();
             (s.db.total_changes() - was, sql(s.load_workspace("default").unwrap().1), sql(s.tabs().unwrap().0))
         };

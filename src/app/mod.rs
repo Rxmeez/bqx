@@ -277,6 +277,10 @@ pub struct App {
     pub dashboards: Vec<crate::dashboard::DashEntry>,
     /// Active named workspace (tab group) persisted in SQLite.
     pub workspace: String,
+    /// Tells other windows that this one is in the workspace.
+    pub(super) seat: crate::store::Seat,
+    /// bqx chose this workspace, because another window is in the usual one.
+    pub(super) aside: bool,
     /// Number of saved workspaces (top bar stays uncluttered when only `"default"` exists).
     pub workspace_count: usize,
     /// Workspace names indexed by the open `Workspaces` picker.
@@ -315,9 +319,12 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config, store: Store, rt: tokio::runtime::Handle, tx: Sender<Msg>) -> Result<Self> {
-        let active_ws = store.active_workspace();
+        let wanted = store.active_workspace();
+        let (active_ws, seat) = store.sit_alone(&wanted);
+        let aside = active_ws != wanted;
         let ws_count = store.list_workspaces().map_or(1, |v| v.len().max(1));
         let (ws_proj, ws_tabs, ws_active) = store.load_workspace(&active_ws).unwrap_or_default();
+        let ws_proj = if aside && ws_proj.is_empty() { store.load_workspace(&wanted).unwrap_or_default().0 } else { ws_proj };
         let project = if !ws_proj.is_empty() {
             ws_proj
         } else {
@@ -397,6 +404,8 @@ impl App {
             saved_files: vec![],
             dashboards: vec![],
             workspace: active_ws,
+            seat,
+            aside,
             workspace_count: ws_count,
             workspace_names: vec![],
             workspace_renaming: None,
@@ -419,7 +428,7 @@ impl App {
         };
         app.layout.show_explorer = app.store.get("explorer_pinned").is_some_and(|v| v == "1");
         app.layout.show_columns = app.store.get("columns").as_deref() == Some("1");
-        let (saved, active) = if !ws_tabs.is_empty() {
+        let (saved, active) = if !ws_tabs.is_empty() || app.workspace != "default" {
             (ws_tabs, ws_active)
         } else {
             app.store.tabs().unwrap_or_default()
@@ -437,6 +446,9 @@ impl App {
         app.learn_history();
         app.explorer.open.insert(app.project.clone());
         app.rebuild_nodes();
+        if aside {
+            app.toast(Tone::Info, format!("\"{wanted}\" is open in another window. This one has tabs of its own, as \"{}\"", app.workspace));
+        }
         Ok(app)
     }
 
@@ -816,7 +828,13 @@ impl App {
 
     pub fn save_tabs(&mut self) {
         let (v, active) = self.collect_workspace_tabs();
-        let _ = self.store.save_workspace(&self.workspace, &self.project, &v, active);
+        // A workspace that bqx had to choose is kept only while something is in it.
+        let blank = |t: &SavedTab| t.kind == "query" && t.sql.trim().is_empty() && t.ai_thread.is_empty();
+        let _ = if self.aside && v.iter().all(blank) && self.seat.alone() {
+            self.store.delete_workspace(&self.workspace)
+        } else {
+            self.store.save_workspace(&self.workspace, &self.project, &v, active, !self.aside)
+        };
         self.sync_workspace_count();
     }
 

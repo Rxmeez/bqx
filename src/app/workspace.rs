@@ -87,6 +87,28 @@ impl App {
         }
     }
 
+    /// Whether another window is in this workspace.
+    pub(super) fn elsewhere(&self, name: &str) -> bool {
+        if name == self.workspace { !self.seat.alone() } else { self.store.taken(name) }
+    }
+
+    /// Two windows in one workspace overwrite each other's tabs, so that takes
+    /// a second Enter.
+    pub(super) fn may_enter(&mut self, name: &str) -> bool {
+        name == self.workspace
+            || !self.elsewhere(name)
+            || self.sure(&format!("enter {name}"), format!("\"{name}\" is open in another window. Enter again shares it: the tabs of whichever saves last are kept"))
+    }
+
+    /// Says no to a change that would pull the workspace away under another window.
+    pub(super) fn held_elsewhere(&mut self, name: &str) -> bool {
+        let held = self.elsewhere(name);
+        if held {
+            self.toast(Tone::Warn, format!("\"{name}\" is open in another window. Close it there first"));
+        }
+        held
+    }
+
     /// Refreshes the cached workspace count (used by the top bar to stay clutter-free
     /// when only `"default"` exists).
     pub fn sync_workspace_count(&mut self) {
@@ -96,7 +118,10 @@ impl App {
     /// Opens the `Space t w` Named Workspaces picker.
     pub fn open_workspaces(&mut self) {
         self.save_tabs();
-        let list = self.store.list_workspaces().unwrap_or_default();
+        let mut list = self.store.list_workspaces().unwrap_or_default();
+        if !list.iter().any(|w| w.name == self.workspace) {
+            list.push(crate::store::WorkspaceInfo { name: self.workspace.clone(), project: self.project.clone(), ..Default::default() });
+        }
         self.workspace_names = list.iter().map(|w| w.name.clone()).collect();
         self.workspace_count = list.len().max(1);
         let mut items = Vec::with_capacity(list.len() + 1);
@@ -124,12 +149,19 @@ impl App {
                 parts.push(w.project.clone());
             }
             let is_cur = w.name == self.workspace;
+            let elsewhere = self.elsewhere(&w.name);
             items.push(PickItem {
                 kind: PickKind::Workspaces,
                 icon: if is_cur { "●" } else { "◈" },
                 label: w.name.clone(),
                 detail: parts.join(" · "),
-                right: if is_cur { "active".into() } else { String::new() },
+                right: match (is_cur, elsewhere) {
+                    (true, false) => "active",
+                    (true, true) => "active, shared",
+                    (false, true) => "other window",
+                    (false, false) => "",
+                }
+                .into(),
                 id,
                 also: "",
             });
@@ -171,6 +203,8 @@ impl App {
         self.closed.clear();
         self.active = 0;
         self.workspace = target.clone();
+        self.seat = self.store.sit(&target).0;
+        self.aside = false;
         self.store.set_active_workspace(&target);
         if !ws_proj.is_empty() && ws_proj != self.project {
             self.project = ws_proj.clone();
@@ -211,6 +245,10 @@ impl App {
         self.switch_workspace(&name);
     }
 
+    pub(super) fn new_workspace_prompt(&mut self, text: &str) {
+        self.prompt(PromptKind::NewWorkspace, "New workspace (tab group)", "e.g. q4-board, checkout-bug, staging-migration", text.to_string());
+    }
+
     /// Prompts to rename the selected or active workspace.
     pub fn prompt_rename_workspace(&mut self, old: String) {
         self.workspace_renaming = Some(old.clone());
@@ -222,14 +260,19 @@ impl App {
         if new_name.is_empty() || new_name == old {
             return;
         }
-        if self.store.list_workspaces().unwrap_or_default().iter().any(|w| w.name == new_name) {
+        if self.store.list_workspaces().unwrap_or_default().iter().any(|w| w.name == new_name) || self.store.taken(&new_name) {
             return self.toast(Tone::Warn, format!("Workspace \"{new_name}\" already exists"));
+        }
+        if self.held_elsewhere(old) {
+            return;
         }
         if let Err(e) = self.store.rename_workspace(old, &new_name) {
             return self.toast(Tone::Bad, format!("Rename failed: {e}"));
         }
         if self.workspace == old {
             self.workspace = new_name.clone();
+            self.seat = self.store.sit(&new_name).0;
+            self.aside = false;
         }
         self.sync_workspace_count();
         self.toast(Tone::Good, format!("Renamed workspace \"{old}\" → \"{new_name}\""));
@@ -240,13 +283,14 @@ impl App {
         if list.len() <= 1 {
             return self.toast(Tone::Info, "Cannot delete the last remaining workspace");
         }
+        if self.held_elsewhere(name) {
+            return;
+        }
         if name == self.workspace {
-            let fallback = list
-                .iter()
-                .find(|w| w.name == "default" && w.name != name)
-                .or_else(|| list.iter().find(|w| w.name != name))
-                .map(|w| w.name.clone())
-                .unwrap_or_else(|| "default".into());
+            // "default" comes first in the list.
+            let Some(fallback) = list.iter().map(|w| &w.name).find(|w| *w != name && !self.elsewhere(w)).cloned() else {
+                return self.toast(Tone::Info, "All other workspaces are open in other windows");
+            };
             self.switch_workspace(&fallback);
         }
         let _ = self.store.delete_workspace(name);

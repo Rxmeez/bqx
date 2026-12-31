@@ -188,7 +188,7 @@ Some things are in no schema: that status `T` marks test orders, that a date is 
 | ![Search over commands, tables, columns, files and history](docs/screenshots/palette.png) | ![The light theme](docs/screenshots/daylight.png) |
 
 - **`Ctrl+K`** searches commands, `@` tables, `.` columns, `/` saved files and `#` past queries. **`Space`** shows every command one key at a time.
-- **Workspaces (`Space t w`)** keep tabs, dashboards and the project of each piece of work apart.
+- **Workspaces (`Space t w`)** keep tabs, dashboards and the project of each piece of work apart. A second window gets one of its own.
 - **Mouse and keyboard** both reach everything. `Alt+Z` fills the screen with one pane; `Alt+M` gives the mouse back to the terminal for selecting text.
 - **Six themes**: `midnight`, `mocha`, `tokyo`, `ember`, `forest` and `daylight`; `auto` picks a dark or a light one.
 
