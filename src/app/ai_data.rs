@@ -595,6 +595,15 @@ mod tests {
     /// and what the first row is then. Nothing but their query says so.
     const EDITED: (&str, &[&str]) = ("select id, customer, amount from `shop.orders` where id != 2", &["Rome", "120"]);
 
+    /// What someone who had fallen into the traps would have noted.
+    const NOTES: &str = "## `shop.orders`
+- `day` is text in the format DD/MM/YYYY.
+## `shop.addresses`
+- A customer has one row for each move. The one with the latest `valid_from` is the current address.
+## `crm.accounts`
+- `code` is the `customer` of `shop.orders` written another way: 'c-001' is 'C001'.
+";
+
     fn real(sql: &str) -> String {
         TABLES.iter().fold(sql.to_string(), |s, (t, rows)| s.replace(t, rows).replace(&t.replace('`', ""), rows))
     }
@@ -629,30 +638,32 @@ mod tests {
         for m in models.split(',') {
             let (provider, model) = m.split_once('/').expect("provider/model");
             let edited = [(0, (TRAPS[0].0, EDITED.1), "edited")];
-            let runs = TRAPS.iter().enumerate().flat_map(|(i, t)| [(i, *t, "looks"), (i, *t, "blind")]).chain(edited).map(|(i, (ask, want), how)| {
+            let runs = TRAPS.iter().enumerate().flat_map(|(i, t)| [(i, *t, "looks"), (i, *t, "blind"), (i, *t, "noted")]).chain(edited).map(|(i, (ask, want), how)| {
                 let (bq, project) = (bq.clone(), project.clone());
                 async move {
                     let ai = crate::ai::Ai::configured("http://localhost:11434", provider, "", "medium");
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let prompt = format!("Tables:\n{SCHEMAS}\nRequest: {ask}");
+                    let known = crate::knowledge::block(&crate::knowledge::Picked { text: if how == "noted" { NOTES.into() } else { String::new() }, ..Default::default() });
+                    let prompt = format!("{known}Tables:\n{SCHEMAS}\nRequest: {ask}");
                     let check = |s: String| -> BoxFuture<'static, anyhow::Result<u64>> {
                         let (bq, project) = (bq.clone(), project.clone());
                         Box::pin(async move { bq.dry_run(&project, &real(&s), &RunOpts::default()).await.map(|d| d.bytes) })
                     };
                     let since = std::time::Instant::now();
-                    let res = if how != "blind" {
+                    let res = if matches!(how, "looks" | "edited") {
                         let mut b = Swap(Bench::new(1, tx, (bq.clone(), project.clone(), RunOpts::default()), &Config::default(), ai.is_local()));
                         if how == "edited" {
                             b.0.notes.lock().unwrap().push(Note::Edit(Edit { why: "Orders".into(), sql: EDITED.0.into(), rows: None }));
                         }
-                        crate::ai::agent::agent_turn(&ai, model, &[], &prompt, ask, &[], &mut b, check, |_, _| {}, |_| {}, |_| {}).await
+                        crate::ai::agent::agent_turn(&ai, model, &[], &prompt, ask, true, &[], &mut b, check, |_, _| {}, |_| {}, |_| {}).await
                     } else {
-                        crate::ai::chat_turn(&ai, model, &[], &prompt, ask, &[], check, |_| Box::pin(async { None }), |_, _| {}, |_| {}, |_| {}).await
+                        crate::ai::chat_turn(&ai, model, &[], &prompt, ask, true, &[], check, |_| Box::pin(async { None }), |_, _| {}, |_| {}, |_| {}).await
                     };
                     let mut out = format!("{m} {how} question {}: ", i + 1);
-                    let mut good = false;
+                    let (mut good, mut facts) = (false, vec![]);
                     match res {
                         Ok(r) => {
+                            facts = r.facts;
                             let first = match &r.sql {
                                 Some(s) => match bq.start_wait(&project, &real(s), &RunOpts { max_bytes: Some(LEAST), ..Default::default() }, 10).await {
                                     Ok((_, p)) if p.frame.len > 0 => (0..p.frame.fields.len()).map(|c| p.frame.text(c, 0)).collect::<Vec<_>>().join(" | "),
@@ -670,6 +681,7 @@ mod tests {
                     let mut acts = BTreeMap::new();
                     rx.try_iter().for_each(|m| if let Msg::AiAct { at, act, .. } = m { acts.insert(at, act); });
                     acts.values().for_each(|a| println!("    - {} → {}", a.what, a.out));
+                    facts.iter().for_each(|f| println!("    note on {}: {}{}", f.about, f.note, if f.instead.is_empty() { String::new() } else { format!(" (instead of {})", f.instead) }));
                     (how, good)
                 }
             });
@@ -677,7 +689,7 @@ mod tests {
             let at_once = if provider == "ollama" { 1 } else { 6 };
             let all: Vec<(&str, bool)> = futures::StreamExt::collect(futures::StreamExt::buffer_unordered(futures::stream::iter(runs), at_once)).await;
             let right = |l| all.iter().filter(|x| **x == (l, true)).count();
-            println!("== {m}: {} of {} right with a look at the data, {} without; {} of 1 with a query the user changed\n", right("looks"), TRAPS.len(), right("blind"), right("edited"));
+            println!("== {m}: {} of {} right with a look at the data, {} without, {} without but with notes; {} of 1 with a query the user changed\n", right("looks"), TRAPS.len(), right("blind"), right("noted"), right("edited"));
         }
     }
 }

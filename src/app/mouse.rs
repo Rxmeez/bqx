@@ -363,12 +363,6 @@ impl App {
                         st.read_results = !st.read_results;
                     }
                 }
-                Some((_, Hit::SetupBudget(i))) => {
-                    if let Some(Overlay::Setup(st)) = &mut self.overlay {
-                        st.ai_touched = true;
-                        st.budget_gb = super::setup::BUDGETS.get(i).copied().unwrap_or(1.0);
-                    }
-                }
                 Some((_, Hit::SetupTheme(i))) => {
                     if let Some(Overlay::Setup(mut st)) = self.overlay.take() {
                         st.theme_idx = i.min(crate::ui::theme::NAMES.len() - 1);
@@ -796,6 +790,7 @@ impl App {
             }
             Hit::AiData => return self.toggle_ai_data(),
             Hit::AiAllow(a) => return self.answer_ai(a),
+            Hit::AiNote(turn, i, c) => return self.on_note(turn, i, c),
             Hit::AiAct(turn, i) => return self.open_ai_act(turn, i),
             Hit::AiTurnSteps(idx) => {
                 if let Some(t) = self.q().and_then(|q| q.ai_thread.turns.get_mut(idx)) {
@@ -1062,7 +1057,6 @@ impl App {
             | Hit::SetupReadOnly
             | Hit::SetupConfirm(_)
             | Hit::SetupAiData
-            | Hit::SetupBudget(_)
             | Hit::SetupTheme(_)
             | Hit::SetupVim(_)
             | Hit::SetupNext

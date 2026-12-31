@@ -1006,6 +1006,8 @@ pub struct ChatTurnResult {
     pub sql: Option<String>,
     pub bytes: Option<u64>,
     pub wrong: Option<anyhow::Error>,
+    /// What it proposes to remember.
+    pub facts: Vec<crate::knowledge::Fact>,
 }
 
 /// Runs one multi-turn conversation turn: handles both pure Q&A (no SQL block)
@@ -1018,6 +1020,7 @@ pub async fn chat_turn(
     history: &[ChatMsg],
     current_prompt: &str,
     asked: &str,
+    learn: bool,
     values: &[Column],
     check: impl Fn(String) -> BoxFuture<'static, Result<u64>>,
     lookup: impl Fn(String) -> BoxFuture<'static, Option<String>>,
@@ -1025,16 +1028,26 @@ pub async fn chat_turn(
     write: impl Fn(&str),
     think: impl Fn(&str),
 ) -> Result<ChatTurnResult> {
+    let system = if learn { format!("{CHAT_SYSTEM}{}", crate::knowledge::TEACH) } else { CHAT_SYSTEM.into() };
+    let mut facts = vec![];
+    // A better version of the answer does not have to repeat what was learned.
+    let mut read = |raw: &str| {
+        let (text, new) = crate::knowledge::take_facts(raw);
+        if !new.is_empty() {
+            facts = new;
+        }
+        split_reply_and_sql(&text)
+    };
     let mut prompt = current_prompt.to_string();
     let mut msgs: Vec<ChatMsg> = history.to_vec();
     msgs.push(ChatMsg::user(prompt.clone()));
 
     step("writing", None);
-    let raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &msgs, 0.15, &write, &think).await?;
-    let (mut reply, maybe_sql) = split_reply_and_sql(&raw);
+    let raw = ai.chat_messages_stream(m, &system, &msgs, 0.15, &write, &think).await?;
+    let (mut reply, maybe_sql) = read(&raw);
     let Some(mut sql) = maybe_sql else {
         // Pure conversational Q&A answer — no SQL to validate or apply.
-        return Ok(ChatTurnResult { reply, sql: None, bytes: None, wrong: None });
+        return Ok(ChatTurnResult { reply, sql: None, bytes: None, wrong: None, facts });
     };
 
     let mut wrong: Option<anyhow::Error>;
@@ -1063,8 +1076,8 @@ Do NOT query INFORMATION_SCHEMA — use the real table schemas provided above an
             let ask = repair(&prompt, &sql, feedback);
             let mut retry_msgs = history.to_vec();
             retry_msgs.push(ChatMsg::user(ask));
-            let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, 0.1, &write, &think).await?;
-            let (next_prose, next_sql) = split_reply_and_sql(&next_raw);
+            let next_raw = ai.chat_messages_stream(m, &system, &retry_msgs, 0.1, &write, &think).await?;
+            let (next_prose, next_sql) = read(&next_raw);
             if !next_prose.is_empty() {
                 reply = next_prose;
             }
@@ -1086,8 +1099,8 @@ Write a read-only SELECT query that answers the user's request.";
             let ask = repair(&prompt, &sql, feedback);
             let mut retry_msgs = history.to_vec();
             retry_msgs.push(ChatMsg::user(ask));
-            let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, 0.1, &write, &think).await?;
-            let (next_prose, next_sql) = split_reply_and_sql(&next_raw);
+            let next_raw = ai.chat_messages_stream(m, &system, &retry_msgs, 0.1, &write, &think).await?;
+            let (next_prose, next_sql) = read(&next_raw);
             if !next_prose.is_empty() {
                 reply = next_prose;
             }
@@ -1133,8 +1146,8 @@ Write a read-only SELECT query that answers the user's request.";
         );
         let mut retry_msgs = history.to_vec();
         retry_msgs.push(ChatMsg::user(ask));
-        let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, heat, &write, &think).await?;
-        let (next_prose, next_sql) = split_reply_and_sql(&next_raw);
+        let next_raw = ai.chat_messages_stream(m, &system, &retry_msgs, heat, &write, &think).await?;
+        let (next_prose, next_sql) = read(&next_raw);
         if !next_prose.is_empty() {
             reply = next_prose;
         }
@@ -1147,7 +1160,7 @@ Write a read-only SELECT query that answers the user's request.";
             step("correcting a condition", Some(e.clone()));
             let mut retry_msgs = history.to_vec();
             retry_msgs.push(ChatMsg::user(revise(&prompt, &sql, &e)));
-            let next_raw = ai.chat_messages_stream(m, CHAT_SYSTEM, &retry_msgs, 0.1, &write, &think).await?;
+            let next_raw = ai.chat_messages_stream(m, &system, &retry_msgs, 0.1, &write, &think).await?;
             let other = extract_sql(&next_raw);
             step("checking", None);
             let other = values::correct(&other, values);
@@ -1162,7 +1175,7 @@ Write a read-only SELECT query that answers the user's request.";
         }
     }
 
-    Ok(ChatTurnResult { reply, sql: Some(sql), bytes, wrong })
+    Ok(ChatTurnResult { reply, sql: Some(sql), bytes, wrong, facts })
 }
 
 /// Writes a query and corrects it until `check` accepts it. Returns what is
@@ -1709,6 +1722,7 @@ mod tests {
                 &[],
                 "why is this scanning 312 MB?",
                 "why is this scanning 312 MB?",
+                false,
                 &[],
                 check,
                 lookup,
@@ -1733,6 +1747,7 @@ mod tests {
                 &history,
                 "switch to event_date partition filter",
                 "switch to event_date partition filter",
+                false,
                 &[],
                 check,
                 lookup,

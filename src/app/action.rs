@@ -109,6 +109,10 @@ pub enum Action {
     AiData,
     AiStepBack,
     ConfirmAiData,
+    /// Lists the notes about tables and terms.
+    Notes,
+    /// Saves the note the AI proposes.
+    KeepNote,
     /// Create a mini-dashboard with AI (Blueprint Preview -> dry-run verified widgets).
     AiDashboard,
     /// Inject a default partition filter into the current SELECT query.
@@ -178,6 +182,8 @@ pub const SPECS: &[Spec] = &[
     s(A::ShowThought, "Toggle / inspect AI thinking trace", "", "at", "Query"),
     s(A::AiDashboard, "AI: Create mini-dashboard (blueprint preview)", "", "ad", "Navigate"),
     s(A::AiStepBack, "AI: Go on from this query (a step you changed)", "", "ag", "Query"),
+    s(A::KeepNote, "AI: Save the note it proposes", "", "am", "Query"),
+    s(A::Notes, "AI: Notes about tables and terms", "", "an", "App"),
     s(A::AiData, "AI: Let it read results (on / off)", "", "ar", "App"),
     s(A::AiProvider, "AI: Switch provider (Claude, Codex, Ollama…)", "", "ap", "App"),
     s(A::Format, "Format SQL", "Alt+F / F8", "qf", "Query"),
@@ -269,6 +275,8 @@ impl Action {
             A::Tutorial => "walkthrough onboarding guide learn tour intro help sandbox",
             A::SetupWizard => "setup wizard onboarding first run welcome gcloud ai provider theme vim",
             A::AiStepBack => "ai step edit give back continue pair resume hand over",
+            A::Notes => "ai notes knowledge memory remember context learned facts okf folder edit write add definitions",
+            A::KeepNote => "ai remember memory learn keep accept note",
             A::AiData => "ai data rows results read access privacy agent investigate budget",
             A::AiProvider => "ai provider claude codex antigravity gemini ollama openai anthropic model connect login switch usage limit quota credits left weekly session",
         A::AiDashboard => "ai dashboard board blueprint generate monitor metrics build create",

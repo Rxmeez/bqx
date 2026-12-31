@@ -433,13 +433,54 @@ fn ai() {
     r.app.toast = None;
     save(&mut r, "ai-goes-on");
 
-    // The choice in the first setup.
-    let mut r = stage(124, 34);
-    r.app.open_setup_wizard(true);
-    r.key(KeyCode::Enter, KeyModifiers::NONE);
-    r.typed("d");
+    // What it wants to remember, and everything it knows by now.
+    use crate::app::notes::{Keep, Learned};
+    use crate::knowledge::{Fact, Topic};
+    let mut r = ran(124, 34);
+    r.app.open_ai_pane();
+    r.app.cfg.ai.read_results = true;
+    let fact = |note: &str| Fact { note: note.into(), ..Default::default() };
+    let orders = Topic::Table(TableRef::new("acme-analytics", "shop", "orders"));
+    r.app.q().unwrap().ai_thread.turns.push(AiTurn {
+        took_ms: 14_200,
+        spent: crate::ai::cost::Spent { read: 12_600, written: 510, usd: 0.017, unpriced: false },
+        used: vec!["Revenue".into()],
+        steps: vec![step("Orders by status · query", "5 values", Some(180 << 20)), step("Rows with status T", "37 rows", None)],
+        learned: vec![
+            Learned { topic: Topic::Term("Net revenue".into()), fact: fact("Net revenue leaves out refunded orders."), file: "metrics/net-revenue.md".into(), keep: Keep::Saved },
+            Learned { topic: orders, fact: fact("`status` = 'T' marks test orders. Leave them out."), file: "tables/shop/orders.md".into(), keep: Keep::Open },
+        ],
+        ..turn("Why is revenue higher here than in the finance report?", "The query counts **37 test orders** with status `T`, worth $4,180. Without them both numbers agree.")
+    });
+    r.app.q().unwrap().ai_thread.typing = false;
+    r.app.layout.split = 25;
+    r.app.layout.split_set = true;
     r.app.toast = None;
-    save(&mut r, "ai-setup");
+    save(&mut r, "ai-notes");
+
+    let dir = tempfile::tempdir().unwrap();
+    let table = |n: &str| Topic::Table(TableRef::new("acme-analytics", "shop", n));
+    for (t, n) in [
+        (table("orders"), "`status` = 'T' marks test orders. Leave them out."),
+        (table("customers"), "Guests share `customer_id` 0."),
+        (table("refunds"), "Arrive a day after the order. Join on `order_id`."),
+        (Topic::Term("Net revenue".into()), "Sum of `amount` in `shop.orders` without refunded orders."),
+        (Topic::Term("Active customer".into()), "At least one paid order in the last 90 days."),
+    ] {
+        crate::knowledge::save(dir.path(), &t, &fact(n), None).unwrap();
+    }
+    let mut r = ran(124, 34);
+    r.app.list_notes(std::sync::Arc::new(crate::knowledge::Bundle::load(dir.path())));
+    save(&mut r, "ai-notes-list");
+
+    // What holds for every provider.
+    let mut r = stage(124, 34);
+    r.app.cfg.knowledge_dir = Config::default().knowledge_dir;
+    r.app.cfg.ai.read_results = true;
+    r.app.act(Action::Config);
+    r.key(KeyCode::End, KeyModifiers::NONE);
+    r.app.toast = None;
+    save(&mut r, "ai-settings");
 }
 
 fn around() {

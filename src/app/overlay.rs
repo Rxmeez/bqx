@@ -662,6 +662,8 @@ pub enum PickKind {
     /// Saved disposable mini-dashboards from `dashboards_dir`.
     Dashboards,
     Workspaces,
+    /// Notes about tables and terms, from `App::knowledge`.
+    Notes,
     Themes,
 }
 
@@ -866,6 +868,8 @@ pub enum PromptKind {
     RenameWorkspace,
     SchemaDiff,
     Ask,
+    /// The text of a note, about what `App::writing` says.
+    Note,
 }
 
 pub enum Overlay {

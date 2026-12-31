@@ -19,7 +19,7 @@ impl Rig {
     fn new(w: u16, h: u16) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut app = App::new(Config { project: Some("p".into()), vim: false, ..Default::default() }, Store::memory().unwrap(), rt.handle().clone(), tx).unwrap();
+        let mut app = App::new(Config { project: Some("p".into()), vim: false, knowledge_dir: "/dev/null/notes".into(), ..Default::default() }, Store::memory().unwrap(), rt.handle().clone(), tx).unwrap();
         app.project = "p".into();
         app.q().unwrap().project = "p".into();
         app.cat.projects = vec!["p".into()];
@@ -2703,7 +2703,7 @@ fn ai_thinking_viewport_folds_on_sql_and_dash_shows_live_progress() {
     r.app.ai.work = Some(AiWork::new(id, tab, true, "reading tables", r.app.q().unwrap().ed.version, stop));
 
     // Grounded tables + collapsible thinking stream + branded footer (no "local model").
-    r.app.update(Msg::AiGrounded { id, tables: vec!["orders".into(), "users".into()], has_context: true });
+    r.app.update(Msg::AiGrounded { id, tables: vec!["orders".into(), "users".into()], has_context: true, notes: 0 });
     r.app.update(Msg::AiStep { id, step: "writing".into(), why: None });
     r.app.update(Msg::AiThink {
         id,
@@ -4047,6 +4047,7 @@ fn ai_dashboard_blueprint_preview_edit_and_open() {
         id: gen_id,
         res: Ok(Box::new(super::ai_dash::BlueprintReady {
             blueprint: bp,
+            team_ctx: String::new(),
             tables_notes: String::new(),
             value_notes: String::new(),
             values: vec![],
@@ -5455,9 +5456,10 @@ fn first_time_setup_wizard_3_steps_auto_ai_and_sandbox() {
         s2.contains("Step 2") && s2.contains("Auto-detected Claude (ready)") && s2.contains("No AI (SQL-only)"),
         "expected Step 2 auto-selected Claude:\n{s2}"
     );
-    // Rows are the user's to give: off until they say so, with a budget next to it.
-    assert!(s2.contains("AI reads results OFF") && s2.contains("Budget per question") && s2.contains(" 1 GB "), "{s2}");
-    r2.typed("d$");
+    // Rows are the user's to give: off until they say so. What all providers
+    // share is in the settings.
+    assert!(s2.contains("AI reads results OFF") && !s2.contains("Budget") && !s2.contains("Notes"), "{s2}");
+    r2.typed("d");
     assert!(r2.screen().contains("Rows go to Claude"));
     // Enter -> Step 3 (Feel & Theme), switch to daylight + Vim toggle, then Enter to save!
     r2.key(KeyCode::Enter, KeyModifiers::NONE);
@@ -5472,7 +5474,6 @@ fn first_time_setup_wizard_3_steps_auto_ai_and_sandbox() {
     assert_eq!(r2.app.cfg.ai.provider, "claude");
     assert!(r2.app.cfg.ai.enabled);
     assert!(r2.app.cfg.ai.read_results);
-    assert_eq!(r2.app.cfg.ai.budget_gb, 5.0);
     assert_eq!(r2.app.cfg.theme, "daylight");
     assert_eq!(r2.app.cfg.vim, !was_vim);
     assert!(!r2.app.cfg.tutorial);
@@ -5814,7 +5815,7 @@ fn multi_turn_ai_bottom_pane_conversation_diff_thinking_and_zoom() {
         q.ai_thread.pending_user = Some("add a 7-day rolling average of CTR".into());
     }
     r.app.ai.work = Some(AiWork::new(wid, tab, true, "reading tables", r.app.q().unwrap().ed.version, stop));
-    r.app.update(Msg::AiGrounded { id: wid, tables: vec!["clickouts".into(), "session_started".into()], has_context: true });
+    r.app.update(Msg::AiGrounded { id: wid, tables: vec!["clickouts".into(), "session_started".into()], has_context: true, notes: 0 });
     r.app.update(Msg::AiStep { id: wid, step: "writing".into(), why: None });
     r.app.update(Msg::AiThink { id: wid, text: "Computing rolling 7-day CTR with AVG(ctr) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW).".into() });
     r.app.update(Msg::AiText { id: wid, text: "Adding a 7-day rolling average window over daily CTR.\n```sql\nAVG(ctr) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS ctr_7d_avg".into() });
@@ -7257,6 +7258,9 @@ fn agent_rig(bytes: u64, replies: Vec<&'static str>) -> (Rig, Heard) {
         if req.starts_with("POST") && req.contains("/queries") {
             return ok(format!(r#"{{"jobComplete":true,{job},"schema":{{"fields":[{{"name":"city","type":"STRING"}},{{"name":"n","type":"INT64"}}]}},"rows":[{{"f":[{{"v":"Atlantis"}},{{"v":"7"}}]}},{{"f":[{{"v":"Oslo"}},{{"v":"3"}}]}}],"totalRows":"2"}}"#));
         }
+        if req.contains("/tables/refunds") {
+            return ok(r#"{"tableReference":{"projectId":"p","datasetId":"shop","tableId":"refunds"},"type":"TABLE","schema":{"fields":[{"name":"id","type":"INTEGER"}]}}"#.into());
+        }
         if req.contains("/jobs/j1") {
             return ok(format!(r#"{{{job},"status":{{"state":"DONE"}},"statistics":{{"creationTime":"{}","query":{{"statementType":"SELECT","totalBytesBilled":"{bytes}"}}}}}}"#, crate::util::now_ms()));
         }
@@ -7546,4 +7550,142 @@ fn a_changed_query_replaces_the_one_that_waits_for_the_budget() {
     r.app.active = 0;
     r.app.act(Action::AiStepBack);
     assert!(r.app.ai.work.is_none() && r.screen().contains("chat of this step is closed"));
+}
+
+const LEARNED: &str = "Three cities.\n```sql\nselect city from shop.orders\n```\n```note\n{\"about\":\"shop.orders\",\"note\":\"`city` is where the order was packed.\"}\n{\"about\":\"packing rate\",\"note\":\"Packed orders by all orders.\"}\n```";
+
+/// A folder with a note on each of two tables and on a term.
+fn some_notes() -> tempfile::TempDir {
+    use crate::knowledge::{Fact, Topic, save};
+    let dir = tempfile::tempdir().unwrap();
+    let note = |about: Topic, note: &str| save(dir.path(), &about, &Fact { note: note.into(), ..Default::default() }, None).unwrap();
+    note(Topic::Table(TableRef::new("p", "shop", "orders")), "Test orders have an `id` below 100.");
+    note(Topic::Table(TableRef::new("p", "shop", "refunds")), "Refunds arrive a day late.");
+    note(Topic::Term("Churn".into()), "No order for 90 days.");
+    dir
+}
+
+#[test]
+fn a_question_gets_the_notes_that_fit_and_no_others() {
+    let dir = some_notes();
+    let (mut r, heard) = agent_rig(0, vec!["Fine."]);
+    r.app.cfg.knowledge_dir = dir.path().display().to_string();
+    r.typed("orders by city\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard).remove(0);
+    assert!(sent.contains("Test orders have an") && !sent.contains("a day late") && !sent.contains("90 days"), "{sent}");
+    assert_eq!(r.app.q().unwrap().ai_thread.turns[0].used, ["shop.orders"]);
+    let s = r.screen();
+    assert!(s.contains("· 1 note"), "{s}");
+
+    // A term brings its own note.
+    r.typed("churn of these orders\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard).pop().unwrap();
+    assert!(sent.contains("90 days") && sent.contains("Test orders have an") && !sent.contains("a day late"), "{sent}");
+
+    // Without suggestions the notes are still read, but the AI is not asked for any.
+    assert!(sent.contains("```note"));
+    r.app.cfg.ai.suggest_notes = false;
+    r.typed("orders again\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard).pop().unwrap();
+    assert!(sent.contains("Test orders have an") && !sent.contains("```note"), "{sent}");
+}
+
+#[test]
+fn what_the_ai_learned_is_kept_only_after_a_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |f: &str| std::fs::read_to_string(dir.path().join(f)).unwrap_or_default();
+    let (mut r, heard) = agent_rig(0, vec![LEARNED]);
+    r.app.cfg.knowledge_dir = dir.path().display().to_string();
+    r.typed("orders by city\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let s = r.screen();
+    assert!(s.contains("Remember about shop.orders?") && s.contains("is where the order was packed") && s.contains(" Save m ") && s.contains("tables/shop/orders.md"), "{s}");
+    assert!(!s.contains("\"about\""), "the block itself is not part of the answer: {s}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing is written before a yes");
+
+    // Letters typed into the prompt say nothing about the note.
+    r.typed("m");
+    assert_eq!(r.app.q().unwrap().ai_thread.input.text, "m");
+    r.key(KeyCode::Backspace, KeyModifiers::NONE);
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("m");
+    wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Saved to")));
+    assert!(at("tables/shop/orders.md").contains("- `city` is where the order was packed.") && at("index.md").contains("okf_version"));
+    assert!(r.screen().contains("Noted in tables/shop/orders.md"));
+
+    // The other one is changed first.
+    r.typed("e");
+    let s = r.screen();
+    assert!(s.contains("Note about packing rate"), "{s}");
+    r.typed(" Without tests.");
+    r.key(KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut r, |a| a.q().unwrap().ai_thread.turns[0].learned.iter().all(|l| l.keep == crate::app::notes::Keep::Saved));
+    assert!(at("metrics/packing-rate.md").contains("- Packed orders by all orders. Without tests."));
+
+    // What is known already is not proposed again, and the next question has it.
+    r.typed("i");
+    r.typed("orders again\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    assert!(told(&heard).pop().unwrap().contains("is where the order was packed"));
+    let l = r.app.q().unwrap().ai_thread.turns[1].learned.clone();
+    assert!(l.len() == 1 && l[0].topic.name() == "packing rate", "{l:?}");
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    let before = at("metrics/packing-rate.md");
+    r.click(MouseButton::Left, &Hit::AiNote(1, 0, 'x'));
+    assert!(!r.screen().contains("Remember about") && at("metrics/packing-rate.md") == before);
+
+    // All of it is still known after a restart.
+    let json = r.app.q().unwrap().ai_thread.to_store_json();
+    assert!(json.contains("Saved") && json.contains("Skipped"), "{json}");
+}
+
+#[test]
+fn a_table_the_ai_asks_for_later_brings_its_note() {
+    let dir = some_notes();
+    let (mut r, heard) = agent_rig(0, vec!["```bqx\n{\"do\":\"schema\",\"of\":\"shop.refunds\"}\n```", "Fine."]);
+    r.app.cfg.ai.read_results = true;
+    r.app.cfg.knowledge_dir = dir.path().display().to_string();
+    r.typed("orders by city\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    let sent = told(&heard);
+    assert!(!sent[0].contains("a day late") && sent[1].contains("a day late"), "{sent:?}");
+}
+
+#[test]
+fn a_note_that_cannot_be_saved_can_be_tried_again() {
+    let (mut r, _heard) = agent_rig(0, vec![LEARNED]);
+    r.typed("orders by city\n");
+    wait_for(&mut r, |a| a.ai.work.is_none());
+    r.key(KeyCode::Esc, KeyModifiers::NONE);
+    r.typed("m");
+    wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Note not saved")));
+    assert!(r.screen().contains("Remember about shop.orders?"));
+}
+
+#[test]
+fn notes_are_listed_opened_and_written_by_hand() {
+    let dir = some_notes();
+    let mut r = Rig::new(130, 40);
+    r.app.act(Action::Notes);
+    wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("No notes in")));
+    r.app.cfg.knowledge_dir = dir.path().display().to_string();
+    r.app.act(Action::Notes);
+    wait_for(&mut r, |a| a.overlay.is_some());
+    let s = r.screen();
+    assert!(s.contains("Churn") && s.contains("No order for 90 days") && s.contains("Refunds arrive"), "{s}");
+    r.typed("churn\n");
+    assert!(r.app.edit_file.take().is_some_and(|p| p.ends_with("metrics/churn.md")) && r.app.overlay.is_none());
+
+    // The table of the query at hand comes first.
+    r.typed("select * from shop.customers");
+    r.app.act(Action::Notes);
+    wait_for(&mut r, |a| a.overlay.is_some());
+    r.typed("\n");
+    assert!(r.screen().contains("Note about shop.customers"));
+    r.typed("Guests share `id` 0.\n");
+    wait_for(&mut r, |a| a.toast.as_ref().is_some_and(|t| t.text.contains("Saved to")));
+    assert!(std::fs::read_to_string(dir.path().join("tables/shop/customers.md")).unwrap().contains("- Guests share `id` 0."));
 }

@@ -1120,7 +1120,7 @@ Always prefer `bqx` over the legacy Python `bq` CLI: `bqx` enforces hard cost gu
 | Goal | Command | BigQuery Cost |
 |---|---|---|
 | Verify auth, project & AI providers | `bqx doctor [--live] --json` | **$0** |
-| Read team semantic definitions | `bqx context --json` | **$0** |
+| Read team rules, list notes, read one | `bqx context --json`, `bqx context <table\|term> --json` | **$0** |
 | List projects, datasets, tables, jobs | `bqx ls [project[.dataset]] [--jobs] --json` | **$0** |
 | Search cached tables & columns | `bqx search "<term>" --json` | **$0** |
 | Inspect schema + sample / preview rows | `bqx schema <table> --sample 5 --json`, `bqx head <table> -n 20 --json` | **$0** |
@@ -1147,8 +1147,10 @@ bqx doctor --live --json   # also runs an end-to-end ping on the active AI provi
 
 ## 1. Discover tables, context & schemas ($0)
 ```bash
-# Read team/repo semantic definitions (.bqx/context.md) first if present
+# Read team rules (.bqx/context.md) and the list of notes first, then the notes on what you need
 bqx context --json
+bqx context dataset.table --json
+bqx context "net revenue" --json
 
 # Live list of projects, datasets, tables, or recent jobs
 bqx ls --json

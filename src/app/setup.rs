@@ -10,8 +10,6 @@ use crate::ui::theme::{NAMES as THEME_NAMES, Theme};
 use ratatui::crossterm::event::{KeyCode as K, KeyEvent};
 
 pub const CONFIRM_PRESETS: &[f64] = &[0.10, 0.50, 1.00, 5.00, 0.0];
-/// GB the AI may scan for one question. 0 asks every time.
-pub const BUDGETS: &[f64] = &[0.0, 1.0, 5.0, 20.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupStep {
@@ -62,9 +60,9 @@ pub struct SetupState {
     pub ai: AiSetupState,
     pub ai_touched: bool,
     pub ai_auto_note: Option<String>,
-    /// Whether the AI may read results, and what its queries may scan for one question.
+    /// Whether the AI may read results. What holds for every provider, such as
+    /// its budget and the folder of notes, is in the settings only.
     pub read_results: bool,
-    pub budget_gb: f64,
     /// Step 3: Theme (with live preview) & keybinding style.
     pub theme_idx: usize,
     pub vim: bool,
@@ -178,7 +176,6 @@ impl App {
             ai_touched: !first_run,
             ai_auto_note,
             read_results: self.cfg.ai.read_results,
-            budget_gb: self.cfg.ai.budget_gb,
             theme_idx,
             vim: self.cfg.vim,
             orig_theme: self.theme,
@@ -402,10 +399,6 @@ impl App {
                         st.ai_touched = true;
                         st.read_results = !st.read_results;
                     }
-                    K::Char('$') if st.ai.provider().is_some() => {
-                        st.ai_touched = true;
-                        st.budget_gb = BUDGETS.iter().copied().find(|b| *b > st.budget_gb).unwrap_or(BUDGETS[0]);
-                    }
                     K::Char('/') if st.ai.provider().is_some() => {
                         st.ai_touched = true;
                         st.ai.editing_model = true;
@@ -470,7 +463,6 @@ impl App {
             let _ = self.enter("ai.provider", p.id());
             let _ = self.enter("ai.effort", eff.id());
             let _ = self.enter("ai.read_results", if st.read_results { "true" } else { "false" });
-            let _ = self.enter("ai.budget_gb", &st.budget_gb.to_string());
             if !chosen_model.is_empty() {
                 let _ = self.enter("ai.ask_model", &chosen_model);
             }

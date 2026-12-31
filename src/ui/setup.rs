@@ -1,7 +1,7 @@
 //! Renders the 3-step First-Time Setup Wizard (`BigQuery & Guardrails` → `AI Provider` → `Feel & Theme`).
 use super::*;
 use crate::ai::{ALL_EFFORTS, ALL_PROVIDERS, Provider, ProviderStatus};
-use crate::app::setup::{BUDGETS, CONFIRM_PRESETS, SetupState, SetupStep};
+use crate::app::setup::{CONFIRM_PRESETS, SetupState, SetupStep};
 use crate::ui::theme::NAMES as THEME_NAMES;
 
 pub fn draw(b: &mut Buffer, area: Rect, app: &mut App, t: &Theme, st: &mut SetupState) -> Option<(u16, u16)> {
@@ -436,27 +436,12 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
             let pill = if on { " ● AI reads results ON (d) " } else { " ○ AI reads results OFF (d) " };
             let end = put(b, rx0, ry, rw, pill, if on { t.bold(t.good).bg(t.raised) } else { t.s(t.dim).bg(t.raised) });
             let what = match (on, p == Provider::Ollama) {
-                (false, _) => "It sees schemas, never result rows".to_string(),
+                (false, _) => "Only schemas, no result rows".to_string(),
                 (true, true) => "Needs a large model to be of use".into(),
                 (true, false) => format!("Rows go to {}", p.badge()),
             };
-            put(b, end + 1, ry, (rp.right() - 2).saturating_sub(end + 1), &what, t.s(t.dim).bg(t.panel));
+            hint(b, end + 1, ry, rp.right() - 2, &what, t);
             app.pointer.hits.push((Rect { x: rx0, y: ry, width: rw, height: 1 }, Hit::SetupAiData));
-            ry += 1;
-        }
-        if ry < rp.bottom() {
-            let mut bx = put(b, rx0, ry, rw, if rw < 56 { "Budget ($) " } else { "Budget per question ($) " }, t.s(t.dim).bg(t.panel));
-            for (i, &gb) in BUDGETS.iter().enumerate() {
-                let lbl = if gb == 0.0 { " ask ".into() } else { format!(" {gb} GB ") };
-                let bw = width(&lbl) as u16;
-                if bx + bw > rp.right() - 2 {
-                    break;
-                }
-                let on = st.budget_gb == gb;
-                put(b, bx, ry, bw, &lbl, if on && st.read_results { t.bold(t.pill_fg).bg(t.accent) } else if on { t.s(t.text).bg(t.raised) } else { t.s(t.dim).bg(t.raised) });
-                app.pointer.hits.push((Rect { x: bx, y: ry, width: bw, height: 1 }, Hit::SetupBudget(i)));
-                bx += bw + 1;
-            }
         }
     } else {
         runs(b, rx0, ry, rp.right() - 2, &[("⊘ ", t.bold(t.dim).bg(t.panel)), ("No AI — Pure BigQuery SQL Mode", t.bold(t.text).bg(t.panel))]);
@@ -471,6 +456,13 @@ fn draw_step_ai(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut S
     }
 
     caret
+}
+
+/// A remark that is left out where it does not fit.
+fn hint(b: &mut Buffer, x: u16, y: u16, right: u16, s: &str, t: &Theme) {
+    if x + width(s) as u16 <= right {
+        put(b, x, y, right - x, s, t.s(t.dim).bg(t.panel));
+    }
 }
 
 fn draw_step_feel(b: &mut Buffer, body: Rect, app: &mut App, t: &Theme, st: &mut SetupState) -> Option<(u16, u16)> {

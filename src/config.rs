@@ -38,6 +38,8 @@ pub struct Config {
     pub queries_dir: String,
     /// Folder of disposable mini-dashboard `.toml` files.
     pub dashboards_dir: String,
+    /// Folder of notes about tables and business terms, one Markdown file for each.
+    pub knowledge_dir: String,
     /// Use the BigQuery Storage Read API (Arrow stream) for large exports.
     pub storage_read_api: bool,
     /// Seconds a query has to take to be worth a notification. 0 turns them off.
@@ -68,6 +70,8 @@ pub struct Ai {
     pub read_results: bool,
     /// What its queries may scan for one question before it has to ask, in GB.
     pub budget_gb: f64,
+    /// The chat proposes notes about what it learned. Nothing is kept without a yes.
+    pub suggest_notes: bool,
 }
 
 impl Default for Ai {
@@ -84,6 +88,7 @@ impl Default for Ai {
             debounce_ms: 220,
             read_results: false,
             budget_gb: 1.0,
+            suggest_notes: true,
         }
     }
 }
@@ -107,6 +112,7 @@ impl Default for Config {
             export_dir: "~/Downloads".into(),
             queries_dir: "~/.config/bqx/queries".into(),
             dashboards_dir: "~/.config/bqx/dashboards".into(),
+            knowledge_dir: "~/.config/bqx/knowledge".into(),
             storage_read_api: true,
             notify_after_s: 10,
             ai: Ai::default(),
@@ -191,9 +197,11 @@ pub const SETTINGS: &[Setting] = &[
     s("ai.complete_model", "Model for ghost text", "AI Assistant", Kind::Model, "Small and fast is better here"),
     s("ai.ask_model", "Model for drafts", "AI Assistant", Kind::Model, "Writes, fixes and explains queries. Larger is better here"),
     s("ai.effort", "Reasoning effort", "AI Assistant", Kind::Choice(&["low", "medium", "high", "max"]), "Reasoning depth for Claude, Codex, Ollama thinking, and reasoning models"),
-    s("ai.read_results", "AI may read results", "AI Assistant", Kind::Bool, "The chat runs SELECTs and reads rows to check its answers. Off never sends result rows to the AI"),
-    s("ai.budget_gb", "AI budget per question", "AI Assistant", Kind::Number("", " GB"), "What its queries may scan before it asks you. 0 asks before every query that costs money"),
     s("ai.debounce_ms", "Pause before ghost text", "AI Assistant", Kind::Count, "Milliseconds without typing before the model is asked"),
+    s("ai.read_results", "AI may read results", "AI Data & Knowledge", Kind::Bool, "The chat runs SELECTs and reads rows to check its answers. Off never sends result rows to the AI"),
+    s("ai.budget_gb", "AI budget per question", "AI Data & Knowledge", Kind::Number("", " GB"), "What its queries may scan before it asks you. 0 asks before every query that costs money"),
+    s("ai.suggest_notes", "AI suggests notes", "AI Data & Knowledge", Kind::Bool, "After an answer it may propose a note about a table or term. Nothing is saved without your yes"),
+    s("knowledge_dir", "Knowledge folder", "AI Data & Knowledge", Kind::Text, "Notes about tables and terms for the AI, one .md file each. Existing notes are not moved"),
 ];
 
 impl Setting {
@@ -279,7 +287,9 @@ impl Config {
     /// Every default with what it does, to start a file from.
     fn template() -> String {
         let (d, mut out, mut section) = (Self::default(), String::from("# bqx follows this file: changes apply as soon as it is saved.\n"), "");
-        for s in SETTINGS {
+        // What stands below `[ai]` belongs to it, wherever the dialog shows it.
+        let (ai, top): (Vec<_>, Vec<_>) = SETTINGS.iter().partition(|s| s.key.contains('.'));
+        for s in top.into_iter().chain(ai) {
             let (t, k) = s.key.split_once('.').unwrap_or(("", s.key));
             if t != section {
                 out += &format!("\n[{t}]\n");

@@ -969,7 +969,7 @@ pub fn run_load(
 
 // ---- `bqx context [init]` ----------------------------------------------
 
-pub fn run_context(init: bool, as_json: bool) -> Result<()> {
+pub fn run_context(cfg: &Config, init: bool, about: Option<&str>, as_json: bool) -> Result<()> {
     if init {
         let cwd = std::env::current_dir()?;
         let path = crate::context::init(&cwd)?;
@@ -980,23 +980,50 @@ pub fn run_context(init: bool, as_json: bool) -> Result<()> {
         }
         return Ok(());
     }
+    let notes = crate::knowledge::Bundle::load(&crate::util::expand_home(&cfg.knowledge_dir));
+    if let Some(about) = about {
+        let found = notes.find(about);
+        if as_json {
+            let all: Vec<_> = found.iter().map(|n| json!({"path": n.path, "type": n.kind, "title": n.title, "description": n.description, "resource": n.resource, "tags": n.tags, "text": n.body})).collect();
+            println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "about": about, "notes": all}))?);
+        } else if found.is_empty() {
+            println!("No note about {about} in {}", notes.dir.display());
+        }
+        for n in found.iter().filter(|_| !as_json) {
+            let what = if n.description.is_empty() { String::new() } else { format!("{}\n\n", n.description) };
+            println!("# {} ({})\n\n{what}{}\n", n.title, n.path.display(), n.body);
+        }
+        return Ok(());
+    }
     let loaded = crate::context::load();
     if as_json {
+        let all: Vec<_> = notes.notes.iter().map(|n| json!({"title": n.title, "type": n.kind, "about": n.line()})).collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "sources": loaded.sources,
                 "context": loaded.text,
+                "knowledge_dir": notes.dir,
+                "notes": all,
             }))?
         );
-    } else if loaded.sources.is_empty() {
+        return Ok(());
+    }
+    if loaded.sources.is_empty() {
         println!("No .bqx/context.md or ~/.config/bqx/context.md found.\nRun `bqx context init` to create one for this repo.");
     } else {
         for s in &loaded.sources {
             println!("# source: {}", s.display());
         }
         println!("\n{}", loaded.text);
+    }
+    if !notes.notes.is_empty() {
+        println!("\nNOTES in {} (`bqx context <table or term>` shows one):", notes.dir.display());
+        let w = notes.notes.iter().map(|n| n.title.chars().count()).max().unwrap_or(0).min(40);
+        for n in &notes.notes {
+            println!("  {:<w$}  {}", n.title, n.line());
+        }
     }
     Ok(())
 }
@@ -1248,7 +1275,7 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "spend" => "Usage: bqx spend [--days=7] [--by=shape|user|table] [--all] [-n 20] [--json]",
         "load" => "Usage: bqx load <local.parquet|csv|tsv|jsonl> <table> [options]\n\n  --replace / --append / --create   write disposition (default: create new)\n  --skip-rows=<n>                   header rows to skip for CSV/TSV\n  --location=<loc>                  job location\n  --json                            structured JSON output\n\nFiles <= 4 MB use multipart upload; larger files stream via resumable upload.",
         "dashboard" => "Usage: bqx dashboard <validate|snapshot|list|open> [board.toml] [options]\n\n  validate <board.toml> [--max-usd=0.50] [--json]   $0 dry-run + chart column check\n  snapshot <board.toml> [--check] [--json]          run widgets, print Markdown/JSON, check warn_below/warn_above\n  list [--json]                                     list saved dashboards\n  open <board.toml>                                 open directly in the TUI",
-        "context" => "Usage: bqx context [init] [--json]\n\n  init    scaffold .bqx/context.md in the current directory",
+        "context" => "Usage: bqx context [init | <table or term>] [--json]\n\nShows .bqx/context.md and lists the notes about tables and terms.\n\n  init             scaffold .bqx/context.md in the current directory\n  <table or term>  show the notes about it, e.g. shop.orders or revenue",
         "skill" => "Usage: bqx skill [install [--target=claude|codex|antigravity|agents|workspace|all|--dir=<path>]]\n\nPrints or installs the version-stamped SKILL.md playbook for AI coding agents.\nUse --target=all to install for Claude, Codex, Antigravity, and ~/.agents in one command.",
         "doctor" => "Usage: bqx doctor [--live] [--project=<id>] [--json]\n\nChecks binary version, config, SQLite cache, GCP ADC auth, $0 BigQuery reachability,\nStorage Read API readiness, and all AI provider auth states (add --live to ping active AI).",
         "completions" => "Usage: bqx completions <zsh|bash|fish>",
