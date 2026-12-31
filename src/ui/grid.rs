@@ -335,7 +335,14 @@ fn start(b: &mut Buffer, r: Rect, app: &mut App, focused: bool) {
         let take = rows.len().min(r.height.saturating_sub(2) as usize);
         let card_w = 56u16.min(r.width.saturating_sub(4));
         let start_y = r.y + r.height.saturating_sub(take as u16) / 2;
-        let card_x = r.x + r.width.saturating_sub(card_w) / 2;
+        let mut card_x = r.x + r.width.saturating_sub(card_w) / 2;
+        // The mark stands beside the keys, where there is room for all of it.
+        let (mw, mh) = (super::logos::BQX_W, super::logos::LOGO_H);
+        if r.height >= mh + 3 && r.width >= mw + card_w + 6 {
+            let left = r.x + (r.width - mw - card_w - 4) / 2;
+            super::logos::bqx(b, Rect { x: left, y: start_y + take as u16 / 2 - mh / 2, width: mw, height: mh }, t.panel, &t);
+            card_x = left + mw + 4;
+        }
         for (i, (k, v, act)) in rows.iter().take(take).enumerate() {
             let y = start_y + i as u16;
             if y < r.bottom() {

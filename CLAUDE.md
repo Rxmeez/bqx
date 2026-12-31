@@ -50,6 +50,8 @@ and leave the code simpler than you found it. Keep this file true.
 | `src/app/e2e.rs` | whole-app tests: keys in, rendered screen out |
 | `src/app/e2e/audit.rs`, `src/app/e2e/fuzz.rs` | what the audit found, as tests; random keys, clicks, answers and texts |
 | `src/app/e2e/shots.rs`, `scripts/readme.py` | the pictures of the README, from made-up data |
+| `scripts/logo.py` | draws the logo into `docs/logo/` (`logos::bqx` is the same mark in pixels, `logos::name` the name in its colours); `icon.svg` leaves out the x, for small sizes (`icon.png` is a picture of it) |
+| `src/app/e2e/film.rs`, `scripts/film/` | the promo videos in `docs/video/`: scenes recorded from the real app, and the page around them |
 | `src/bq/` | credentials, REST client, API types, streaming row decoder (`decode.rs`), recursive `STRUCT` schema diff (`schema_diff.rs`), Arrow Storage Read API (`storage.rs`) |
 | `src/cli.rs`, `src/cli_ops.rs`, `src/cli_doctor.rs`, `src/check.rs` | agent-first CLI (`query`, `dry-run --audit`, `diff`, `schema-diff`, `check`, `doctor`, `ls`, `head`, `show`, `schema`, `search`, `profile`, `lineage`, `spend`, `load`, `dashboard`, `context`, `skill`, `completions`) |
 | `src/queries.rs` | saved `.sql` files under `queries_dir` (git-friendly snippet library) |
@@ -167,6 +169,9 @@ PROJECT=.. BQX=target/release/bqx scripts/versus.py    # against Google's bq, fr
 Look at UI changes, do not only test them. `scripts/shot.py` drives the real binary
 in a pseudo terminal and saves PNG and text (needs `pip install pyte pillow`);
 `scripts/readme.py` makes the pictures of the README again (`uv run --with pyte --with pillow`);
+`scripts/film/make.sh receipt` (or `tabs`) makes a promo video again, in about two minutes. Commit a new
+one only when it is worth 10 MB of history. GitHub plays only what was
+uploaded to it: `gh pr comment <PR> --attach docs/video/receipt.mp4` gives the address for the README;
 `scripts/shots.sh` runs many scenarios at once; `scripts/sheet.py` tiles the images.
 Set `BQX_HOME` to a scratch directory so real history and config stay untouched. That
 alone does not hide your Google login: both scripts do unless `LOGIN=1`, and

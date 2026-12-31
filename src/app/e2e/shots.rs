@@ -6,8 +6,8 @@ use crate::dashboard::{CardWidth, ChartCfg, DashFilter, DashboardDef, WidgetDef,
 use ratatui::style::{Color, Modifier};
 use std::fmt::Write as _;
 
-const PROJECT: &str = "acme-analytics";
-const DAILY: &str = "WITH paid AS (
+pub(super) const PROJECT: &str = "acme-analytics";
+pub(super) const DAILY: &str = "WITH paid AS (
   SELECT order_date, country, channel, revenue_usd, refunded
   FROM `acme-analytics.shop.orders`
   WHERE order_date >= '2026-12-01'
@@ -44,7 +44,7 @@ fn save(r: &mut Rig, name: &str) {
     std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ansi")), out).unwrap();
 }
 
-fn table(id: &str, rows: u64, bytes: u64, clustering: &[&str], fields: &[(&str, Ty)]) -> TableInfo {
+pub(super) fn table(id: &str, rows: u64, bytes: u64, clustering: &[&str], fields: &[(&str, Ty)]) -> TableInfo {
     TableInfo {
         r: TableRef::new(PROJECT, "shop", id),
         kind: "TABLE".into(),
@@ -58,7 +58,7 @@ fn table(id: &str, rows: u64, bytes: u64, clustering: &[&str], fields: &[(&str, 
 }
 
 /// Someone at work in a shop's project, signed in everywhere.
-fn stage(w: u16, h: u16) -> Rig {
+pub(super) fn stage(w: u16, h: u16) -> Rig {
     let mut r = Rig::new(w, h).in_colour();
     r.app.project = PROJECT.into();
     r.app.q().unwrap().project = PROJECT.into();
@@ -92,7 +92,7 @@ fn stage(w: u16, h: u16) -> Rig {
 }
 
 /// `five` is what Claude has left of its five hours.
-fn limits(r: &mut Rig, five: f64) {
+pub(super) fn limits(r: &mut Rig, five: f64) {
     let hours = |h: i64| Some(chrono::Local::now().timestamp_millis() + h * 3_600_000);
     let plan = |l: Vec<Limit>| Some(Usage { limits: l, free: false, credits: false });
     let list = vec![
@@ -105,7 +105,7 @@ fn limits(r: &mut Rig, five: f64) {
 }
 
 /// December for six countries and two channels; `change` is what a second query makes of Germany.
-fn daily(change: f64) -> Frame {
+pub(super) fn daily(change: f64) -> Frame {
     let f = [("order_date", Ty::Date), ("country", Ty::String), ("channel", Ty::String), ("orders", Ty::Int), ("revenue", Ty::Float), ("avg_basket", Ty::Float), ("refund_rate", Ty::Float)];
     let mut f = Frame::new(f.iter().map(|(n, t)| Field::new(n, *t)).collect());
     for d in 0..28_i64 {
@@ -136,7 +136,7 @@ fn daily(change: f64) -> Frame {
 }
 
 /// The first order of some customers, and how many they made.
-fn customers() -> Frame {
+pub(super) fn customers() -> Frame {
     let mut f = Frame::new(vec![Field::new("customer_id", Ty::Int), Field::new("first_order", Ty::Date), Field::new("orders", Ty::Int)]);
     for i in 0..500_i64 {
         f.cols[0].push_int(10_482 + i * 7);
@@ -147,14 +147,14 @@ fn customers() -> Frame {
     f
 }
 
-fn price(r: &mut Rig, bytes: u64, tables: &[&str]) {
+pub(super) fn price(r: &mut Rig, bytes: u64, tables: &[&str]) {
     let (tab, key) = (r.app.tab().id, r.app.q().unwrap().dry_key);
     let tables = tables.iter().map(|t| TableRef::new(PROJECT, "shop", t)).collect();
     r.app.update(Msg::Dry { tab, key, offset: 0, res: Ok(DryRun { bytes, precise: true, statement: "SELECT".into(), tables, ..Default::default() }) });
 }
 
 /// Runs what is in the editor and answers with `f`.
-fn run(r: &mut Rig, bytes: u64, f: Frame) {
+pub(super) fn run(r: &mut Rig, bytes: u64, f: Frame) {
     r.app.focus = Focus::Editor;
     r.app.act(Action::Run);
     price(r, bytes, &["orders"]);
@@ -165,7 +165,7 @@ fn run(r: &mut Rig, bytes: u64, f: Frame) {
     r.app.toast = None;
 }
 
-fn ran(w: u16, h: u16) -> Rig {
+pub(super) fn ran(w: u16, h: u16) -> Rig {
     let mut r = stage(w, h);
     r.app.q().unwrap().ed.set(DAILY);
     r.app.q().unwrap().ed.cur = 0;
@@ -175,7 +175,7 @@ fn ran(w: u16, h: u16) -> Rig {
     r
 }
 
-fn column(r: &mut Rig, col: usize) {
+pub(super) fn column(r: &mut Rig, col: usize) {
     r.app.q().unwrap().grid.as_mut().unwrap().top().col = col;
 }
 
@@ -201,7 +201,7 @@ fn cost_guard() {
 }
 
 /// Single orders, most of them from the first countries.
-fn orders(w: u16, h: u16) -> Rig {
+pub(super) fn orders(w: u16, h: u16) -> Rig {
     let mut r = stage(w, h);
     r.app.q().unwrap().ed.set("SELECT order_id, country, revenue_usd, payload\nFROM `acme-analytics.shop.orders`\nWHERE order_date = '2026-12-28'\nLIMIT 500");
     let mut f = Frame::new(vec![Field::new("order_id", Ty::String), Field::new("country", Ty::String), Field::new("revenue_usd", Ty::Float), Field::new("payload", Ty::Json)]);

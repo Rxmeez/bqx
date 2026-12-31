@@ -1,6 +1,6 @@
 [package]
 name = "bqx"
-version = "0.49.0"
+version = "0.50.0"
 edition = "2024"
 description = "Fast, cost-guarded BigQuery TUI and agent-first CLI"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/Rxmeez/bqx"
 readme = "README.md"
 keywords = ["bigquery", "sql", "tui", "cli", "data"]
 categories = ["command-line-utilities", "database"]
-exclude = ["docs/screenshots/*", "scripts/*"]
+exclude = ["docs/logo/*", "docs/screenshots/*", "docs/video/*", "scripts/*"]
 default-run = "bqx"
 
 [dependencies]

@@ -1,4 +1,9 @@
-# bqx
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/logo-dark.svg">
+    <img src="docs/logo/logo-light.svg" alt="bqx" height="96">
+  </picture>
+</h1>
 
 [![Release](https://img.shields.io/github/v/release/Rxmeez/bqx?style=flat-square&color=58a6ff)](https://github.com/Rxmeez/bqx/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Rxmeez/bqx/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Rxmeez/bqx/actions/workflows/ci.yml)
@@ -8,6 +13,10 @@
 **A fast BigQuery client for the terminal that shows what a query costs before it runs.**
 
 Write SQL with the price always in view, then filter, chart and compare the results without leaving the keyboard. `bqx` is also a command line tool with JSON output for scripts and AI agents.
+
+https://github.com/user-attachments/assets/2d5e9432-23f4-43fa-8516-ac09ba785918
+
+<sub>1:44, with sound. The real app with made-up data.</sub>
 
 ![A query with its price, and its results with a heatmap and a column profile](docs/screenshots/workbench.png)
 

@@ -2,6 +2,9 @@
 
 All notable changes to `bqx` are documented here. Every user-facing release bumps the minor version in `Cargo.toml` and `Cargo.lock`.
 
+## v0.50.0 — A Logo
+- **bqx has a logo**: the b and the q are one shape, turned by half a circle around the x. The name in the top bar and in the setup wears its colours, which gives the tabs three more columns, and the empty results pane of a new installation shows the whole mark beside the first keys. It follows the theme.
+
 ## v0.49.0 — Filters on Ranges
 - **Filters on ranges of datetimes and timestamps find what you see**, also in large results that stay in BigQuery. A filter like `=[2024-01-01T10:00:00, UNBOUNDED)` came back empty there, because BigQuery writes these values in another form.
 
